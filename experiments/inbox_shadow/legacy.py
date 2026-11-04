@@ -288,6 +288,9 @@ def run_legacy_comparison(root: Path, *, run_token: str, worker_binary: Path | N
     agentbus_dir = workspace / ".agentbus"
     wake_path = agentbus_dir / "WAKE.codex_probe.json"
     cursor_path = agentbus_dir / "worker.cursor"
+    assert_no_symlink_components(workspace, agentbus_dir)
+    assert_no_symlink_components(workspace, wake_path)
+    assert_no_symlink_components(workspace, cursor_path)
     if not wake_path.is_file():
         raise SimulationError("fixture wake file was not created")
     assert_regular_exclusive_file(wake_path)
@@ -338,7 +341,7 @@ def run_legacy_comparison(root: Path, *, run_token: str, worker_binary: Path | N
         },
         {
             "name": "fixture_workspace_is_isolated",
-            "ok": bool(str(wake_path.resolve()).startswith(str(workspace.resolve()))),
+            "ok": wake_path.resolve().is_relative_to(workspace.resolve()),
         },
     ]
     if binary is not None:

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from experiments.inbox_shadow.constants import payload_marker
-from experiments.inbox_shadow.errors import SimulationError
+from experiments.inbox_shadow.errors import FixtureSafetyError, SimulationError
 from experiments.inbox_shadow.fixture import create_private_root, make_private_subdir
 from experiments.inbox_shadow.legacy import resolve_worker_binary, run_legacy_comparison
 
@@ -51,7 +51,7 @@ def test_legacy_comparison_with_existing_worker_and_reader(tmp_path: Path) -> No
     ]
     assert wake_path.is_file()
     assert events_db.is_file()
-    assert str(wake_path.resolve()).startswith(str(fixture_root.resolve()))
+    assert wake_path.resolve().is_relative_to(fixture_root.resolve())
     assert not wake_path.is_symlink()
     assert result["worker"]["invoked"] is True
     assert result["worker"]["engine"] == "go"
@@ -112,6 +112,30 @@ def test_failing_worker_is_reported_not_hidden(tmp_path: Path) -> None:
     fake.chmod(0o700)
     with pytest.raises(SimulationError):
         _run(tmp_path / "fail", worker_binary=fake)
+
+
+@requires_worker
+def test_swapped_agentbus_symlink_to_prefix_sibling_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import experiments.inbox_shadow.legacy as legacy_module
+
+    real_run = legacy_module._run_worker
+    outside_paths = []
+
+    def swap_directory(workspace, config, binary):
+        result = real_run(workspace, config, binary)
+        outside = workspace.with_name(workspace.name + "-other")
+        outside.mkdir(mode=0o700)
+        (workspace / ".agentbus").rename(outside / ".agentbus")
+        (workspace / ".agentbus").symlink_to(outside / ".agentbus")
+        outside_paths.append(outside)
+        return result
+
+    monkeypatch.setattr(legacy_module, "_run_worker", swap_directory)
+    with pytest.raises(FixtureSafetyError):
+        _run(tmp_path / "symlink")
+    assert (outside_paths[0] / ".agentbus" / "WAKE.codex_probe.json").is_file()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a POSIX script")
