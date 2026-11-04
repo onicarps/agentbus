@@ -28,6 +28,20 @@ def _run(tmp_path: Path, **kwargs):
     return run_legacy_comparison(fixture_dir, run_token="test-legacy", **kwargs)
 
 
+def _fake_worker(tmp_path: Path) -> Path:
+    fake = tmp_path / "fake-worker"
+    fake.write_text(
+        '#!/bin/sh\n'
+        'printf "{\\"event_id\\":303,\\"topic\\":\\"okf/handoff\\",'
+        '\\"payload\\":{}}" > .agentbus/WAKE.codex_probe.json\n'
+        'printf 304 > .agentbus/worker.cursor\n'
+        'printf "{\\"matched\\":3}"\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o700)
+    return fake
+
+
 @requires_worker
 def test_legacy_comparison_with_existing_worker_and_reader(tmp_path: Path) -> None:
     result = _run(tmp_path)
@@ -151,7 +165,7 @@ def test_fake_worker_receives_only_allowed_environment(tmp_path: Path, monkeypat
     ]
 
 
-@requires_worker
+@pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a POSIX script")
 def test_swapped_agentbus_symlink_to_prefix_sibling_is_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -171,7 +185,7 @@ def test_swapped_agentbus_symlink_to_prefix_sibling_is_rejected(
 
     monkeypatch.setattr(legacy_module, "_run_worker", swap_directory)
     with pytest.raises(FixtureSafetyError):
-        _run(tmp_path / "symlink")
+        _run(tmp_path / "symlink", worker_binary=_fake_worker(tmp_path))
     assert (outside_paths[0] / ".agentbus" / "WAKE.codex_probe.json").is_file()
 
 
@@ -195,7 +209,7 @@ def test_worker_log_marker_fails_verification(tmp_path: Path) -> None:
     assert result["verification"]["ok"] is False
 
 
-@requires_worker
+@pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a POSIX script")
 @pytest.mark.parametrize("stdout", ['[]', '"string"', '{"matched": null}', 'not-json', '{"matched": 3.0}', '{"matched": "3"}', '{"matched": true}'])
 def test_malformed_worker_output_has_diagnostic(tmp_path: Path, monkeypatch, stdout: str) -> None:
     import experiments.inbox_shadow.legacy as legacy_module
@@ -207,12 +221,12 @@ def test_malformed_worker_output_has_diagnostic(tmp_path: Path, monkeypatch, std
         return {**result, "stdout": stdout}
 
     monkeypatch.setattr(legacy_module, "_run_worker", run_with_output)
-    result = _run(tmp_path)
+    result = _run(tmp_path, worker_binary=_fake_worker(tmp_path))
     assert result["worker"]["matched"] == -1
     assert result["verification"]["ok"] is False
 
 
-@requires_worker
+@pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a POSIX script")
 @pytest.mark.parametrize("event_id", ["not-a-number", "3.14", {"bad": "id"}, float("inf"), 303.7, True, "303"])
 def test_malformed_wake_keeps_diagnostics(tmp_path: Path, monkeypatch, event_id) -> None:
     import experiments.inbox_shadow.legacy as legacy_module
@@ -228,7 +242,7 @@ def test_malformed_wake_keeps_diagnostics(tmp_path: Path, monkeypatch, event_id)
         return result
 
     monkeypatch.setattr(legacy_module, "_run_worker", run_with_invalid_wake)
-    result = _run(tmp_path)
+    result = _run(tmp_path, worker_binary=_fake_worker(tmp_path))
     checks = {c["name"]: c["ok"] for c in result["verification"]["checks"]}
     assert result["worker"]["invoked"] is True
     assert result["legacy_single_slot_ids"] == []
