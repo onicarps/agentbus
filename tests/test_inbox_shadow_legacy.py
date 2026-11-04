@@ -13,6 +13,10 @@ from experiments.inbox_shadow.errors import SimulationError
 from experiments.inbox_shadow.fixture import create_private_root, make_private_subdir
 from experiments.inbox_shadow.legacy import resolve_worker_binary, run_legacy_comparison
 
+requires_worker = pytest.mark.skipif(
+    resolve_worker_binary() is None, reason="agentbus-go-worker not found"
+)
+
 
 def _run(tmp_path: Path, **kwargs):
     base = tmp_path / "base"
@@ -23,8 +27,8 @@ def _run(tmp_path: Path, **kwargs):
     return run_legacy_comparison(fixture_dir, run_token="test-legacy", **kwargs)
 
 
+@requires_worker
 def test_legacy_comparison_with_existing_worker_and_reader(tmp_path: Path) -> None:
-    worker = resolve_worker_binary()
     result = _run(tmp_path)
     fixture_root = Path(result["fixture_root"])
     wake_path = fixture_root / ".agentbus" / "WAKE.codex_probe.json"
@@ -43,21 +47,16 @@ def test_legacy_comparison_with_existing_worker_and_reader(tmp_path: Path) -> No
             "binary": result["worker"]["binary"],
             "sha256": result["worker"]["binary_sha256"],
         }
-    ] or (worker is None and result["spawned_processes"] == [])
+    ]
     assert wake_path.is_file()
     assert events_db.is_file()
     assert str(wake_path.resolve()).startswith(str(fixture_root.resolve()))
     assert not wake_path.is_symlink()
-    if worker is not None:
-        assert result["worker"]["invoked"] is True
-        assert result["worker"]["engine"] == "go"
-        assert result["worker"]["matched"] == 3
-        assert result["cursor"] == 304
-        assert result["label"] == "existing_worker_and_reader"
-    else:
-        assert result["worker"]["invoked"] is False
-        assert result["worker"]["engine"] == "simulated_single_slot"
-        assert result["label"] == "simulated_single_slot_fallback"
+    assert result["worker"]["invoked"] is True
+    assert result["worker"]["engine"] == "go"
+    assert result["worker"]["matched"] == 3
+    assert result["cursor"] == 304
+    assert result["label"] == "existing_worker_and_reader"
 
 
 def test_legacy_report_has_no_payload_markers(tmp_path: Path) -> None:
@@ -68,6 +67,7 @@ def test_legacy_report_has_no_payload_markers(tmp_path: Path) -> None:
     assert checks["synthetic_payload_markers_absent_from_worker_logs"] is True
 
 
+@requires_worker
 def test_legacy_spawns_only_the_non_llm_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     real_run = subprocess.run
     calls: list[list[str]] = []
@@ -81,24 +81,21 @@ def test_legacy_spawns_only_the_non_llm_worker(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr("experiments.inbox_shadow.legacy.subprocess.run", spy)
     result = _run(tmp_path)
 
-    if resolve_worker_binary() is None:
-        assert calls == []
-    else:
-        assert len(calls) == 1
-        argv = calls[0]
-        assert Path(argv[0]).name == "agentbus-go-worker"
-        assert argv[1:] == [
+    assert len(calls) == 1
+    argv = calls[0]
+    assert Path(argv[0]).name == "agentbus-go-worker"
+    assert argv[1:] == [
             "-workspace",
             result["fixture_root"],
             "-config",
             str(Path(result["fixture_root"]) / ".agentbus" / "worker.yaml"),
             "-cmd",
             "once",
-        ]
-        assert cwds[0] == result["fixture_root"]
-        lowered = Path(argv[0]).name.lower()
-        for forbidden in ("droid", "codex", "claude", "aider", "hermes", "agy"):
-            assert forbidden not in lowered
+    ]
+    assert cwds[0] == result["fixture_root"]
+    lowered = Path(argv[0]).name.lower()
+    for forbidden in ("droid", "codex", "claude", "aider", "hermes", "agy"):
+        assert forbidden not in lowered
     assert result["verification"]["ok"] is True
 
 
@@ -108,6 +105,23 @@ def test_failing_worker_is_reported_not_hidden(tmp_path: Path) -> None:
     fake.chmod(0o700)
     with pytest.raises(SimulationError):
         _run(tmp_path / "fail", worker_binary=fake)
+
+
+@requires_worker
+@pytest.mark.parametrize("stdout", ['[]', '"string"', '{"matched": null}', 'not-json'])
+def test_malformed_worker_output_has_diagnostic(tmp_path: Path, monkeypatch, stdout: str) -> None:
+    import experiments.inbox_shadow.legacy as legacy_module
+
+    real_run = legacy_module._run_worker
+
+    def run_with_output(*args):
+        result = real_run(*args)
+        return {**result, "stdout": stdout}
+
+    monkeypatch.setattr(legacy_module, "_run_worker", run_with_output)
+    result = _run(tmp_path)
+    assert result["worker"]["matched"] == -1
+    assert result["verification"]["ok"] is False
 
 
 def test_live_workspace_environment_is_not_used(

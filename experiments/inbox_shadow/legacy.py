@@ -256,8 +256,9 @@ def run_legacy_comparison(root: Path, *, run_token: str, worker_binary: Path | N
                 detail=str(worker_run["returncode"]),
             )
         try:
-            matched = int(json.loads(worker_run["stdout"].strip() or "{}").get("matched", -1))
-        except (ValueError, json.JSONDecodeError):
+            parsed = json.loads(worker_run["stdout"].strip() or "{}")
+            matched = int(parsed.get("matched", -1)) if isinstance(parsed, dict) else -1
+        except (ValueError, TypeError):
             matched = -1
         worker_record = {
             "invoked": True,
