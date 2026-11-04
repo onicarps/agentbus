@@ -64,14 +64,14 @@ class ObservationConfig:
     max_pages: int = DEFAULT_MAX_PAGES
 
     def validated(self) -> ObservationConfig:
-        if not isinstance(self.recipient, str) or not IDENTIFIER_RE.match(self.recipient):
+        if not isinstance(self.recipient, str) or not IDENTIFIER_RE.fullmatch(self.recipient):
             raise ConfigError("recipient must be a simple agent identifier")
         if self.recipient.lower() in BROADCAST_TOKENS or "," in self.recipient:
             raise ConfigError("recipient must be one direct destination, not a broadcast or list")
         if not isinstance(self.sender_allowlist, (tuple, list)) or not self.sender_allowlist:
             raise ConfigError("sender allowlist must not be empty")
         for sender in self.sender_allowlist:
-            if not isinstance(sender, str) or not IDENTIFIER_RE.match(sender):
+            if not isinstance(sender, str) or not IDENTIFIER_RE.fullmatch(sender):
                 raise ConfigError("sender allowlist entries must be simple agent identifiers")
             if sender.lower() in BROADCAST_TOKENS or "," in sender:
                 raise ConfigError("sender allowlist must contain exact senders, not broadcasts")
