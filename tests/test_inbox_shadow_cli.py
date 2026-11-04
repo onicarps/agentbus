@@ -124,6 +124,8 @@ def test_requested_page_limit_reports_incomplete(tmp_path: Path) -> None:
     assert report["observation"]["observation"]["complete"] is False
     assert report["observation"]["observation"]["errors"] == [{"code": "page_limit_reached"}]
     assert report["observation"]["observation"]["pages_scanned"] == 1
+    assert report["fixture"]["retained"] is True
+    assert Path(report["fixture"]["root"]).is_dir()
 
 
 def test_legacy_fallback_is_incomplete(monkeypatch, capsys, tmp_path: Path) -> None:
