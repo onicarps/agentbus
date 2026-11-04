@@ -115,6 +115,42 @@ def test_failing_worker_is_reported_not_hidden(tmp_path: Path) -> None:
         _run(tmp_path / "fail", worker_binary=fake)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a POSIX script")
+def test_fake_worker_receives_only_allowed_environment(tmp_path: Path, monkeypatch) -> None:
+    fake = tmp_path / "env-worker"
+    fake.write_text(
+        '#!/bin/sh\n'
+        'printf "{\\"event_id\\":303,\\"topic\\":\\"okf/handoff\\",'
+        '\\"payload\\":{}}" > .agentbus/WAKE.codex_probe.json\n'
+        'printf 304 > .agentbus/worker.cursor\n'
+        'printf "{\\"matched\\":3}"\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o700)
+    monkeypatch.setenv("SYNTHETIC_SECRET", "do-not-inherit")
+    monkeypatch.setenv("AGENTBUS_WORKSPACE", str(tmp_path / "live"))
+    real_run = subprocess.run
+    calls = []
+
+    def spy(argv, **kwargs):
+        calls.append((list(argv), kwargs))
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr("experiments.inbox_shadow.legacy.subprocess.run", spy)
+    result = _run(tmp_path / "env", worker_binary=fake)
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert kwargs["cwd"] == result["fixture_root"]
+    assert set(kwargs["env"]) <= {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"}
+    assert "SYNTHETIC_SECRET" not in kwargs["env"]
+    assert "AGENTBUS_WORKSPACE" not in kwargs["env"]
+    assert argv[1:] == [
+        "-workspace", result["fixture_root"],
+        "-config", str(Path(result["fixture_root"]) / ".agentbus" / "worker.yaml"),
+        "-cmd", "once",
+    ]
+
+
 @requires_worker
 def test_swapped_agentbus_symlink_to_prefix_sibling_is_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
