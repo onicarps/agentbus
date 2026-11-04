@@ -218,7 +218,7 @@ def _read_with_existing_reader(wake_path: Path) -> dict[str, Any]:
         return {"invoked": False, "error": "reader_unavailable", "event_ids": []}
     try:
         envelope = read_wake_file(wake_path, set())
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, OverflowError):
         return {"invoked": False, "error": "reader_failed", "event_ids": []}
     return {
         "invoked": True,
@@ -298,7 +298,12 @@ def run_legacy_comparison(root: Path, *, run_token: str, worker_binary: Path | N
         os.chmod(wake_path, 0o600)
 
     wake = _parse_wake(wake_path)
-    wake_event_id = int(wake["event_id"]) if wake and wake.get("event_id") is not None else None
+    wake_event_id = None
+    if wake and wake.get("event_id") is not None:
+        try:
+            wake_event_id = int(wake["event_id"])
+        except (TypeError, ValueError, OverflowError):
+            wake_event_id = None
     cursor = _read_cursor(cursor_path) if not fallback else 0
     reader = _read_with_existing_reader(wake_path)
 

@@ -60,6 +60,7 @@ def test_legacy_comparison_with_existing_worker_and_reader(tmp_path: Path) -> No
     assert result["label"] == "existing_worker_and_reader"
 
 
+@requires_worker
 def test_legacy_report_has_no_payload_markers(tmp_path: Path) -> None:
     result = _run(tmp_path)
     rendered = json.dumps(result)
@@ -172,6 +173,30 @@ def test_malformed_worker_output_has_diagnostic(tmp_path: Path, monkeypatch, std
     monkeypatch.setattr(legacy_module, "_run_worker", run_with_output)
     result = _run(tmp_path)
     assert result["worker"]["matched"] == -1
+    assert result["verification"]["ok"] is False
+
+
+@requires_worker
+@pytest.mark.parametrize("event_id", ["not-a-number", "3.14", {"bad": "id"}, float("inf")])
+def test_malformed_wake_keeps_diagnostics(tmp_path: Path, monkeypatch, event_id) -> None:
+    import experiments.inbox_shadow.legacy as legacy_module
+
+    real_run = legacy_module._run_worker
+
+    def run_with_invalid_wake(workspace, config, binary):
+        result = real_run(workspace, config, binary)
+        wake_path = workspace / ".agentbus" / "WAKE.codex_probe.json"
+        wake = json.loads(wake_path.read_text())
+        wake["event_id"] = event_id
+        wake_path.write_text(json.dumps(wake))
+        return result
+
+    monkeypatch.setattr(legacy_module, "_run_worker", run_with_invalid_wake)
+    result = _run(tmp_path)
+    checks = {c["name"]: c["ok"] for c in result["verification"]["checks"]}
+    assert result["worker"]["invoked"] is True
+    assert result["legacy_single_slot_ids"] == []
+    assert checks["wake_file_is_single_slot"] is False
     assert result["verification"]["ok"] is False
 
 
