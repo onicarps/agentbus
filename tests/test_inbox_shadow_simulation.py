@@ -27,6 +27,14 @@ from experiments.inbox_shadow.simulate import ensure_shadow_row, resume, run_sim
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="real SIGKILL requires POSIX")
 
 
+def test_marker_scan_finds_value_across_read_boundary(tmp_path: Path) -> None:
+    marker = "synthetic-marker-across-boundary"
+    data = tmp_path / "fixture.bin"
+    data.write_bytes(b"x" * (1024 * 1024 - 5) + marker.encode() + b"z")
+    assert scan_for_marker((data,), marker) is True
+    assert scan_for_marker((data,), "not-present") is False
+
+
 def _sim(tmp_path: Path, mode: str):
     base = tmp_path / mode / "base"
     base.mkdir(parents=True, exist_ok=True)

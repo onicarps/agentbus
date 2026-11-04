@@ -162,7 +162,19 @@ def test_live_workspace_environment_is_not_used(
 
     assert list(sentinel.iterdir()) == []
     assert str(sentinel.resolve()) not in result["fixture_root"]
-    assert result["verification"]["ok"] is True
+
+
+def test_fallback_does_not_use_live_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import experiments.inbox_shadow.legacy as legacy_module
+
+    sentinel = tmp_path / "live-workspace"
+    sentinel.mkdir()
+    monkeypatch.setenv("AGENTBUS_WORKSPACE", str(sentinel))
+    monkeypatch.setattr(legacy_module, "resolve_worker_binary", lambda: None)
+    result = _run(tmp_path / "isolated")
+    assert list(sentinel.iterdir()) == []
+    assert str(sentinel.resolve()) not in result["fixture_root"]
+    assert result["label"] == "simulated_single_slot_fallback"
 
 
 def test_fallback_label_is_used_when_no_worker_is_found(

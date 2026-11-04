@@ -326,12 +326,15 @@ def scan_for_marker(paths: Iterable[Path], marker: str) -> bool:
         if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
             continue
         with path.open("rb") as handle:
+            tail = b""
             while True:
                 chunk = handle.read(1024 * 1024)
                 if not chunk:
                     break
-                if needle in chunk:
+                window = tail + chunk
+                if needle in window:
                     return True
+                tail = window[-(len(needle) - 1):] if len(needle) > 1 else b""
     return False
 
 
