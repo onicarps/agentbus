@@ -72,10 +72,13 @@ def test_legacy_spawns_only_the_non_llm_worker(tmp_path: Path, monkeypatch: pyte
     real_run = subprocess.run
     calls: list[list[str]] = []
     cwds: list[str] = []
+    environments: list[dict[str, str]] = []
+    monkeypatch.setenv("SYNTHETIC_SECRET", "do-not-inherit")
 
     def spy(argv, **kwargs):
         calls.append(list(argv))
         cwds.append(str(kwargs.get("cwd")))
+        environments.append(kwargs["env"])
         return real_run(argv, **kwargs)
 
     monkeypatch.setattr("experiments.inbox_shadow.legacy.subprocess.run", spy)
@@ -93,6 +96,8 @@ def test_legacy_spawns_only_the_non_llm_worker(tmp_path: Path, monkeypatch: pyte
             "once",
     ]
     assert cwds[0] == result["fixture_root"]
+    assert "SYNTHETIC_SECRET" not in environments[0]
+    assert set(environments[0]) <= {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"}
     lowered = Path(argv[0]).name.lower()
     for forbidden in ("droid", "codex", "claude", "aider", "hermes", "agy"):
         assert forbidden not in lowered

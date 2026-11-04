@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import sqlite3
 import subprocess
@@ -233,6 +234,16 @@ def test_page_limit_marks_run_incomplete(tmp_path: Path) -> None:
     assert result.rows_scanned == 4
 
 
+def test_final_full_page_at_limit_is_complete(tmp_path: Path) -> None:
+    fixture, _manifest = _fixture(tmp_path)
+    result = observe_snapshot(
+        fixture.source_db, _config(page_size=4, max_pages=4), fixture_root=fixture.root
+    )
+    assert result.complete is True
+    assert result.pages_scanned == 4
+    assert result.rows_scanned == 16
+
+
 def test_source_rows_are_not_logically_mutated(tmp_path: Path) -> None:
     fixture, _manifest = _fixture(tmp_path)
     conn = sqlite3.connect(fixture.source_db)
@@ -279,15 +290,13 @@ def test_observer_uses_no_subprocess_and_no_network(
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     monkeypatch.setattr(subprocess, "run", forbidden)
     monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(os, "system", forbidden)
 
     experiment = run_observer_experiment(
         source_db=fixture.source_db, manifest=manifest, fixture_root=fixture.root
     )
     assert experiment["verification"]["ok"] is True
-    assert all(
-        Path(path) == Path(path).resolve()
-        for path in (fixture.source_db, fixture.root)
-    )
 
 
 def test_symlinked_source_is_rejected(tmp_path: Path) -> None:

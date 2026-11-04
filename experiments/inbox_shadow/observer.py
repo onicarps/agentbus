@@ -329,6 +329,13 @@ def observe_snapshot(
         exhausted = False
         while last < scan_upper:
             if pages_scanned >= config.max_pages:
+                more = conn.execute(
+                    "SELECT 1 FROM events WHERE event_id > ? AND event_id <= ? LIMIT 1",
+                    (last, scan_upper),
+                ).fetchone()
+                if more is None:
+                    exhausted = True
+                    break
                 return _incomplete(
                     config,
                     "page_limit_reached",

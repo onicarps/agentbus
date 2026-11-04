@@ -123,9 +123,12 @@ def test_requested_page_limit_reports_incomplete(tmp_path: Path) -> None:
     assert report["observation"]["observation"]["complete"] is False
 
 
-def test_cleanup_failure_is_not_success(monkeypatch, capsys) -> None:
+def test_cleanup_failure_is_not_success(monkeypatch, capsys, tmp_path: Path) -> None:
+    import tempfile
+
     from experiments.inbox_shadow import __main__ as cli
 
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     def fail_cleanup(_root):
         raise OSError("synthetic cleanup failure")
 
@@ -135,7 +138,7 @@ def test_cleanup_failure_is_not_success(monkeypatch, capsys) -> None:
     assert report["status"] == "incomplete"
     assert report["verification"]["ok"] is False
     assert report["fixture"]["cleanup_error"] == "fixture_cleanup_failed"
-    shutil.rmtree(report["fixture"]["root"])
+    assert Path(report["fixture"]["root"]).is_relative_to(tmp_path)
 
 
 def test_simulation_io_failure_preserves_fixture_path(monkeypatch, tmp_path: Path) -> None:

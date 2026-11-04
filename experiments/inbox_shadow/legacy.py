@@ -139,8 +139,11 @@ def _run_worker(workspace: Path, config: Path, binary: Path) -> dict[str, Any]:
         "-cmd",
         "once",
     ]
-    env = dict(os.environ)
-    env.pop("AGENTBUS_WORKSPACE", None)
+    env = {
+        name: os.environ[name]
+        for name in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
+        if name in os.environ
+    }
     try:
         completed = subprocess.run(
             argv,
