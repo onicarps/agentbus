@@ -101,9 +101,10 @@ controls the reported observation. Separately, the reference fixture is checked 
 its independent manifest using its own documented reference configuration; that reference
 check is not an oracle for arbitrary requested filters.
 
-`--keep` retains the private fixture. Without it, a complete fixture is removed after the
-report is emitted; an incomplete fixture is retained for inspection. The report records
-`fixture.retained` and the private root path.
+`--keep` retains the private fixture. Without it, a complete fixture is removed before the
+report is emitted so the result is recorded; an incomplete fixture is retained. The report
+records `fixture.retained`, the private root path, and any `fixture.cleanup_error` (which
+also makes the run incomplete).
 
 Exit codes:
 
@@ -111,8 +112,8 @@ Exit codes:
 | --- | --- |
 | `0` | requested checks completed and verified |
 | `2` | invalid configuration; JSON error report |
-| `3` | incomplete observation or failed verification; inspect `errors` and checks |
-| `4` | runtime or fixture-safety error; JSON error report |
+| `3` | incomplete observation, failed verification, or error within a check scope; inspect `errors` and checks |
+| `4` | runtime or fixture-safety error before check scopes can report, such as failure creating the private root |
 
 JSON goes to stdout. Step names go to stderr. Reports contain identifiers, counts, reason
 codes, check results, and limitations, never synthetic event payloads.
