@@ -180,7 +180,7 @@ Boundaries exercised with a real child process killed by `SIGKILL`:
 | --- | --- | --- |
 | same-store | `pre_commit` | source row and shadow row absent after rollback |
 | same-store | `post_commit` | source row and shadow row committed |
-| same-store | `post_commit_reopen` | committed state survives reopen/resume |
+| same-store | `post_commit_reopen` | a second committed event confirms resume preserves earlier keys |
 | split-store | `post_source_commit` | source event and pending outbox row; shadow row absent |
 | split-store | `post_shadow_commit_pre_source_ack` | shadow row committed; outbox still pending |
 | split-store | `post_ack` | shadow row committed; synthetic outbox acknowledged |

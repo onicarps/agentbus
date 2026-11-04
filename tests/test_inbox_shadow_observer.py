@@ -30,6 +30,7 @@ from experiments.inbox_shadow.observer import (
     ObservationConfig,
     observe_snapshot,
     run_observer_experiment,
+    run_transition_probe,
 )
 
 
@@ -112,7 +113,8 @@ def test_pending_to_published_after_snapshot_is_unobserved_then_visible(tmp_path
     probe = experiment["transition_probe"]
 
     assert probe["approval"]["applied"] is True
-    assert probe["approval"]["applied_after_first_snapshot_page"] is True
+    assert probe["approval"]["applied_at_page"] is not None
+    assert probe["approval"]["pages_after_approval"] >= 1
     assert probe["first_snapshot"]["includes_event"] is False
     assert probe["first_snapshot"]["excluded_reason"] == "pending_approval_at_snapshot"
     assert probe["first_snapshot"]["excluded_reason_count"] == 1
@@ -127,6 +129,18 @@ def test_pending_to_published_after_snapshot_is_unobserved_then_visible(tmp_path
     finally:
         conn.close()
     assert status == "PUBLISHED"
+
+
+def test_approval_on_final_page_records_no_later_pages(tmp_path: Path) -> None:
+    fixture, _manifest = _fixture(tmp_path)
+    probe = run_transition_probe(
+        source_db=fixture.source_db,
+        config=_config(end_id=103, page_size=4),
+        transition_event_id=103,
+        fixture_root=fixture.root,
+    )
+    assert probe["approval"]["applied"] is True
+    assert probe["approval"]["pages_after_approval"] == 0
 
 
 def test_concurrent_insert_is_outside_the_pinned_snapshot(tmp_path: Path) -> None:

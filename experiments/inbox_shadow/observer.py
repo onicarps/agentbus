@@ -511,14 +511,18 @@ def run_transition_probe(
     approval: dict[str, Any] = {
         "event_id": transition_event_id,
         "applied": False,
-        "applied_after_first_snapshot_page": False,
+        "applied_at_page": None,
+        "pages_after_approval": 0,
     }
     writer = sqlite3.connect(f"file:{quote(str(source_db), safe='/:')}?mode=rw", uri=True, timeout=5.0)
     writer.row_factory = sqlite3.Row
     writer.execute("PRAGMA busy_timeout = 5000")
 
     def approve_after_scanned(page_index: int, page_ids: tuple[int, ...]) -> None:
-        if approval["applied"] or transition_event_id not in page_ids:
+        if approval["applied"]:
+            approval["pages_after_approval"] += 1
+            return
+        if transition_event_id not in page_ids:
             return
         updated = writer.execute(
             "UPDATE events SET status = ?, pending_until = NULL "
@@ -527,7 +531,8 @@ def run_transition_probe(
         ).rowcount
         writer.commit()
         approval["applied"] = updated == 1
-        approval["applied_after_first_snapshot_page"] = page_index >= 1
+        if approval["applied"]:
+            approval["applied_at_page"] = page_index
 
     try:
         first = observe_snapshot(
@@ -606,6 +611,9 @@ def run_observer_experiment(
         == bool(manifest["expected_transition_later_snapshot"])
         and transition["first_snapshot"]["excluded_reason_count"] == 1
         and transition["approval"]["applied"]
+        and transition["approval"]["pages_after_approval"] >= 1
+        and transition["first_snapshot"]["complete"]
+        and transition["later_snapshot"]["complete"]
     )
     return {
         "config": config.as_dict(),
