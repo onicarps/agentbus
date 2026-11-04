@@ -24,6 +24,7 @@ from experiments.inbox_shadow.fixture import (
     create_private_root,
     make_private_subdir,
 )
+from experiments.inbox_shadow.legacy import resolve_worker_binary
 from experiments.inbox_shadow.observer import ObservationConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -123,6 +124,21 @@ def test_requested_page_limit_reports_incomplete(tmp_path: Path) -> None:
     assert report["observation"]["observation"]["complete"] is False
 
 
+def test_legacy_fallback_is_incomplete(monkeypatch, capsys, tmp_path: Path) -> None:
+    import tempfile
+
+    from experiments.inbox_shadow import __main__ as cli
+    from experiments.inbox_shadow import legacy
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(legacy, "resolve_worker_binary", lambda: None)
+    assert cli.main(_base_args("legacy")) == 3
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "incomplete"
+    assert report["legacy_comparison"]["label"] == "simulated_single_slot_fallback"
+    assert report["legacy_comparison"]["verification"]["ok"] is False
+
+
 def test_cleanup_failure_is_not_success(monkeypatch, capsys, tmp_path: Path) -> None:
     import tempfile
 
@@ -214,6 +230,7 @@ def test_cli_simulate_runs_both_stores_without_worker(tmp_path: Path) -> None:
     assert report["legacy_comparison"] is None
 
 
+@pytest.mark.skipif(resolve_worker_binary() is None, reason="agentbus-go-worker not found")
 def test_cli_all_includes_legacy_and_forbids_claim_words(tmp_path: Path) -> None:
     completed = _cli(tmp_path, *_base_args("all"), "--keep")
     assert completed.returncode == 0, completed.stderr

@@ -323,6 +323,7 @@ def run_legacy_comparison(root: Path, *, run_token: str, worker_binary: Path | N
     ]
     checks = [
         {"name": "snapshot_candidates_equal_manifest", "ok": bool(comparison["ok"])},
+        {"name": "existing_worker_invoked", "ok": not fallback},
         {
             "name": "wake_file_is_single_slot",
             "ok": wake_event_id == expected_ids[-1],

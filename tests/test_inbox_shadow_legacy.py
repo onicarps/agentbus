@@ -165,7 +165,9 @@ def test_live_workspace_environment_is_not_used(
     assert result["verification"]["ok"] is True
 
 
-def test_fallback_label_is_used_when_no_worker_is_found(tmp_path: Path) -> None:
+def test_fallback_label_is_used_when_no_worker_is_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Passing an explicit missing binary is not how the command works; this
     # exercises the resolver-independent fallback path in the library.
     base = tmp_path / "fallback"
@@ -175,16 +177,13 @@ def test_fallback_label_is_used_when_no_worker_is_found(tmp_path: Path) -> None:
     fixture_dir = make_private_subdir(root, "legacy")
     import experiments.inbox_shadow.legacy as legacy_module
 
-    original = legacy_module.resolve_worker_binary
-    try:
-        legacy_module.resolve_worker_binary = lambda: None
-        result = run_legacy_comparison(fixture_dir, run_token="test-fallback")
-    finally:
-        legacy_module.resolve_worker_binary = original
+    monkeypatch.setattr(legacy_module, "resolve_worker_binary", lambda: None)
+    result = run_legacy_comparison(fixture_dir, run_token="test-fallback")
     assert result["worker"]["invoked"] is False
     assert result["label"] == "simulated_single_slot_fallback"
     assert result["legacy_single_slot_ids"] == [303]
-    assert result["verification"]["ok"] is True
+    assert result["verification"]["ok"] is False
+    assert {c["name"]: c["ok"] for c in result["verification"]["checks"]}["existing_worker_invoked"] is False
     assert "existing_worker_matched_expected_count" not in {
         check["name"] for check in result["verification"]["checks"]
     }

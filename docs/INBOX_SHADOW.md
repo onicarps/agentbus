@@ -50,7 +50,8 @@ assert those markers do not reach shadow artifacts, reports, or captured worker 
 - Python 3.11 or newer with the standard library (`sqlite3`, `subprocess`, `argparse`).
 - POSIX for the crash simulations (`SIGKILL`). The prototype is implemented and
   validated on Linux; it is not validated on Windows.
-- Optional: an existing `agentbus-go-worker` binary. The prototype resolves, in order:
+- `--mode all` and `--mode legacy` require an existing `agentbus-go-worker` for
+  successful verification; it is optional for `observe` and `simulate`. The prototype resolves, in order:
   `AGENTBUS_GO_WORKER`, the repository's `go-core/bin/`, the installed `agentbus`
   package's `bin/<platform>/`, and `PATH`. It records the selected binary path and
   SHA-256 in the report. If none is found, the legacy comparison uses a clearly labeled
@@ -207,7 +208,8 @@ The report shows:
 
 If the worker is unavailable, the report labels the result
 `simulated_single_slot_fallback`, and the report's worker section says it was not invoked.
-The reader is still exercised against the simulated wake file.
+The reader is still exercised against the simulated wake file, but legacy verification
+is incomplete and modes `legacy` and `all` return exit code 3.
 
 No model runner or network subprocess is started. The only subprocess in the legacy
 comparison is the non-LLM Go worker. Tests inspect the spawned argv and require the
