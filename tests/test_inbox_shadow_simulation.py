@@ -1,0 +1,211 @@
+"""Focused tests for the same-store and split-store SIGKILL simulations."""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import sqlite3
+import stat
+from pathlib import Path
+
+import pytest
+
+from experiments.inbox_shadow.constants import SHADOW_COLUMNS
+from experiments.inbox_shadow.errors import FixtureSafetyError, SimulationError
+from experiments.inbox_shadow.fixture import (
+    assert_private_dir,
+    create_private_root,
+    create_same_store_fixture,
+    create_split_store_fixture,
+    make_private_subdir,
+    scan_for_marker,
+    shadow_rows_contain_marker,
+    shadow_sidecars,
+)
+from experiments.inbox_shadow.simulate import ensure_shadow_row, resume, run_simulation
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="real SIGKILL requires POSIX")
+
+
+def _sim(tmp_path: Path, mode: str):
+    base = tmp_path / mode / "base"
+    base.mkdir(parents=True, exist_ok=True)
+    base.chmod(0o700)
+    root = create_private_root(base=base)
+    env = make_private_subdir(root, mode)
+    factory = create_same_store_fixture if mode == "same_store" else create_split_store_fixture
+    return factory(env, run_token="test-sim")
+
+
+def test_same_store_crash_boundaries_and_rolled_back_key(tmp_path: Path) -> None:
+    fixture = _sim(tmp_path, "same_store")
+    result = run_simulation(fixture)
+
+    assert result["verification"]["ok"] is True, result["verification"]["checks"]
+    assert result["observed_keys"] == ["202:codex_probe", "203:codex_probe"]
+    assert result["unique_key_count"] == 2
+    assert result["duplicate_keys"] == []
+    assert result["restart"]["result"] == "idempotent_reopen_and_resume"
+    assert result["outbox"]["is_task_acknowledgement"] is False
+    assert result["outbox"]["scope"] == "internal_synthetic_routing_only"
+
+    by_name = {record["name"]: record for record in result["boundaries"]}
+    assert by_name["pre_commit"]["child_exit"] == "signal:SIGKILL"
+    assert 201 not in by_name["pre_commit"]["state_at_kill"]["event_ids"]
+    assert by_name["post_commit"]["state_at_kill"]["event_ids"] == [202]
+    assert by_name["post_commit_reopen"]["state_at_kill"]["event_ids"] == [202, 203]
+
+
+def test_split_store_crash_boundaries_cover_source_shadow_and_ack(tmp_path: Path) -> None:
+    fixture = _sim(tmp_path, "split_store")
+    result = run_simulation(fixture)
+
+    assert result["verification"]["ok"] is True, result["verification"]["checks"]
+    assert result["observed_keys"] == [
+        "301:codex_probe",
+        "302:codex_probe",
+        "303:codex_probe",
+    ]
+    assert result["unique_key_count"] == 3
+    assert result["duplicate_keys"] == []
+
+    by_name = {record["name"]: record for record in result["boundaries"]}
+    post_source = by_name["post_source_commit"]["state_at_kill"]
+    assert post_source["shadow_keys"] == []
+    assert post_source["outbox_by_key"]["301:codex_probe"] == "PENDING"
+
+    pre_ack = by_name["post_shadow_commit_pre_source_ack"]["state_at_kill"]
+    assert pre_ack["shadow_keys"] == ["301:codex_probe", "302:codex_probe"]
+    assert pre_ack["outbox_by_key"]["302:codex_probe"] == "PENDING"
+
+    post_ack = by_name["post_ack"]["state_at_kill"]
+    assert post_ack["shadow_keys"] == [
+        "301:codex_probe",
+        "302:codex_probe",
+        "303:codex_probe",
+    ]
+    assert post_ack["outbox_by_key"]["303:codex_probe"] == "ACKNOWLEDGED"
+
+    assert all(
+        check["ok"]
+        for record in result["boundaries"]
+        for check in record["checks"]
+    )
+    assert result["outbox"]["by_key"]["303:codex_probe"] == "ACKNOWLEDGED"
+
+
+def test_shadow_artifacts_are_identifier_only_and_marker_free(tmp_path: Path) -> None:
+    for mode in ("same_store", "split_store"):
+        fixture = _sim(tmp_path / mode, mode)
+        result = run_simulation(fixture)
+
+        assert result["data_minimization"]["ok"] is True
+        conn = sqlite3.connect(fixture.shadow_db)
+        try:
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(shadow_events)")]
+            assert columns == list(SHADOW_COLUMNS)
+            for marker in fixture.markers:
+                assert shadow_rows_contain_marker(conn, marker) is False
+        finally:
+            conn.close()
+
+        if mode == "split_store":
+            for marker in fixture.markers:
+                assert (
+                    scan_for_marker(shadow_sidecars(fixture.shadow_db), marker)
+                    is False
+                )
+
+
+def test_simulations_use_separate_private_fixtures(tmp_path: Path) -> None:
+    same = _sim(tmp_path / "same", "same_store")
+    split = _sim(tmp_path / "split", "split_store")
+
+    assert same.root != split.root
+    assert same.source_db != split.source_db
+    assert same.shadow_db == same.source_db  # same-store is intentionally one database
+    assert split.shadow_db != split.source_db
+    assert split.source_db.stat().st_ino != split.shadow_db.stat().st_ino
+
+    for directory in (same.root, split.root, split.root.parent):
+        assert_private_dir(directory)
+    for database in (same.source_db, split.source_db, split.shadow_db):
+        assert stat.S_IMODE(database.stat().st_mode) & 0o077 == 0
+
+
+def test_duplicate_routing_is_idempotent(tmp_path: Path) -> None:
+    fixture = _sim(tmp_path, "split_store")
+    for _ in range(3):
+        ensure_shadow_row(
+            fixture.shadow_db,
+            event_id=900,
+            recipient=fixture.recipient,
+            checkpoint="test-duplicate",
+        )
+    conn = sqlite3.connect(fixture.shadow_db)
+    try:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM shadow_events WHERE event_id = 900"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 1
+
+
+def test_symlinked_and_hardlinked_destinations_are_rejected(tmp_path: Path) -> None:
+    source_fixture = _sim(tmp_path / "source", "split_store")
+
+    # Symlinked shadow DB.
+    aliases = tmp_path / "aliases"
+    aliases.mkdir()
+    alias_root = create_private_root(base=aliases)
+    symlink_dir = make_private_subdir(alias_root, "symlink")
+    symlink_fixture = dataclasses.replace(
+        source_fixture,
+        root=symlink_dir,
+        source_db=symlink_dir / "source.db",
+        shadow_db=symlink_dir / "shadow.db",
+    )
+    symlink_fixture.source_db.write_bytes(source_fixture.source_db.read_bytes())
+    symlink_fixture.source_db.chmod(0o600)
+    symlink_fixture.shadow_db.symlink_to(source_fixture.source_db)
+    with pytest.raises((FixtureSafetyError, SimulationError)):
+        resume(symlink_fixture)
+    with pytest.raises(SimulationError):
+        ensure_shadow_row(
+            symlink_fixture.shadow_db,
+            event_id=1,
+            recipient="codex_probe",
+            checkpoint="test",
+        )
+
+    # Hard-linked shadow DB.
+    hardlink_dir = make_private_subdir(alias_root, "hardlink")
+    hardlink_fixture = dataclasses.replace(
+        source_fixture,
+        root=hardlink_dir,
+        source_db=hardlink_dir / "source.db",
+        shadow_db=hardlink_dir / "shadow.db",
+    )
+    hardlink_fixture.source_db.write_bytes(source_fixture.source_db.read_bytes())
+    hardlink_fixture.source_db.chmod(0o600)
+    os.link(hardlink_fixture.source_db, hardlink_fixture.shadow_db)
+    with pytest.raises(FixtureSafetyError):
+        resume(hardlink_fixture)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+def test_unwritable_destination_is_reported(tmp_path: Path) -> None:
+    fixture = _sim(tmp_path, "split_store")
+    fixture.shadow_db.chmod(0o600)
+    fixture.root.chmod(0o500)
+    try:
+        with pytest.raises(SimulationError):
+            ensure_shadow_row(
+                fixture.shadow_db,
+                event_id=901,
+                recipient="codex_probe",
+                checkpoint="test-unwritable",
+            )
+    finally:
+        fixture.root.chmod(0o700)

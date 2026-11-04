@@ -1,0 +1,147 @@
+"""Focused tests for the synthetic legacy single-slot comparison."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from experiments.inbox_shadow.errors import SimulationError
+from experiments.inbox_shadow.fixture import create_private_root, make_private_subdir
+from experiments.inbox_shadow.legacy import resolve_worker_binary, run_legacy_comparison
+
+
+def _run(tmp_path: Path, **kwargs):
+    base = tmp_path / "base"
+    base.mkdir(parents=True, exist_ok=True)
+    base.chmod(0o700)
+    root = create_private_root(base=base)
+    fixture_dir = make_private_subdir(root, "legacy")
+    return run_legacy_comparison(fixture_dir, run_token="test-legacy", **kwargs)
+
+
+def test_legacy_comparison_with_existing_worker_and_reader(tmp_path: Path) -> None:
+    worker = resolve_worker_binary()
+    result = _run(tmp_path)
+    fixture_root = Path(result["fixture_root"])
+    wake_path = fixture_root / ".agentbus" / "WAKE.codex_probe.json"
+    events_db = fixture_root / ".agentbus" / "events.db"
+
+    assert result["expected_candidate_ids"] == [301, 302, 303]
+    assert result["snapshot_candidate_ids"] == [301, 302, 303]
+    assert result["legacy_single_slot_ids"] == [303]
+    assert result["ids_not_in_single_slot"] == [301, 302]
+    assert result["reader"]["invoked"] is True
+    assert result["reader"]["event_ids"] == [303]
+    assert result["verification"]["ok"] is True, result["verification"]["checks"]
+    assert result["spawned_processes"] == [
+        {
+            "role": "existing_go_worker",
+            "binary": result["worker"]["binary"],
+            "sha256": result["worker"]["binary_sha256"],
+        }
+    ] or (worker is None and result["spawned_processes"] == [])
+    assert wake_path.is_file()
+    assert events_db.is_file()
+    assert str(wake_path.resolve()).startswith(str(fixture_root.resolve()))
+    assert not wake_path.is_symlink()
+    if worker is not None:
+        assert result["worker"]["invoked"] is True
+        assert result["worker"]["engine"] == "go"
+        assert result["worker"]["matched"] == 3
+        assert result["cursor"] == 304
+        assert result["label"] == "existing_worker_and_reader"
+    else:
+        assert result["worker"]["invoked"] is False
+        assert result["worker"]["engine"] == "simulated_single_slot"
+        assert result["label"] == "simulated_single_slot_fallback"
+
+
+def test_legacy_report_has_no_payload_markers(tmp_path: Path) -> None:
+    result = _run(tmp_path)
+    rendered = json.dumps(result)
+    assert "SHADOW_SYNTHETIC_PAYLOAD_MARKER" not in rendered
+    checks = {c["name"]: c["ok"] for c in result["verification"]["checks"]}
+    assert checks["synthetic_payload_markers_absent_from_worker_logs"] is True
+
+
+def test_legacy_spawns_only_the_non_llm_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_run = subprocess.run
+    calls: list[list[str]] = []
+    cwds: list[str] = []
+
+    def spy(argv, **kwargs):
+        calls.append(list(argv))
+        cwds.append(str(kwargs.get("cwd")))
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr("experiments.inbox_shadow.legacy.subprocess.run", spy)
+    result = _run(tmp_path)
+
+    if resolve_worker_binary() is None:
+        assert calls == []
+    else:
+        assert len(calls) == 1
+        argv = calls[0]
+        assert Path(argv[0]).name == "agentbus-go-worker"
+        assert argv[1:] == [
+            "-workspace",
+            result["fixture_root"],
+            "-config",
+            str(Path(result["fixture_root"]) / ".agentbus" / "worker.yaml"),
+            "-cmd",
+            "once",
+        ]
+        assert cwds[0] == result["fixture_root"]
+        lowered = Path(argv[0]).name.lower()
+        for forbidden in ("droid", "codex", "claude", "aider", "hermes", "agy"):
+            assert forbidden not in lowered
+    assert result["verification"]["ok"] is True
+
+
+def test_failing_worker_is_reported_not_hidden(tmp_path: Path) -> None:
+    fake = tmp_path / "failing-worker"
+    fake.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+    fake.chmod(0o700)
+    with pytest.raises(SimulationError):
+        _run(tmp_path / "fail", worker_binary=fake)
+
+
+def test_live_workspace_environment_is_not_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sentinel = tmp_path / "live-workspace"
+    sentinel.mkdir()
+    monkeypatch.setenv("AGENTBUS_WORKSPACE", str(sentinel))
+
+    result = _run(tmp_path / "isolated")
+
+    assert list(sentinel.iterdir()) == []
+    assert str(sentinel.resolve()) not in result["fixture_root"]
+    assert result["verification"]["ok"] is True
+
+
+@pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a POSIX script")
+def test_fallback_label_is_used_when_no_worker_is_found(tmp_path: Path) -> None:
+    # Passing an explicit missing binary is not how the command works; this
+    # exercises the resolver-independent fallback path in the library.
+    base = tmp_path / "fallback"
+    base.mkdir()
+    base.chmod(0o700)
+    root = create_private_root(base=base)
+    fixture_dir = make_private_subdir(root, "legacy")
+    import experiments.inbox_shadow.legacy as legacy_module
+
+    original = legacy_module.resolve_worker_binary
+    try:
+        legacy_module.resolve_worker_binary = lambda: None
+        result = run_legacy_comparison(fixture_dir, run_token="test-fallback")
+    finally:
+        legacy_module.resolve_worker_binary = original
+    assert result["worker"]["invoked"] is False
+    assert result["label"] == "simulated_single_slot_fallback"
+    assert result["legacy_single_slot_ids"] == [303]
+    assert result["verification"]["ok"] is True

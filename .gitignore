@@ -23,6 +23,8 @@ packages/js/go-worker-*/bin/**
 __init__.py
 # ...but package initializers are real source and must stay tracked.
 !src/**/__init__.py
+!experiments/__init__.py
+!experiments/**/__init__.py
 _c47_probe_reaper.py
 uv.lock
 log.md
