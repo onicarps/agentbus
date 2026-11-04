@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from experiments.inbox_shadow.constants import payload_marker
 from experiments.inbox_shadow.errors import SimulationError
 from experiments.inbox_shadow.fixture import create_private_root, make_private_subdir
 from experiments.inbox_shadow.legacy import resolve_worker_binary, run_legacy_comparison
@@ -104,12 +105,33 @@ def test_legacy_spawns_only_the_non_llm_worker(tmp_path: Path, monkeypatch: pyte
     assert result["verification"]["ok"] is True
 
 
+@pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a POSIX script")
 def test_failing_worker_is_reported_not_hidden(tmp_path: Path) -> None:
     fake = tmp_path / "failing-worker"
     fake.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
     fake.chmod(0o700)
     with pytest.raises(SimulationError):
         _run(tmp_path / "fail", worker_binary=fake)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a POSIX script")
+def test_worker_log_marker_fails_verification(tmp_path: Path) -> None:
+    fake = tmp_path / "marker-worker"
+    marker = payload_marker("test-legacy", 50)
+    fake.write_text(
+        '#!/bin/sh\n'
+        'printf "{\\"event_id\\":303,\\"topic\\":\\"okf/handoff\\",'
+        '\\"payload\\":{}}" > .agentbus/WAKE.codex_probe.json\n'
+        'printf 304 > .agentbus/worker.cursor\n'
+        'printf "{\\"matched\\":3}"\n'
+        f'printf "%s" "{marker}" >&2\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o700)
+    result = _run(tmp_path / "marker", worker_binary=fake)
+    checks = {check["name"]: check["ok"] for check in result["verification"]["checks"]}
+    assert checks["synthetic_payload_markers_absent_from_worker_logs"] is False
+    assert result["verification"]["ok"] is False
 
 
 @requires_worker
@@ -143,7 +165,6 @@ def test_live_workspace_environment_is_not_used(
     assert result["verification"]["ok"] is True
 
 
-@pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a POSIX script")
 def test_fallback_label_is_used_when_no_worker_is_found(tmp_path: Path) -> None:
     # Passing an explicit missing binary is not how the command works; this
     # exercises the resolver-independent fallback path in the library.
@@ -164,3 +185,6 @@ def test_fallback_label_is_used_when_no_worker_is_found(tmp_path: Path) -> None:
     assert result["label"] == "simulated_single_slot_fallback"
     assert result["legacy_single_slot_ids"] == [303]
     assert result["verification"]["ok"] is True
+    assert "existing_worker_matched_expected_count" not in {
+        check["name"] for check in result["verification"]["checks"]
+    }

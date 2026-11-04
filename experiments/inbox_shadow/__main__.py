@@ -8,6 +8,7 @@ operator-supplied source/destination database path.
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
 
 from . import SCHEMA_VERSION
@@ -19,7 +20,10 @@ from .runner import MODES, build_report, cleanup_fixture, emit
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:  # pragma: no cover - argparse path
-        raise ConfigError("invalid command line")
+        flags = ("--mode", "--recipient", "--allow-sender", "--start-id", "--end-id", "--page-size", "--max-pages", "--keep")
+        involved = [flag for flag in flags if flag in message]
+        detail = ", ".join(involved) if involved else "required options or argument types"
+        raise ConfigError(f"invalid command line: check {detail}")
 
 
 def _parser() -> _Parser:
@@ -81,7 +85,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             page_size=args.page_size,
             max_pages=args.max_pages,
         ).validated()
-    except ConfigError:
+    except ConfigError as exc:
+        print(f"[inbox-shadow] invalid configuration: {exc.message}", file=sys.stderr, flush=True)
         emit(_error_report(mode, "invalid_config", "invalid_config"))
         return 2
 

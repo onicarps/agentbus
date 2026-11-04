@@ -304,6 +304,15 @@ def test_cli_missing_allowlist_is_invalid(tmp_path: Path) -> None:
     )
     assert completed.returncode == 2
     assert json.loads(completed.stdout)["status"] == "invalid_config"
+    assert "--allow-sender" in completed.stderr
+
+
+def test_invalid_argument_does_not_echo_its_value(tmp_path: Path) -> None:
+    secret = "secret-in-argument-value"
+    completed = _cli(tmp_path, *_base_args(), "--page-size", secret)
+    assert completed.returncode == 2
+    assert "--page-size" in completed.stderr
+    assert secret not in completed.stderr + completed.stdout
 
 
 def test_private_roots_are_unique_and_0700(tmp_path: Path) -> None:
