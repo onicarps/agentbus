@@ -260,9 +260,10 @@ def run_legacy_comparison(root: Path, *, run_token: str, worker_binary: Path | N
             )
         try:
             parsed = json.loads(worker_run["stdout"].strip() or "{}")
-            matched = int(parsed.get("matched", -1)) if isinstance(parsed, dict) else -1
-        except (ValueError, TypeError):
-            matched = -1
+        except ValueError:
+            parsed = None
+        raw_matched = parsed.get("matched") if isinstance(parsed, dict) else None
+        matched = raw_matched if isinstance(raw_matched, int) and not isinstance(raw_matched, bool) else -1
         worker_record = {
             "invoked": True,
             "engine": "go",
@@ -298,12 +299,8 @@ def run_legacy_comparison(root: Path, *, run_token: str, worker_binary: Path | N
         os.chmod(wake_path, 0o600)
 
     wake = _parse_wake(wake_path)
-    wake_event_id = None
-    if wake and wake.get("event_id") is not None:
-        try:
-            wake_event_id = int(wake["event_id"])
-        except (TypeError, ValueError, OverflowError):
-            wake_event_id = None
+    raw_event_id = wake.get("event_id") if wake else None
+    wake_event_id = raw_event_id if isinstance(raw_event_id, int) and not isinstance(raw_event_id, bool) else None
     cursor = _read_cursor(cursor_path) if not fallback else 0
     reader = _read_with_existing_reader(wake_path)
 

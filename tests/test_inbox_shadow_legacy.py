@@ -160,7 +160,7 @@ def test_worker_log_marker_fails_verification(tmp_path: Path) -> None:
 
 
 @requires_worker
-@pytest.mark.parametrize("stdout", ['[]', '"string"', '{"matched": null}', 'not-json'])
+@pytest.mark.parametrize("stdout", ['[]', '"string"', '{"matched": null}', 'not-json', '{"matched": 3.0}', '{"matched": "3"}', '{"matched": true}'])
 def test_malformed_worker_output_has_diagnostic(tmp_path: Path, monkeypatch, stdout: str) -> None:
     import experiments.inbox_shadow.legacy as legacy_module
 
@@ -177,7 +177,7 @@ def test_malformed_worker_output_has_diagnostic(tmp_path: Path, monkeypatch, std
 
 
 @requires_worker
-@pytest.mark.parametrize("event_id", ["not-a-number", "3.14", {"bad": "id"}, float("inf")])
+@pytest.mark.parametrize("event_id", ["not-a-number", "3.14", {"bad": "id"}, float("inf"), 303.7, True, "303"])
 def test_malformed_wake_keeps_diagnostics(tmp_path: Path, monkeypatch, event_id) -> None:
     import experiments.inbox_shadow.legacy as legacy_module
 
