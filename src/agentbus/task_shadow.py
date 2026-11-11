@@ -1,0 +1,103 @@
+"""Experimental shadow inbox and read-only coverage diagnostics.
+
+Run the oracle with routing and publishers quiesced: the two connections do not
+share a snapshot. Routing acknowledges source outbox entries, so use an isolated
+source copy, never a production outbox serving a separate inbox. Shadow mode is
+an operational guard, not an access boundary against direct SQLite writes.
+Use since_event_id to exclude all keys at or below a known capture baseline.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+from agentbus.task_inbox import TaskInbox
+
+
+@dataclass(frozen=True)
+class DiscrepancyReport:
+    missing_capture: tuple[tuple[int, str], ...]
+    missing_inbox: tuple[tuple[int, str], ...]
+    orphan_inbox: tuple[tuple[int, str], ...]
+    digest_mismatch: tuple[tuple[int, str], ...]
+    state_divergence: tuple[tuple[int, str], ...]
+
+
+def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
+    """Permanently mark a new, empty inbox as non-executable."""
+    with TaskInbox(path, workspace=workspace) as inbox:
+        def mark() -> None:
+            if inbox._conn.execute("SELECT 1 FROM task_inbox LIMIT 1").fetchone():
+                raise ValueError("shadow initialization requires an empty inbox")
+            inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_shadow_mode (singleton INTEGER PRIMARY KEY CHECK(singleton=1))")
+            inbox._conn.execute("INSERT OR IGNORE INTO task_shadow_mode VALUES (1)")
+        inbox._write(mark)
+
+
+def verify_inbox_shadow_parity(
+    events_conn: sqlite3.Connection, inbox_conn: sqlite3.Connection, *,
+    since_event_id: int | None = None,
+) -> DiscrepancyReport:
+    """Compare retained eligible events, outbox records, and shadow inbox keys.
+
+    Delivered outbox envelopes provide the canonical digest, including artifacts.
+    Pending rows are reported missing until routed. Retained outbox entries allow
+    checking inbox tasks even after the original event has been pruned. The
+    optional exclusive event ID baseline applies to all three stores. Approvals
+    of older events are also excluded; choose the baseline accordingly. Without
+    a baseline, all retained history is checked.
+    """
+    if since_event_id is not None and (
+        isinstance(since_event_id, bool) or not isinstance(since_event_id, int)
+        or since_event_id < 0
+    ):
+        raise ValueError("since_event_id must be a nonnegative integer")
+    baseline = since_event_id if since_event_id is not None else 0
+    routes: dict[str, set[str]] = {}
+    for recipient, sender in events_conn.execute("SELECT recipient,sender FROM inbox_capture_routes"):
+        routes.setdefault(sender, set()).add(recipient)
+    expected = set()
+    prefixes = ("RUNNER_ACK", "RUNNER_ERROR", "RUNNER_SUSPEND", "NO-OP", "TERMINAL_IDLE", "CHAIN_BREAK", "SUPPRESS ACK")
+    for event_id, producer, payload_text, status, verification in events_conn.execute(
+        "SELECT event_id,producer_id,payload,status,verification_status FROM events "
+        "WHERE topic='okf/handoff' AND event_id > ?", (baseline,)
+    ):
+        try:
+            payload = json.loads(payload_text)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict) or status != "PUBLISHED" or verification != "verified":
+            continue
+        sender, to, summary = (payload.get(k) for k in ("from", "to", "summary"))
+        if not all(isinstance(x, str) for x in (sender, to, summary)) or sender != producer or not summary.strip() or summary.strip().upper().startswith(prefixes):
+            continue
+        recipients = routes.get(sender, set())
+        for recipient in recipients if to.strip() == "*" else recipients.intersection(part.strip() for part in to.split(",")):
+            expected.add((event_id, recipient))
+    outbox = {(event_id, recipient): (body, digest, state) for event_id, recipient, body, digest, state in events_conn.execute(
+        "SELECT event_id,recipient,envelope_json,envelope_digest,state FROM inbox_outbox WHERE event_id > ?",
+        (baseline,),
+    )}
+    inbox = {(event_id, recipient): (body, status) for event_id, recipient, body, status in inbox_conn.execute(
+        "SELECT event_id,recipient,envelope_json,status FROM task_inbox WHERE event_id > ?",
+        (baseline,),
+    )}
+    missing_capture = expected - outbox.keys()
+    missing_inbox = {key for key, (_, _, state) in outbox.items() if state in ("PENDING", "DELIVERED") and key not in inbox}
+    orphan = inbox.keys() - outbox.keys()
+    mismatch = set()
+    divergence = set()
+    for key in inbox.keys() & outbox.keys():
+        body, digest, state = outbox[key]
+        inbox_body, inbox_status = inbox[key]
+        if inbox_status != "READY" or state != "DELIVERED":
+            divergence.add(key)
+        if state == "DELIVERED":
+            actual = hashlib.sha256(inbox_body.encode("utf-8")).hexdigest()
+            if body is None or digest != actual or hashlib.sha256(body.encode("utf-8")).hexdigest() != digest:
+                mismatch.add(key)
+    return DiscrepancyReport(*(tuple(sorted(keys)) for keys in (missing_capture, missing_inbox, orphan, mismatch, divergence)))

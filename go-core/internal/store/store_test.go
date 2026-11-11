@@ -321,3 +321,17 @@ ON i.key = 'checkpoint_event_id' AND h.key = 'checkpoint_hash'
 		t.Fatalf("status=%v", status)
 	}
 }
+
+func TestJournalOverrideValidation(t *testing.T) {
+	t.Setenv("AGENTBUS_SQLITE_JOURNAL", "WAL; DROP TABLE events")
+	if s, err := Open(t.TempDir()); err == nil {
+		s.Close()
+		t.Fatal("unsafe journal override was accepted")
+	}
+	t.Setenv("AGENTBUS_SQLITE_JOURNAL", " memory ")
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+}

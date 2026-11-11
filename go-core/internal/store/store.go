@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -68,13 +69,14 @@ type PollResult struct {
 
 // EventStore is a SQLite-backed event log with a single writer goroutine.
 type EventStore struct {
-	db      *sql.DB
-	dbPath  string
-	writeCh chan PublishRequest
-	wg      sync.WaitGroup
-	closed  chan struct{}
-	closeMu sync.Mutex
-	closedB bool
+	db              *sql.DB
+	restoreLockFile *os.File
+	dbPath          string
+	writeCh         chan PublishRequest
+	wg              sync.WaitGroup
+	closed          chan struct{}
+	closeMu         sync.Mutex
+	closedB         bool
 }
 
 // Open creates or opens events.db under workspace/.agentbus and starts the writer.
@@ -90,6 +92,16 @@ func Open(workspace string) (*EventStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
+	lockFile, err := acquireRestoreLock(dir)
+	if err != nil {
+		return nil, err
+	}
+	opened := false
+	defer func() {
+		if !opened {
+			_ = lockFile.Close()
+		}
+	}()
 	dbPath := filepath.Join(dir, "events.db")
 	// modernc sqlite DSN
 	db, err := sql.Open("sqlite", dbPath)
@@ -100,10 +112,11 @@ func Open(workspace string) (*EventStore, error) {
 	db.SetMaxOpenConns(1)
 
 	s := &EventStore{
-		db:      db,
-		dbPath:  dbPath,
-		writeCh: make(chan PublishRequest, 256),
-		closed:  make(chan struct{}),
+		db:              db,
+		restoreLockFile: lockFile,
+		dbPath:          dbPath,
+		writeCh:         make(chan PublishRequest, 256),
+		closed:          make(chan struct{}),
 	}
 	if err := s.configurePRAGMAs(); err != nil {
 		_ = db.Close()
@@ -115,6 +128,7 @@ func Open(workspace string) (*EventStore, error) {
 	}
 	s.wg.Add(1)
 	go s.writerLoop()
+	opened = true
 	return s, nil
 }
 
@@ -129,7 +143,12 @@ func (s *EventStore) configurePRAGMAs() error {
 		busy = 10000
 	}
 	if v := os.Getenv("AGENTBUS_SQLITE_JOURNAL"); v != "" {
-		journal = v
+		journal = strings.ToUpper(strings.TrimSpace(v))
+	}
+	switch journal {
+	case "WAL", "MEMORY", "DELETE", "TRUNCATE", "PERSIST", "OFF":
+	default:
+		return fmt.Errorf("invalid AGENTBUS_SQLITE_JOURNAL value %q", journal)
 	}
 	if v := os.Getenv("AGENTBUS_SQLITE_BUSY_TIMEOUT"); v != "" {
 		fmt.Sscanf(v, "%d", &busy)
@@ -800,7 +819,12 @@ func (s *EventStore) Close() error {
 	close(s.closed)
 	s.closeMu.Unlock()
 	s.wg.Wait()
-	return s.db.Close()
+	err := s.db.Close()
+	lockErr := s.restoreLockFile.Close()
+	if err != nil {
+		return err
+	}
+	return lockErr
 }
 
 type rowScanner interface {

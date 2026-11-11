@@ -1,0 +1,453 @@
+"""Experimental, opt-in event-to-inbox outbox for direct single-user mode.
+
+Not wired to the runner or the CLI. Deployment requires coverage of every
+writer, identity boundary, backup, retention and rollout path.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+import time
+import sqlite3
+from collections.abc import Iterable
+from pathlib import Path
+
+from agentbus.task_inbox import InboxConflict, TaskInbox
+
+_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def install_capture(
+    connection: sqlite3.Connection, routes: Iterable[tuple[str, str]]
+) -> None:
+    """Install immutable routes for future eligible events in a quiesced store.
+
+    This additive migration must be run with publishers stopped. It intentionally
+    does not backfill past events. Change of routing policy requires a migration.
+    """
+    items = sorted(set(routes))
+    if not items or any(
+        not _IDENTIFIER.fullmatch(r) or not _IDENTIFIER.fullmatch(s) for r, s in items
+    ):
+        raise ValueError("routes must contain safe recipient and sender identifiers")
+    if any(recipient.lower() in {"all", "swarm"} for recipient, _ in items):
+        raise ValueError("broadcast recipients are not supported")
+    if connection.in_transaction:
+        raise ValueError("capture installation requires no active transaction")
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        has_outbox = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'"
+        ).fetchone()
+        has_meta = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
+        ).fetchone()
+        if has_outbox and not has_meta:
+            raise ValueError("unversioned inbox outbox; explicit migration is required")
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_capture_meta (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL)""")
+        version = connection.execute(
+            "SELECT version FROM inbox_capture_meta WHERE singleton=1"
+        ).fetchone()
+        if has_outbox and version is None:
+            raise ValueError("unversioned inbox outbox; explicit migration is required")
+        if version is not None and version[0] not in (1, 2):
+            raise ValueError("unsupported inbox capture version")
+        if version is None:
+            connection.execute("INSERT INTO inbox_capture_meta VALUES(1,2)")
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_capture_routes (
+            recipient TEXT NOT NULL, sender TEXT NOT NULL,
+            PRIMARY KEY(recipient, sender))""")
+        # Version 1 discarded delivered envelopes. Preserve those legacy rows,
+        # but they cannot be made replayable by this migration.
+        if version is not None and version[0] == 1:
+            if connection.execute(
+                "SELECT 1 FROM inbox_outbox WHERE state='QUARANTINE' LIMIT 1"
+            ).fetchone():
+                raise ValueError(
+                    "legacy quarantine requires explicit archival before migration"
+                )
+            connection.execute("DROP TRIGGER IF EXISTS inbox_capture_insert")
+            connection.execute("DROP TRIGGER IF EXISTS inbox_capture_approval")
+            connection.execute("DROP TRIGGER IF EXISTS inbox_capture_retain")
+            connection.execute("ALTER TABLE inbox_outbox RENAME TO inbox_outbox_v1")
+            connection.execute("DROP INDEX IF EXISTS inbox_outbox_pending")
+            connection.execute("DROP INDEX IF EXISTS inbox_outbox_retained")
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox (
+            event_id INTEGER NOT NULL, recipient TEXT NOT NULL,
+            envelope_json TEXT, envelope_digest TEXT, state TEXT NOT NULL DEFAULT 'PENDING'
+                CHECK(state IN ('PENDING','DELIVERED','QUARANTINE','QUARANTINED_DETACHED')),
+            CHECK((state='DELIVERED' AND envelope_digest IS NOT NULL)
+               OR (state<>'DELIVERED' AND envelope_json IS NOT NULL AND envelope_digest IS NULL)),
+            PRIMARY KEY(event_id, recipient))""")
+        if version is not None and version[0] == 1:
+            connection.execute("INSERT INTO inbox_outbox SELECT * FROM inbox_outbox_v1")
+            connection.execute("DROP TABLE inbox_outbox_v1")
+            connection.execute(
+                "UPDATE inbox_capture_meta SET version=2 WHERE singleton=1"
+            )
+        connection.execute("""CREATE INDEX IF NOT EXISTS inbox_outbox_pending
+            ON inbox_outbox(event_id, recipient) WHERE state='PENDING'""")
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_backpressure (
+            event_id INTEGER NOT NULL, recipient TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state='BACKPRESSURE_PAUSED'),
+            PRIMARY KEY(event_id, recipient))""")
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_quarantine (
+            event_id INTEGER NOT NULL, recipient TEXT NOT NULL,
+            envelope_json TEXT NOT NULL, envelope_digest TEXT NOT NULL,
+            PRIMARY KEY(event_id, recipient))""")
+        quarantine_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(inbox_outbox_quarantine)")
+        }
+        if "resolution" not in quarantine_columns:
+            connection.execute(
+                "ALTER TABLE inbox_outbox_quarantine ADD COLUMN resolution TEXT NOT NULL "
+                "DEFAULT 'OPEN' CHECK(resolution IN ('OPEN','DISCARDED'))"
+            )
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_adoption (
+            event_id INTEGER NOT NULL, recipient TEXT NOT NULL, token TEXT NOT NULL UNIQUE,
+            actor TEXT NOT NULL, reason TEXT NOT NULL, inbox_path TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('ADOPTING','ADOPTED')),
+            PRIMARY KEY(event_id,recipient))""")
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_audit (
+            audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id INTEGER NOT NULL, recipient TEXT NOT NULL,
+            actor TEXT NOT NULL, operation TEXT NOT NULL, reason TEXT NOT NULL
+        )""")
+        connection.execute("""CREATE TRIGGER IF NOT EXISTS inbox_outbox_audit_no_update
+            BEFORE UPDATE ON inbox_outbox_audit BEGIN SELECT RAISE(ABORT,'immutable inbox audit'); END""")
+        connection.execute("""CREATE TRIGGER IF NOT EXISTS inbox_outbox_audit_no_delete
+            BEFORE DELETE ON inbox_outbox_audit BEGIN SELECT RAISE(ABORT,'immutable inbox audit'); END""")
+        existing = connection.execute(
+            "SELECT recipient,sender FROM inbox_capture_routes ORDER BY recipient,sender"
+        ).fetchall()
+        if existing and [tuple(row) for row in existing] != items:
+            raise ValueError("capture routes are immutable; migration is required")
+        connection.executemany(
+            "INSERT OR IGNORE INTO inbox_capture_routes VALUES (?,?)", items
+        )
+        connection.execute("""CREATE TABLE IF NOT EXISTS event_recipients (
+            event_id INTEGER NOT NULL, recipient TEXT NOT NULL,
+            routing_type TEXT NOT NULL CHECK(routing_type IN ('DIRECT','BROADCAST','RESUME')),
+            PRIMARY KEY(event_id, recipient))""")
+        # Triggers capture both inserts and approval transitions in the same
+        # transaction as the event. No unapproved event enters the outbox.
+        eligibility = """NEW.topic='okf/handoff' AND NEW.status='PUBLISHED'
+              AND NEW.verification_status='verified'
+              AND CASE WHEN json_valid(NEW.payload) THEN
+                  json_type(NEW.payload)='object'
+                  AND json_type(NEW.payload,'$.to')='text'
+                  AND json_type(NEW.payload,'$.from')='text'
+                  AND json_type(NEW.payload,'$.summary')='text'
+                  AND json_extract(NEW.payload,'$.from')=r.sender
+                  AND NEW.producer_id=r.sender
+                  AND length(trim(json_extract(NEW.payload,'$.summary'))) > 0
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'RUNNER_ACK') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'RUNNER_ERROR') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'RUNNER_SUSPEND') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'NO-OP') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'TERMINAL_IDLE') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'CHAIN_BREAK') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'SUPPRESS ACK') <> 1
+              ELSE 0 END"""
+        normalize = f"""INSERT INTO event_recipients(event_id,recipient,routing_type)
+            SELECT NEW.event_id,r.recipient,
+                CASE WHEN json_type(NEW.payload,'$.resume') NOT IN ('null')
+                          AND json_type(NEW.payload,'$.resume') IS NOT NULL THEN 'RESUME'
+                     WHEN trim(json_extract(NEW.payload,'$.to'))='*' THEN 'BROADCAST'
+                     ELSE 'DIRECT' END
+            FROM inbox_capture_routes r WHERE {eligibility}
+              AND CASE WHEN json_valid(NEW.payload) THEN (trim(json_extract(NEW.payload,'$.to'))='*' OR EXISTS (
+                  WITH RECURSIVE parts(value,rest) AS (
+                      SELECT '', json_extract(NEW.payload,'$.to') || ','
+                      UNION ALL
+                      SELECT trim(substr(rest,1,instr(rest,',')-1)),
+                             substr(rest,instr(rest,',')+1)
+                      FROM parts WHERE rest <> ''
+                  ) SELECT 1 FROM parts WHERE value=r.recipient
+              )) ELSE 0 END ON CONFLICT(event_id,recipient) DO NOTHING;"""
+        select = """INSERT INTO inbox_outbox(event_id,recipient,envelope_json)
+            SELECT NEW.event_id, r.recipient,
+                json_object('event_id',NEW.event_id,'topic',NEW.topic,
+                            'producer_id',NEW.producer_id,'timestamp',NEW.timestamp,
+                            'schema_version',NEW.schema_version,'causation_id',NEW.causation_id,
+                            'trace_id',NEW.trace_id,'span_id',NEW.span_id,
+                            'parent_span_id',NEW.parent_span_id,
+                            'identity_envelope',CASE WHEN json_valid(NEW.identity_envelope) THEN json(NEW.identity_envelope) ELSE NULL END,
+                            'verification_status',NEW.verification_status,
+                            'payload',json(NEW.payload))
+            FROM event_recipients r
+            WHERE r.event_id=NEW.event_id
+            ON CONFLICT(event_id,recipient) DO NOTHING;"""
+        # Replace prior prototype triggers so reinstalling cannot retain the
+        # old, unauthenticated capture policy.
+        connection.execute("DROP TRIGGER IF EXISTS inbox_capture_insert")
+        connection.execute("DROP TRIGGER IF EXISTS inbox_capture_approval")
+        connection.execute(
+            f"CREATE TRIGGER IF NOT EXISTS inbox_capture_insert AFTER INSERT ON events BEGIN {normalize} {select} END"
+        )
+        connection.execute(
+            f"CREATE TRIGGER IF NOT EXISTS inbox_capture_approval AFTER UPDATE OF status ON events WHEN OLD.status='PENDING_APPROVAL' AND NEW.status='PUBLISHED' BEGIN {normalize} {select} END"
+        )
+        # Do not prune an event before its durable inbox insertion. This guard
+        # deliberately fails the whole prune transaction rather than lose work.
+        connection.execute("DROP TRIGGER IF EXISTS inbox_capture_retain")
+        connection.execute("""CREATE TRIGGER IF NOT EXISTS inbox_capture_retain
+            BEFORE DELETE ON events WHEN EXISTS (
+                SELECT 1 FROM inbox_outbox WHERE event_id=OLD.event_id AND state='PENDING')
+            BEGIN SELECT RAISE(ABORT,'inbox_outbox_pending'); END""")
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def route_pending(
+    connection: sqlite3.Connection, inbox_path: Path, *, limit: int = 100,
+    high_water_mark: int = 100, workspace: Path | None = None,
+) -> int:
+    """Idempotently copy a bounded page. Source acknowledgment follows inbox commit."""
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
+        raise ValueError("limit must be between 1 and 1000")
+    if isinstance(high_water_mark, bool) or not isinstance(high_water_mark, int) or high_water_mark < 1:
+        raise ValueError("high_water_mark must be a positive integer")
+    if connection.in_transaction:
+        raise ValueError("router requires no active source transaction")
+    # Snapshot outbox rows and separately stored artifacts together before
+    # touching inbox.db. Source pruning may proceed after another router acks.
+    connection.execute("BEGIN")
+    try:
+        rows = connection.execute(
+            "SELECT o.event_id,o.recipient,o.envelope_json,e.status FROM inbox_outbox o "
+            "LEFT JOIN events e ON e.event_id=o.event_id "
+            "LEFT JOIN inbox_outbox_backpressure b ON b.event_id=o.event_id AND b.recipient=o.recipient "
+            "WHERE o.state='PENDING' ORDER BY (b.event_id IS NOT NULL),o.event_id,o.recipient LIMIT ?",
+            (limit,),
+        ).fetchall()
+        prepared = []
+        for event_id, recipient, envelope_json, event_status in rows:
+            envelope = json.loads(envelope_json)
+            artifact_rows = connection.execute(
+                "SELECT type,name,content_blob FROM artifacts WHERE event_id=? ORDER BY id",
+                (event_id,),
+            ).fetchall()
+            if artifact_rows:
+                envelope["payload"]["artifacts"] = [
+                    {"type": row[0], "name": row[1], "content": row[2]}
+                    for row in artifact_rows
+                ]
+            prepared.append((event_id, recipient, envelope_json, envelope, event_status))
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    delivered = 0
+    conflicts: list[tuple[int, str]] = []
+    with TaskInbox(inbox_path, workspace=workspace) as inbox:
+        for event_id, recipient, envelope_json, envelope, event_status in prepared:
+            canonical = json.dumps(
+                envelope,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            try:
+                topic = envelope.get("topic", "")
+                exempt = (isinstance(topic, str) and (topic.startswith("sys/") or topic == "okf/approval")) or event_status == "TIMEOUT_FAILED" or envelope.get("status") == "TIMEOUT_FAILED"
+                task_id = inbox.enqueue(event_id, recipient, envelope, max_depth=None if exempt else high_water_mark)
+                if task_id is None:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO inbox_outbox_backpressure VALUES (?,?,'BACKPRESSURE_PAUSED')",
+                        (event_id, recipient),
+                    )
+                    connection.commit()
+                    continue
+            except InboxConflict:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    cursor = connection.execute(
+                        "UPDATE inbox_outbox SET state='QUARANTINED_DETACHED' "
+                        "WHERE event_id=? AND recipient=? AND envelope_json=? AND state='PENDING'",
+                        (event_id, recipient, envelope_json),
+                    )
+                    if cursor.rowcount:
+                        connection.execute("DELETE FROM inbox_outbox_backpressure WHERE event_id=? AND recipient=?", (event_id, recipient))
+                        connection.execute(
+                            "INSERT OR REPLACE INTO inbox_outbox_quarantine "
+                            "(event_id,recipient,envelope_json,envelope_digest,resolution) "
+                            "VALUES (?,?,?,?,'OPEN')",
+                            (event_id, recipient, canonical, digest),
+                        )
+                        connection.execute(
+                            "INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) "
+                            "VALUES(?,?,'router','quarantine','conflicting immutable content')",
+                            (event_id, recipient),
+                        )
+                    connection.commit()
+                except BaseException:
+                    connection.rollback()
+                    raise
+                if cursor.rowcount:
+                    conflicts.append((event_id, recipient))
+                continue
+            # If this fails, retry inserts the same stable key; no source row is
+            # acknowledged until the inbox transaction has committed.
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = connection.execute(
+                    "UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? "
+                    "WHERE event_id=? AND recipient=? "
+                    "AND envelope_json=? AND state='PENDING'",
+                    (canonical, digest, event_id, recipient, envelope_json),
+                )
+                if cursor.rowcount:
+                    connection.execute("DELETE FROM inbox_outbox_backpressure WHERE event_id=? AND recipient=?", (event_id, recipient))
+                connection.commit()
+                delivered += cursor.rowcount
+            except BaseException:
+                connection.rollback()
+                raise
+    if conflicts:
+        raise InboxConflict(
+            f"{len(conflicts)} delivery conflicts quarantined: {conflicts}"
+        )
+    return delivered
+
+
+def redrive_quarantined(
+    connection: sqlite3.Connection,
+    event_id: int,
+    recipient: str,
+    *,
+    actor: str,
+    reason: str,
+) -> bool:
+    """Explicitly retry a quarantined intent after its conflict is resolved."""
+    if connection.in_transaction:
+        raise ValueError("redrive requires no active source transaction")
+    if not actor or not reason or len(reason) > 500:
+        raise ValueError("actor and a bounded reason are required")
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        cursor = connection.execute(
+            "UPDATE inbox_outbox SET state='PENDING', envelope_json=COALESCE((SELECT envelope_json FROM inbox_outbox_quarantine q WHERE q.event_id=inbox_outbox.event_id AND q.recipient=inbox_outbox.recipient),envelope_json) WHERE event_id=? AND recipient=? AND state IN ('QUARANTINE','QUARANTINED_DETACHED') AND EXISTS (SELECT 1 FROM inbox_outbox_quarantine q WHERE q.event_id=inbox_outbox.event_id AND q.recipient=inbox_outbox.recipient AND q.resolution='OPEN') AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption a WHERE a.event_id=inbox_outbox.event_id AND a.recipient=inbox_outbox.recipient)",
+            (event_id, recipient),
+        )
+        if cursor.rowcount:
+            connection.execute(
+                "INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) VALUES(?,?,?,'redrive',?)",
+                (event_id, recipient, actor, reason),
+            )
+        connection.commit()
+        return cursor.rowcount == 1
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def discard_quarantined(
+    connection: sqlite3.Connection, event_id: int, recipient: str, *, actor: str, reason: str
+) -> bool:
+    """Reject an open conflict and record the decision in the source transaction."""
+    if connection.in_transaction:
+        raise ValueError("discard requires no active source transaction")
+    if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+        raise ValueError("actor and a bounded reason are required")
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        cursor = connection.execute(
+            "UPDATE inbox_outbox_quarantine SET resolution='DISCARDED' "
+            "WHERE event_id=? AND recipient=? AND resolution='OPEN' AND EXISTS "
+            "(SELECT 1 FROM inbox_outbox o WHERE o.event_id=inbox_outbox_quarantine.event_id "
+            "AND o.recipient=inbox_outbox_quarantine.recipient "
+            "AND o.state IN ('QUARANTINE','QUARANTINED_DETACHED')) AND NOT EXISTS "
+            "(SELECT 1 FROM inbox_outbox_adoption a WHERE a.event_id=inbox_outbox_quarantine.event_id "
+            "AND a.recipient=inbox_outbox_quarantine.recipient)",
+            (event_id, recipient),
+        )
+        if cursor.rowcount:
+            connection.execute(
+                "INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) "
+                "VALUES(?,?,?,'discard',?)", (event_id, recipient, actor, reason),
+            )
+        connection.commit()
+        return cursor.rowcount == 1
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+def adopt_quarantined(
+    connection: sqlite3.Connection, event_id: int, recipient: str, *,
+    inbox_path: Path, actor: str, reason: str, workspace: Path | None = None,
+) -> bool:
+    """Adopt a conflict with a durable reservation and replayable inbox receipt.
+
+    An interrupted adoption must be retried with the same actor, reason and
+    inbox path. Claimed tasks are never replaced while a worker holds a lease.
+    """
+    if connection.in_transaction:
+        raise ValueError("adoption requires no active source transaction")
+    if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+        raise ValueError("actor and a bounded reason are required")
+    inbox_path = Path(inbox_path).resolve(strict=True)
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        row = connection.execute(
+            "SELECT q.envelope_json,q.envelope_digest,a.token,a.actor,a.reason,a.inbox_path "
+            "FROM inbox_outbox_quarantine q JOIN inbox_outbox o USING(event_id,recipient) "
+            "LEFT JOIN inbox_outbox_adoption a USING(event_id,recipient) "
+            "WHERE q.event_id=? AND q.recipient=? AND q.resolution='OPEN' "
+            "AND o.state IN ('QUARANTINE','QUARANTINED_DETACHED')",
+            (event_id, recipient),
+        ).fetchone()
+        if row is None:
+            connection.commit()
+            return False
+        body, digest, token, prior_actor, prior_reason, prior_path = row
+        if hashlib.sha256(body.encode("utf-8")).hexdigest() != digest:
+            raise ValueError("quarantine digest mismatch")
+        if token is None:
+            token = secrets.token_hex(16)
+            connection.execute(
+                "INSERT INTO inbox_outbox_adoption VALUES (?,?,?,?,?,?,'ADOPTING')",
+                (event_id, recipient, token, actor, reason, str(inbox_path)),
+            )
+        elif (actor, reason, str(inbox_path)) != (prior_actor, prior_reason, prior_path):
+            raise ValueError("adoption is already reserved by a different decision")
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    with TaskInbox(inbox_path, workspace=workspace) as inbox:
+        def replace() -> None:
+            inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_adoption_receipts (token TEXT PRIMARY KEY, event_id INTEGER NOT NULL, recipient TEXT NOT NULL, digest TEXT NOT NULL)")
+            receipt = inbox._conn.execute("SELECT event_id,recipient,digest FROM task_adoption_receipts WHERE token=?", (token,)).fetchone()
+            if receipt is not None:
+                if tuple(receipt) != (event_id, recipient, digest):
+                    raise ValueError("adoption receipt mismatch")
+                return
+            current = inbox._conn.execute("SELECT task_id,envelope_json,status FROM task_inbox WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()
+            if current is None or current["status"] == "CLAIMED":
+                raise ValueError("adoption requires an existing unclaimed inbox task")
+            inbox._conn.execute("UPDATE task_inbox SET envelope_json=?,status='READY',available_ms=0,owner=NULL,lease_until_ms=NULL,fence=fence+1,consecutive_crashes=0,consecutive_unknown=0 WHERE task_id=?", (body, current["task_id"]))
+            inbox._audit(current["task_id"], int(time.time()*1000), actor, "adopt", {"reason": reason, "token": token, "previous_digest": hashlib.sha256(current["envelope_json"].encode("utf-8")).hexdigest(), "digest": digest})
+            inbox._conn.execute("INSERT INTO task_adoption_receipts VALUES (?,?,?,?)", (token,event_id,recipient,digest))
+        inbox._write(replace)
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        cursor = connection.execute("UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? WHERE event_id=? AND recipient=? AND state IN ('QUARANTINE','QUARANTINED_DETACHED')", (body,digest,event_id,recipient))
+        if cursor.rowcount != 1:
+            raise ValueError("adoption source state changed")
+        connection.execute("UPDATE inbox_outbox_adoption SET state='ADOPTED' WHERE event_id=? AND recipient=? AND token=?", (event_id,recipient,token))
+        connection.execute("INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) VALUES(?,?,?,'adopt',?)", (event_id,recipient,actor,reason))
+        connection.commit()
+        return True
+    except BaseException:
+        connection.rollback()
+        raise

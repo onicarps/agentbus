@@ -1,0 +1,432 @@
+import multiprocessing
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from agentbus.task_inbox import InboxConflict, TaskInbox
+
+
+def _claim(path: str, barrier, results, worker: int) -> None:
+    try:
+        with TaskInbox(Path(path)) as inbox:
+            barrier.wait(timeout=15)
+            item = inbox.claim("codex", f"worker-{worker}", now_ms=1000)
+            results.put(("ok", item.task_id if item else None))
+    except Exception as exc:  # noqa: BLE001 - report child errors to the parent
+        results.put(("error", type(exc).__name__))
+
+
+def test_enqueue_idempotent_and_conflict(tmp_path: Path) -> None:
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        first = inbox.enqueue(1, "codex", {"b": 2, "a": 1})
+        assert inbox.enqueue(1, "codex", {"a": 1, "b": 2}) == first
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, "codex", {"a": 3})
+        assert inbox.enqueue(1, "agy", {"a": 3}) != first
+
+
+def test_expiry_reclaim_fences_old_owner(tmp_path: Path) -> None:
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.enqueue(1, "codex", {"task": "example"})
+        first = inbox.claim("codex", "first", now_ms=100, lease_ms=10)
+        assert first is not None
+        assert not inbox.requeue_expired(first, now_ms=109, actor="operator")
+        assert inbox.requeue_expired(first, now_ms=110, actor="operator")
+        second = inbox.claim("codex", "second", now_ms=110, lease_ms=10)
+        assert second is not None and second.fence == first.fence + 1
+        assert second.attempts == 2
+        assert not inbox.complete(first, now_ms=110)
+        assert not inbox.renew(first, now_ms=110, lease_ms=10)
+        assert inbox.renew(second, now_ms=119, lease_ms=10)
+        assert inbox.complete(second, now_ms=120)
+        assert not inbox.complete(second, now_ms=120)
+        assert inbox.claim("codex", "third", now_ms=120) is None
+
+
+def test_claim_burst_multiple_processes(tmp_path: Path) -> None:
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        for event_id in range(1, 17):
+            inbox.enqueue(event_id, "codex", {"event_id": event_id})
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(16)
+    results = ctx.Queue()
+    processes = [
+        ctx.Process(target=_claim, args=(str(path), barrier, results, i))
+        for i in range(16)
+    ]
+    for process in processes:
+        process.start()
+    outcomes = [results.get(timeout=30) for _ in processes]
+    for process in processes:
+        process.join(timeout=30)
+        assert process.exitcode == 0
+    successful = [
+        value for state, value in outcomes if state == "ok" and value is not None
+    ]
+    assert len(successful) == len(set(successful))
+    assert len(successful) == 16
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM task_inbox WHERE status='CLAIMED'"
+        ).fetchone()[0] == len(successful)
+
+
+def test_claim_retries_after_write_lock_is_released(tmp_path: Path) -> None:
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "codex", {})
+        lock = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        lock.execute("BEGIN IMMEDIATE")
+
+        def release() -> None:
+            time.sleep(0.25)
+            lock.rollback()
+
+        thread = threading.Thread(target=release)
+        thread.start()
+        try:
+            claim = inbox.claim("codex", "worker", now_ms=100)
+            assert claim is not None and claim.event_id == 1
+        finally:
+            thread.join()
+            lock.close()
+
+
+def test_inbox_refuses_links_and_nonprivate_file(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.write_text("unrelated")
+    target.chmod(0o600)
+    symlink = tmp_path / "symlink"
+    symlink.symlink_to(target)
+    with pytest.raises((OSError, ValueError)):
+        TaskInbox(symlink)
+    hardlink = tmp_path / "hardlink"
+    hardlink.hardlink_to(target)
+    with pytest.raises(ValueError, match="hard links"):
+        TaskInbox(hardlink)
+    assert target.read_text() == "unrelated"
+    if __import__("os").name != "nt":
+        public = tmp_path / "public"
+        public.touch(mode=0o644)
+        public.chmod(0o644)
+        with pytest.raises(ValueError, match="private"):
+            TaskInbox(public)
+
+
+def test_default_lease_starts_after_lock_acquisition(tmp_path: Path) -> None:
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "codex", {})
+        lock = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        lock.execute("BEGIN IMMEDIATE")
+        thread = threading.Thread(target=lambda: (time.sleep(0.25), lock.rollback()))
+        start_ms = int(time.time() * 1000)
+        thread.start()
+        try:
+            claim = inbox.claim("codex", "worker", lease_ms=500)
+            assert claim is not None
+            assert claim.lease_until_ms >= start_ms + 700
+        finally:
+            thread.join()
+            lock.close()
+
+
+def test_refuses_unknown_and_unversioned_schemas(tmp_path: Path) -> None:
+    unknown = tmp_path / "unknown.db"
+    with sqlite3.connect(unknown) as connection:
+        connection.execute("PRAGMA user_version = 99")
+    unknown.chmod(0o600)
+    with pytest.raises(ValueError, match="unsupported inbox schema"):
+        TaskInbox(unknown)
+    with sqlite3.connect(unknown) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 99
+
+    unversioned = tmp_path / "unversioned.db"
+    with sqlite3.connect(unversioned) as connection:
+        connection.execute("CREATE TABLE other_data(value TEXT)")
+        connection.execute("INSERT INTO other_data VALUES('keep')")
+    unversioned.chmod(0o600)
+    with pytest.raises(ValueError, match="unversioned inbox"):
+        TaskInbox(unversioned)
+    with sqlite3.connect(unversioned) as connection:
+        assert (
+            connection.execute("SELECT value FROM other_data").fetchone()[0] == "keep"
+        )
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+
+
+def test_lost_claim_can_be_inspected_and_requeued(tmp_path: Path) -> None:
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "codex", {})
+        first = inbox.claim("codex", "crashed", now_ms=100, lease_ms=10)
+        assert first is not None
+    with TaskInbox(path) as inbox:
+        assert inbox.list_expired(now_ms=109) == []
+        expired = inbox.list_expired(now_ms=110, limit=1)
+        assert expired == [first]
+        assert inbox.requeue_expired(expired[0], now_ms=110, actor="operator")
+        second = inbox.claim("codex", "new-worker", now_ms=110)
+        assert second is not None and second.fence == first.fence + 1
+        assert not inbox.complete(first, now_ms=110)
+
+
+def test_audit_tracks_transitions_and_marks_unknown_outcome(tmp_path: Path) -> None:
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "codex", {"secret": "not in audit"})
+        first = inbox.claim("codex", "worker-one", now_ms=100, lease_ms=10)
+        assert first is not None
+        assert inbox.requeue_expired(first, now_ms=110, actor="operator")
+        second = inbox.claim("codex", "worker-two", now_ms=110)
+        assert second is not None
+        assert inbox.complete(second, now_ms=111)
+    with sqlite3.connect(path) as connection:
+        audit = connection.execute(
+            "SELECT operation,actor,detail_json FROM task_audit ORDER BY audit_id"
+        ).fetchall()
+    assert [row[0] for row in audit] == [
+        "enqueue",
+        "claim",
+        "requeue_expired",
+        "claim",
+        "complete",
+    ]
+    assert audit[2][1] == "operator" and '"outcome": "unknown"' in audit[2][2]
+    assert all("not in audit" not in row[2] for row in audit)
+
+
+def test_audit_failure_rolls_back_claim(tmp_path: Path) -> None:
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "codex", {})
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                "CREATE TRIGGER refuse_audit BEFORE INSERT ON task_audit BEGIN SELECT RAISE(ABORT,'no audit'); END"
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="no audit"):
+            inbox.claim("codex", "worker", now_ms=100)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT status,fence FROM task_inbox").fetchone() == (
+            "READY",
+            0,
+        )
+
+
+def test_quarantine_and_explicit_redrive_are_audited_and_fenced(tmp_path: Path) -> None:
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "codex", {})
+        first = inbox.claim("codex", "old", now_ms=100, lease_ms=10)
+        assert first is not None
+        assert not inbox.quarantine_expired(
+            first, now_ms=109, actor="op", reason="investigate"
+        )
+        assert inbox.quarantine_expired(
+            first, now_ms=110, actor="op", reason="investigate"
+        )
+        assert inbox.claim("codex", "new", now_ms=110) is None
+        assert inbox.redrive_quarantined(
+            first.task_id, now_ms=120, actor="op", reason="resolved"
+        )
+        second = inbox.claim("codex", "new", now_ms=120)
+        assert second is not None and second.fence == first.fence + 1
+        assert not inbox.complete(first, now_ms=120)
+    with sqlite3.connect(path) as connection:
+        operations = [
+            r[0]
+            for r in connection.execute(
+                "SELECT operation FROM task_audit ORDER BY audit_id"
+            )
+        ]
+    assert operations == ["enqueue", "claim", "quarantine", "redrive", "claim"]
+
+
+@pytest.mark.skipif(__import__("os").name != "posix", reason="requires SIGKILL")
+def test_sigkill_after_claim_requires_explicit_recovery(tmp_path: Path) -> None:
+    import select
+    import subprocess
+    import sys
+
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "codex", {})
+    script = """import sys, time
+from pathlib import Path
+from agentbus.task_inbox import TaskInbox
+with TaskInbox(Path(sys.argv[1])) as inbox:
+    claim = inbox.claim("codex", "killed-worker", now_ms=100, lease_ms=10)
+    assert claim is not None
+    print("claimed", flush=True)
+    time.sleep(60)
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        assert select.select([process.stdout], [], [], 10)[0], (
+            "child did not become ready"
+        )
+        assert process.stdout.readline().strip() == "claimed"
+    finally:
+        process.kill()
+        process.communicate(timeout=10)
+    with TaskInbox(path) as inbox:
+        assert inbox.claim("codex", "other", now_ms=110) is None
+        expired = inbox.list_expired(now_ms=110)
+        assert len(expired) == 1 and expired[0].owner == "killed-worker"
+        assert inbox.requeue_expired(expired[0], now_ms=110, actor="operator")
+        replacement = inbox.claim("codex", "other", now_ms=110)
+        assert replacement is not None and replacement.fence == expired[0].fence + 1
+        assert not inbox.complete(expired[0], now_ms=110)
+
+
+def test_renew_never_shortens_current_lease(tmp_path: Path) -> None:
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.enqueue(1, "codex", {})
+        claim = inbox.claim("codex", "worker", now_ms=100, lease_ms=100)
+        assert claim is not None
+        assert inbox.renew(claim, now_ms=110, lease_ms=10)
+        assert inbox.list_expired(now_ms=120) == []
+        assert inbox.complete(claim, now_ms=199)
+
+
+def test_task_inspection_filters_and_paginates_without_payload(tmp_path: Path) -> None:
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        first = inbox.enqueue(1, "codex", {"secret": "hidden"})
+        second = inbox.enqueue(2, "agy", {})
+        third = inbox.enqueue(3, "codex", {})
+        page = inbox.list_tasks(recipient="codex", status="READY", limit=1)
+        assert [r["task_id"] for r in page] == [first]
+        assert "hidden" not in str(page) and "envelope_json" not in page[0]
+        assert [
+            r["task_id"] for r in inbox.list_tasks(recipient="codex", after_id=first)
+        ] == [third]
+        assert inbox.task_details(first)["envelope"] == {"secret": "hidden"}
+        assert inbox.task_details(second)["event_id"] == 2
+        assert inbox.task_details(999) is None
+        with pytest.raises(ValueError, match="invalid task status"):
+            inbox.list_tasks(status="BOGUS")
+
+
+def test_late_completion_before_requeue_prevents_retry(tmp_path: Path) -> None:
+    with TaskInbox(tmp_path / "late.db") as inbox:
+        inbox.enqueue(1, "codex", {"task": "work"})
+        claim = inbox.claim("codex", "worker", now_ms=100, lease_ms=10)
+        assert claim is not None
+        assert not inbox.renew(claim, now_ms=110, lease_ms=10)
+        assert inbox.complete(claim, now_ms=111)
+        assert not inbox.requeue_expired(claim, now_ms=111, actor="operator")
+        assert inbox.claim("codex", "other", now_ms=111) is None
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="POSIX permissions")
+def test_existing_wal_sidecars_are_private_and_umask_restored(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as first:
+        first.enqueue(1, "codex", {})
+        sidecars = [Path(str(path) + suffix) for suffix in ("-wal", "-shm")]
+        assert all(sidecar.exists() for sidecar in sidecars)
+        for sidecar in sidecars:
+            sidecar.chmod(0o666)
+        original = os.umask(0o022)
+        try:
+            with TaskInbox(path):
+                assert all(
+                    stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+                    for sidecar in sidecars
+                )
+            observed = os.umask(0o022)
+            assert observed == 0o022
+        finally:
+            os.umask(original)
+
+
+def test_expired_claims_become_poison_after_two_unknown_outcomes(
+    tmp_path: Path,
+) -> None:
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.enqueue(1, "codex", {})
+        first = inbox.claim("codex", "worker", now_ms=0, lease_ms=1)
+        assert first is not None
+        assert inbox.requeue_expired(first, now_ms=1, actor="operator")
+        second = inbox.claim("codex", "worker", now_ms=1, lease_ms=1)
+        assert second is not None
+        assert inbox.requeue_expired(second, now_ms=2, actor="operator")
+        assert inbox.claim("codex", "worker", now_ms=2) is None
+        row = inbox._conn.execute(
+            "SELECT status,consecutive_crashes,consecutive_unknown FROM task_inbox"
+        ).fetchone()
+        assert tuple(row) == ("POISON_QUARANTINE", 2, 2)
+        tasks = inbox.list_tasks(status="POISON_QUARANTINE")
+        assert len(tasks) == 1
+        assert inbox.list_tasks(status="CANCELLED") == []
+        assert inbox.redrive_quarantined(
+            tasks[0]["task_id"], now_ms=3, actor="operator", reason="retry"
+        )
+        row = inbox._conn.execute(
+            "SELECT status,consecutive_crashes,consecutive_unknown FROM task_inbox"
+        ).fetchone()
+        assert tuple(row) == ("READY", 0, 0)
+        assert inbox.claim("codex", "worker", now_ms=3) is not None
+
+
+def test_v2_migration_preserves_tasks_and_audit(tmp_path: Path) -> None:
+    path = tmp_path / "inbox.db"
+    with sqlite3.connect(path) as connection:
+        connection.executescript("""
+            CREATE TABLE task_inbox (task_id INTEGER PRIMARY KEY AUTOINCREMENT,
+              event_id INTEGER NOT NULL, recipient TEXT NOT NULL, envelope_json TEXT NOT NULL,
+              status TEXT NOT NULL, available_ms INTEGER NOT NULL, owner TEXT,
+              lease_until_ms INTEGER, fence INTEGER NOT NULL DEFAULT 0,
+              attempts INTEGER NOT NULL DEFAULT 0, UNIQUE(event_id,recipient));
+            CREATE TABLE task_audit (audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+              task_id INTEGER NOT NULL REFERENCES task_inbox(task_id), at_ms INTEGER NOT NULL,
+              actor TEXT NOT NULL, operation TEXT NOT NULL, detail_json TEXT NOT NULL);
+            INSERT INTO task_inbox(event_id,recipient,envelope_json,status,available_ms)
+              VALUES(1,'codex','{}','DONE',0);
+            INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json)
+              VALUES(1,0,'worker','complete','{}');
+            PRAGMA user_version=2;
+        """)
+    path.chmod(0o600)
+    with TaskInbox(path) as inbox:
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert (
+            inbox._conn.execute("SELECT operation FROM task_audit").fetchone()[0]
+            == "complete"
+        )
+        assert inbox._conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_clock_regression_rejected_across_connections_and_restart(tmp_path: Path, caplog) -> None:
+    path = tmp_path / "clock.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "codex", {})
+        claim = inbox.claim("codex", "worker", now_ms=100, lease_ms=20)
+        assert claim is not None
+        assert inbox.renew(claim, now_ms=110, lease_ms=20)
+    with TaskInbox(path) as inbox:
+        for action in (
+            lambda: inbox.claim("codex", "other", now_ms=109),
+            lambda: inbox.renew(claim, now_ms=109, lease_ms=20),
+            lambda: inbox.complete(claim, now_ms=109),
+            lambda: inbox.list_expired(now_ms=109),
+            lambda: inbox.requeue_expired(claim, now_ms=109, actor="operator"),
+        ):
+            with pytest.raises(ValueError, match="clock moved backwards"):
+                action()
+        assert "clock moved backwards" in caplog.text
+        assert inbox.list_expired(now_ms=110) == []
+        assert inbox.complete(claim, now_ms=111)

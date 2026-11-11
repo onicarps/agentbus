@@ -233,3 +233,24 @@ Decision: `initiatives/agentbus/decisions/agy-resilient-messaging-go-2026-07-22.
 - Assume `WAKE.json` injects an IDE turn without a bridge  
 - Dual workspaces (`projects/agentbus` vs OKF root) for the same swarm  
 - **`tmux send-keys` / stdin injection for autonomous multi-agent turns**  
+
+### Experimental inbox clock recovery
+
+If an inbox reports an unhealthy clock, stop its workers and investigate the
+host clock and outstanding leases before trusting a new baseline. An operator
+can record the intervention with `agentbus task clock-recover --inbox PATH
+--actor NAME --reason TEXT` (reason at most 500 characters). Recovery does not
+lower the stored time high-water mark, change leases, or decide their outcomes.
+Restart all inbox users after recovery: an already running instance that latched
+an error retains its own in-memory latch. If the real wall clock is still below
+the high-water mark, lease operations remain blocked until time catches up.
+Recovery audit entries are protected from normal SQL update and deletion, but
+an actor with database schema or file access remains trusted. On platforms
+without a readable boot identity, reset detection fails closed and may require
+operator recovery. Explicit `now_ms` inputs are a trusted internal test hook;
+production callers must use system time.
+
+For shadow parity, `since_event_id` is an exclusive event creation baseline
+applied to events, outbox, and inbox alike. An approval published later for an
+older event remains excluded; choose a baseline before the oldest pending
+approval of interest, or omit it to check all retained history.

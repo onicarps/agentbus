@@ -1,0 +1,135 @@
+"""Cross-runtime workspace locks for offline paired restore."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import sys
+from pathlib import Path, PosixPath, WindowsPath
+
+
+def _lock(fd: int, *, exclusive: bool) -> None:
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        class Overlapped(ctypes.Structure):
+            _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                        ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                        ("hEvent", wintypes.HANDLE)]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        lock = kernel.LockFileEx
+        lock.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                         wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(Overlapped)]
+        lock.restype = wintypes.BOOL
+        overlap = Overlapped()
+        flags = 1 | (2 if exclusive else 0)
+        if not lock(msvcrt.get_osfhandle(fd), flags, 0, 1, 0, ctypes.byref(overlap)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    else:
+        import fcntl
+
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+
+
+def _acquire(workspace: Path, *, exclusive: bool) -> int:
+    # Path() consults os.name, which callers may mock independently of the host.
+    native_path = WindowsPath if sys.platform == "win32" else PosixPath
+    directory = native_path(workspace) / ".agentbus"
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory / "restore.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        _lock(fd, exclusive=exclusive)
+        if not exclusive and any((directory / name).exists() for name in (
+            "restore_journal.json", "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION"
+        )):
+            raise RuntimeError("Unresolved restore state requires recovery before opening the database")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def acquire_shared_restore_lock(workspace: Path) -> int:
+    """Acquire a nonblocking lifetime lock, rejecting unresolved restore state."""
+    return _acquire(workspace, exclusive=False)
+
+
+def acquire_exclusive_restore_lock(workspace: Path) -> int:
+    """Acquire a nonblocking lock for a restore or recovery operation."""
+    return _acquire(workspace, exclusive=True)
+
+
+def release_restore_lock(fd: int) -> None:
+    """Release the lock and its descriptor, including on Windows."""
+    # Closing the descriptor closes its OS handle, which releases its locks.
+    os.close(fd)
+
+
+class DatabaseLockedError(OSError):
+    """The workspace is in use by a restore or another store."""
+
+
+class DatabaseInconsistentError(sqlite3.DatabaseError, RuntimeError):
+    """Restore recovery requires manual intervention."""
+
+
+def downgrade_exclusive_restore_lock(fd: int) -> None:
+    """Convert an exclusive restore lock to a nonblocking shared lock."""
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        class Overlapped(ctypes.Structure):
+            _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                        ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                        ("hEvent", wintypes.HANDLE)]
+
+        unlock = ctypes.WinDLL("kernel32", use_last_error=True).UnlockFileEx
+        unlock.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                           wintypes.DWORD, ctypes.POINTER(Overlapped)]
+        unlock.restype = wintypes.BOOL
+        overlap = Overlapped()
+        if not unlock(msvcrt.get_osfhandle(fd), 0, 1, 0, ctypes.byref(overlap)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        _lock(fd, exclusive=False)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+
+def acquire_startup_restore_lock(workspace: Path, inbox_path: Path | None = None) -> int:
+    """Recover a pending restore before retaining a lifetime shared lock."""
+    native_path = WindowsPath if sys.platform == "win32" else PosixPath
+    state = native_path(workspace) / ".agentbus"
+    journal = state / "restore_journal.json"
+    marker = state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION"
+    if journal.exists():
+        try:
+            fd = acquire_exclusive_restore_lock(workspace)
+        except OSError as exc:
+            raise DatabaseLockedError("workspace restore in progress") from exc
+        try:
+            from agentbus.task_backup import recover_interrupted_restore
+
+            recover_interrupted_restore(workspace, inbox_path, lock_fd=fd)
+            downgrade_exclusive_restore_lock(fd)
+            if marker.exists():
+                raise DatabaseInconsistentError("database requires manual intervention: unrecoverable restore state")
+            if journal.exists():
+                raise DatabaseLockedError("workspace restore in progress")
+            return fd
+        except BaseException:
+            release_restore_lock(fd)
+            raise
+    try:
+        return acquire_shared_restore_lock(workspace)
+    except RuntimeError as exc:
+        if marker.exists():
+            raise DatabaseInconsistentError("database requires manual intervention: unrecoverable restore state") from exc
+        raise DatabaseLockedError("workspace restore in progress") from exc
+    except OSError as exc:
+        raise DatabaseLockedError("workspace restore in progress") from exc

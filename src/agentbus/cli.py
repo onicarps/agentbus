@@ -1104,6 +1104,161 @@ def sla_clear(ctx: click.Context, event_id: int) -> None:
         store.close()
 
 
+@main.group("task")
+@click.option("--inbox", "inbox_path", required=False, type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--workspace", default=None, envvar="AGENTBUS_WORKSPACE")
+@click.pass_context
+def task_group(ctx: click.Context, inbox_path: Path | None, workspace: str | None) -> None:
+    """Inspect an experimental local inbox by explicit path."""
+    if inbox_path is None and ctx.invoked_subcommand not in {"clock-recover", "backup", "restore"}:
+        raise click.UsageError("--inbox is required")
+    ctx.obj = {"inbox_path": inbox_path, "workspace": _cli_workspace(workspace)}
+
+
+@task_group.command("backup")
+@click.option("--inbox", "inbox_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--out", "output_path", required=True, type=click.Path(path_type=Path))
+@click.option("--workspace", default=None, envvar="AGENTBUS_WORKSPACE")
+@click.pass_context
+def task_backup(ctx: click.Context, inbox_path: Path | None, output_path: Path, workspace: str | None) -> None:
+    """Create a coordinated point-in-time snapshot of the two stores."""
+    from agentbus.task_backup import backup_paired_databases
+
+    path = inbox_path or ctx.obj["inbox_path"]
+    if path is None:
+        raise click.UsageError("--inbox is required")
+    try:
+        target_workspace = _cli_workspace(workspace) if workspace else ctx.obj["workspace"]
+        result = backup_paired_databases(target_workspace / ".agentbus" / "events.db", path, output_path)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps({"backup": str(result)}))
+
+
+@task_group.command("restore")
+@click.argument("snapshot_dir", required=False, type=click.Path(path_type=Path))
+@click.option("--workspace", default=None, envvar="AGENTBUS_WORKSPACE")
+@click.option("--inbox", "inbox_path", type=click.Path(dir_okay=False, path_type=Path))
+@click.option("--actor", default=None)
+@click.option("--reason", default=None)
+@click.option("--keep-previous", is_flag=True)
+@click.option("--allow-cross-workspace-restore", is_flag=True)
+@click.option("--quarantine-active", is_flag=True)
+@click.option("--recover", is_flag=True)
+@click.pass_context
+def task_restore(ctx: click.Context, snapshot_dir: Path | None, workspace: str | None,
+                 inbox_path: Path | None, actor: str | None, reason: str | None,
+                 keep_previous: bool, allow_cross_workspace_restore: bool,
+                 quarantine_active: bool, recover: bool) -> None:
+    """Restore a paired snapshot or recover an interrupted restore."""
+    import getpass
+
+    from agentbus.task_backup import recover_interrupted_restore, restore_paired_databases
+
+    target = _cli_workspace(workspace) if workspace else ctx.obj["workspace"]
+    path = inbox_path or ctx.obj["inbox_path"] or target / ".agentbus" / "task_inbox.db"
+    if recover and snapshot_dir is not None:
+        raise click.UsageError("--recover cannot be combined with a snapshot")
+    if snapshot_dir is None and (keep_previous or allow_cross_workspace_restore or quarantine_active or actor or reason):
+        raise click.UsageError("restore options require a snapshot")
+    if snapshot_dir is None and not recover and not (target / ".agentbus" / "restore_journal.json").exists():
+        raise click.UsageError("provide a snapshot or --recover")
+    try:
+        if snapshot_dir is None:
+            result = recover_interrupted_restore(target, inbox_path or ctx.obj["inbox_path"])
+            click.echo(json.dumps({"recovered": result}))
+        else:
+            if not reason or not reason.strip():
+                raise click.UsageError("--reason must be non-empty")
+            generation = restore_paired_databases(
+                target, path, snapshot_dir, actor=actor or getpass.getuser(), reason=reason,
+                keep_previous=keep_previous, allow_cross_workspace_restore=allow_cross_workspace_restore,
+                quarantine_active=quarantine_active,
+            )
+            click.echo(json.dumps({"snapshot_generation_id": generation,
+                                   "previous": str(target / ".agentbus" / ".rollback") if keep_previous else None}))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@task_group.command("list")
+@click.option("--recipient")
+@click.option("--status")
+@click.option("--after-id", default=0, type=click.IntRange(min=0))
+@click.option("--limit", default=100, type=click.IntRange(1, 1000))
+@click.pass_context
+def task_list(ctx: click.Context, recipient: str | None, status: str | None, after_id: int, limit: int) -> None:
+    """List a page of task metadata without envelopes."""
+    from agentbus.task_inbox import TaskInbox
+
+    try:
+        with TaskInbox(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
+            rows = inbox.list_tasks(recipient=recipient, status=status, after_id=after_id, limit=limit)
+        click.echo(json.dumps(rows))
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@task_group.command("show")
+@click.argument("task_id", type=click.IntRange(min=1))
+@click.option("--show-envelope", is_flag=True, help="Include the full envelope, which may contain secrets.")
+@click.pass_context
+def task_show(ctx: click.Context, task_id: int, show_envelope: bool) -> None:
+    """Show task details; the envelope is hidden unless explicitly requested."""
+    from agentbus.task_inbox import TaskInbox
+
+    with TaskInbox(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
+        row = inbox.task_details(task_id)
+    if row is None:
+        raise click.ClickException("task not found")
+    if not show_envelope:
+        row["envelope"] = "[REDACTED]"
+    click.echo(json.dumps(row))
+
+
+@task_group.command("unstick")
+@click.argument("task_id", type=click.IntRange(min=1))
+@click.option("--reason", required=True)
+@click.option("--actor", required=True)
+@click.pass_context
+def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str) -> None:
+    """Redrive a quarantined task with an audited operator reason."""
+    import time
+
+    from agentbus.task_inbox import TaskInbox
+
+    if not actor.strip() or not reason.strip():
+        raise click.ClickException("actor and reason must not be blank")
+    try:
+        with TaskInbox(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
+            changed = inbox.redrive_quarantined(task_id, now_ms=int(time.time() * 1000), actor=actor, reason=reason)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if not changed:
+        raise click.ClickException("task not found or not quarantined")
+    click.echo(json.dumps({"task_id": task_id, "status": "READY"}))
+
+
+@task_group.command("clock-recover")
+@click.option("--inbox", "inbox_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--actor", required=True)
+@click.option("--reason", required=True)
+@click.pass_context
+def task_clock_recover(ctx: click.Context, inbox_path: Path | None, actor: str, reason: str) -> None:
+    """Record an operator-approved system clock baseline."""
+    from agentbus.task_inbox import TaskInbox
+
+    path = inbox_path or ctx.obj["inbox_path"]
+    if path is None:
+        raise click.UsageError("--inbox is required")
+    try:
+        with TaskInbox(path, workspace=ctx.obj["workspace"]) as inbox:
+            inbox.recover_clock(actor=actor, reason=reason)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps({"status": "recovered"}))
+
+
 @main.group()
 def lock() -> None:
     """Advisory lease locks (Phase 5)."""

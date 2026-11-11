@@ -1,0 +1,161 @@
+from dataclasses import replace
+
+import pytest
+
+from agentbus.task_broker import BrokerClaim, TaskBroker
+from agentbus.task_inbox import TaskInbox
+
+
+def test_session_capabilities_and_audit(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.enqueue(1, "alice", {})
+        broker = TaskBroker(inbox)
+        alice = broker.open_session("alice")
+        other_alice = broker.open_session("alice")
+        bob = broker.open_session("bob")
+        with pytest.raises(PermissionError):
+            broker.claim(bob, "alice", "worker", now_ms=100)
+        cap = broker.claim(alice, "alice", "worker", now_ms=100, lease_ms=100)
+        assert cap is not None
+        for session, forged in [
+            (bob, cap), (other_alice, cap),
+            (alice, BrokerClaim(cap.claim, "forged")),
+            (alice, BrokerClaim(replace(cap.claim, fence=cap.claim.fence + 1), cap.claim_token)),
+        ]:
+            with pytest.raises(PermissionError):
+                broker.complete(session, forged, now_ms=101)
+        assert broker.renew(alice, cap, now_ms=101, lease_ms=100)
+        assert broker.complete(alice, cap, now_ms=102)
+        assert [row[0] for row in inbox._conn.execute(
+            "SELECT operation FROM task_audit ORDER BY audit_id"
+        )] == ["enqueue", "claim", "renew", "complete"]
+        with pytest.raises(PermissionError):
+            broker.complete(alice, cap, now_ms=103)
+
+
+def test_closed_session_and_stale_fence(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.enqueue(1, "alice", {})
+        broker = TaskBroker(inbox)
+        session = broker.open_session("alice")
+        cap = broker.claim(session, "alice", "worker", now_ms=100, lease_ms=5)
+        assert cap is not None
+        assert inbox.requeue_expired(cap.claim, now_ms=105, actor="operator")
+        assert broker.claim(session, "alice", "worker", now_ms=105) is not None
+        assert not broker.complete(session, cap, now_ms=106)
+        broker.close_session(session)
+        with pytest.raises(PermissionError):
+            broker.renew(session, cap, now_ms=107, lease_ms=5)
+
+
+def test_forward_wall_clock_jump_latches_and_preserves_lease(tmp_path, monkeypatch, caplog):
+    from agentbus import task_inbox
+
+    wall = [1000.0]
+    mono = [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox.time, "monotonic", lambda: mono[0])
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.enqueue(1, "alice", {})
+        claim = inbox.claim("alice", "worker", now_ms=1_000_000, lease_ms=1000)
+        assert claim is not None
+        wall[0] += 120
+        mono[0] += 1
+        with pytest.raises(ValueError, match="clock is unhealthy"):
+            inbox.list_expired(now_ms=1_120_000)
+        assert "inbox forward clock jump detected" in caplog.text
+        wall[0] -= 119
+        with pytest.raises(ValueError, match="clock is unhealthy"):
+            inbox.requeue_expired(claim, now_ms=1_120_000, actor="operator")
+        assert inbox.task_details(claim.task_id)["status"] == "CLAIMED"
+
+
+def test_forward_jump_detected_after_inbox_reopen(tmp_path, monkeypatch):
+    from agentbus import task_inbox
+
+    wall, mono = [1000.0], [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox.time, "monotonic", lambda: mono[0])
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "alice", {})
+        claim = inbox.claim("alice", "worker", now_ms=1_000_000, lease_ms=1000)
+        assert claim is not None
+    wall[0] += 120
+    mono[0] += 1
+    with TaskInbox(path) as inbox:
+        with pytest.raises(ValueError, match="clock is unhealthy"):
+            inbox.list_expired(now_ms=1_120_000)
+        assert inbox.task_details(claim.task_id)["status"] == "CLAIMED"
+
+
+def test_reboot_baseline_and_backward_wall(tmp_path, monkeypatch):
+    from agentbus import task_inbox
+
+    wall, mono, boot = [1000.0], [500.0], ["old"]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox.time, "monotonic", lambda: mono[0])
+    monkeypatch.setattr(task_inbox, "_boot_id", lambda: boot[0])
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.claim("alice", "worker", now_ms=1_000_000)
+    boot[0], wall[0], mono[0] = "new", 999.0, 5.0
+    with TaskInbox(path) as inbox:
+        with pytest.raises(ValueError, match="backwards"):
+            inbox.claim("alice", "worker", now_ms=1_000_000)
+    wall[0] = 1100.0
+    with TaskInbox(path) as inbox:
+        assert inbox.claim("alice", "worker", now_ms=1_100_000) is None
+        assert inbox._conn.execute("SELECT boot_id FROM task_clock_sample").fetchone()[0] == "new"
+
+
+def test_recover_clock_is_audited_atomic_and_preserves_high_water(tmp_path, monkeypatch):
+    import sqlite3
+    from agentbus import task_inbox
+
+    wall, mono = [1000.0], [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox.time, "monotonic", lambda: mono[0])
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.claim("alice", "worker", now_ms=1_500_000)
+        wall[0] += 120
+        with pytest.raises(ValueError, match="unhealthy"):
+            inbox.claim("alice", "worker", now_ms=1_500_001)
+        inbox._conn.execute("CREATE TRIGGER refuse_recovery BEFORE INSERT ON task_audit BEGIN SELECT RAISE(ABORT, 'no audit'); END")
+        with pytest.raises(sqlite3.IntegrityError):
+            inbox.recover_clock(actor="op", reason="verified")
+        assert inbox._clock_unhealthy
+        assert inbox._conn.execute("SELECT wall FROM task_clock_sample").fetchone()[0] == 1000
+        inbox._conn.execute("DROP TRIGGER refuse_recovery")
+        inbox.recover_clock(actor="op", reason="verified")
+        assert not inbox._clock_unhealthy
+        assert inbox._conn.execute("SELECT high_water_ms FROM task_clock").fetchone()[0] == 1_500_000
+        row = inbox._conn.execute("SELECT task_id,actor,detail_json FROM task_audit WHERE operation='clock_recover'").fetchone()
+        assert row[0] is None and row[1] == "op" and 'verified' in row[2]
+        with pytest.raises(ValueError, match="backwards"):
+            inbox.claim("alice", "worker", now_ms=1_120_000)
+        for actor, reason in [(" ", "ok"), ("op", " "), ("op", "x" * 501)]:
+            with pytest.raises(ValueError):
+                inbox.recover_clock(actor=actor, reason=reason)
+
+
+def test_v3_clock_and_audit_migrate_without_losing_history(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "alice", {})
+        inbox._conn.execute("DROP TRIGGER task_clock_audit_no_update")
+        inbox._conn.execute("DROP TRIGGER task_clock_audit_no_delete")
+        inbox._conn.execute("ALTER TABLE task_audit RENAME TO old_audit")
+        inbox._conn.execute("CREATE TABLE task_audit (audit_id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL REFERENCES task_inbox(task_id), at_ms INTEGER NOT NULL, actor TEXT NOT NULL, operation TEXT NOT NULL, detail_json TEXT NOT NULL)")
+        inbox._conn.execute("INSERT INTO task_audit SELECT * FROM old_audit")
+        inbox._conn.execute("DROP TABLE old_audit")
+        inbox._conn.execute("CREATE TABLE task_clock_sample (id INTEGER PRIMARY KEY, wall REAL NOT NULL, mono REAL NOT NULL)")
+        inbox._conn.execute("PRAGMA user_version=3")
+    with TaskInbox(path) as inbox:
+        assert inbox._conn.execute("SELECT operation FROM task_audit").fetchone()[0] == "enqueue"
+        inbox.recover_clock(actor="op", reason="migrated")
+        assert "boot_id" in {r[1] for r in inbox._conn.execute("PRAGMA table_info(task_clock_sample)")}
+        with pytest.raises(sqlite3.IntegrityError):
+            inbox._conn.execute("DELETE FROM task_audit WHERE operation='clock_recover'")

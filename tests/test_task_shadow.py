@@ -1,0 +1,98 @@
+"""Shadow guard and coverage oracle against real capture triggers."""
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from agentbus.store import EventStore
+from agentbus.task_inbox import TaskInbox
+from agentbus.task_outbox import install_capture, route_pending
+from agentbus.task_shadow import initialize_shadow, verify_inbox_shadow_parity
+
+
+def test_shadow_routes_and_detects_damage(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    path = tmp_path / "shadow.db"
+    try:
+        install_capture(store._conn, [("codex", "agy"), ("pi", "agy")])
+        initialize_shadow(path)
+        for number in range(300):
+            payload = {"from": "agy", "to": "codex,pi", "summary": f"task {number}"}
+            if number == 1:
+                payload["resume"] = {"event_id": 1}
+            store._conn.execute(
+                "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
+                ("okf/handoff", "agy", "2026-01-01", "1.0", json.dumps(payload), "PUBLISHED", "verified"),
+            )
+        store._conn.commit()
+        for _ in range(6):
+            route_pending(store._conn, path, limit=100, high_water_mark=1000)
+        with TaskInbox(path) as inbox:
+            with pytest.raises(ValueError, match="claims are disabled"):
+                inbox.claim("codex", "worker", now_ms=1)
+            report = verify_inbox_shadow_parity(store._conn, inbox._conn)
+            assert not any(vars(report).values())
+            inbox._conn.execute("UPDATE task_inbox SET envelope_json='{}' WHERE task_id=1")
+            assert verify_inbox_shadow_parity(store._conn, inbox._conn).digest_mismatch
+            inbox._conn.execute("PRAGMA foreign_keys=OFF")
+            inbox._conn.execute("DELETE FROM task_inbox WHERE task_id=2")
+            assert verify_inbox_shadow_parity(store._conn, inbox._conn).missing_inbox
+        with pytest.raises(ValueError, match="empty inbox"):
+            initialize_shadow(path)
+    finally:
+        store.close()
+
+
+def test_shadow_detects_missing_capture(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    path = tmp_path / "shadow.db"
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        initialize_shadow(path)
+        store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
+            ("okf/handoff", "agy", "2026-01-01", "1.0", json.dumps({"from": "agy", "to": "codex", "summary": "work"}), "PUBLISHED", "verified"),
+        )
+        store._conn.execute("DELETE FROM inbox_outbox")
+        store._conn.commit()
+        with sqlite3.connect(path) as inbox:
+            assert verify_inbox_shadow_parity(store._conn, inbox).missing_capture
+    finally:
+        store.close()
+
+
+def test_watermark_and_route_archetypes(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    path = tmp_path / "shadow.db"
+    try:
+        def insert(payload: dict, status: str = "PUBLISHED", verification: str = "verified") -> int:
+            cursor = store._conn.execute(
+                "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
+                ("okf/handoff", "agy", "2026-01-01", "1.0", json.dumps(payload), status, verification),
+            )
+            return cursor.lastrowid
+
+        historical = insert({"from": "agy", "to": "codex", "summary": "old"})
+        store._conn.commit()
+        install_capture(store._conn, [("codex", "agy"), ("pi", "agy")])
+        initialize_shadow(path)
+        approval = insert({"from": "agy", "to": "codex", "summary": "approve"}, "PENDING_APPROVAL")
+        insert({"from": "agy", "to": "codex,pi", "summary": "broadcast"})
+        insert({"from": "agy", "to": "pi", "summary": "resume", "resume": {"event_id": 1}})
+        insert({"from": "agy", "to": "codex", "summary": "RUNNER_ACK: control"})
+        insert({"from": "agy", "to": "codex", "summary": "unverified"}, verification="legacy_unverified")
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox WHERE event_id=?", (approval,)).fetchone()[0] == 0
+        store._conn.execute("UPDATE events SET status='PUBLISHED' WHERE event_id=?", (approval,))
+        store._conn.commit()
+        assert route_pending(store._conn, path) == 4
+        with sqlite3.connect(path) as inbox:
+            assert verify_inbox_shadow_parity(store._conn, inbox).missing_capture == ((historical, "codex"),)
+            assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=historical)).values())
+            assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=approval)).values())
+            with pytest.raises(ValueError, match="since_event_id"):
+                verify_inbox_shadow_parity(store._conn, inbox, since_event_id=-1)
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 4
+    finally:
+        store.close()

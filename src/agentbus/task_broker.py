@@ -1,0 +1,74 @@
+"""In-process coordination for cooperative callers of the experimental inbox.
+
+The embedding application must authenticate principals before opening sessions.
+This is not an isolation boundary against processes with access to the database,
+or against untrusted code in the broker process. Sessions do not survive restart.
+"""
+
+from __future__ import annotations
+
+import secrets
+from dataclasses import dataclass
+
+from agentbus.task_inbox import Claim, TaskInbox
+
+
+@dataclass(frozen=True)
+class BrokerClaim:
+    claim: Claim
+    claim_token: str
+
+
+class TaskBroker:
+    """Bind claim capabilities to sessions supplied by a trusted embedding app."""
+
+    def __init__(self, inbox: TaskInbox) -> None:
+        self._inbox = inbox
+        self._sessions: dict[str, str] = {}
+        self._claims: dict[str, tuple[str, Claim]] = {}
+
+    def open_session(self, principal: str) -> str:
+        """Open a session for an identity authenticated by the embedding app."""
+        if not isinstance(principal, str) or not principal.strip():
+            raise ValueError("principal is required")
+        token = secrets.token_urlsafe(32)
+        self._sessions[token] = principal
+        return token
+
+    def close_session(self, session: str) -> None:
+        self._sessions.pop(session, None)
+        self._claims = {token: entry for token, entry in self._claims.items() if entry[0] != session}
+
+    def claim(
+        self, session: str, recipient: str, worker_id: str, *,
+        now_ms: int | None = None, lease_ms: int = 60_000,
+    ) -> BrokerClaim | None:
+        principal = self._sessions.get(session)
+        if principal is None or principal != recipient:
+            raise PermissionError("session is not authorized for recipient")
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id is required")
+        # A distinct owner prevents workers using the same label from sharing a lease.
+        owner = f"{worker_id}:{secrets.token_urlsafe(16)}"
+        claim = self._inbox.claim(recipient, owner, now_ms=now_ms, lease_ms=lease_ms)
+        if claim is None:
+            return None
+        token = secrets.token_urlsafe(32)
+        self._claims[token] = (session, claim)
+        return BrokerClaim(claim, token)
+
+    def _authorize(self, session: str, capability: BrokerClaim) -> Claim:
+        if session not in self._sessions or self._claims.get(capability.claim_token) != (session, capability.claim):
+            raise PermissionError("invalid session or claim capability")
+        return capability.claim
+
+    def renew(self, session: str, capability: BrokerClaim, *, now_ms: int, lease_ms: int) -> bool:
+        claim = self._authorize(session, capability)
+        return self._inbox.renew(claim, now_ms=now_ms, lease_ms=lease_ms)
+
+    def complete(self, session: str, capability: BrokerClaim, *, now_ms: int) -> bool:
+        claim = self._authorize(session, capability)
+        result = self._inbox.complete(claim, now_ms=now_ms)
+        if result:
+            del self._claims[capability.claim_token]
+        return result

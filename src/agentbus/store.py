@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import os
 import sqlite3
 from dataclasses import dataclass
@@ -139,14 +140,25 @@ class EventStore:
         db_dir = self.workspace / ".agentbus"
         db_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = db_dir / "events.db"
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._configure_pragmas()
-        self._init_schema()
-        # Monitor/TUI hot paths pass auto_prune=False so a 1s refresh never
-        # competes for a write lock (DELETE) under publish storms.
-        if auto_prune:
-            self.prune_expired()
+        from agentbus.restore_lock import acquire_startup_restore_lock
+
+        self._restore_lock_fd = acquire_startup_restore_lock(self.workspace)
+        try:
+            self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            try:
+                self._conn.row_factory = sqlite3.Row
+                self._configure_pragmas()
+                self._init_schema()
+                # Monitor/TUI hot paths avoid competing for a write lock.
+                if auto_prune:
+                    self.prune_expired()
+            except BaseException:
+                self._conn.close()
+                raise
+        except BaseException:
+            os.close(self._restore_lock_fd)
+            self._restore_lock_fd = None
+            raise
 
     def set_mcpsafe(self, enforcer: PolicyEnforcer | None) -> None:
         """Attach or clear optional mcpsafe PolicyEnforcer."""
@@ -500,20 +512,47 @@ class EventStore:
         self._conn.commit()
 
     def close(self) -> None:
-        self._conn.close()
+        try:
+            self._conn.close()
+        finally:
+            if self._restore_lock_fd is not None:
+                os.close(self._restore_lock_fd)
+                self._restore_lock_fd = None
 
     def prune_expired(self) -> int:
-        """Delete events older than retention_days. Returns rows removed."""
+        """Delete a contiguous expired chain prefix, preserving pinned inbox work."""
         if self.retention_days <= 0:
             return 0
         cutoff = datetime.now(timezone.utc) - timedelta(days=self.retention_days)
         cutoff_str = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
-        expired_rows = self._conn.execute(
-            "SELECT event_id, hash FROM events WHERE timestamp < ? "
-            "ORDER BY event_id ASC",
-            (cutoff_str,),
-        ).fetchall()
-        if expired_rows:
+        # An empty precheck is only an optimization: all decisions about an
+        # actual deletion are made again under the write lock below.
+        if self._conn.execute(
+            "SELECT 1 FROM events WHERE timestamp < ? LIMIT 1", (cutoff_str,)
+        ).fetchone() is None:
+            return 0
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            expired_rows = self._conn.execute(
+                "SELECT event_id, hash FROM events WHERE timestamp < ? ORDER BY event_id ASC",
+                (cutoff_str,),
+            ).fetchall()
+            if expired_rows and self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
+            ).fetchone():
+                capture_version = self._conn.execute(
+                    "SELECT version FROM inbox_capture_meta WHERE singleton=1"
+                ).fetchone()
+                if capture_version is None or capture_version[0] != 2:
+                    raise sqlite3.IntegrityError("unsupported inbox capture version")
+                pinned = self._conn.execute(
+                    "SELECT MIN(event_id) FROM inbox_outbox WHERE state='PENDING'"
+                ).fetchone()[0]
+                if pinned is not None:
+                    expired_rows = [row for row in expired_rows if row["event_id"] < pinned]
+            if not expired_rows:
+                self._conn.commit()
+                return 0
             checkpoint_id = int(self._meta("checkpoint_event_id") or 0)
             next_id = checkpoint_id + 1
             checkpoint_row = None
@@ -531,40 +570,32 @@ class EventStore:
                 max_prunable_id = int(expired_rows[-1]["event_id"])
             else:
                 max_prunable_id = checkpoint_id
-            prunable_rows = [
-                row
-                for row in expired_rows
-                if int(row["event_id"]) <= max_prunable_id
-            ]
-            expired_ids = [int(row["event_id"]) for row in prunable_rows]
+            expired_ids = [int(row["event_id"]) for row in expired_rows if int(row["event_id"]) <= max_prunable_id]
             if not expired_ids:
+                self._conn.commit()
                 return 0
             placeholders = ",".join("?" for _ in expired_ids)
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
+            if self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
+            ).fetchone():
                 self._conn.execute(
-                    f"DELETE FROM artifacts WHERE event_id IN ({placeholders})",
+                    f"UPDATE inbox_outbox SET envelope_json=NULL WHERE event_id IN ({placeholders}) AND state='DELIVERED'",
                     expired_ids,
                 )
-                cur = self._conn.execute(
-                    f"DELETE FROM events WHERE event_id IN ({placeholders})",
-                    expired_ids,
-                )
-                if checkpoint_row is not None:
-                    self._set_meta(
-                        "checkpoint_event_id", str(checkpoint_row["event_id"])
-                    )
-                    self._set_meta("checkpoint_hash", str(checkpoint_row["hash"]))
-                    self._set_meta("checkpoint_legacy", "0")
-                elif all(row["hash"] is None for row in expired_rows) and max_prunable_id > checkpoint_id:
-                    self._set_meta("checkpoint_event_id", str(max_prunable_id))
-                self._rebuild_counters_locked()
-                self._conn.execute("COMMIT")
-                return cur.rowcount
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
-        return 0
+            self._conn.execute(f"DELETE FROM artifacts WHERE event_id IN ({placeholders})", expired_ids)
+            cur = self._conn.execute(f"DELETE FROM events WHERE event_id IN ({placeholders})", expired_ids)
+            if checkpoint_row is not None:
+                self._set_meta("checkpoint_event_id", str(checkpoint_row["event_id"]))
+                self._set_meta("checkpoint_hash", str(checkpoint_row["hash"]))
+                self._set_meta("checkpoint_legacy", "0")
+            elif all(row["hash"] is None for row in expired_rows) and max_prunable_id > checkpoint_id:
+                self._set_meta("checkpoint_event_id", str(max_prunable_id))
+            self._rebuild_counters_locked()
+            self._conn.commit()
+            return cur.rowcount
+        except BaseException:
+            self._conn.rollback()
+            raise
 
     def expire_pending(self) -> list[int]:
         """Auto-reject pending events past pending_until. Returns rejected event ids."""
@@ -1057,8 +1088,8 @@ class EventStore:
         # Prune is best-effort; lock on prune must not fail a successful insert.
         try:
             self.prune_expired()
-        except sqlite3.OperationalError:
-            pass
+        except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
+            logging.getLogger(__name__).warning("Post-commit retention deferred: %s", exc)
         row = self._conn.execute(
             "SELECT * FROM events WHERE event_id = ?", (event_id,)
         ).fetchone()

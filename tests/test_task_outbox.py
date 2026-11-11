@@ -1,0 +1,732 @@
+import json
+import sqlite3
+from datetime import UTC
+from pathlib import Path
+
+import pytest
+
+from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+from agentbus.store import STATUS_PENDING, EventStore
+from agentbus.task_inbox import InboxConflict, TaskInbox
+from agentbus.task_outbox import (
+    adopt_quarantined, discard_quarantined, install_capture, redrive_quarantined, route_pending,
+)
+
+
+@pytest.fixture(autouse=True)
+def verified_sender(tmp_path: Path, request) -> None:
+    if request.node.name == "test_capture_requires_verified_insert_and_approval":
+        return
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, "agy", capabilities=("message",), topics=("okf/handoff",))
+
+
+def publish(store: EventStore, summary: str, **options):
+    return store.publish(
+        topic="okf/handoff",
+        producer_id="agy",
+        schema_version="1.0",
+        payload={"from": "agy", "to": "codex", "summary": summary},
+        skip_rbac=True,
+        skip_intercept=True,
+        **options,
+    )[0]
+
+
+def test_event_commit_and_approval_capture(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        published = publish(store, "ordinary")
+        pending = publish(store, "needs approval", status=STATUS_PENDING)
+        publish(store, "RUNNER_ACK operational noise")
+        prefix = publish(store, "RUNNERXACK is a normal task")
+        rows = store._conn.execute(
+            "SELECT event_id FROM inbox_outbox ORDER BY event_id"
+        ).fetchall()
+        assert [row[0] for row in rows] == [published.event_id, prefix.event_id]
+        store.approve_event(pending.event_id, reviewer_id="human")
+        rows = store._conn.execute(
+            "SELECT event_id FROM inbox_outbox ORDER BY event_id"
+        ).fetchall()
+        assert [row[0] for row in rows] == [
+            published.event_id,
+            pending.event_id,
+            prefix.event_id,
+        ]
+        assert route_pending(store._conn, tmp_path / "inbox.db") == 3
+        assert route_pending(store._conn, tmp_path / "inbox.db") == 0
+        with TaskInbox(tmp_path / "inbox.db") as inbox:
+            claim = inbox.claim("codex", "worker", now_ms=1)
+            assert claim is not None and claim.event_id == published.event_id
+            assert json.loads(claim.envelope_json)["payload"]["summary"] == "ordinary"
+    finally:
+        store.close()
+
+
+def test_atomic_source_rollback_and_retention_guard(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        store._conn.execute("BEGIN IMMEDIATE")
+        store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (
+                "okf/handoff",
+                "agy",
+                "2020-01-01T00:00:00Z",
+                "1.0",
+                json.dumps({"from": "agy", "to": "codex", "summary": "transient"}),
+                "PUBLISHED",
+                "verified",
+            ),
+        )
+        assert (
+            store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 1
+        )
+        store._conn.rollback()
+        assert (
+            store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
+        )
+        event = publish(store, "keep until routed")
+        with pytest.raises(sqlite3.IntegrityError, match="inbox_outbox_pending"):
+            store._conn.execute(
+                "DELETE FROM events WHERE event_id=?", (event.event_id,)
+            )
+        store._conn.rollback()
+        assert store.get_event(event.event_id) is not None
+    finally:
+        store.close()
+
+
+def test_router_detects_conflict_without_source_ack(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "original")
+        later = publish(store, "unrelated later event")
+        with TaskInbox(tmp_path / "inbox.db") as inbox:
+            inbox.enqueue(event.event_id, "codex", {"wrong": True})
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, tmp_path / "inbox.db")
+        states = store._conn.execute(
+            "SELECT event_id,state FROM inbox_outbox ORDER BY event_id"
+        ).fetchall()
+        assert [(r[0], r[1]) for r in states] == [
+            (event.event_id, "QUARANTINED_DETACHED"),
+            (later.event_id, "DELIVERED"),
+        ]
+        assert route_pending(store._conn, tmp_path / "inbox.db") == 0
+        assert (
+            store._conn.execute(
+                "SELECT envelope_json FROM inbox_outbox_quarantine WHERE event_id=?",
+                (event.event_id,),
+            ).fetchone()
+            is not None
+        )
+        assert redrive_quarantined(
+            store._conn, event.event_id, "codex", actor="operator", reason="retry"
+        )
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, tmp_path / "inbox.db")
+        audit = store._conn.execute(
+            "SELECT operation,actor FROM inbox_outbox_audit ORDER BY audit_id"
+        ).fetchall()
+        assert [tuple(row) for row in audit] == [
+            ("quarantine", "router"),
+            ("redrive", "operator"),
+            ("quarantine", "router"),
+        ]
+    finally:
+        store.close()
+
+
+def test_router_recovers_after_inbox_commit_before_source_ack(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "recover after simulated crash")
+        row = store._conn.execute(
+            "SELECT envelope_json FROM inbox_outbox WHERE event_id=?", (event.event_id,)
+        ).fetchone()
+        # Model a process death after the inbox commit but before source ack.
+        with TaskInbox(tmp_path / "inbox.db") as inbox:
+            task_id = inbox.enqueue(event.event_id, "codex", json.loads(row[0]))
+        assert (
+            store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0]
+            == "PENDING"
+        )
+        assert route_pending(store._conn, tmp_path / "inbox.db") == 1
+        with sqlite3.connect(tmp_path / "inbox.db") as connection:
+            assert connection.execute("SELECT task_id FROM task_inbox").fetchall() == [
+                (task_id,)
+            ]
+        assert (
+            store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0]
+            == "DELIVERED"
+        )
+    finally:
+        store.close()
+
+
+def test_routes_are_immutable_and_pending_rejection_not_captured(
+    tmp_path: Path,
+) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        install_capture(store._conn, [("codex", "agy")])
+        with pytest.raises(ValueError, match="immutable"):
+            install_capture(store._conn, [("other", "agy")])
+        pending = publish(store, "reject this", status=STATUS_PENDING)
+        store.reject_event(pending.event_id, reviewer_id="human", reason="declined")
+        assert (
+            store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
+        )
+    finally:
+        store.close()
+
+
+def test_sender_payload_does_not_override_producer(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        store.publish(
+            topic="okf/handoff",
+            producer_id="other",
+            schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": "spoofed sender"},
+            skip_rbac=True,
+            skip_intercept=True,
+        )
+        assert (
+            store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
+        )
+    finally:
+        store.close()
+
+
+@pytest.mark.skipif(__import__("os").name != "posix", reason="requires SIGKILL")
+@pytest.mark.parametrize("commit_before_kill", [False, True])
+def test_source_event_and_intent_survive_process_kill_atomically(
+    tmp_path: Path, commit_before_kill: bool
+) -> None:
+    import select
+    import subprocess
+    import sys
+
+    store = EventStore(tmp_path, auto_prune=False)
+    db_path = store.db_path
+    install_capture(store._conn, [("codex", "agy")])
+    store.close()
+    code = """import json, sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute("BEGIN IMMEDIATE")
+c.execute("INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)", ("okf/handoff", "agy", "2026-11-04T00:00:00Z", "1.0", json.dumps({"from":"agy","to":"codex","summary":"kill test"}), "PUBLISHED", "verified"))
+if sys.argv[2] == "yes": c.commit()
+print("ready", flush=True)
+time.sleep(60)
+"""
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            code,
+            str(db_path),
+            "yes" if commit_before_kill else "no",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        assert select.select([process.stdout], [], [], 10)[0], (
+            "child did not become ready"
+        )
+        assert process.stdout.readline().strip() == "ready"
+    finally:
+        process.kill()
+        process.communicate(timeout=10)
+    with sqlite3.connect(db_path) as connection:
+        event_count = connection.execute("SELECT count(*) FROM events").fetchone()[0]
+        outbox_count = connection.execute(
+            "SELECT count(*) FROM inbox_outbox"
+        ).fetchone()[0]
+    assert event_count == outbox_count == int(commit_before_kill)
+
+
+def test_prune_keeps_pinned_chain_suffix_until_routed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import datetime
+
+    import agentbus.store as store_module
+
+    class OldDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2020, 1, 1, tzinfo=UTC)
+
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        monkeypatch.setattr(store_module, "datetime", OldDatetime)
+        first = publish(store, "before capture")
+        install_capture(store._conn, [("codex", "agy")])
+        second = publish(store, "pending outbox")
+        third = publish(store, "later event")
+        monkeypatch.setattr(store_module, "datetime", datetime)
+        assert store.prune_expired() == 1
+        assert store.get_event(first.event_id) is None
+        assert store.get_event(second.event_id) is not None
+        assert store.get_event(third.event_id) is not None
+        assert store.verify_chain(since_checkpoint=True)["ok"] is True
+        assert route_pending(store._conn, tmp_path / "inbox.db") == 2
+        digests = [row[0] for row in store._conn.execute(
+            "SELECT envelope_digest FROM inbox_outbox ORDER BY event_id"
+        )]
+        assert store.prune_expired() == 2
+        assert store.get_event(second.event_id) is None
+        assert store.get_event(third.event_id) is None
+        tombstones = store._conn.execute(
+            "SELECT state,envelope_json,envelope_digest FROM inbox_outbox ORDER BY event_id"
+        ).fetchall()
+        assert len(tombstones) == 2
+        assert all(
+            row[0] == "DELIVERED" and row[1] is None and row[2] == digest
+            and len(digest) == 64
+            for row, digest in zip(tombstones, digests, strict=True)
+        )
+        assert store.verify_chain(since_checkpoint=True)["ok"] is True
+    finally:
+        store.close()
+
+
+def test_router_preserves_separately_stored_artifacts(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        artifact = {
+            "type": "file_content",
+            "name": "note.txt",
+            "content": "retained content",
+        }
+        event, _ = store.publish(
+            topic="okf/handoff",
+            producer_id="agy",
+            schema_version="1.0",
+            payload={
+                "from": "agy",
+                "to": "codex",
+                "summary": "attached",
+                "artifacts": [artifact],
+            },
+            skip_rbac=True,
+            skip_intercept=True,
+        )
+        assert route_pending(store._conn, tmp_path / "inbox.db") == 1
+        state, body, digest = store._conn.execute(
+            "SELECT state,envelope_json,envelope_digest FROM inbox_outbox WHERE event_id=?",
+            (event.event_id,),
+        ).fetchone()
+        assert state == "DELIVERED" and body is not None and len(digest) == 64
+        with TaskInbox(tmp_path / "inbox.db") as inbox:
+            claim = inbox.claim("codex", "worker", now_ms=1)
+            assert claim is not None and claim.event_id == event.event_id
+            assert json.loads(claim.envelope_json)["payload"]["artifacts"] == [artifact]
+    finally:
+        store.close()
+
+
+def test_prune_preserves_expired_quarantine_payloads(tmp_path: Path, monkeypatch) -> None:
+    from datetime import UTC, datetime
+
+    import agentbus.store as store_module
+
+    class OldDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2020, 1, 1, tzinfo=UTC)
+
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        monkeypatch.setattr(store_module, "datetime", OldDatetime)
+        event = publish(store, "conflict")
+        later = publish(store, "later")
+        monkeypatch.setattr(store_module, "datetime", datetime)
+        with TaskInbox(tmp_path / "inbox.db") as inbox:
+            inbox.enqueue(event.event_id, "codex", {"different": True})
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, tmp_path / "inbox.db")
+        assert store.prune_expired() == 2
+        assert store.get_event(event.event_id) is None
+        assert store.get_event(later.event_id) is None
+        assert (
+            store._conn.execute(
+                "SELECT envelope_json FROM inbox_outbox_quarantine WHERE event_id=?",
+                (event.event_id,),
+            ).fetchone()
+            is not None
+        )
+        assert store._conn.execute(
+            "SELECT 1 FROM inbox_outbox WHERE event_id=?", (event.event_id,)
+        ).fetchone() is not None
+        assert redrive_quarantined(
+            store._conn, event.event_id, "codex", actor="operator", reason="expired"
+        )
+    finally:
+        store.close()
+
+
+def test_prune_integrity_error_does_not_report_a_committed_publish_as_failed(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+
+        def broken_prune():
+            raise sqlite3.IntegrityError("simulated guard race")
+
+        monkeypatch.setattr(store, "prune_expired", broken_prune)
+        with caplog.at_level("WARNING", logger="agentbus.store"):
+            event = publish(store, "committed once")
+        assert "retention deferred" in caplog.text
+        assert store.get_event(event.event_id) is not None
+        assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 1
+    finally:
+        store.close()
+
+
+def test_prune_rejects_unknown_capture_version_without_deleting(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, retention_days=1, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload) "
+            "VALUES('x','p','2000-01-01T00:00:00Z','1.0','{}')"
+        )
+        store._conn.execute("UPDATE inbox_capture_meta SET version=99")
+        store._conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="unsupported inbox capture"):
+            store.prune_expired()
+        assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 1
+    finally:
+        store.close()
+
+
+def test_capture_requires_verified_insert_and_approval(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        ordinary = publish(store, "unverified")
+        pending = publish(store, "unverified pending", status=STATUS_PENDING)
+        store.approve_event(pending.event_id, reviewer_id="human")
+        assert (
+            store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
+        )
+        # Exercise both triggers with explicit verification status in the fixture.
+        for status in ("PUBLISHED", "PENDING_APPROVAL"):
+            cursor = store._conn.execute(
+                "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    "okf/handoff",
+                    "agy",
+                    "2020-01-01T00:00:00Z",
+                    "1.0",
+                    json.dumps({"from": "agy", "to": "codex", "summary": "verified"}),
+                    status,
+                    "verified",
+                ),
+            )
+            if status == "PENDING_APPROVAL":
+                store._conn.execute(
+                    "UPDATE events SET status='PUBLISHED' WHERE event_id=?",
+                    (cursor.lastrowid,),
+                )
+        assert (
+            store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 2
+        )
+        assert ordinary.event_id != pending.event_id
+    finally:
+        store.close()
+
+
+def test_detached_artifacts_survive_redrive_within_retention(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import datetime
+    import agentbus.store as store_module
+
+    class OldDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2020, 1, 1, tzinfo=UTC)
+
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        monkeypatch.setattr(store_module, "datetime", OldDatetime)
+        artifact = {"type": "file_content", "name": "evidence", "content": "body"}
+        event, _ = store.publish(
+            topic="okf/handoff",
+            producer_id="agy",
+            schema_version="1.0",
+            payload={
+                "from": "agy",
+                "to": "codex",
+                "summary": "conflict",
+                "artifacts": [artifact],
+            },
+            skip_rbac=True,
+            skip_intercept=True,
+        )
+        monkeypatch.setattr(store_module, "datetime", datetime)
+        with TaskInbox(tmp_path / "inbox.db") as inbox:
+            inbox.enqueue(event.event_id, "codex", {"different": True})
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, tmp_path / "inbox.db")
+        assert redrive_quarantined(
+            store._conn, event.event_id, "codex", actor="operator", reason="new inbox"
+        )
+        assert route_pending(store._conn, tmp_path / "restored.db") == 1
+        with TaskInbox(tmp_path / "restored.db") as inbox:
+            claim = inbox.claim("codex", "worker", now_ms=0)
+            assert claim is not None
+            assert json.loads(claim.envelope_json)["payload"]["artifacts"] == [artifact]
+        store._conn.execute(
+            "UPDATE inbox_outbox SET state='PENDING',envelope_digest=NULL WHERE event_id=?",
+            (event.event_id,),
+        )
+        store._conn.commit()
+        assert route_pending(store._conn, tmp_path / "restored-again.db") == 1
+        with TaskInbox(tmp_path / "restored-again.db") as inbox:
+            claim = inbox.claim("codex", "worker", now_ms=0)
+            assert claim is not None
+            assert json.loads(claim.envelope_json)["payload"]["artifacts"] == [artifact]
+    finally:
+        store.close()
+
+
+def test_version_one_quarantine_blocks_unsafe_migration(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        store._conn.executescript("""
+            CREATE TABLE inbox_capture_meta(singleton INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+            INSERT INTO inbox_capture_meta VALUES(1,1);
+            CREATE TABLE inbox_outbox(event_id INTEGER NOT NULL, recipient TEXT NOT NULL,
+                envelope_json TEXT, envelope_digest TEXT, state TEXT NOT NULL,
+                PRIMARY KEY(event_id,recipient));
+            INSERT INTO inbox_outbox VALUES(1,'codex','{}',NULL,'QUARANTINE');
+        """)
+        with pytest.raises(ValueError, match="explicit archival"):
+            install_capture(store._conn, [("codex", "agy")])
+        assert (
+            store._conn.execute("SELECT version FROM inbox_capture_meta").fetchone()[0]
+            == 1
+        )
+        assert (
+            store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0]
+            == "QUARANTINE"
+        )
+    finally:
+        store.close()
+
+
+def test_malformed_identity_envelope_does_not_abort_capture(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status,identity_envelope) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                "okf/handoff",
+                "agy",
+                "2020-01-01T00:00:00Z",
+                "1.0",
+                json.dumps({"from": "agy", "to": "codex", "summary": "test"}),
+                "PUBLISHED",
+                "verified",
+                "{",
+            ),
+        )
+        envelope = json.loads(
+            store._conn.execute("SELECT envelope_json FROM inbox_outbox").fetchone()[0]
+        )
+        assert envelope["identity_envelope"] is None
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("target, resume, expected", [
+    ("codex, factory", None, [("codex", "DIRECT"), ("factory", "DIRECT")]),
+    ("*", None, [("codex", "BROADCAST"), ("factory", "BROADCAST")]),
+    ("codex", {"event_id": 1}, [("codex", "RESUME")]),
+    ("cod ex", None, []),
+])
+def test_recipient_normalization(tmp_path: Path, target, resume, expected) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
+        payload = {"from": "agy", "to": target, "summary": "work"}
+        if resume is not None:
+            payload["resume"] = resume
+        store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
+            ("okf/handoff", "agy", "2020-01-01T00:00:00Z", "1.0", json.dumps(payload), "PUBLISHED", "verified"),
+        )
+        assert [tuple(row) for row in store._conn.execute(
+            "SELECT recipient,routing_type FROM event_recipients ORDER BY recipient"
+        )] == expected
+        assert [row[0] for row in store._conn.execute(
+            "SELECT recipient FROM inbox_outbox ORDER BY recipient"
+        )] == [row[0] for row in expected]
+    finally:
+        store.close()
+
+
+def test_malformed_payload_does_not_abort_normalization(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
+            ("okf/handoff", "agy", "2020-01-01T00:00:00Z", "1.0", "{", "PUBLISHED", "verified"),
+        )
+        assert store._conn.execute("SELECT count(*) FROM event_recipients").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+def test_discard_quarantine_is_audited_and_cannot_be_redriven(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "conflict to discard")
+        with TaskInbox(tmp_path / "inbox.db") as inbox:
+            inbox.enqueue(event.event_id, "codex", {"wrong": True})
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, tmp_path / "inbox.db")
+        assert discard_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="rejected")
+        assert not discard_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="again")
+        assert not redrive_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="retry")
+        assert store._conn.execute("SELECT resolution FROM inbox_outbox_quarantine").fetchone()[0] == "DISCARDED"
+        assert [tuple(row) for row in store._conn.execute("SELECT operation,actor FROM inbox_outbox_audit ORDER BY audit_id")] == [("quarantine", "router"), ("discard", "operator")]
+    finally:
+        store.close()
+
+
+def test_backpressure_pauses_without_blocking_source_and_resumes(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        first = publish(store, "first")
+        second = publish(store, "second")
+        assert route_pending(store._conn, tmp_path / "inbox.db", high_water_mark=1) == 1
+        assert store._conn.execute("SELECT state FROM inbox_outbox_backpressure WHERE event_id=?", (second.event_id,)).fetchone()[0] == "BACKPRESSURE_PAUSED"
+        third = publish(store, "source remains writable")
+        store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (third.event_id,))
+        store._conn.commit()
+        assert route_pending(store._conn, tmp_path / "inbox.db", high_water_mark=1) == 1
+        with TaskInbox(tmp_path / "inbox.db") as inbox:
+            claim = inbox.claim("codex", "worker", now_ms=1)
+            assert claim is not None and claim.event_id == first.event_id
+            assert inbox.complete(claim, now_ms=2)
+            claim = inbox.claim("codex", "worker", now_ms=3)
+            assert claim is not None and claim.event_id == third.event_id
+            assert inbox.complete(claim, now_ms=4)
+        assert route_pending(store._conn, tmp_path / "inbox.db", high_water_mark=1) == 1
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("topic", ["sys/health", "okf/approval"])
+def test_backpressure_exemption_for_control_envelopes(tmp_path: Path, topic: str) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        publish(store, "ordinary")
+        control = publish(store, "control fixture")
+        # The experimental capture currently accepts handoffs only; model an
+        # already-captured control envelope to exercise the router in isolation.
+        row = store._conn.execute("SELECT envelope_json FROM inbox_outbox WHERE event_id=?", (control.event_id,)).fetchone()
+        envelope = json.loads(row[0])
+        envelope["topic"] = topic
+        store._conn.execute("UPDATE inbox_outbox SET envelope_json=? WHERE event_id=?", (json.dumps(envelope), control.event_id))
+        store._conn.commit()
+        assert route_pending(store._conn, tmp_path / "inbox.db", high_water_mark=1) == 2
+    finally:
+        store.close()
+
+
+def test_adopt_quarantined_replaces_unclaimed_content_and_audits(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    path = tmp_path / "inbox.db"
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "adopt this")
+        with TaskInbox(path) as inbox:
+            task_id = inbox.enqueue(event.event_id, "codex", {"wrong": True})
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, path)
+        assert adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path, actor="operator", reason="accept source")
+        with TaskInbox(path) as inbox:
+            task = inbox.task_details(task_id)
+            assert task["envelope"]["payload"]["summary"] == "adopt this"
+            assert task["fence"] == 1
+        assert store._conn.execute("SELECT state FROM inbox_outbox_adoption").fetchone()[0] == "ADOPTED"
+        assert store._conn.execute("SELECT operation FROM inbox_outbox_audit ORDER BY audit_id DESC").fetchone()[0] == "adopt"
+        assert not discard_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="late")
+    finally:
+        store.close()
+
+
+def test_adoption_recovers_after_inbox_commit(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    path = tmp_path / "inbox.db"
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "recover adoption")
+        with TaskInbox(path) as inbox:
+            task_id = inbox.enqueue(event.event_id, "codex", {"wrong": True})
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, path)
+        store._conn.execute("CREATE TRIGGER inject_adoption_failure BEFORE UPDATE OF state ON inbox_outbox WHEN NEW.state='DELIVERED' BEGIN SELECT RAISE(ABORT,'injected'); END")
+        store._conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="injected"):
+            adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path, actor="operator", reason="recover")
+        assert not discard_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="discard")
+        store._conn.execute("DROP TRIGGER inject_adoption_failure")
+        store._conn.commit()
+        assert adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path, actor="operator", reason="recover")
+        with TaskInbox(path) as inbox:
+            assert inbox.task_details(task_id)["fence"] == 1
+            assert inbox._conn.execute("SELECT count(*) FROM task_adoption_receipts").fetchone()[0] == 1
+    finally:
+        store.close()
+
+
+def test_adoption_does_not_replace_claimed_task(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    path = tmp_path / "inbox.db"
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "claimed conflict")
+        with TaskInbox(path) as inbox:
+            inbox.enqueue(event.event_id, "codex", {"wrong": True})
+            claim = inbox.claim("codex", "worker", now_ms=1)
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, path)
+        with pytest.raises(ValueError, match="unclaimed"):
+            adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path, actor="operator", reason="replace")
+        with TaskInbox(path) as inbox:
+            assert inbox.complete(claim, now_ms=2)
+        assert adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path, actor="operator", reason="replace")
+        with pytest.raises(sqlite3.IntegrityError, match="immutable inbox audit"):
+            store._conn.execute("DELETE FROM inbox_outbox_audit")
+        store._conn.rollback()
+    finally:
+        store.close()

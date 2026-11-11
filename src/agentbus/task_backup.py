@@ -1,0 +1,587 @@
+"""Coordinated, point-in-time snapshots of the experimental inbox stores.
+
+Restoring these stores requires a crash-safe, offline two-file installation
+protocol; a snapshot alone does not make replacement of two files atomic.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import uuid
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def _digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
+    return sqlite3.connect(f"{path.as_uri()}?mode={'ro' if readonly else 'rw'}", uri=True, timeout=30)
+
+
+def _prepare_restored_inbox(
+    staged_path: Path, *, actor: str, reason: str, snapshot_timestamp: str,
+    quarantine_active: bool = False,
+) -> None:
+    """Invalidate snapshot leases and audit the operation on an isolated copy.
+
+    The caller must supply a private staged copy, never a live database. This
+    helper does not install the copy or implement the restore protocol.
+    """
+    if not actor.strip() or not reason.strip() or not snapshot_timestamp.strip():
+        raise ValueError("actor, reason and snapshot timestamp must be non-blank")
+    with closing(_connect(Path(staged_path).resolve(strict=True))) as conn:
+        conn.execute("PRAGMA journal_mode=DELETE")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if quarantine_active:
+                conn.execute(
+                    "UPDATE task_inbox SET status='QUARANTINE', owner=NULL, "
+                    "lease_until_ms=NULL, fence=fence+1 WHERE status IN ('READY','CLAIMED')"
+                )
+            else:
+                conn.execute(
+                    "UPDATE task_inbox SET status='READY', owner=NULL, "
+                    "lease_until_ms=NULL, fence=fence+1 WHERE status='CLAIMED'"
+                )
+            for operation in ("UPDATE", "DELETE"):
+                conn.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS task_restore_audit_no_{operation.lower()} "
+                    f"BEFORE {operation} ON task_audit WHEN OLD.operation='restore' "
+                    "BEGIN SELECT RAISE(ABORT, 'restore audit is immutable'); END"
+                )
+            conn.execute(
+                "INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(NULL,?,?,?,?)",
+                (int(datetime.now(timezone.utc).timestamp() * 1000), actor, "restore",
+                 json.dumps({"reason": reason, "snapshot_timestamp": snapshot_timestamp,
+                             "quarantine_active": quarantine_active}, sort_keys=True)),
+            )
+            if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise ValueError("staged inbox integrity check failed")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    with Path(staged_path).open("rb") as stream:
+        os.fsync(stream.fileno())
+
+
+def _epochs(events: sqlite3.Connection, inbox: sqlite3.Connection) -> dict:
+    latest = events.execute("SELECT event_id, hash FROM events ORDER BY event_id DESC LIMIT 1").fetchone()
+    checkpoint = events.execute("SELECT value FROM meta WHERE key='checkpoint_event_id'").fetchone()
+    has_outbox = events.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'").fetchone()
+    has_clock = inbox.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_clock'").fetchone()
+    has_sample = inbox.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_clock_sample'").fetchone()
+    return {
+        "events": {
+            "latest_event_id": latest[0] if latest else 0,
+            "checkpoint_event_id": int(checkpoint[0]) if checkpoint else 0,
+            "latest_event_hash": latest[1] if latest else None,
+            "max_delivered_event_id": events.execute("SELECT max(event_id) FROM inbox_outbox WHERE state='DELIVERED'").fetchone()[0] if has_outbox else None,
+            "oldest_pending_event_id": events.execute("SELECT min(event_id) FROM inbox_outbox WHERE state='PENDING'").fetchone()[0] if has_outbox else None,
+        },
+        "inbox": {
+            "latest_task_id": inbox.execute("SELECT max(task_id) FROM task_inbox").fetchone()[0],
+            "max_event_id": inbox.execute("SELECT coalesce(max(event_id), 0) FROM task_inbox").fetchone()[0],
+            "clock_high_water_ms": (inbox.execute("SELECT high_water_ms FROM task_clock WHERE id=1").fetchone() or (None,))[0] if has_clock else None,
+            "clock_boot_id": (inbox.execute("SELECT boot_id FROM task_clock_sample WHERE id=1").fetchone() or (None,))[0] if has_sample else None,
+        },
+    }
+
+
+def validate_paired_backup(backup_dir: Path) -> dict:
+    """Check snapshot files without opening or modifying the live databases.
+
+    Generation markers detect accidental recombination, not malicious changes;
+    the manifest and its checksums are not authenticated.
+    """
+    backup_dir = Path(backup_dir).resolve(strict=True)
+    try:
+        manifest = json.loads((backup_dir / "manifest.json").read_text(encoding="utf-8"))
+        generation = manifest["snapshot_generation_id"]
+        if manifest["manifest_version"] != 2 or str(uuid.UUID(generation)) != generation:
+            raise ValueError("invalid snapshot generation")
+        for name in ("events.db", "inbox.db"):
+            path = backup_dir / (name + ".bak")
+            if path.is_symlink() or any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+                raise ValueError(f"unexpected snapshot sidecar or symlink for {name}")
+            expected_digest = manifest["checksums"][name]
+            expected_version = manifest["schema_version"][name]
+            if not isinstance(expected_digest, str) or _digest(path) != expected_digest:
+                raise ValueError(f"checksum mismatch for {name}")
+            with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+                if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    raise ValueError(f"integrity check failed for {name}")
+                if type(expected_version) is not int or conn.execute("PRAGMA user_version").fetchone()[0] != expected_version:
+                    raise ValueError(f"schema version mismatch for {name}")
+                marker = conn.execute("SELECT generation_id FROM agentbus_snapshot_generation WHERE singleton=1").fetchone()
+                if marker != (generation,):
+                    raise ValueError(f"snapshot generation mismatch for {name}")
+        with closing(sqlite3.connect(f"{(backup_dir / 'events.db.bak').as_uri()}?mode=ro&immutable=1", uri=True)) as events, closing(sqlite3.connect(f"{(backup_dir / 'inbox.db.bak').as_uri()}?mode=ro&immutable=1", uri=True)) as inbox:
+            epochs = _epochs(events, inbox)
+        if epochs != manifest["store_epochs"]:
+            raise ValueError("snapshot store epochs mismatch")
+        event_epochs = epochs["events"]
+        max_known = max(event_epochs["latest_event_id"], event_epochs["checkpoint_event_id"])
+        for watermark in (epochs["inbox"]["max_event_id"], event_epochs["max_delivered_event_id"], event_epochs["oldest_pending_event_id"]):
+            if watermark is not None and watermark > max_known:
+                raise ValueError("causal generation mismatch")
+    except (OSError, KeyError, TypeError, AttributeError, json.JSONDecodeError, sqlite3.DatabaseError) as exc:
+        raise ValueError("invalid paired backup") from exc
+    return manifest
+
+
+def _validate_restore_preflight(
+    workspace: Path, inbox_path: Path, snapshot_path: Path, *,
+    actor: str, reason: str, allow_cross_workspace_restore: bool = False,
+) -> tuple[Path, Path, dict]:
+    """Validate restore inputs without modifying the live stores.
+
+    The caller must hold the workspace's exclusive restore lock for the whole
+    preflight and installation. This helper deliberately does not install data.
+    """
+    if not actor.strip() or not reason.strip():
+        raise ValueError("actor and reason must be non-blank")
+    workspace = Path(workspace).resolve(strict=True)
+    state = workspace / ".agentbus"
+    if any((state / name).exists() for name in (
+        "restore_journal.json", "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION"
+    )):
+        raise ValueError("unresolved restore state requires recovery")
+    if any((state / name).exists() or (state / name).is_symlink()
+           for name in (".rollback.staging", ".rollback")):
+        raise ValueError("rollback artifacts already exist; move or archive them before restore")
+    events = (state / "events.db").resolve(strict=True)
+    inbox = Path(inbox_path).resolve(strict=True)
+    if not events.is_file() or not inbox.is_file() or os.path.samefile(events, inbox):
+        raise ValueError("events and inbox must be distinct existing files")
+    manifest = validate_paired_backup(snapshot_path)
+    source_id = manifest.get("workspace_id")
+    try:
+        destination_id = (state / "workspace_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        destination_id = ""
+    if not allow_cross_workspace_restore and (
+        not isinstance(source_id, str) or not source_id.strip()
+        or not destination_id or source_id != destination_id
+    ):
+        raise ValueError("snapshot workspace identity missing or mismatched")
+    return events, inbox, manifest
+
+
+def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Path) -> Path:
+    """Capture both databases while excluding writers, publishing the manifest last.
+
+    The resulting snapshot may contain pending outbox rows; these are safely
+    retried by the idempotent router. Existing destinations are never replaced.
+    """
+    events_path = Path(events_path).resolve(strict=True)
+    inbox_path = Path(inbox_path).resolve(strict=True)
+    backup_dir = Path(backup_dir).absolute()
+    if events_path == inbox_path or os.path.samefile(events_path, inbox_path):
+        raise ValueError("events and inbox must be distinct databases")
+    if backup_dir.exists() or backup_dir.is_symlink():
+        raise ValueError("backup destination already exists")
+    parent = backup_dir.parent.resolve(strict=True)
+    if not parent.is_dir():
+        raise ValueError("backup parent must be a directory")
+    staging = Path(tempfile.mkdtemp(prefix=".agentbus-backup-", dir=parent))
+    generation = str(uuid.uuid4())
+    try:
+        # Lock order matches the source-to-inbox router/adoption path. Readers
+        # use separate connections so backup never runs on a write transaction.
+        with closing(_connect(events_path)) as event_lock, closing(_connect(inbox_path)) as inbox_lock:
+            event_lock.execute("BEGIN IMMEDIATE")
+            inbox_lock.execute("BEGIN IMMEDIATE")
+            try:
+                for source_path, name in ((events_path, "events.db.bak"), (inbox_path, "inbox.db.bak")):
+                    with closing(_connect(source_path, readonly=True)) as source, closing(sqlite3.connect(staging / name)) as target:
+                        source.backup(target)
+                        target.execute("CREATE TABLE IF NOT EXISTS agentbus_snapshot_generation (singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation_id TEXT NOT NULL)")
+                        target.execute("INSERT OR REPLACE INTO agentbus_snapshot_generation VALUES(1, ?)", (generation,))
+                        target.commit()
+                        if target.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                            raise ValueError(f"integrity check failed for {name}")
+                with closing(sqlite3.connect(staging / "events.db.bak")) as events, closing(sqlite3.connect(staging / "inbox.db.bak")) as inbox:
+                    manifest = {
+                        "manifest_version": 2,
+                        "snapshot_generation_id": generation,
+                        "workspace_id": ((events_path.parent / "workspace_id").read_text(encoding="utf-8").strip() if (events_path.parent / "workspace_id").is_file() else None),
+                        "backup_timestamp": datetime.now(timezone.utc).isoformat(),
+                        "schema_version": {"events.db": events.execute("PRAGMA user_version").fetchone()[0], "inbox.db": inbox.execute("PRAGMA user_version").fetchone()[0]},
+                        "checksums": {name: _digest(staging / (name + ".bak")) for name in ("events.db", "inbox.db")},
+                        "store_epochs": _epochs(events, inbox),
+                        "watermarks": {
+                            "oldest_pending_event_id": events.execute("SELECT min(event_id) FROM inbox_outbox WHERE state='PENDING'").fetchone()[0],
+                            "latest_delivered_event_id": events.execute("SELECT max(event_id) FROM inbox_outbox WHERE state='DELIVERED'").fetchone()[0],
+                            "latest_inbox_task_id": inbox.execute("SELECT max(task_id) FROM task_inbox").fetchone()[0],
+                            "clock_high_water_ms": (inbox.execute("SELECT high_water_ms FROM task_clock WHERE id=1").fetchone() or (None,))[0] if inbox.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_clock'").fetchone() else None,
+                        },
+                    }
+                (staging / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            finally:
+                inbox_lock.rollback()
+                event_lock.rollback()
+        # mkdir is an exclusive reservation, avoiding overwrite of another backup.
+        backup_dir.mkdir(mode=0o700)
+        try:
+            for name in ("events.db.bak", "inbox.db.bak", "manifest.json"):
+                os.replace(staging / name, backup_dir / name)
+        except BaseException:
+            shutil.rmtree(backup_dir)
+            raise
+        return backup_dir
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _stage_rollback_pair(state_dir: Path, events: Path, inbox: Path) -> Path:
+    """Durably stage a quiescent live pair before either live file is replaced.
+
+    The caller holds the exclusive restore lock, checkpoints both stores, and
+    records ROLLBACK_STAGING before calling. Existing artifacts are never
+    overwritten: they may belong to an interrupted restore or retained backup.
+    """
+    state_dir = Path(state_dir)
+    staging = state_dir / ".rollback.staging"
+    rollback = state_dir / ".rollback"
+    if staging.exists() or staging.is_symlink() or rollback.exists() or rollback.is_symlink():
+        raise ValueError("rollback artifacts already exist")
+    sources = ((Path(events), "events.db"), (Path(inbox), "inbox.db"))
+    for source, _ in sources:
+        _check_standalone_database(source)
+    staging.mkdir(mode=0o700)
+    for source, name in sources:
+        target = staging / name
+        with source.open("rb") as original, target.open("xb") as output:
+            shutil.copyfileobj(original, output)
+            output.flush()
+            os.fsync(output.fileno())
+        _check_standalone_database(target)
+    _fsync_directory(staging)
+    os.replace(staging, rollback)
+    _fsync_directory(state_dir)
+    return rollback
+
+
+def _restore_rollback_pair(events: Path, inbox: Path, rollback_events: Path, rollback_inbox: Path) -> None:
+    """Reinstall a verified rollback pair without consuming either source.
+
+    Caller holds the exclusive workspace restore lock and retains the journal
+    in an in-flight state until this completes and both live files are checked.
+    A second crash during recovery can therefore retry the entire operation.
+    """
+    targets = ((Path(events), Path(rollback_events)), (Path(inbox), Path(rollback_inbox)))
+    for _, source in targets:
+        _check_standalone_database(source)
+    for target, source in targets:
+        fd, name = tempfile.mkstemp(prefix=f".{target.name}.recovery-", dir=target.parent)
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as output, source.open("rb") as original:
+                shutil.copyfileobj(original, output)
+                output.flush()
+                os.fsync(output.fileno())
+            _check_standalone_database(temporary)
+            for suffix in ("-wal", "-shm", "-journal"):
+                Path(str(target) + suffix).unlink(missing_ok=True)
+            os.replace(temporary, target)
+            _fsync_directory(target.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+    for target, _ in targets:
+        _check_standalone_database(target)
+
+
+def _check_standalone_database(path: Path) -> None:
+    path = Path(path).resolve(strict=True)
+    if any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError(f"unexpected database sidecar: {path}")
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+        if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise ValueError(f"database integrity check failed: {path}")
+
+
+def _fsync_directory(directory: Path) -> None:
+    # Windows cannot open directories through os.open for fsync.
+    if os.name == "nt":
+        return
+    fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+_RESTORE_TRANSITIONS = {
+    "INITIALIZED": {"ROLLBACK_STAGING"},
+    "ROLLBACK_STAGING": {"ROLLBACK_DURABLE"},
+    "ROLLBACK_DURABLE": {"RESTORE_STAGED", "CLEANUP"},
+    "RESTORE_STAGED": {"SWAPPING", "CLEANUP"},
+    "SWAPPING": {"SWAPPED", "CLEANUP"},
+    "SWAPPED": {"CLEANUP"},
+    "CLEANUP": set(),
+}
+
+
+def _write_restore_journal(state_dir: Path, journal: dict) -> None:
+    """Atomically persist a complete journal record while holding the restore lock.
+
+    The old record remains available if writing the new record is interrupted.
+    Its parent is synced after replacement so an observed transition can be used
+    to decide whether rollback files may be discarded.
+    """
+    state_dir = Path(state_dir)
+    if journal.get("state") not in _RESTORE_TRANSITIONS:
+        raise ValueError("invalid restore journal state")
+    encoded = (json.dumps(journal, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    fd, name = tempfile.mkstemp(prefix=".restore-journal-", dir=state_dir)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, state_dir / "restore_journal.json")
+        _fsync_directory(state_dir)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _advance_restore_journal(state_dir: Path, journal: dict, new_state: str) -> dict:
+    """Persist a legal transition without mutating the caller's old record."""
+    if new_state not in _RESTORE_TRANSITIONS.get(journal.get("state"), set()):
+        raise ValueError("invalid restore journal transition")
+    updated = {**journal, "state": new_state}
+    _write_restore_journal(state_dir, updated)
+    return updated
+
+
+def _cleanup_restore_artifacts(
+    state_dir: Path, journal: dict, staged_files: tuple[Path, ...] = (),
+) -> None:
+    """Finish a verified terminal restore without losing retained rollback data.
+
+    The caller holds the exclusive lock and has verified the live pair.  The
+    journal remains present if any cleanup operation fails, allowing a retry.
+    Staged file paths are supplied by the caller, not read from the journal.
+    """
+    state_dir = Path(state_dir)
+    if journal.get("state") != "CLEANUP" or type(journal.get("keep_previous")) is not bool:
+        raise ValueError("invalid terminal restore journal")
+    for path in staged_files:
+        Path(path).unlink(missing_ok=True)
+        _fsync_directory(Path(path).parent)
+    staging = state_dir / ".rollback.staging"
+    rollback = state_dir / ".rollback"
+    for path in (staging, *(() if journal["keep_previous"] else (rollback,))):
+        if path.is_symlink():
+            raise ValueError(f"unexpected restore artifact symlink: {path}")
+        if path.exists():
+            shutil.rmtree(path)
+    _fsync_directory(state_dir)
+    (state_dir / "restore_journal.json").unlink()
+    _fsync_directory(state_dir)
+
+
+def _abort_early_restore(state_dir: Path, journal: dict, events: Path, inbox: Path) -> None:
+    """Abort before rollback durability, after verifying the untouched live pair.
+
+    Caller holds the exclusive restore lock. Artifact names must have been
+    checked before INITIALIZED was written, so any present belong to this run.
+    If verification or cleanup fails the journal stays in place for recovery.
+    """
+    if journal.get("state") not in ("INITIALIZED", "ROLLBACK_STAGING"):
+        raise ValueError("invalid early restore journal")
+    _check_standalone_database(events)
+    _check_standalone_database(inbox)
+    state_dir = Path(state_dir)
+    for path in (state_dir / ".rollback.staging", state_dir / ".rollback"):
+        if path.is_symlink():
+            raise ValueError(f"unexpected restore artifact symlink: {path}")
+        if path.exists():
+            shutil.rmtree(path)
+    _fsync_directory(state_dir)
+    (state_dir / "restore_journal.json").unlink()
+    _fsync_directory(state_dir)
+
+
+def _copy_restore_file(source: Path, target: Path) -> None:
+    """Create a durable private file beside its eventual destination."""
+    with source.open("rb") as original, target.open("xb") as output:
+        shutil.copyfileobj(original, output)
+        output.flush()
+        os.fsync(output.fileno())
+    _fsync_directory(target.parent)
+
+
+def _restore_paths(events: Path, inbox: Path) -> tuple[Path, Path]:
+    return tuple(path.with_name(f".{path.name}.staged_rst") for path in (events, inbox))
+
+
+def restore_paired_databases(
+    workspace: Path, inbox_path: Path, snapshot_path: Path, *, actor: str, reason: str,
+    keep_previous: bool = False, allow_cross_workspace_restore: bool = False,
+    quarantine_active: bool = False,
+) -> str:
+    """Install a snapshot under exclusive workspace exclusion with a recovery journal."""
+    from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
+
+    workspace = Path(workspace).resolve(strict=True)
+    fd = acquire_exclusive_restore_lock(workspace)
+    try:
+        events, inbox, manifest = _validate_restore_preflight(
+            workspace, inbox_path, snapshot_path, actor=actor, reason=reason,
+            allow_cross_workspace_restore=allow_cross_workspace_restore,
+        )
+        staged = _restore_paths(events, inbox)
+        for path in staged:
+            if path.exists() or path.is_symlink():
+                raise ValueError(f"restore staging file already exists: {path}")
+        for path in (events, inbox):
+            _check_standalone_database(path)
+        state = workspace / ".agentbus"
+        journal = {"state": "INITIALIZED", "inbox_path": str(inbox),
+                   "keep_previous": keep_previous, "generation": manifest["snapshot_generation_id"]}
+        _write_restore_journal(state, journal)
+        journal = _advance_restore_journal(state, journal, "ROLLBACK_STAGING")
+        _stage_rollback_pair(state, events, inbox)
+        journal = _advance_restore_journal(state, journal, "ROLLBACK_DURABLE")
+        snapshot = Path(snapshot_path).resolve(strict=True)
+        for name, target in zip(("events.db", "inbox.db"), staged, strict=True):
+            _copy_restore_file(snapshot / (name + ".bak"), target)
+            if _digest(target) != manifest["checksums"][name]:
+                raise ValueError("snapshot changed during restore")
+        _prepare_restored_inbox(staged[1], actor=actor, reason=reason,
+                                snapshot_timestamp=manifest["backup_timestamp"],
+                                quarantine_active=quarantine_active)
+        for path in staged:
+            _check_standalone_database(path)
+        journal = {**journal, "staged_digests": [_digest(path) for path in staged]}
+        journal = _advance_restore_journal(state, journal, "RESTORE_STAGED")
+        journal = _advance_restore_journal(state, journal, "SWAPPING")
+        for source, target in zip(staged, (events, inbox), strict=True):
+            os.replace(source, target)
+            _fsync_directory(target.parent)
+        for path in (events, inbox):
+            _check_standalone_database(path)
+        journal = _advance_restore_journal(state, journal, "SWAPPED")
+        journal = _advance_restore_journal(state, journal, "CLEANUP")
+        _cleanup_restore_artifacts(state, journal, staged)
+        return manifest["snapshot_generation_id"]
+    finally:
+        release_restore_lock(fd)
+
+
+def _mark_restore_corrupt(state: Path, reason: str, journal: object, errors: list[str]) -> None:
+    from agentbus.restore_lock import DatabaseInconsistentError
+
+    marker = state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION"
+    data = {"timestamp": datetime.now(timezone.utc).isoformat(), "reason": reason,
+            "journal": journal, "errors": errors}
+    fd, name = tempfile.mkstemp(prefix=".restore-corrupt-", dir=state)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, marker)
+        _fsync_directory(state)
+    finally:
+        temporary.unlink(missing_ok=True)
+    raise DatabaseInconsistentError(
+        "manual intervention required: database corruption detected during restore recovery"
+    )
+
+
+def recover_interrupted_restore(
+    workspace: Path, inbox_path: Path | None = None, *, lock_fd: int | None = None,
+) -> bool:
+    """Recover an interrupted installation; return whether a journal was found."""
+    from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
+
+    workspace = Path(workspace).resolve(strict=True)
+    fd = acquire_exclusive_restore_lock(workspace) if lock_fd is None else lock_fd
+    try:
+        state = workspace / ".agentbus"
+        if (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists():
+            from agentbus.restore_lock import DatabaseInconsistentError
+            raise DatabaseInconsistentError("database requires manual intervention")
+        path = state / "restore_journal.json"
+        if not path.exists():
+            return False
+        try:
+            journal = json.loads(path.read_text(encoding="utf-8"))
+            if (not isinstance(journal, dict) or journal.get("state") not in _RESTORE_TRANSITIONS
+                    or type(journal.get("keep_previous")) is not bool
+                    or not isinstance(journal.get("inbox_path"), str)
+                    or not Path(journal["inbox_path"]).is_absolute()):
+                raise ValueError("invalid restore journal")
+        except (ValueError, UnicodeError) as exc:
+            _mark_restore_corrupt(state, "invalid restore journal", None, [str(exc)])
+        events = (state / "events.db").resolve()
+        inbox = Path(journal["inbox_path"]).resolve()
+        if inbox_path is not None and Path(inbox_path).resolve() != inbox:
+            raise ValueError("inbox path mismatch with restore journal")
+        if events == inbox:
+            _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events and inbox paths coincide"])
+        staged = _restore_paths(events, inbox)
+        phase = journal["state"]
+        if phase in ("INITIALIZED", "ROLLBACK_STAGING"):
+            for live in (events, inbox):
+                try:
+                    _check_standalone_database(live)
+                except (FileNotFoundError, ValueError, sqlite3.DatabaseError) as exc:
+                    _mark_restore_corrupt(state, "invalid untouched database", journal, [str(exc)])
+            _abort_early_restore(state, journal, events, inbox)
+            return True
+        if phase in ("ROLLBACK_DURABLE", "RESTORE_STAGED", "SWAPPING"):
+            # Only exact staged bytes prove that both swaps completed. Once a
+            # rollback begins, never reclassify its partially installed pair.
+            digests = journal.get("staged_digests")
+            forward = False
+            if phase == "SWAPPING" and not journal.get("recovering_rollback") and isinstance(digests, list) and len(digests) == 2:
+                try:
+                    for live in (events, inbox):
+                        _check_standalone_database(live)
+                    forward = [_digest(live) for live in (events, inbox)] == digests
+                except (OSError, ValueError, sqlite3.DatabaseError):
+                    pass
+            if forward:
+                journal = _advance_restore_journal(state, journal, "SWAPPED")
+            else:
+                journal = {**journal, "recovering_rollback": True}
+                _write_restore_journal(state, journal)
+                rollback = state / ".rollback"
+                for source in (rollback / "events.db", rollback / "inbox.db"):
+                    try:
+                        _check_standalone_database(source)
+                    except (FileNotFoundError, ValueError, sqlite3.DatabaseError) as exc:
+                        _mark_restore_corrupt(state, "invalid rollback database", journal, [str(exc)])
+                _restore_rollback_pair(events, inbox, rollback / "events.db", rollback / "inbox.db")
+                journal = _advance_restore_journal(state, journal, "CLEANUP")
+        for live in (events, inbox):
+            try:
+                _check_standalone_database(live)
+            except (FileNotFoundError, ValueError, sqlite3.DatabaseError) as exc:
+                _mark_restore_corrupt(state, "invalid recovered database", journal, [str(exc)])
+        if journal["state"] == "SWAPPED":
+            journal = _advance_restore_journal(state, journal, "CLEANUP")
+        _cleanup_restore_artifacts(state, journal, staged)
+        return True
+    finally:
+        if lock_fd is None:
+            release_restore_lock(fd)

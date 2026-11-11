@@ -1,0 +1,231 @@
+"""Failure-boundary checks for the experimental inbox and router."""
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from agentbus.store import EventStore
+from agentbus.task_inbox import TaskInbox
+from agentbus.task_outbox import install_capture, route_pending
+
+
+def _insert(store: EventStore, number: int) -> None:
+    store._conn.execute(
+        "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
+        "VALUES(?,?,?,?,?,?,?)",
+        ("okf/handoff", "agy", "2026-01-01T00:00:00Z", "1.0",
+         json.dumps({"from": "agy", "to": "codex", "summary": f"task {number}"}),
+         "PUBLISHED", "verified"),
+    )
+    store._conn.commit()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires SIGKILL")
+def test_kill_after_inbox_commit_before_source_ack(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        _insert(store, 1)
+        code = '''import os, signal, sqlite3, sys
+from pathlib import Path
+from agentbus.task_inbox import TaskInbox
+from agentbus.task_outbox import route_pending
+original = TaskInbox.enqueue
+def kill_after_commit(self, *args, **kwargs):
+    result = original(self, *args, **kwargs)
+    os.kill(os.getpid(), signal.SIGKILL)
+    return result
+TaskInbox.enqueue = kill_after_commit
+with sqlite3.connect(sys.argv[1]) as source:
+    route_pending(source, Path(sys.argv[2]))
+'''
+        inbox_path = tmp_path / "inbox.db"
+        child = subprocess.run([sys.executable, "-c", code, str(store.db_path), str(inbox_path)], check=False)
+        assert child.returncode == -9
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
+        assert route_pending(store._conn, inbox_path) == 1
+        with sqlite3.connect(inbox_path) as inbox:
+            assert inbox.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 1
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "DELIVERED"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("operation", ["claim", "renew", "clock_recover"])
+def test_failed_audit_rolls_back_transition(tmp_path: Path, operation: str) -> None:
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        task_id = inbox.enqueue(1, "codex", {"body": "work"})
+        claim = None
+        if operation == "renew":
+            claim = inbox.claim("codex", "worker", now_ms=100, lease_ms=100)
+            assert claim is not None
+        before = tuple(inbox._conn.execute(
+            "SELECT status,owner,lease_until_ms,fence,attempts FROM task_inbox WHERE task_id=?", (task_id,)
+        ).fetchone())
+        before_clock = inbox._conn.execute(
+            "SELECT name FROM sqlite_master WHERE name IN ('task_clock','task_clock_sample') ORDER BY name"
+        ).fetchall()
+        inbox._conn.execute(
+            f"CREATE TRIGGER injected_failure BEFORE INSERT ON task_audit WHEN NEW.operation='{operation}' "
+            "BEGIN SELECT RAISE(ABORT,'injected'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="injected"):
+            if operation == "claim":
+                inbox.claim("codex", "worker", now_ms=100)
+            elif operation == "renew":
+                inbox.renew(claim, now_ms=101, lease_ms=1000)
+            else:
+                inbox.recover_clock(actor="operator", reason="test")
+        after = tuple(inbox._conn.execute(
+            "SELECT status,owner,lease_until_ms,fence,attempts FROM task_inbox WHERE task_id=?", (task_id,)
+        ).fetchone())
+        assert after == before
+        assert inbox._conn.execute(
+            "SELECT name FROM sqlite_master WHERE name IN ('task_clock','task_clock_sample') ORDER BY name"
+        ).fetchall() == before_clock
+        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation=?", (operation,)).fetchone()[0] == 0
+
+
+def test_burst_drains_without_losing_keys(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    inbox_path = tmp_path / "inbox.db"
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        for number in range(40):
+            _insert(store, number)
+        delivered = 0
+        now = 0
+        for cycle in range(10):
+            delivered += route_pending(store._conn, inbox_path, limit=100, high_water_mark=5)
+            if cycle == 0:
+                assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 35
+            with TaskInbox(inbox_path) as inbox:
+                while True:
+                    now += 1
+                    claim = inbox.claim("codex", "worker", now_ms=now)
+                    if claim is None:
+                        break
+                    now += 1
+                    assert inbox.complete(claim, now_ms=now)
+            if delivered == 40:
+                break
+        assert delivered == 40
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox WHERE state!='DELIVERED'").fetchone()[0] == 0
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 0
+        with sqlite3.connect(inbox_path) as inbox:
+            assert inbox.execute("SELECT count(*), count(DISTINCT event_id) FROM task_inbox WHERE status='DONE'").fetchone() == (40, 40)
+    finally:
+        store.close()
+
+
+def test_concurrent_capture_and_shadow_routing_multiple_cycles(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agentbus.task_shadow import initialize_shadow, verify_inbox_shadow_parity
+
+    store = EventStore(tmp_path, auto_prune=False)
+    inbox_path = tmp_path / "shadow.db"
+    try:
+        install_capture(store._conn, [("codex", "agy"), ("pi", "agy")])
+        initialize_shadow(inbox_path)
+
+        def publish_batch(start: int) -> None:
+            with sqlite3.connect(store.db_path, timeout=30) as conn:
+                for number in range(start, start + 25):
+                    conn.execute(
+                        "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        ("okf/handoff", "agy", "2026-01-01", "1.0",
+                         json.dumps({"from": "agy", "to": "codex,pi", "summary": f"task {number}"}),
+                         "PUBLISHED", "verified"),
+                    )
+                    conn.commit()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for cycle in range(4):
+                writers = [pool.submit(publish_batch, cycle * 50 + offset) for offset in (0, 25)]
+                while not all(writer.done() for writer in writers):
+                    route_pending(store._conn, inbox_path, limit=20, high_water_mark=1000)
+                for writer in writers:
+                    writer.result()
+                while route_pending(store._conn, inbox_path, limit=100, high_water_mark=1000):
+                    pass
+                with sqlite3.connect(inbox_path) as inbox:
+                    assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox)).values())
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 400
+    finally:
+        store.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires SIGKILL")
+@pytest.mark.parametrize("phase", ["ROLLBACK_STAGING", "RESTORE_STAGED", "SWAPPING", "recovering_rollback"])
+def test_killed_restore_recovers_pair_at_startup(tmp_path: Path, phase: str) -> None:
+    from agentbus.task_backup import backup_paired_databases
+
+    inbox_path = tmp_path / "external" / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        (tmp_path / ".agentbus" / "workspace_id").write_text("source\n")
+        install_capture(store._conn, [("codex", "agy")])
+        _insert(store, 1)
+        with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+            inbox.enqueue(1, "codex", {"body": "snapshot"})
+        backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        _insert(store, 2)
+    with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+        inbox.enqueue(2, "codex", {"body": "live"})
+    code = '''import json, os, signal, sys
+from pathlib import Path
+from agentbus import task_backup as b
+workspace, inbox, phase = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+kill = lambda: os.kill(os.getpid(), signal.SIGKILL)
+if phase == "ROLLBACK_STAGING":
+    original = b._stage_rollback_pair
+    def stage(state, events, inbox):
+        (state / ".rollback.staging").mkdir()
+        kill()
+    b._stage_rollback_pair = stage
+elif phase == "RESTORE_STAGED":
+    original = b._advance_restore_journal
+    def advance(state, journal, next_state):
+        if next_state == "SWAPPING": kill()
+        return original(state, journal, next_state)
+    b._advance_restore_journal = advance
+else:
+    original = b.os.replace
+    def replace(source, target):
+        if str(source).endswith(".inbox.db.staged_rst"):
+            if phase == "SWAPPING": kill()
+            raise OSError("interrupt swap")
+        return original(source, target)
+    b.os.replace = replace
+try:
+    b.restore_paired_databases(workspace, inbox, workspace / "backup", actor="operator", reason="soak")
+except OSError:
+    if phase != "recovering_rollback": raise
+    b.os.replace = original
+    original_restore = b._restore_rollback_pair
+    def rollback(events, inbox, old_events, old_inbox):
+        original_replace = b.os.replace
+        def stop(source, target):
+            if Path(target) == inbox: kill()
+            return original_replace(source, target)
+        b.os.replace = stop
+        original_restore(events, inbox, old_events, old_inbox)
+    b._restore_rollback_pair = rollback
+    b.recover_interrupted_restore(workspace, inbox)
+'''
+    child = subprocess.run([sys.executable, "-c", code, str(tmp_path), str(inbox_path), phase], check=False)
+    assert child.returncode == -9
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 2
+        with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+            assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 2
+            assert inbox._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert store._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()

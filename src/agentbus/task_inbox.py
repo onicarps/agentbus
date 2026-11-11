@@ -1,0 +1,714 @@
+"""Durable task storage primitives for a cooperative, single-user workspace.
+
+This module does not route events or enforce multi-user authorization. Callers
+must not use it as an execution source until the event/outbox and cutover paths
+are implemented and reviewed.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import random
+import sqlite3
+import stat
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Self, TypeVar
+
+_T = TypeVar("_T")
+
+
+def _boot_id() -> str | None:
+    """Return a stable boot identity, or None when it cannot be established."""
+    try:
+        value = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        if value:
+            return "boot-id:" + value
+    except OSError:
+        pass
+    try:
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime ") and line[6:].strip().isdigit():
+                return "btime:" + line[6:].strip()
+    except OSError:
+        pass
+    return None
+
+
+class InboxConflict(ValueError):
+    """A repeated delivery key has different immutable content."""
+
+
+@dataclass(frozen=True)
+class Claim:
+    task_id: int
+    event_id: int
+    recipient: str
+    envelope_json: str
+    owner: str
+    fence: int
+    lease_until_ms: int
+    attempts: int
+
+
+class TaskInbox:
+    """A local SQLite inbox. One instance is confined to its calling thread."""
+
+    def __init__(self, path: Path, *, workspace: Path | None = None) -> None:
+        path = Path(path)
+        resolved_path = path.resolve()
+        self.workspace = (Path(workspace).resolve() if workspace is not None else
+                          resolved_path.parent.parent if resolved_path.parent.name == ".agentbus" else None)
+        self._restore_lock_fd: int | None = None
+        if self.workspace is not None:
+            from agentbus.restore_lock import acquire_startup_restore_lock
+
+            self._restore_lock_fd = acquire_startup_restore_lock(self.workspace, resolved_path)
+        self._clock_wall = time.time()
+        self._clock_mono = time.monotonic()
+        self._clock_unhealthy = False
+        # umask is process-wide: callers must serialize initialization with
+        # other file creation in multithreaded processes.
+        previous_umask = os.umask(0o077)
+        try:
+            self._initialize(path)
+        except BaseException:
+            if self._restore_lock_fd is not None:
+                os.close(self._restore_lock_fd)
+                self._restore_lock_fd = None
+            raise
+        finally:
+            os.umask(previous_umask)
+
+    def _initialize(self, path: Path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # The surrounding workspace is cooperative; this is not an RBAC boundary.
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("inbox must be a regular file without hard links")
+            if os.name != "nt" and info.st_mode & 0o077:
+                raise ValueError("inbox file permissions must be private")
+        finally:
+            os.close(fd)
+        self._secure_sidecars(path)
+        self._conn = sqlite3.connect(path, isolation_level=None, timeout=0.1)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 100")
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, 1, 2, 3, 4):
+                raise ValueError("unsupported inbox schema version")
+            if (
+                version == 0
+                and self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+                ).fetchone()
+            ):
+                raise ValueError(
+                    "unversioned inbox database; explicit migration is required"
+                )
+            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._secure_sidecars(path)
+        except BaseException:
+            self._conn.close()
+            raise
+
+        def initialize() -> None:
+            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, 1, 2, 3, 4):
+                raise ValueError("unsupported inbox schema version")
+            if version in (1, 2, 3, 4):
+                columns = {
+                    row["name"]
+                    for row in self._conn.execute("PRAGMA table_info(task_inbox)")
+                }
+                if not {
+                    "task_id",
+                    "event_id",
+                    "recipient",
+                    "envelope_json",
+                    "status",
+                    "available_ms",
+                    "owner",
+                    "lease_until_ms",
+                    "fence",
+                    "attempts",
+                }.issubset(columns):
+                    raise ValueError("incompatible inbox schema")
+            if version in (2, 3, 4):
+                audit_columns = {
+                    row["name"]
+                    for row in self._conn.execute("PRAGMA table_info(task_audit)")
+                }
+                if not {
+                    "audit_id",
+                    "task_id",
+                    "at_ms",
+                    "actor",
+                    "operation",
+                    "detail_json",
+                }.issubset(audit_columns):
+                    raise ValueError("incompatible inbox audit schema")
+                if version in (3, 4):
+                    if not {"consecutive_crashes", "consecutive_unknown"}.issubset(
+                        columns
+                    ):
+                        raise ValueError("incompatible inbox schema")
+                    if version == 4:
+                        return
+                    self._conn.execute("CREATE TEMP TABLE inbox_saved_audit AS SELECT * FROM task_audit")
+                    self._conn.execute("DROP TABLE task_audit")
+            if version in (1, 2):
+                # Rebuild the table to change its CHECK constraint while preserving
+                # IDs and audit references in the same transaction.
+                if version == 2:
+                    self._conn.execute(
+                        "CREATE TEMP TABLE inbox_saved_audit AS SELECT * FROM task_audit"
+                    )
+                    self._conn.execute("DROP TABLE task_audit")
+                self._conn.execute("""CREATE TABLE task_inbox_new (
+                    task_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id INTEGER NOT NULL CHECK(event_id > 0),
+                    recipient TEXT NOT NULL CHECK(length(recipient) BETWEEN 1 AND 128),
+                    envelope_json TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('READY','CLAIMED','DONE','QUARANTINE','POISON_QUARANTINE','CANCELLED')),
+                    available_ms INTEGER NOT NULL, owner TEXT, lease_until_ms INTEGER,
+                    fence INTEGER NOT NULL DEFAULT 0 CHECK(fence >= 0),
+                    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+                    consecutive_crashes INTEGER NOT NULL DEFAULT 0,
+                    consecutive_unknown INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(event_id, recipient),
+                    CHECK((status = 'CLAIMED' AND owner IS NOT NULL AND lease_until_ms IS NOT NULL)
+                       OR (status <> 'CLAIMED' AND owner IS NULL AND lease_until_ms IS NULL)))""")
+                self._conn.execute(
+                    "INSERT INTO task_inbox_new(task_id,event_id,recipient,envelope_json,status,available_ms,owner,lease_until_ms,fence,attempts) SELECT task_id,event_id,recipient,envelope_json,status,available_ms,owner,lease_until_ms,fence,attempts FROM task_inbox"
+                )
+                self._conn.execute("DROP TABLE task_inbox")
+                self._conn.execute("ALTER TABLE task_inbox_new RENAME TO task_inbox")
+                self._conn.execute(
+                    "CREATE INDEX task_ready ON task_inbox(recipient,available_ms,task_id) WHERE status='READY'"
+                )
+                self._conn.execute(
+                    "CREATE INDEX task_expired ON task_inbox(lease_until_ms,task_id) WHERE status='CLAIMED'"
+                )
+            if version == 0:
+                existing = self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+                ).fetchone()
+                if existing:
+                    raise ValueError(
+                        "unversioned inbox database; explicit migration is required"
+                    )
+                self._conn.execute("""CREATE TABLE task_inbox (
+                task_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id INTEGER NOT NULL CHECK(event_id > 0),
+                recipient TEXT NOT NULL CHECK(length(recipient) BETWEEN 1 AND 128),
+                envelope_json TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('READY','CLAIMED','DONE','QUARANTINE','POISON_QUARANTINE','CANCELLED')),
+                available_ms INTEGER NOT NULL,
+                owner TEXT,
+                lease_until_ms INTEGER,
+                fence INTEGER NOT NULL DEFAULT 0 CHECK(fence >= 0),
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+                consecutive_crashes INTEGER NOT NULL DEFAULT 0,
+                consecutive_unknown INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(event_id, recipient),
+                CHECK((status = 'CLAIMED' AND owner IS NOT NULL AND lease_until_ms IS NOT NULL)
+                   OR (status <> 'CLAIMED' AND owner IS NULL AND lease_until_ms IS NULL))
+            )""")
+                self._conn.execute("""CREATE INDEX task_ready
+                ON task_inbox(recipient, available_ms, task_id) WHERE status = 'READY'""")
+                self._conn.execute("""CREATE INDEX task_expired
+                ON task_inbox(lease_until_ms, task_id) WHERE status = 'CLAIMED'""")
+            self._conn.execute("""CREATE TABLE IF NOT EXISTS task_audit (
+                audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER REFERENCES task_inbox(task_id),
+                at_ms INTEGER NOT NULL, actor TEXT NOT NULL,
+                operation TEXT NOT NULL, detail_json TEXT NOT NULL
+            )""")
+            if version in (2, 3):
+                self._conn.execute(
+                    "INSERT INTO task_audit SELECT * FROM inbox_saved_audit"
+                )
+                self._conn.execute("DROP TABLE inbox_saved_audit")
+            self._conn.execute("PRAGMA user_version = 4")
+
+        try:
+            self._write(initialize)
+            self._write(self._protect_clock_audit)
+            self._secure_sidecars(path)
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _protect_clock_audit(self) -> None:
+        for operation in ("UPDATE", "DELETE"):
+            self._conn.execute(
+                f"CREATE TRIGGER IF NOT EXISTS task_clock_audit_no_{operation.lower()} "
+                f"BEFORE {operation} ON task_audit WHEN OLD.operation='clock_recover' "
+                "BEGIN SELECT RAISE(ABORT, 'clock recovery audit is immutable'); END"
+            )
+
+    @staticmethod
+    def _secure_sidecars(path: Path) -> None:
+        if os.name == "nt":
+            return
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(path) + suffix)
+            try:
+                fd = os.open(
+                    sidecar,
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0),
+                )
+            except FileNotFoundError:
+                continue
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError(
+                        "inbox sidecar must be a regular file without hard links"
+                    )
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+
+    def _write(self, operation: Callable[[], _T]) -> _T:
+        """Retry a complete rolled-back SQLite write within a bounded deadline."""
+        deadline = time.monotonic() + 3.0
+        attempt = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("inbox write contention deadline exceeded")
+            self._conn.execute(
+                f"PRAGMA busy_timeout = {max(1, min(100, int(remaining * 1000)))}"
+            )
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                result = operation()
+                self._conn.commit()
+                return result
+            except sqlite3.OperationalError as exc:
+                self._conn.rollback()
+                code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "inbox write contention deadline exceeded"
+                    ) from exc
+                delay = random.uniform(
+                    0, min(0.25, 0.01 * (2 ** min(attempt, 5)), remaining)
+                )
+                time.sleep(delay)
+                attempt += 1
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    def close(self) -> None:
+        try:
+            self._conn.close()
+        finally:
+            if self._restore_lock_fd is not None:
+                os.close(self._restore_lock_fd)
+                self._restore_lock_fd = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
+
+    def enqueue(
+        self, event_id: int, recipient: str, envelope: dict, *, available_ms: int = 0,
+        max_depth: int | None = None,
+    ) -> int | None:
+        if isinstance(event_id, bool) or not isinstance(event_id, int) or event_id <= 0:
+            raise ValueError("event_id must be a positive integer")
+        if not isinstance(recipient, str) or not recipient or len(recipient) > 128:
+            raise ValueError("invalid recipient")
+        if not isinstance(envelope, dict):
+            raise TypeError("envelope must be an object")
+        if (
+            isinstance(available_ms, bool)
+            or not isinstance(available_ms, int)
+            or available_ms < 0
+        ):
+            raise ValueError("available_ms must be a non-negative integer")
+        if max_depth is not None and (
+            isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1
+        ):
+            raise ValueError("max_depth must be a positive integer")
+        data = json.dumps(
+            envelope,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+
+        def operation() -> int | None:
+            existing = self._conn.execute(
+                "SELECT task_id,envelope_json FROM task_inbox WHERE event_id=? AND recipient=?",
+                (event_id, recipient),
+            ).fetchone()
+            if existing is not None:
+                if existing["envelope_json"] != data:
+                    raise InboxConflict("delivery key already has different content")
+                return int(existing["task_id"])
+            if max_depth is not None and self._conn.execute(
+                "SELECT count(*) FROM task_inbox WHERE recipient=? AND status IN ('READY','CLAIMED')",
+                (recipient,),
+            ).fetchone()[0] >= max_depth:
+                return None
+            cursor = self._conn.execute(
+                "INSERT INTO task_inbox(event_id, recipient, envelope_json, status, available_ms) "
+                "VALUES(?,?,?,'READY',?) ON CONFLICT(event_id,recipient) DO NOTHING",
+                (event_id, recipient, data, available_ms),
+            )
+            row = self._conn.execute(
+                "SELECT task_id,envelope_json FROM task_inbox WHERE event_id=? AND recipient=?",
+                (event_id, recipient),
+            ).fetchone()
+            if row["envelope_json"] != data:
+                raise InboxConflict("delivery key already has different content")
+            if cursor.rowcount:
+                self._audit(
+                    int(row["task_id"]),
+                    int(time.time() * 1000),
+                    "router",
+                    "enqueue",
+                    {},
+                )
+            return int(row["task_id"])
+
+        return self._write(operation)
+
+    def _clock_tables(self) -> None:
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS task_clock_sample (id INTEGER PRIMARY KEY CHECK(id=1), wall REAL NOT NULL, mono REAL NOT NULL, boot_id TEXT)"
+        )
+        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(task_clock_sample)")}
+        if "boot_id" not in columns:
+            self._conn.execute("ALTER TABLE task_clock_sample ADD COLUMN boot_id TEXT")
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS task_clock (id INTEGER PRIMARY KEY CHECK(id=1), high_water_ms INTEGER NOT NULL)"
+        )
+
+    def _check_clock(self, now_ms: int) -> None:
+        """Serialize clock checks; explicit now_ms values are a trusted test hook."""
+        if isinstance(now_ms, bool) or not isinstance(now_ms, int):
+            raise ValueError("clock must be an integer")
+        wall, mono, boot = time.time(), time.monotonic(), _boot_id()
+        self._clock_tables()
+        sample = self._conn.execute("SELECT wall,mono,boot_id FROM task_clock_sample WHERE id=1").fetchone()
+        reboot = sample is not None and boot is not None and sample[2] is not None and boot != sample[2]
+        if reboot and wall < sample[0]:
+            raise ValueError("inbox clock moved backwards across reboot")
+        if (wall - self._clock_wall - (mono - self._clock_mono) > 60 or
+            (sample is not None and not reboot and (
+                mono < sample[1] or wall - sample[0] - (mono - sample[1]) > 60
+            ))):
+            logging.getLogger(__name__).critical("inbox forward clock jump detected")
+            self._clock_unhealthy = True
+        if self._clock_unhealthy:
+            raise ValueError("inbox clock is unhealthy; operator intervention required")
+        row = self._conn.execute("SELECT high_water_ms FROM task_clock WHERE id=1").fetchone()
+        if row is not None and now_ms < row[0]:
+            logging.getLogger(__name__).warning("inbox clock moved backwards: %s < %s", now_ms, row[0])
+            raise ValueError("inbox clock moved backwards")
+        self._conn.execute(
+            "INSERT INTO task_clock_sample(id,wall,mono,boot_id) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET wall=excluded.wall,mono=excluded.mono,boot_id=excluded.boot_id",
+            (wall, mono, boot),
+        )
+        self._conn.execute(
+            "INSERT INTO task_clock VALUES(1,?) ON CONFLICT(id) DO UPDATE SET high_water_ms=excluded.high_water_ms",
+            (now_ms,),
+        )
+        self._clock_wall, self._clock_mono = wall, mono
+
+    def recover_clock(self, *, actor: str, reason: str) -> None:
+        """Trust the current system clock and atomically record operator recovery."""
+        if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+            raise ValueError("actor and a non-blank reason of at most 500 characters are required")
+
+        def operation() -> tuple[float, float]:
+            wall, mono, boot = time.time(), time.monotonic(), _boot_id()
+            now_ms = int(wall * 1000)
+            self._clock_tables()
+            self._conn.execute(
+                "INSERT INTO task_clock_sample(id,wall,mono,boot_id) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET wall=excluded.wall,mono=excluded.mono,boot_id=excluded.boot_id",
+                (wall, mono, boot),
+            )
+            self._conn.execute(
+                "INSERT INTO task_clock VALUES(1,?) ON CONFLICT(id) DO UPDATE SET high_water_ms=max(high_water_ms,excluded.high_water_ms)",
+                (now_ms,),
+            )
+            self._audit(None, now_ms, actor, "clock_recover", {"reason": reason})
+            return wall, mono
+
+        self._clock_wall, self._clock_mono = self._write(operation)
+        self._clock_unhealthy = False
+
+    def claim(
+        self,
+        recipient: str,
+        owner: str,
+        *,
+        now_ms: int | None = None,
+        lease_ms: int = 60_000,
+    ) -> Claim | None:
+        if (
+            not isinstance(recipient, str)
+            or not recipient
+            or not isinstance(owner, str)
+            or not owner
+            or isinstance(lease_ms, bool)
+            or not isinstance(lease_ms, int)
+            or lease_ms <= 0
+            or (
+                now_ms is not None
+                and (isinstance(now_ms, bool) or not isinstance(now_ms, int))
+            )
+        ):
+            raise ValueError("recipient, owner, and positive lease are required")
+
+        def operation() -> Claim | None:
+            if self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_shadow_mode'"
+            ).fetchone():
+                raise ValueError("claims are disabled for shadow inboxes")
+            # Obtain wall time only after acquiring the write lock so contention
+            # cannot consume the lease before the claim commits.
+            now = int(time.time() * 1000) if now_ms is None else now_ms
+            self._check_clock(now)
+            row = self._conn.execute(
+                """
+                UPDATE task_inbox SET status='CLAIMED', owner=?, lease_until_ms=?,
+                    fence=fence+1, attempts=attempts+1
+                WHERE task_id=(SELECT task_id FROM task_inbox
+                    WHERE recipient=? AND status='READY' AND available_ms<=?
+                    ORDER BY available_ms, task_id LIMIT 1) AND status='READY'
+                RETURNING task_id,event_id,recipient,envelope_json,owner,fence,lease_until_ms,attempts
+            """,
+                (owner, now + lease_ms, recipient, now),
+            ).fetchone()
+            if row is not None:
+                self._audit(
+                    row["task_id"], now, owner, "claim", {"fence": row["fence"]}
+                )
+            return Claim(**dict(row)) if row is not None else None
+
+        return self._write(operation)
+
+    def _audit(
+        self, task_id: int | None, now_ms: int, actor: str, operation: str, detail: dict
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(?,?,?,?,?)",
+            (task_id, now_ms, actor, operation, json.dumps(detail, sort_keys=True)),
+        )
+
+    def list_expired(self, *, now_ms: int, limit: int = 100) -> list[Claim]:
+        """Inspect a bounded page of expired claims; no retry is implied."""
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 1000
+        ):
+            raise ValueError("limit must be between 1 and 1000")
+        def operation() -> list[Claim]:
+            self._check_clock(now_ms)
+            rows = self._conn.execute(
+                "SELECT task_id,event_id,recipient,envelope_json,owner,fence,lease_until_ms,attempts "
+                "FROM task_inbox WHERE status='CLAIMED' AND lease_until_ms<=? "
+                "ORDER BY lease_until_ms,task_id LIMIT ?",
+                (now_ms, limit),
+            ).fetchall()
+            return [Claim(**dict(row)) for row in rows]
+
+        return self._write(operation)
+
+    def list_tasks(
+        self,
+        *,
+        recipient: str | None = None,
+        status: str | None = None,
+        after_id: int = 0,
+        limit: int = 100,
+    ) -> list[dict]:
+        """Inspect bounded task metadata without returning payload contents."""
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 1000
+        ):
+            raise ValueError("limit must be between 1 and 1000")
+        if isinstance(after_id, bool) or not isinstance(after_id, int) or after_id < 0:
+            raise ValueError("after_id must be a non-negative integer")
+        if status is not None and status not in {
+            "READY",
+            "CLAIMED",
+            "DONE",
+            "QUARANTINE",
+            "POISON_QUARANTINE",
+            "CANCELLED",
+        }:
+            raise ValueError("invalid task status")
+        clauses, args = ["task_id > ?"], [after_id]
+        if recipient is not None:
+            clauses.append("recipient = ?")
+            args.append(recipient)
+        if status is not None:
+            clauses.append("status = ?")
+            args.append(status)
+        args.append(limit)
+        rows = self._conn.execute(
+            "SELECT task_id,event_id,recipient,status,available_ms,owner,lease_until_ms,fence,attempts "
+            "FROM task_inbox WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY task_id LIMIT ?",
+            args,
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def task_details(self, task_id: int) -> dict | None:
+        """Return one task with its envelope for an authorized direct-mode caller."""
+        row = self._conn.execute(
+            "SELECT * FROM task_inbox WHERE task_id=?", (task_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["envelope"] = json.loads(result.pop("envelope_json"))
+        return result
+
+    def renew(self, claim: Claim, *, now_ms: int, lease_ms: int) -> bool:
+        if lease_ms <= 0:
+            raise ValueError("lease must be positive")
+        def operation() -> bool:
+            self._check_clock(now_ms)
+            changed = self._conn.execute(
+                "UPDATE task_inbox SET lease_until_ms=MAX(lease_until_ms,?) WHERE task_id=? AND status='CLAIMED' "
+                "AND owner=? AND fence=? AND lease_until_ms>?",
+                (now_ms + lease_ms, claim.task_id, claim.owner, claim.fence, now_ms),
+            ).rowcount == 1
+            if changed:
+                self._audit(claim.task_id, now_ms, claim.owner, "renew", {"fence": claim.fence})
+            return changed
+
+        return self._write(operation)
+
+    def complete(self, claim: Claim, *, now_ms: int) -> bool:
+        def operation() -> bool:
+            self._check_clock(now_ms)
+            changed = (
+                self._conn.execute(
+                    "UPDATE task_inbox SET status='DONE', owner=NULL, lease_until_ms=NULL "
+                    "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=?",
+                    (claim.task_id, claim.owner, claim.fence),
+                ).rowcount
+                == 1
+            )
+            if changed:
+                self._audit(
+                    claim.task_id,
+                    now_ms,
+                    claim.owner,
+                    "complete",
+                    {"fence": claim.fence},
+                )
+            return changed
+
+        return self._write(operation)
+
+    def requeue_expired(self, claim: Claim, *, now_ms: int, actor: str) -> bool:
+        """Explicitly retry an expired generation; its external outcome is unknown."""
+        if not isinstance(actor, str) or not actor:
+            raise ValueError("actor is required")
+
+        def operation() -> bool:
+            self._check_clock(now_ms)
+            changed = (
+                self._conn.execute(
+                    "UPDATE task_inbox SET status=CASE WHEN consecutive_crashes+1>=2 THEN 'POISON_QUARANTINE' ELSE 'READY' END, consecutive_crashes=consecutive_crashes+1, consecutive_unknown=consecutive_unknown+1, owner=NULL, lease_until_ms=NULL, available_ms=? "
+                    "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND lease_until_ms<=?",
+                    (now_ms, claim.task_id, claim.owner, claim.fence, now_ms),
+                ).rowcount
+                == 1
+            )
+            if changed:
+                self._audit(
+                    claim.task_id,
+                    now_ms,
+                    actor,
+                    "requeue_expired",
+                    {"fence": claim.fence, "outcome": "unknown"},
+                )
+            return changed
+
+        return self._write(operation)
+
+    def quarantine_expired(
+        self, claim: Claim, *, now_ms: int, actor: str, reason: str
+    ) -> bool:
+        """Set aside an expired claim without asserting how its worker died."""
+        if not actor or not reason or len(reason) > 500:
+            raise ValueError("actor and a bounded reason are required")
+
+        def operation() -> bool:
+            self._check_clock(now_ms)
+            changed = (
+                self._conn.execute(
+                    "UPDATE task_inbox SET status='QUARANTINE',owner=NULL,lease_until_ms=NULL "
+                    "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND lease_until_ms<=?",
+                    (claim.task_id, claim.owner, claim.fence, now_ms),
+                ).rowcount
+                == 1
+            )
+            if changed:
+                self._audit(
+                    claim.task_id,
+                    now_ms,
+                    actor,
+                    "quarantine",
+                    {"fence": claim.fence, "reason": reason, "outcome": "unknown"},
+                )
+            return changed
+
+        return self._write(operation)
+
+    def redrive_quarantined(
+        self, task_id: int, *, now_ms: int, actor: str, reason: str
+    ) -> bool:
+        """Explicitly return a quarantined task to READY with an audit record."""
+        if not actor or not reason or len(reason) > 500:
+            raise ValueError("actor and a bounded reason are required")
+
+        def operation() -> bool:
+            self._check_clock(now_ms)
+            changed = (
+                self._conn.execute(
+                    "UPDATE task_inbox SET status='READY',available_ms=?,consecutive_crashes=0,consecutive_unknown=0 "
+                    "WHERE task_id=? AND status IN ('QUARANTINE','POISON_QUARANTINE')",
+                    (now_ms, task_id),
+                ).rowcount
+                == 1
+            )
+            if changed:
+                self._audit(task_id, now_ms, actor, "redrive", {"reason": reason})
+            return changed
+
+        return self._write(operation)
