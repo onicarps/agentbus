@@ -131,7 +131,11 @@ class EventStore:
         retention_days: int = 7,
         *,
         auto_prune: bool = True,
+        allow_unsafe_sqlite: bool = False,
     ) -> None:
+        from agentbus.sqlite_safety import require_safe_sqlite
+
+        require_safe_sqlite(allow_unsafe_sqlite=allow_unsafe_sqlite)
         from agentbus.workspace_guard import assert_workspace_supported
 
         self.workspace = assert_workspace_supported(workspace)

@@ -91,6 +91,16 @@ def check_workspace(workspace: Path) -> DiagnosticCheck:
     return DiagnosticCheck("workspace", "OK", "workspace resolution and filesystem are usable")
 
 
+def check_sqlite_runtime() -> DiagnosticCheck:
+    from agentbus.sqlite_safety import sqlite_runtime_safe
+
+    safe = sqlite_runtime_safe()
+    override = os.getenv("AGENTBUS_ALLOW_UNSAFE_SQLITE") == "1"
+    return DiagnosticCheck("sqlite_runtime", "OK" if safe else "WARN" if override else "FAIL",
+                           f"SQLite {sqlite3.sqlite_version}: {'safe' if safe else 'vulnerable'}",
+                           {"version": sqlite3.sqlite_version, "safe": safe, "override": override})
+
+
 def check_database(workspace: Path) -> DiagnosticCheck:
     db = workspace / ".agentbus" / "events.db"
     if not db.is_file():
@@ -582,7 +592,7 @@ def check_runtime_consistency(workspace: Path) -> DiagnosticCheck:
 
 def run_doctor(workspace: Path) -> DoctorReport:
     checks = [
-        check_workspace(workspace), check_database(workspace), check_rbac(workspace),
+        check_workspace(workspace), check_sqlite_runtime(), check_database(workspace), check_rbac(workspace),
         check_identity(workspace),
         check_schema_registry(workspace), check_go_binaries(), check_process_state(workspace),
         check_optional_extras(workspace), check_runtime_consistency(workspace),

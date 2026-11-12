@@ -1,0 +1,22 @@
+import pytest
+
+from agentbus.sqlite_safety import UnsafeSQLiteRuntimeError, require_safe_sqlite, sqlite_runtime_safe
+
+
+@pytest.mark.parametrize(("version", "safe"), [
+    ((3, 44, 5), False), ((3, 44, 6), True), ((3, 45, 0), False),
+    ((3, 50, 6), False), ((3, 50, 7), True), ((3, 51, 2), False),
+    ((3, 51, 3), True), ((3, 52, 0), True),
+])
+def test_sqlite_fixed_release_branches(version, safe):
+    assert sqlite_runtime_safe(version) is safe
+
+
+def test_unsafe_runtime_requires_explicit_override(monkeypatch):
+    monkeypatch.setattr("agentbus.sqlite_safety.sqlite3.sqlite_version_info", (3, 50, 4))
+    monkeypatch.delenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", raising=False)
+    with pytest.raises(UnsafeSQLiteRuntimeError):
+        require_safe_sqlite()
+    require_safe_sqlite(allow_unsafe_sqlite=True)
+    monkeypatch.setenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", "1")
+    require_safe_sqlite()

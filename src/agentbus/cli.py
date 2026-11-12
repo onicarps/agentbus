@@ -1034,7 +1034,11 @@ def status(workspace: str, producer_id: str | None, retention_days: int) -> None
     store = _open_store(workspace, retention_days)
     try:
         pid = producer_id or os.environ.get("AGENTBUS_PRODUCER_ID", "")
-        click.echo(json.dumps(store.status(producer_id=pid or None)))
+        from agentbus.sqlite_safety import sqlite_runtime_safe
+
+        report = store.status(producer_id=pid or None)
+        report["sqlite_runtime"] = {"version": sqlite3.sqlite_version, "safe": sqlite_runtime_safe()}
+        click.echo(json.dumps(report))
     finally:
         store.close()
 

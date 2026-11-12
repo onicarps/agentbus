@@ -17,6 +17,8 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from agentbus.sqlite_safety import sqlite_runtime_safe
+
 
 def _digest(path: Path) -> str:
     digest = hashlib.sha256()
@@ -183,7 +185,7 @@ def _validate_restore_preflight(
 
 
 def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Path) -> Path:
-    """Capture both databases while excluding writers, publishing the manifest last.
+    """Capture a consistent database pair, publishing the manifest last.
 
     The resulting snapshot may contain pending outbox rows; these are safely
     retried by the idempotent router. Existing destinations are never replaced.
@@ -198,17 +200,36 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
     parent = backup_dir.parent.resolve(strict=True)
     if not parent.is_dir():
         raise ValueError("backup parent must be a directory")
-    staging = Path(tempfile.mkdtemp(prefix=".agentbus-backup-", dir=parent))
-    generation = str(uuid.uuid4())
+    from agentbus.restore_lock import acquire_shared_restore_lock, release_restore_lock
+
+    if events_path.parent.name != ".agentbus" or not inbox_path.is_relative_to(events_path.parent.parent):
+        raise ValueError("backup databases must belong to the same workspace")
+    lock_fd = acquire_shared_restore_lock(events_path.parent.parent)
+    staging = None
     try:
-        # Lock order matches the source-to-inbox router/adoption path. Readers
-        # use separate connections so backup never runs on a write transaction.
-        with closing(_connect(events_path)) as event_lock, closing(_connect(inbox_path)) as inbox_lock:
+        staging = Path(tempfile.mkdtemp(prefix=".agentbus-backup-", dir=parent))
+        generation = str(uuid.uuid4())
+        # Hold both write reservations only while pinning the two read snapshots.
+        # This gives the pair one common cut even if the router is active.
+        with closing(_connect(events_path)) as event_lock, closing(_connect(inbox_path)) as inbox_lock, \
+             closing(_connect(events_path, readonly=True)) as event_reader, \
+             closing(_connect(inbox_path, readonly=True)) as inbox_reader:
             event_lock.execute("BEGIN IMMEDIATE")
-            inbox_lock.execute("BEGIN IMMEDIATE")
             try:
-                for source_path, name in ((events_path, "events.db.bak"), (inbox_path, "inbox.db.bak")):
-                    with closing(_connect(source_path, readonly=True)) as source, closing(sqlite3.connect(staging / name)) as target:
+                inbox_lock.execute("BEGIN IMMEDIATE")
+                try:
+                    for reader in (event_reader, inbox_reader):
+                        if reader.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                            raise ValueError("paired backup requires WAL mode")
+                        reader.execute("BEGIN")
+                        reader.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                finally:
+                    inbox_lock.rollback()
+            finally:
+                event_lock.rollback()
+            try:
+                for source, name in ((event_reader, "events.db.bak"), (inbox_reader, "inbox.db.bak")):
+                    with closing(sqlite3.connect(staging / name)) as target:
                         source.backup(target)
                         target.execute("CREATE TABLE IF NOT EXISTS agentbus_snapshot_generation (singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation_id TEXT NOT NULL)")
                         target.execute("INSERT OR REPLACE INTO agentbus_snapshot_generation VALUES(1, ?)", (generation,))
@@ -219,6 +240,7 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
                     epochs = _epochs(events, inbox)
                     manifest = {
                         "manifest_version": 2,
+                        "sqlite_runtime": {"version": sqlite3.sqlite_version, "safe": sqlite_runtime_safe()},
                         "snapshot_generation_id": generation,
                         "workspace_id": ((events_path.parent / "workspace_id").read_text(encoding="utf-8").strip() if (events_path.parent / "workspace_id").is_file() else None),
                         "backup_timestamp": datetime.now(timezone.utc).isoformat(),
@@ -234,8 +256,8 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
                     }
                 (staging / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
             finally:
-                inbox_lock.rollback()
-                event_lock.rollback()
+                inbox_reader.rollback()
+                event_reader.rollback()
         # mkdir is an exclusive reservation, avoiding overwrite of another backup.
         backup_dir.mkdir(mode=0o700)
         try:
@@ -246,7 +268,9 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
             raise
         return backup_dir
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        release_restore_lock(lock_fd)
 
 
 def _stage_rollback_pair(state_dir: Path, events: Path, inbox: Path) -> Path:

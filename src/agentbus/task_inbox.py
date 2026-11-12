@@ -58,7 +58,10 @@ class Claim:
 class TaskInbox:
     """A local SQLite inbox. One instance is confined to its calling thread."""
 
-    def __init__(self, path: Path, *, workspace: Path | None = None) -> None:
+    def __init__(self, path: Path, *, workspace: Path | None = None, allow_unsafe_sqlite: bool = False) -> None:
+        from agentbus.sqlite_safety import require_safe_sqlite
+
+        require_safe_sqlite(allow_unsafe_sqlite=allow_unsafe_sqlite)
         path = Path(path)
         resolved_path = path.resolve()
         self.workspace = (Path(workspace).resolve() if workspace is not None else

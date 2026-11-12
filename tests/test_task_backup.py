@@ -538,3 +538,79 @@ def test_missing_rollback_creates_durable_marker_and_blocks_both_stores(tmp_path
     assert marker["errors"] and marker["timestamp"]
     with pytest.raises(DatabaseInconsistentError, match="manual intervention"):
         TaskInbox(inbox_path, workspace=tmp_path)
+
+
+def test_backup_pins_pair_and_allows_writes_during_copy(tmp_path, monkeypatch):
+    import agentbus.task_backup as backup_module
+    from agentbus.restore_lock import acquire_exclusive_restore_lock
+
+    store = EventStore(tmp_path, auto_prune=False)
+    inbox_path = tmp_path / "inbox.db"
+    with TaskInbox(inbox_path) as inbox:
+        inbox.enqueue(1, "codex", {"body": "before"})
+    original_connect = backup_module._connect
+    copied = False
+
+    class Reader:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+        def backup(self, target):
+            nonlocal copied
+            if not copied:
+                copied = True
+                with pytest.raises(OSError):
+                    acquire_exclusive_restore_lock(tmp_path)
+                with TaskInbox(inbox_path) as writer:
+                    writer.enqueue(2, "codex", {"body": "after"})
+            self.connection.backup(target)
+
+    def connect(path, *, readonly=False):
+        conn = original_connect(path, readonly=readonly)
+        return Reader(conn) if readonly else conn
+
+    monkeypatch.setattr(backup_module, "_connect", connect)
+    try:
+        snapshot = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        assert copied
+        with closing(sqlite3.connect(snapshot / "inbox.db.bak")) as conn:
+            assert conn.execute("SELECT event_id FROM task_inbox").fetchall() == [(1,)]
+        with TaskInbox(inbox_path) as inbox:
+            assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 2
+    finally:
+        store.close()
+
+
+def test_recovery_completes_swap_after_both_replacements(tmp_path, monkeypatch):
+    from agentbus import task_backup
+
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        (tmp_path / ".agentbus" / "workspace_id").write_text("source\n")
+        store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
+        with TaskInbox(inbox_path) as inbox:
+            inbox.enqueue(1, "codex", {"body": "snapshot"})
+        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+    with TaskInbox(inbox_path) as inbox:
+        inbox.enqueue(2, "codex", {"body": "later"})
+    advance = task_backup._advance_restore_journal
+
+    def interrupt(state, journal, new_state):
+        if new_state == "SWAPPED":
+            raise OSError("interrupted after swap")
+        return advance(state, journal, new_state)
+
+    monkeypatch.setattr(task_backup, "_advance_restore_journal", interrupt)
+    with pytest.raises(OSError, match="interrupted after swap"):
+        task_backup.restore_paired_databases(
+            tmp_path, inbox_path, backup, actor="operator", reason="test", keep_previous=True
+        )
+    monkeypatch.setattr(task_backup, "_advance_restore_journal", advance)
+    assert task_backup.recover_interrupted_restore(tmp_path, inbox_path)
+    with closing(sqlite3.connect(inbox_path)) as conn:
+        assert conn.execute("SELECT event_id FROM task_inbox").fetchall() == [(1,)]
+    assert (tmp_path / ".agentbus" / ".rollback" / "inbox.db").exists()
+    assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()

@@ -733,3 +733,24 @@ def test_adoption_does_not_replace_claimed_task(tmp_path: Path) -> None:
         store._conn.rollback()
     finally:
         store.close()
+
+
+def test_prune_waits_for_every_fanout_recipient(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, retention_days=1, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
+        payload = json.dumps({"from": "agy", "to": "codex, factory", "summary": "fanout"})
+        cursor = store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
+            ("okf/handoff", "agy", "2020-01-01T00:00:00Z", "1.0", payload, "PUBLISHED", "verified"),
+        )
+        event_id = cursor.lastrowid
+        store._conn.commit()
+        assert route_pending(store._conn, tmp_path / "inbox.db", limit=1) == 1
+        assert store.prune_expired() == 0
+        assert store.get_event(event_id) is not None
+        assert route_pending(store._conn, tmp_path / "inbox.db", limit=1) == 1
+        assert store.prune_expired() == 1
+        assert store.get_event(event_id) is None
+    finally:
+        store.close()
