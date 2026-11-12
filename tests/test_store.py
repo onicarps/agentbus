@@ -114,3 +114,19 @@ def test_poll_empty(store):
 def test_invalid_payload_rejected():
     with pytest.raises(ValueError, match="invalid_payload"):
         validate_payload("okf/handoff", {"from": "grok"})
+
+
+def test_existing_wal_remains_usable_when_switch_is_locked(tmp_path, monkeypatch):
+    from agentbus.store import EventStore
+
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
+    first = EventStore(tmp_path, auto_prune=False)
+    try:
+        monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+        second = EventStore(tmp_path, auto_prune=False)
+        try:
+            assert second._journal_mode == "WAL"
+        finally:
+            second.close()
+    finally:
+        first.close()

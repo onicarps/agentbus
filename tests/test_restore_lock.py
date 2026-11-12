@@ -1,4 +1,7 @@
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import os
 from unittest import mock
 
@@ -31,6 +34,7 @@ def test_exclusive_lock_conflicts_with_lifetime_shared_lock(tmp_path):
         release_restore_lock(exclusive)
 
 
+@pytest.mark.skipif(fcntl is None, reason="fcntl requires POSIX")
 def test_external_inbox_holds_explicit_workspace_lock_until_close(tmp_path):
     workspace = tmp_path / "workspace"
     inbox = TaskInbox(tmp_path / "external.db", workspace=workspace)
@@ -54,6 +58,7 @@ def test_unresolved_journal_refuses_open_without_creating_inbox(tmp_path):
     assert not (directory / "inbox.db").exists()
 
 
+@pytest.mark.skipif(fcntl is None, reason="fcntl requires POSIX")
 def test_event_store_lock_and_journal_guard(tmp_path):
     store = EventStore(tmp_path)
     directory = tmp_path / ".agentbus"

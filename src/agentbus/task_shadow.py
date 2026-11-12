@@ -98,6 +98,6 @@ def verify_inbox_shadow_parity(
             divergence.add(key)
         if state == "DELIVERED":
             actual = hashlib.sha256(inbox_body.encode("utf-8")).hexdigest()
-            if body is None or digest != actual or hashlib.sha256(body.encode("utf-8")).hexdigest() != digest:
+            if digest != actual or (body is not None and hashlib.sha256(body.encode("utf-8")).hexdigest() != digest):
                 mismatch.add(key)
     return DiscrepancyReport(*(tuple(sorted(keys)) for keys in (missing_capture, missing_inbox, orphan, mismatch, divergence)))

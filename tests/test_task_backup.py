@@ -17,7 +17,8 @@ from agentbus.task_inbox import TaskInbox
 from agentbus.task_outbox import install_capture
 
 
-def test_backup_without_optional_outbox(tmp_path):
+def test_backup_without_optional_outbox(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
     store = EventStore(tmp_path, auto_prune=False)
     inbox_path = tmp_path / "inbox.db"
     try:
@@ -477,6 +478,8 @@ def test_paired_restore_and_interrupted_swap_recovery(tmp_path, monkeypatch, int
         with TaskInbox(inbox_path) as inbox:
             inbox.enqueue(1, "codex", {"body": "snapshot"})
         backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        store.publish(topic="later", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
     with TaskInbox(inbox_path) as inbox:
         inbox.enqueue(2, "codex", {"body": "new"})
     if interrupt:
@@ -498,6 +501,10 @@ def test_paired_restore_and_interrupted_swap_recovery(tmp_path, monkeypatch, int
     with closing(sqlite3.connect(inbox_path)) as conn:
         assert conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == (2 if interrupt else 1)
         assert conn.execute("SELECT count(*) FROM task_audit WHERE operation='restore'").fetchone()[0] == (0 if interrupt else 1)
+    with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as conn:
+        assert conn.execute("SELECT topic FROM events ORDER BY event_id").fetchall() == (
+            [("test",), ("later",)] if interrupt else [("test",)]
+        )
     assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()
 
 
@@ -594,6 +601,8 @@ def test_recovery_completes_swap_after_both_replacements(tmp_path, monkeypatch):
         with TaskInbox(inbox_path) as inbox:
             inbox.enqueue(1, "codex", {"body": "snapshot"})
         backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        store.publish(topic="later", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
     with TaskInbox(inbox_path) as inbox:
         inbox.enqueue(2, "codex", {"body": "later"})
     advance = task_backup._advance_restore_journal
@@ -612,5 +621,25 @@ def test_recovery_completes_swap_after_both_replacements(tmp_path, monkeypatch):
     assert task_backup.recover_interrupted_restore(tmp_path, inbox_path)
     with closing(sqlite3.connect(inbox_path)) as conn:
         assert conn.execute("SELECT event_id FROM task_inbox").fetchall() == [(1,)]
+    with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as conn:
+        assert conn.execute("SELECT topic FROM events ORDER BY event_id").fetchall() == [("test",)]
     assert (tmp_path / ".agentbus" / ".rollback" / "inbox.db").exists()
     assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()
+
+
+def test_paired_backup_supports_rollback_journals(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
+        with TaskInbox(inbox_path) as inbox:
+            inbox.enqueue(1, "codex", {"body": "snapshot"})
+        with closing(sqlite3.connect(inbox_path)) as conn:
+            assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        validate_paired_backup(backup)
+        with closing(sqlite3.connect(backup / "events.db.bak")) as events:
+            assert events.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+        with closing(sqlite3.connect(backup / "inbox.db.bak")) as inbox:
+            assert inbox.execute("SELECT COUNT(*) FROM task_inbox").fetchone()[0] == 1
+        assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"

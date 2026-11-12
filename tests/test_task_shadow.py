@@ -34,6 +34,8 @@ def test_shadow_routes_and_detects_damage(tmp_path: Path) -> None:
                 inbox.claim("codex", "worker", now_ms=1)
             report = verify_inbox_shadow_parity(store._conn, inbox._conn)
             assert not any(vars(report).values())
+            store._conn.execute("UPDATE inbox_outbox SET envelope_json=NULL WHERE state='DELIVERED'")
+            assert not verify_inbox_shadow_parity(store._conn, inbox._conn).digest_mismatch
             inbox._conn.execute("UPDATE task_inbox SET envelope_json='{}' WHERE task_id=1")
             assert verify_inbox_shadow_parity(store._conn, inbox._conn).digest_mismatch
             inbox._conn.execute("PRAGMA foreign_keys=OFF")

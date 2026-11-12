@@ -98,7 +98,7 @@ def ensure_shadow_row(
         info = os.lstat(shadow_db)
     except FileNotFoundError as exc:
         raise SimulationError("shadow store is unavailable") from exc
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise SimulationError("shadow store is not a regular file")
     try:
         conn = _connect(shadow_db)

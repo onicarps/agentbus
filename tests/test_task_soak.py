@@ -46,7 +46,7 @@ with sqlite3.connect(sys.argv[1]) as source:
     route_pending(source, Path(sys.argv[2]))
 '''
         inbox_path = tmp_path / "inbox.db"
-        child = subprocess.run([sys.executable, "-c", code, str(store.db_path), str(inbox_path)], check=False)
+        child = subprocess.run([sys.executable, "-c", code, str(store.db_path), str(inbox_path)], check=False, timeout=60)
         assert child.returncode == -9
         assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
         assert route_pending(store._conn, inbox_path) == 1
@@ -68,9 +68,14 @@ def test_failed_audit_rolls_back_transition(tmp_path: Path, operation: str) -> N
         before = tuple(inbox._conn.execute(
             "SELECT status,owner,lease_until_ms,fence,attempts FROM task_inbox WHERE task_id=?", (task_id,)
         ).fetchone())
-        before_clock = inbox._conn.execute(
-            "SELECT name FROM sqlite_master WHERE name IN ('task_clock','task_clock_sample') ORDER BY name"
-        ).fetchall()
+        def clock_state():
+            names = {row[0] for row in inbox._conn.execute(
+                "SELECT name FROM sqlite_master WHERE name IN ('task_clock','task_clock_sample')"
+            )}
+            return {name: [tuple(row) for row in inbox._conn.execute(f"SELECT * FROM {name}")]
+                    for name in names}
+
+        before_clock = clock_state()
         inbox._conn.execute(
             f"CREATE TRIGGER injected_failure BEFORE INSERT ON task_audit WHEN NEW.operation='{operation}' "
             "BEGIN SELECT RAISE(ABORT,'injected'); END"
@@ -86,9 +91,7 @@ def test_failed_audit_rolls_back_transition(tmp_path: Path, operation: str) -> N
             "SELECT status,owner,lease_until_ms,fence,attempts FROM task_inbox WHERE task_id=?", (task_id,)
         ).fetchone())
         assert after == before
-        assert inbox._conn.execute(
-            "SELECT name FROM sqlite_master WHERE name IN ('task_clock','task_clock_sample') ORDER BY name"
-        ).fetchall() == before_clock
+        assert clock_state() == before_clock
         assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation=?", (operation,)).fetchone()[0] == 0
 
 
@@ -126,6 +129,7 @@ def test_burst_drains_without_losing_keys(tmp_path: Path) -> None:
 
 def test_concurrent_capture_and_shadow_routing_multiple_cycles(tmp_path: Path) -> None:
     from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
 
     from agentbus.task_shadow import initialize_shadow, verify_inbox_shadow_parity
 
@@ -134,6 +138,9 @@ def test_concurrent_capture_and_shadow_routing_multiple_cycles(tmp_path: Path) -
     try:
         install_capture(store._conn, [("codex", "agy"), ("pi", "agy")])
         initialize_shadow(inbox_path)
+
+        publisher_ready = Event()
+        route_completed = Event()
 
         def publish_batch(start: int) -> None:
             with sqlite3.connect(store.db_path, timeout=30) as conn:
@@ -146,10 +153,21 @@ def test_concurrent_capture_and_shadow_routing_multiple_cycles(tmp_path: Path) -
                          "PUBLISHED", "verified"),
                     )
                     conn.commit()
+                    if number == start:
+                        publisher_ready.set()
+                        if not route_completed.wait(timeout=30):
+                            raise TimeoutError("router did not run while publisher was active")
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             for cycle in range(4):
+                publisher_ready.clear()
+                route_completed.clear()
                 writers = [pool.submit(publish_batch, cycle * 50 + offset) for offset in (0, 25)]
+                try:
+                    assert publisher_ready.wait(timeout=30)
+                    route_pending(store._conn, inbox_path, limit=20, high_water_mark=1000)
+                finally:
+                    route_completed.set()
                 while not all(writer.done() for writer in writers):
                     route_pending(store._conn, inbox_path, limit=20, high_water_mark=1000)
                 for writer in writers:
@@ -220,7 +238,7 @@ except OSError:
     b._restore_rollback_pair = rollback
     b.recover_interrupted_restore(workspace, inbox)
 '''
-    child = subprocess.run([sys.executable, "-c", code, str(tmp_path), str(inbox_path), phase], check=False)
+    child = subprocess.run([sys.executable, "-c", code, str(tmp_path), str(inbox_path), phase], check=False, timeout=60)
     assert child.returncode == -9
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 2

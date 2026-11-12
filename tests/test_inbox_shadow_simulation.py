@@ -200,9 +200,11 @@ def test_symlinked_and_hardlinked_destinations_are_rejected(tmp_path: Path) -> N
     os.link(hardlink_fixture.source_db, hardlink_fixture.shadow_db)
     with pytest.raises(FixtureSafetyError):
         resume(hardlink_fixture)
+    with pytest.raises(SimulationError):
+        ensure_shadow_row(hardlink_fixture.shadow_db, event_id=1, recipient="codex_probe", checkpoint="test")
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+@pytest.mark.skipif(os.name == "posix" and os.geteuid() == 0, reason="root bypasses directory permissions")
 def test_unwritable_destination_is_reported(tmp_path: Path) -> None:
     fixture = _sim(tmp_path, "split_store")
     fixture.shadow_db.chmod(0o600)

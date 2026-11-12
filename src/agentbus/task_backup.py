@@ -219,8 +219,9 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
                 inbox_lock.execute("BEGIN IMMEDIATE")
                 try:
                     for reader in (event_reader, inbox_reader):
-                        if reader.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
-                            raise ValueError("paired backup requires WAL mode")
+                        mode = reader.execute("PRAGMA journal_mode").fetchone()[0].lower()
+                        if mode not in {"wal", "delete", "truncate", "persist"}:
+                            raise ValueError(f"unsupported paired backup journal mode: {mode}")
                         reader.execute("BEGIN")
                         reader.execute("SELECT count(*) FROM sqlite_master").fetchone()
                 finally:

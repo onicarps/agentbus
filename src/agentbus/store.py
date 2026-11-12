@@ -155,7 +155,10 @@ class EventStore:
                 self._init_schema()
                 # Monitor/TUI hot paths avoid competing for a write lock.
                 if auto_prune:
-                    self.prune_expired()
+                    try:
+                        self.prune_expired()
+                    except sqlite3.IntegrityError as exc:
+                        logging.getLogger(__name__).warning("Startup retention pruning skipped: %s", exc)
             except BaseException:
                 self._conn.close()
                 raise
@@ -201,10 +204,21 @@ class EventStore:
         self._conn.execute(f"PRAGMA busy_timeout = {busy}")
         self._conn.execute("PRAGMA synchronous = NORMAL")
         self._conn.execute("PRAGMA foreign_keys = ON")
-        actual = self._conn.execute(f"PRAGMA journal_mode = {journal}").fetchone()[0]
+        try:
+            actual = self._conn.execute(f"PRAGMA journal_mode = {journal}").fetchone()[0]
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            actual = self._conn.execute("PRAGMA journal_mode").fetchone()[0]
+            if actual.lower() != "wal":
+                raise
+        if not isinstance(actual, str) or actual.upper() not in _JOURNAL_MODES:
+            raise RuntimeError(f"Invalid SQLite journal mode: {actual!r}")
         if actual.upper() != journal:
-            raise RuntimeError(f"SQLite journal mode {actual!r} does not match requested {journal}")
-        self._journal_mode = journal
+            logging.getLogger(__name__).warning(
+                "SQLite retained journal mode %s instead of requested %s", actual, journal
+            )
+        self._journal_mode = actual.upper()
         self._busy_timeout_ms = busy
 
     def _init_schema(self) -> None:
@@ -588,6 +602,13 @@ class EventStore:
                     f"UPDATE inbox_outbox SET envelope_json=NULL WHERE event_id IN ({placeholders}) AND state='DELIVERED'",
                     expired_ids,
                 )
+            removed = self._conn.execute(
+                f"SELECT topic, COUNT(*) AS total, "
+                f"SUM(status = ?) AS pending, "
+                f"SUM(status = ? AND sla_cleared = 0 AND sla_deadline IS NOT NULL) AS sla "
+                f"FROM events WHERE event_id IN ({placeholders}) GROUP BY topic",
+                (STATUS_PENDING, STATUS_PUBLISHED, *expired_ids),
+            ).fetchall()
             self._conn.execute(f"DELETE FROM artifacts WHERE event_id IN ({placeholders})", expired_ids)
             cur = self._conn.execute(f"DELETE FROM events WHERE event_id IN ({placeholders})", expired_ids)
             if checkpoint_row is not None:
@@ -596,7 +617,15 @@ class EventStore:
                 self._set_meta("checkpoint_legacy", "0")
             elif all(row["hash"] is None for row in expired_rows) and max_prunable_id > checkpoint_id:
                 self._set_meta("checkpoint_event_id", str(max_prunable_id))
-            self._rebuild_counters_locked()
+            for row in removed:
+                self._counter("total_events", -row["total"])
+                self._counter(f"topic.{row['topic']}", -row["total"])
+                self._counter("pending_approval", -row["pending"])
+                self._counter("sla_active", -row["sla"])
+            self._set_counter(
+                "latest_event_id",
+                self._conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0],
+            )
             self._conn.commit()
             return cur.rowcount
         except BaseException:

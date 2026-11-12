@@ -424,23 +424,42 @@ def adopt_quarantined(
     except BaseException:
         connection.rollback()
         raise
-    with TaskInbox(inbox_path, workspace=workspace) as inbox:
-        def replace() -> None:
-            inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_adoption_receipts (token TEXT PRIMARY KEY, event_id INTEGER NOT NULL, recipient TEXT NOT NULL, digest TEXT NOT NULL)")
-            receipt = inbox._conn.execute("SELECT event_id,recipient,digest FROM task_adoption_receipts WHERE token=?", (token,)).fetchone()
-            if receipt is not None:
-                if tuple(receipt) != (event_id, recipient, digest):
-                    raise ValueError("adoption receipt mismatch")
-                return
-            current = inbox._conn.execute("SELECT task_id,envelope_json,status FROM task_inbox WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()
-            if current is None or current["status"] not in ("READY", "QUARANTINE"):
-                raise ValueError("adoption requires an existing unclaimed READY or QUARANTINE inbox task")
-            inbox._conn.execute("UPDATE task_inbox SET envelope_json=?,status='READY',available_ms=0,owner=NULL,lease_until_ms=NULL,fence=fence+1,consecutive_crashes=0,consecutive_unknown=0 WHERE task_id=?", (body, current["task_id"]))
-            inbox._audit(current["task_id"], int(time.time()*1000), actor, "adopt", {"reason": reason, "token": token, "previous_digest": hashlib.sha256(current["envelope_json"].encode("utf-8")).hexdigest(), "digest": digest})
-            inbox._conn.execute("INSERT INTO task_adoption_receipts VALUES (?,?,?,?)", (token,event_id,recipient,digest))
-        inbox._write(replace)
+    class _IneligibleAdoption(ValueError):
+        pass
+
+    # Serialize retries through receipt creation and source finalization. The
+    # reservation was committed first, so a crash still leaves a replay token.
     connection.execute("BEGIN IMMEDIATE")
     try:
+        reservation = connection.execute(
+            "SELECT token FROM inbox_outbox_adoption WHERE event_id=? AND recipient=? AND state='ADOPTING'",
+            (event_id, recipient),
+        ).fetchone()
+        if reservation is None or reservation[0] != token:
+            raise ValueError("adoption reservation changed")
+        try:
+            with TaskInbox(inbox_path, workspace=workspace) as inbox:
+                def replace() -> None:
+                    inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_adoption_receipts (token TEXT PRIMARY KEY, event_id INTEGER NOT NULL, recipient TEXT NOT NULL, digest TEXT NOT NULL)")
+                    receipt = inbox._conn.execute("SELECT event_id,recipient,digest FROM task_adoption_receipts WHERE token=?", (token,)).fetchone()
+                    if receipt is not None:
+                        if tuple(receipt) != (event_id, recipient, digest):
+                            raise ValueError("adoption receipt mismatch")
+                        return
+                    current = inbox._conn.execute("SELECT task_id,envelope_json,status FROM task_inbox WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()
+                    if current is None or current["status"] not in ("READY", "QUARANTINE"):
+                        raise _IneligibleAdoption("adoption requires an existing unclaimed READY or QUARANTINE inbox task")
+                    inbox._conn.execute("UPDATE task_inbox SET envelope_json=?,status='READY',available_ms=0,owner=NULL,lease_until_ms=NULL,fence=fence+1,consecutive_crashes=0,consecutive_unknown=0 WHERE task_id=?", (body, current["task_id"]))
+                    inbox._audit(current["task_id"], int(time.time()*1000), actor, "adopt", {"reason": reason, "token": token, "previous_digest": hashlib.sha256(current["envelope_json"].encode("utf-8")).hexdigest(), "digest": digest})
+                    inbox._conn.execute("INSERT INTO task_adoption_receipts VALUES (?,?,?,?)", (token,event_id,recipient,digest))
+                inbox._write(replace)
+        except _IneligibleAdoption:
+            connection.execute(
+                "DELETE FROM inbox_outbox_adoption WHERE event_id=? AND recipient=? AND token=? AND state='ADOPTING'",
+                (event_id, recipient, token),
+            )
+            connection.commit()
+            raise
         cursor = connection.execute("UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? WHERE event_id=? AND recipient=? AND state IN ('QUARANTINE','QUARANTINED_DETACHED')", (body,digest,event_id,recipient))
         if cursor.rowcount != 1:
             raise ValueError("adoption source state changed")

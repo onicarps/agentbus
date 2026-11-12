@@ -13,9 +13,11 @@ import os
 import random
 import sqlite3
 import stat
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Self, TypeVar
 
@@ -26,7 +28,31 @@ def _continuity_time() -> float:
     """Use a suspend-aware clock where the platform exposes one."""
     if hasattr(time, "CLOCK_BOOTTIME"):
         return time.clock_gettime(time.CLOCK_BOOTTIME)
+    if sys.platform == "darwin":
+        return _darwin_continuous_time()
     return time.monotonic()
+
+
+@lru_cache(maxsize=1)
+def _darwin_clock():
+    import ctypes
+
+    class Timebase(ctypes.Structure):
+        _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    lib.mach_continuous_time.restype = ctypes.c_uint64
+    lib.mach_timebase_info.argtypes = [ctypes.POINTER(Timebase)]
+    info = Timebase()
+    if lib.mach_timebase_info(ctypes.byref(info)) != 0 or not info.denom:
+        raise RuntimeError("Unable to read Mach timebase")
+    return lib.mach_continuous_time, info.numer / info.denom / 1_000_000_000
+
+
+def _darwin_continuous_time() -> float:
+    """Return the sleep-inclusive Mach clock in seconds."""
+    clock, scale = _darwin_clock()
+    return clock() * scale
 
 
 def _boot_id() -> str | None:
