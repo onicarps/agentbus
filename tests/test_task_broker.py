@@ -55,6 +55,7 @@ def test_forward_wall_clock_jump_latches_and_preserves_lease(tmp_path, monkeypat
     mono = [500.0]
     monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
     monkeypatch.setattr(task_inbox.time, "monotonic", lambda: mono[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: mono[0])
     with TaskInbox(tmp_path / "inbox.db") as inbox:
         inbox.enqueue(1, "alice", {})
         claim = inbox.claim("alice", "worker", now_ms=1_000_000, lease_ms=1000)
@@ -76,6 +77,7 @@ def test_forward_jump_detected_after_inbox_reopen(tmp_path, monkeypatch):
     wall, mono = [1000.0], [500.0]
     monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
     monkeypatch.setattr(task_inbox.time, "monotonic", lambda: mono[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: mono[0])
     path = tmp_path / "inbox.db"
     with TaskInbox(path) as inbox:
         inbox.enqueue(1, "alice", {})
@@ -95,6 +97,7 @@ def test_reboot_baseline_and_backward_wall(tmp_path, monkeypatch):
     wall, mono, boot = [1000.0], [500.0], ["old"]
     monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
     monkeypatch.setattr(task_inbox.time, "monotonic", lambda: mono[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: mono[0])
     monkeypatch.setattr(task_inbox, "_boot_id", lambda: boot[0])
     path = tmp_path / "inbox.db"
     with TaskInbox(path) as inbox:
@@ -107,6 +110,34 @@ def test_reboot_baseline_and_backward_wall(tmp_path, monkeypatch):
     with TaskInbox(path) as inbox:
         assert inbox.claim("alice", "worker", now_ms=1_100_000) is None
         assert inbox._conn.execute("SELECT boot_id FROM task_clock_sample").fetchone()[0] == "new"
+
+
+def test_unknown_boot_identity_rebaselines_after_clock_reset(tmp_path, monkeypatch):
+    from agentbus import task_inbox
+
+    wall, continuity = [1000.0], [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: continuity[0])
+    monkeypatch.setattr(task_inbox, "_boot_id", lambda: None)
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.claim("alice", "worker", now_ms=1_000_000)
+    wall[0], continuity[0] = 1100.0, 5.0
+    with TaskInbox(path) as inbox:
+        assert inbox.claim("alice", "worker", now_ms=1_100_000) is None
+
+
+def test_suspend_uses_continuity_clock(tmp_path, monkeypatch):
+    from agentbus import task_inbox
+
+    wall, continuity = [1000.0], [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: continuity[0])
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.claim("alice", "worker", now_ms=1_000_000)
+        wall[0] += 120
+        continuity[0] += 120
+        assert inbox.claim("alice", "worker", now_ms=1_120_000) is None
 
 
 def test_recover_clock_is_audited_atomic_and_resets_high_water(tmp_path, monkeypatch):

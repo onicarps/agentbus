@@ -272,6 +272,7 @@ def sandbox(tmp_path: Path) -> Sandbox:
             "XDG_CONFIG_HOME": str(home / ".config"),
             "PATH": os.environ.get("PATH", ""),
             "AGENTBUS_WORKSPACE": str(workspace),
+            **({"AGENTBUS_ALLOW_UNSAFE_SQLITE": "1"} if os.environ.get("AGENTBUS_ALLOW_UNSAFE_SQLITE") == "1" else {}),
         },
     )
 

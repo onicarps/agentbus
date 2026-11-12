@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,7 @@ def server_params(tmp_path):
         args=["serve", "--workspace", str(ws)],
         env={
             "AGENTBUS_PRODUCER_ID": "pytest",
+            **({"AGENTBUS_ALLOW_UNSAFE_SQLITE": "1"} if os.environ.get("AGENTBUS_ALLOW_UNSAFE_SQLITE") == "1" else {}),
         },
     )
     return ws, params

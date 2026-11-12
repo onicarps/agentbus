@@ -22,6 +22,13 @@ from typing import Self, TypeVar
 _T = TypeVar("_T")
 
 
+def _continuity_time() -> float:
+    """Use a suspend-aware clock where the platform exposes one."""
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
+
+
 def _boot_id() -> str | None:
     """Return a stable boot identity, or None when it cannot be established."""
     try:
@@ -72,7 +79,7 @@ class TaskInbox:
 
             self._restore_lock_fd = acquire_startup_restore_lock(self.workspace, resolved_path)
         self._clock_wall = time.time()
-        self._clock_mono = time.monotonic()
+        self._clock_mono = _continuity_time()
         self._clock_unhealthy = False
         # umask is process-wide: callers must serialize initialization with
         # other file creation in multithreaded processes.
@@ -445,10 +452,12 @@ class TaskInbox:
         """Serialize clock checks; explicit now_ms values are a trusted test hook."""
         if isinstance(now_ms, bool) or not isinstance(now_ms, int):
             raise ValueError("clock must be an integer")
-        wall, mono, boot = time.time(), time.monotonic(), _boot_id()
+        wall, mono, boot = time.time(), _continuity_time(), _boot_id()
         self._clock_tables()
         sample = self._conn.execute("SELECT wall,mono,boot_id FROM task_clock_sample WHERE id=1").fetchone()
         reboot = sample is not None and boot is not None and sample[2] is not None and boot != sample[2]
+        if sample is not None and (boot is None or sample[2] is None) and mono < sample[1] and wall >= sample[0]:
+            reboot = True
         if reboot and wall < sample[0]:
             raise ValueError("inbox clock moved backwards across reboot")
         if (wall - self._clock_wall - (mono - self._clock_mono) > 60 or
@@ -479,7 +488,7 @@ class TaskInbox:
             raise ValueError("actor and a non-blank reason of at most 500 characters are required")
 
         def operation() -> tuple[float, float]:
-            wall, mono, boot = time.time(), time.monotonic(), _boot_id()
+            wall, mono, boot = time.time(), _continuity_time(), _boot_id()
             now_ms = int(wall * 1000)
             self._clock_tables()
             previous = self._conn.execute("SELECT high_water_ms FROM task_clock WHERE id=1").fetchone()
