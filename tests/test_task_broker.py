@@ -109,7 +109,7 @@ def test_reboot_baseline_and_backward_wall(tmp_path, monkeypatch):
         assert inbox._conn.execute("SELECT boot_id FROM task_clock_sample").fetchone()[0] == "new"
 
 
-def test_recover_clock_is_audited_atomic_and_preserves_high_water(tmp_path, monkeypatch):
+def test_recover_clock_is_audited_atomic_and_resets_high_water(tmp_path, monkeypatch):
     import sqlite3
     from agentbus import task_inbox
 
@@ -129,14 +129,42 @@ def test_recover_clock_is_audited_atomic_and_preserves_high_water(tmp_path, monk
         inbox._conn.execute("DROP TRIGGER refuse_recovery")
         inbox.recover_clock(actor="op", reason="verified")
         assert not inbox._clock_unhealthy
-        assert inbox._conn.execute("SELECT high_water_ms FROM task_clock").fetchone()[0] == 1_500_000
+        assert inbox._conn.execute("SELECT high_water_ms FROM task_clock").fetchone()[0] == 1_120_000
         row = inbox._conn.execute("SELECT task_id,actor,detail_json FROM task_audit WHERE operation='clock_recover'").fetchone()
         assert row[0] is None and row[1] == "op" and 'verified' in row[2]
-        with pytest.raises(ValueError, match="backwards"):
-            inbox.claim("alice", "worker", now_ms=1_120_000)
+        assert inbox.claim("alice", "worker", now_ms=1_120_000) is None
         for actor, reason in [(" ", "ok"), ("op", " "), ("op", "x" * 501)]:
             with pytest.raises(ValueError):
                 inbox.recover_clock(actor=actor, reason=reason)
+
+
+def test_clock_recovery_fences_claims_and_rolls_back_on_audit_error(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+
+    from agentbus import task_inbox
+
+    wall = [1000.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.enqueue(1, "alice", {})
+        claim = inbox.claim("alice", "worker", now_ms=1_000_000)
+        assert claim is not None
+        wall[0] = 900.0
+        inbox._conn.execute("CREATE TRIGGER refuse_recovery BEFORE INSERT ON task_audit BEGIN SELECT RAISE(ABORT, 'no audit'); END")
+        with pytest.raises(sqlite3.IntegrityError):
+            inbox.recover_clock(actor="op", reason="clock corrected")
+        row = inbox._conn.execute("SELECT status, fence FROM task_inbox").fetchone()
+        assert tuple(row) == ("CLAIMED", claim.fence)
+        assert inbox._conn.execute("SELECT high_water_ms FROM task_clock").fetchone()[0] == 1_000_000
+        inbox._conn.execute("DROP TRIGGER refuse_recovery")
+        inbox.recover_clock(actor="op", reason="clock corrected")
+        row = inbox._conn.execute("SELECT status, fence FROM task_inbox").fetchone()
+        assert tuple(row) == ("READY", claim.fence + 1)
+        detail = json.loads(inbox._conn.execute("SELECT detail_json FROM task_audit WHERE operation='clock_recover'").fetchone()[0])
+        assert (detail["old_high_water_ms"], detail["new_high_water_ms"], detail["invalidated_claims"]) == (1_000_000, 900_000, 1)
+        assert not inbox.complete(claim, now_ms=900_000)
+        assert inbox.claim("alice", "next", now_ms=900_000) is not None
 
 
 def test_v3_clock_and_audit_migrate_without_losing_history(tmp_path):

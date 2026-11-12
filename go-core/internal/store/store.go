@@ -110,6 +110,10 @@ func Open(workspace string) (*EventStore, error) {
 	}
 	// Single connection — all writes serialize through writer goroutine anyway.
 	db.SetMaxOpenConns(1)
+	if err := checkSQLiteRuntime(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	s := &EventStore{
 		db:              db,
@@ -130,6 +134,28 @@ func Open(workspace string) (*EventStore, error) {
 	go s.writerLoop()
 	opened = true
 	return s, nil
+}
+
+// checkSQLiteRuntime rejects known-unsafe and unrecognized versions before WAL use.
+func checkSQLiteRuntime(db *sql.DB) error {
+	var version string
+	if err := db.QueryRow("SELECT sqlite_version()").Scan(&version); err != nil {
+		return fmt.Errorf("inspect SQLite runtime: %w", err)
+	}
+	if !safeSQLiteVersion(version) && os.Getenv("AGENTBUS_ALLOW_UNSAFE_SQLITE") != "1" {
+		return fmt.Errorf("unsafe SQLite runtime %s: WAL-reset fix requires 3.44.6, 3.50.7, or >= 3.51.3; AGENTBUS_ALLOW_UNSAFE_SQLITE=1 is for development only", version)
+	}
+	return nil
+}
+
+func safeSQLiteVersion(version string) bool {
+	var major, minor, patch int
+	var extra string
+	if n, _ := fmt.Sscanf(version, "%d.%d.%d%s", &major, &minor, &patch, &extra); n != 3 || major < 3 || minor < 0 || patch < 0 {
+		return false
+	}
+	return major > 3 || minor > 51 || (minor == 51 && patch >= 3) ||
+		(minor == 50 && patch >= 7) || (minor == 44 && patch >= 6)
 }
 
 func (s *EventStore) configurePRAGMAs() error {

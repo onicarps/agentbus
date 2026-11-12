@@ -451,15 +451,23 @@ class TaskInbox:
             wall, mono, boot = time.time(), time.monotonic(), _boot_id()
             now_ms = int(wall * 1000)
             self._clock_tables()
+            previous = self._conn.execute("SELECT high_water_ms FROM task_clock WHERE id=1").fetchone()
+            old_high_water_ms = previous[0] if previous is not None else None
+            invalidated = self._conn.execute(
+                "UPDATE task_inbox SET status='READY', owner=NULL, lease_until_ms=NULL, fence=fence+1 WHERE status='CLAIMED'"
+            ).rowcount
             self._conn.execute(
                 "INSERT INTO task_clock_sample(id,wall,mono,boot_id) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET wall=excluded.wall,mono=excluded.mono,boot_id=excluded.boot_id",
                 (wall, mono, boot),
             )
             self._conn.execute(
-                "INSERT INTO task_clock VALUES(1,?) ON CONFLICT(id) DO UPDATE SET high_water_ms=max(high_water_ms,excluded.high_water_ms)",
+                "INSERT INTO task_clock VALUES(1,?) ON CONFLICT(id) DO UPDATE SET high_water_ms=excluded.high_water_ms",
                 (now_ms,),
             )
-            self._audit(None, now_ms, actor, "clock_recover", {"reason": reason})
+            self._audit(None, now_ms, actor, "clock_recover", {
+                "reason": reason, "old_high_water_ms": old_high_water_ms,
+                "new_high_water_ms": now_ms, "invalidated_claims": invalidated,
+            })
             return wall, mono
 
         self._clock_wall, self._clock_mono = self._write(operation)
