@@ -1116,7 +1116,15 @@ def task_group(ctx: click.Context, inbox_path: Path | None, workspace: str | Non
     """Inspect an experimental local inbox by explicit path."""
     if inbox_path is None and ctx.invoked_subcommand not in {"clock-recover", "backup", "restore"}:
         raise click.UsageError("--inbox is required")
-    ctx.obj = {"inbox_path": inbox_path, "workspace": _cli_workspace(workspace)}
+    explicit_workspace = ctx.get_parameter_source("workspace") == click.core.ParameterSource.COMMANDLINE
+    target = _cli_workspace(workspace)
+    if inbox_path is not None:
+        resolved = inbox_path.resolve()
+        if not explicit_workspace:
+            target = resolved.parent.parent if resolved.parent.name == ".agentbus" else resolved.parent
+        elif not resolved.is_relative_to(target.resolve()):
+            raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
+    ctx.obj = {"inbox_path": inbox_path, "workspace": target, "explicit_workspace": explicit_workspace}
 
 
 @task_group.command("backup")
@@ -1255,8 +1263,15 @@ def task_clock_recover(ctx: click.Context, inbox_path: Path | None, actor: str, 
     path = inbox_path or ctx.obj["inbox_path"]
     if path is None:
         raise click.UsageError("--inbox is required")
+    target = ctx.obj["workspace"]
+    if inbox_path is not None:
+        resolved = inbox_path.resolve()
+        if not ctx.obj["explicit_workspace"]:
+            target = resolved.parent.parent if resolved.parent.name == ".agentbus" else resolved.parent
+        elif not resolved.is_relative_to(target.resolve()):
+            raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
     try:
-        with TaskInbox(path, workspace=ctx.obj["workspace"]) as inbox:
+        with TaskInbox(path, workspace=target) as inbox:
             inbox.recover_clock(actor=actor, reason=reason)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc

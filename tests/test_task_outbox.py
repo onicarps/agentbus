@@ -192,13 +192,10 @@ def test_sender_payload_does_not_override_producer(tmp_path: Path) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     try:
         install_capture(store._conn, [("codex", "agy")])
-        store.publish(
-            topic="okf/handoff",
-            producer_id="other",
-            schema_version="1.0",
-            payload={"from": "agy", "to": "codex", "summary": "spoofed sender"},
-            skip_rbac=True,
-            skip_intercept=True,
+        store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
+            ("okf/handoff", "other", "2026-01-01", "1.0",
+             json.dumps({"from": "agy", "to": "codex", "summary": "spoofed sender"}), "PUBLISHED", "verified"),
         )
         assert (
             store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0

@@ -197,6 +197,11 @@ def test_killed_restore_recovers_pair_at_startup(tmp_path: Path, phase: str) -> 
         _insert(store, 2)
     with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
         inbox.enqueue(2, "codex", {"body": "live"})
+    with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as conn:
+        expected_events = conn.execute("SELECT event_id, payload FROM events ORDER BY event_id").fetchall()
+        expected_outbox = conn.execute("SELECT event_id, recipient, state, envelope_json FROM inbox_outbox ORDER BY event_id, recipient").fetchall()
+    with closing(sqlite3.connect(inbox_path)) as conn:
+        expected_tasks = conn.execute("SELECT event_id, recipient, status, envelope_json FROM task_inbox ORDER BY event_id").fetchall()
     code = '''import json, os, signal, sys
 from pathlib import Path
 from agentbus import task_backup as b
@@ -241,9 +246,10 @@ except OSError:
     child = subprocess.run([sys.executable, "-c", code, str(tmp_path), str(inbox_path), phase], check=False, timeout=60)
     assert child.returncode == -9
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
-        assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 2
+        assert [tuple(row) for row in store._conn.execute("SELECT event_id, payload FROM events ORDER BY event_id")] == expected_events
+        assert [tuple(row) for row in store._conn.execute("SELECT event_id, recipient, state, envelope_json FROM inbox_outbox ORDER BY event_id, recipient")] == expected_outbox
         with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
-            assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 2
+            assert [tuple(row) for row in inbox._conn.execute("SELECT event_id, recipient, status, envelope_json FROM task_inbox ORDER BY event_id")] == expected_tasks
             assert inbox._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert store._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()

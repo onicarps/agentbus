@@ -555,6 +555,8 @@ def test_backup_pins_pair_and_allows_writes_during_copy(tmp_path, monkeypatch):
     inbox_path = tmp_path / "inbox.db"
     with TaskInbox(inbox_path) as inbox:
         inbox.enqueue(1, "codex", {"body": "before"})
+    db_path = store.db_path
+    store.close()
     original_connect = backup_module._connect
     copied = False
 
@@ -581,14 +583,14 @@ def test_backup_pins_pair_and_allows_writes_during_copy(tmp_path, monkeypatch):
 
     monkeypatch.setattr(backup_module, "_connect", connect)
     try:
-        snapshot = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        snapshot = backup_paired_databases(db_path, inbox_path, tmp_path / "backup")
         assert copied
         with closing(sqlite3.connect(snapshot / "inbox.db.bak")) as conn:
             assert conn.execute("SELECT event_id FROM task_inbox").fetchall() == [(1,)]
         with TaskInbox(inbox_path) as inbox:
             assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 2
     finally:
-        store.close()
+        pass
 
 
 def test_recovery_completes_swap_after_both_replacements(tmp_path, monkeypatch):

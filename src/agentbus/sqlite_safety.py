@@ -15,7 +15,9 @@ def sqlite_runtime_safe(version: tuple[int, ...] | None = None) -> bool:
             or (version[:2] == (3, 44) and version >= (3, 44, 6)))
 
 
-def require_safe_sqlite(*, allow_unsafe_sqlite: bool = False) -> None:
+def require_safe_sqlite(*, allow_unsafe_sqlite: bool = False, journal_mode: str = "WAL") -> None:
+    if journal_mode.upper() != "WAL":
+        return
     if not sqlite_runtime_safe() and not allow_unsafe_sqlite and os.getenv("AGENTBUS_ALLOW_UNSAFE_SQLITE") != "1":
         raise UnsafeSQLiteRuntimeError(
             f"SQLite version {sqlite3.sqlite_version} is vulnerable to the WAL-reset bug "

@@ -35,13 +35,13 @@ def test_shadow_routes_and_detects_damage(tmp_path: Path) -> None:
             report = verify_inbox_shadow_parity(store._conn, inbox._conn)
             assert not any(vars(report).values())
             store._conn.execute("UPDATE inbox_outbox SET envelope_json=NULL WHERE state='DELIVERED'")
-            assert not verify_inbox_shadow_parity(store._conn, inbox._conn).digest_mismatch
+            assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox._conn)).values())
             inbox._conn.execute("UPDATE task_inbox SET envelope_json='{}' WHERE task_id=1")
             assert verify_inbox_shadow_parity(store._conn, inbox._conn).digest_mismatch
             inbox._conn.execute("PRAGMA foreign_keys=OFF")
             inbox._conn.execute("DELETE FROM task_inbox WHERE task_id=2")
             assert verify_inbox_shadow_parity(store._conn, inbox._conn).missing_inbox
-        with pytest.raises(ValueError, match="empty inbox"):
+        with pytest.raises(ValueError, match="must not exist"):
             initialize_shadow(path)
     finally:
         store.close()
@@ -98,3 +98,15 @@ def test_watermark_and_route_archetypes(tmp_path: Path) -> None:
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 4
     finally:
         store.close()
+
+
+def test_shadow_rejects_existing_empty_inbox(tmp_path: Path) -> None:
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path):
+        pass
+    with pytest.raises(ValueError, match="must not exist"):
+        initialize_shadow(path)
+    with TaskInbox(path) as inbox:
+        assert not inbox._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='task_shadow_mode'"
+        ).fetchone()

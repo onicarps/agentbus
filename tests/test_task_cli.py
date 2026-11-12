@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from contextlib import closing
 
 from click.testing import CliRunner
@@ -17,9 +18,13 @@ def test_restore_cli_installs_snapshot_and_reports_generation(tmp_path):
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         install_capture(store._conn, [("codex", "agy")])
         (tmp_path / ".agentbus" / "workspace_id").write_text("source\n")
-        with TaskInbox(inbox_path):
-            pass
+        store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={"body": "snapshot"}, skip_rbac=True)
+        with TaskInbox(inbox_path) as inbox:
+            inbox.enqueue(1, "codex", {"body": "snapshot"})
         backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={"body": "live"}, skip_rbac=True)
+        with TaskInbox(inbox_path) as inbox:
+            inbox.enqueue(2, "codex", {"body": "live"})
     runner = CliRunner()
     prefix = ["task", "restore", str(backup), "--workspace", str(tmp_path)]
     assert runner.invoke(main, prefix).exit_code != 0
@@ -29,6 +34,15 @@ def test_restore_cli_installs_snapshot_and_reports_generation(tmp_path):
     assert output["snapshot_generation_id"] == json.loads((backup / "manifest.json").read_text())["snapshot_generation_id"]
     assert (tmp_path / ".agentbus" / ".rollback" / "inbox.db").exists()
     assert output["previous"] == str(tmp_path / ".agentbus" / ".rollback")
+    rollback = tmp_path / ".agentbus" / ".rollback"
+    for db, table, column, expected in [
+        (tmp_path / ".agentbus" / "events.db", "events", "payload", ["snapshot"]),
+        (rollback / "events.db", "events", "payload", ["snapshot", "live"]),
+        (inbox_path, "task_inbox", "envelope_json", ["snapshot"]),
+        (rollback / "inbox.db", "task_inbox", "envelope_json", ["snapshot", "live"]),
+    ]:
+        with closing(sqlite3.connect(db)) as conn:
+            assert [json.loads(row[0])["body"] for row in conn.execute(f"SELECT {column} FROM {table} ORDER BY rowid")] == expected
 
 
 def test_restore_cli_recovery_and_argument_validation(tmp_path):
@@ -91,11 +105,15 @@ def test_external_inbox_cli_respects_workspace_restore_lock(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     path = tmp_path / "inbox.db"
-    with TaskInbox(path, workspace=workspace):
+    with TaskInbox(path):
         pass
-    lock = acquire_exclusive_restore_lock(workspace)
+    runner = CliRunner()
+    rejected = runner.invoke(main, ["task", "--workspace", str(workspace), "--inbox", str(path), "list"])
+    assert rejected.exit_code != 0
+    assert "inbox path must be inside" in rejected.output
+    lock = acquire_exclusive_restore_lock(tmp_path)
     try:
-        result = CliRunner().invoke(main, ["task", "--workspace", str(workspace), "--inbox", str(path), "list"])
+        result = runner.invoke(main, ["task", "--inbox", str(path), "list"])
         assert result.exit_code != 0
         assert isinstance(result.exception, OSError)
     finally:

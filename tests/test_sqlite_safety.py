@@ -17,6 +17,20 @@ def test_unsafe_runtime_requires_explicit_override(monkeypatch):
     monkeypatch.delenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", raising=False)
     with pytest.raises(UnsafeSQLiteRuntimeError):
         require_safe_sqlite()
+    require_safe_sqlite(journal_mode="delete")
     require_safe_sqlite(allow_unsafe_sqlite=True)
     monkeypatch.setenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", "1")
     require_safe_sqlite()
+
+
+def test_store_journal_modes_respect_runtime_guard(tmp_path, monkeypatch):
+    from agentbus.store import EventStore
+
+    monkeypatch.setattr("agentbus.sqlite_safety.sqlite3.sqlite_version_info", (3, 50, 4))
+    monkeypatch.delenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", raising=False)
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+    store = EventStore(tmp_path, auto_prune=False)
+    store.close()
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
+    with pytest.raises(UnsafeSQLiteRuntimeError):
+        EventStore(tmp_path, auto_prune=False)

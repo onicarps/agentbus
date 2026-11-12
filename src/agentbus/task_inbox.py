@@ -98,7 +98,7 @@ class TaskInbox:
         path = Path(path)
         resolved_path = path.resolve()
         self.workspace = (Path(workspace).resolve() if workspace is not None else
-                          resolved_path.parent.parent if resolved_path.parent.name == ".agentbus" else None)
+                          resolved_path.parent.parent if resolved_path.parent.name == ".agentbus" else resolved_path.parent)
         self._restore_lock_fd: int | None = None
         if self.workspace is not None:
             from agentbus.restore_lock import acquire_startup_restore_lock

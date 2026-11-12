@@ -190,7 +190,8 @@ def test_claim_retries_after_write_lock_is_released(tmp_path: Path) -> None:
             lock.close()
 
 
-def test_inbox_refuses_links_and_nonprivate_file(tmp_path: Path) -> None:
+@pytest.mark.skipif(__import__("os").name == "nt", reason="Windows symlinks require elevated privilege")
+def test_inbox_refuses_symlink(tmp_path: Path) -> None:
     target = tmp_path / "target"
     target.write_text("unrelated")
     target.chmod(0o600)
@@ -198,6 +199,12 @@ def test_inbox_refuses_links_and_nonprivate_file(tmp_path: Path) -> None:
     symlink.symlink_to(target)
     with pytest.raises((OSError, ValueError)):
         TaskInbox(symlink)
+
+
+def test_inbox_refuses_hardlinks_and_nonprivate_file(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.write_text("unrelated")
+    target.chmod(0o600)
     hardlink = tmp_path / "hardlink"
     hardlink.hardlink_to(target)
     with pytest.raises(ValueError, match="hard links"):
@@ -526,3 +533,18 @@ def test_clock_regression_rejected_across_connections_and_restart(tmp_path: Path
         assert inbox._conn.execute("SELECT high_water_ms FROM task_clock").fetchone()[0] == 10_010
         assert inbox.list_expired(now_ms=10_010) == []
         assert inbox.complete(claim, now_ms=10_011)
+
+
+def test_workspace_inferred_for_external_inbox_restore_lock(tmp_path: Path) -> None:
+    from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
+
+    path = tmp_path / "external" / "inbox.db"
+    with TaskInbox(path):
+        with pytest.raises(OSError):
+            acquire_exclusive_restore_lock(path.parent)
+    lock = acquire_exclusive_restore_lock(path.parent)
+    try:
+        with pytest.raises(OSError):
+            TaskInbox(path)
+    finally:
+        release_restore_lock(lock)

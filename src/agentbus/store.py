@@ -133,9 +133,6 @@ class EventStore:
         auto_prune: bool = True,
         allow_unsafe_sqlite: bool = False,
     ) -> None:
-        from agentbus.sqlite_safety import require_safe_sqlite
-
-        require_safe_sqlite(allow_unsafe_sqlite=allow_unsafe_sqlite)
         from agentbus.workspace_guard import assert_workspace_supported
 
         self.workspace = assert_workspace_supported(workspace)
@@ -151,7 +148,7 @@ class EventStore:
             self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
             try:
                 self._conn.row_factory = sqlite3.Row
-                self._configure_pragmas()
+                self._configure_pragmas(allow_unsafe_sqlite=allow_unsafe_sqlite)
                 self._init_schema()
                 # Monitor/TUI hot paths avoid competing for a write lock.
                 if auto_prune:
@@ -171,7 +168,7 @@ class EventStore:
         """Attach or clear optional mcpsafe PolicyEnforcer."""
         self._mcpsafe = enforcer
 
-    def _configure_pragmas(self) -> None:
+    def _configure_pragmas(self, *, allow_unsafe_sqlite: bool = False) -> None:
         """OS-aware SQLite PRAGMAs (Windows avoids WAL under concurrent AV locks).
 
         Defaults:
@@ -204,6 +201,11 @@ class EventStore:
         self._conn.execute(f"PRAGMA busy_timeout = {busy}")
         self._conn.execute("PRAGMA synchronous = NORMAL")
         self._conn.execute("PRAGMA foreign_keys = ON")
+        from agentbus.sqlite_safety import require_safe_sqlite
+
+        require_safe_sqlite(allow_unsafe_sqlite=allow_unsafe_sqlite, journal_mode=journal)
+        current = self._conn.execute("PRAGMA journal_mode").fetchone()[0]
+        require_safe_sqlite(allow_unsafe_sqlite=allow_unsafe_sqlite, journal_mode=current)
         try:
             actual = self._conn.execute(f"PRAGMA journal_mode = {journal}").fetchone()[0]
         except sqlite3.OperationalError as exc:
@@ -214,6 +216,7 @@ class EventStore:
                 raise
         if not isinstance(actual, str) or actual.upper() not in _JOURNAL_MODES:
             raise RuntimeError(f"Invalid SQLite journal mode: {actual!r}")
+        require_safe_sqlite(allow_unsafe_sqlite=allow_unsafe_sqlite, journal_mode=actual)
         if actual.upper() != journal:
             logging.getLogger(__name__).warning(
                 "SQLite retained journal mode %s instead of requested %s", actual, journal

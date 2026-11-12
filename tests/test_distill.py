@@ -620,8 +620,9 @@ _SUBPROCESS_WINDOWS_PROBE = textwrap.dedent(
 
     assert distill.fcntl is None, "fcntl must be blocked for this probe"
     assert distill.msvcrt is not None, "msvcrt stand-in must load"
-    # The restore lock uses the actual host platform, unlike the distill probe.
-    sys.meta_path = [finder for finder in sys.meta_path if not isinstance(finder, _BlockFcntl)]
+    # Restore locking has dedicated host-platform tests; isolate this distill probe.
+    from agentbus import restore_lock
+    restore_lock._lock = lambda fd, *, exclusive: None
 
     workspace = Path(sys.argv[1])
     workspace.mkdir(parents=True, exist_ok=True)

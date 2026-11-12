@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,13 @@ class DiscrepancyReport:
 
 def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
     """Permanently mark a new, empty inbox as non-executable."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as exc:
+        raise ValueError("shadow inbox path must not exist prior to initialization") from exc
+    os.close(fd)
     with TaskInbox(path, workspace=workspace) as inbox:
         def mark() -> None:
             if inbox._conn.execute("SELECT 1 FROM task_inbox LIMIT 1").fetchone():
