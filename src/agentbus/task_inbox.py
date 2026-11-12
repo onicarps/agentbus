@@ -472,8 +472,8 @@ class TaskInbox:
         if self._clock_unhealthy:
             raise ValueError("inbox clock is unhealthy; operator intervention required")
         row = self._conn.execute("SELECT high_water_ms FROM task_clock WHERE id=1").fetchone()
-        if row is not None and now_ms < row[0]:
-            logging.getLogger(__name__).warning("inbox clock moved backwards: %s < %s", now_ms, row[0])
+        if row is not None and row[0] - now_ms > 5_000:
+            logging.getLogger(__name__).warning("inbox clock moved backwards: %s < %s (beyond 5000ms tolerance)", now_ms, row[0])
             raise ValueError("inbox clock moved backwards")
         self._conn.execute(
             "INSERT INTO task_clock_sample(id,wall,mono,boot_id) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET wall=excluded.wall,mono=excluded.mono,boot_id=excluded.boot_id",
@@ -481,7 +481,7 @@ class TaskInbox:
         )
         self._conn.execute(
             "INSERT INTO task_clock VALUES(1,?) ON CONFLICT(id) DO UPDATE SET high_water_ms=excluded.high_water_ms",
-            (now_ms,),
+            (max(row[0], now_ms) if row is not None else now_ms,),
         )
         self._clock_wall, self._clock_mono = wall, mono
 

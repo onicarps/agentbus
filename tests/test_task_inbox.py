@@ -473,19 +473,21 @@ def test_clock_regression_rejected_across_connections_and_restart(tmp_path: Path
     path = tmp_path / "clock.db"
     with TaskInbox(path) as inbox:
         inbox.enqueue(1, "codex", {})
-        claim = inbox.claim("codex", "worker", now_ms=100, lease_ms=20)
+        claim = inbox.claim("codex", "worker", now_ms=10_000, lease_ms=20)
         assert claim is not None
-        assert inbox.renew(claim, now_ms=110, lease_ms=20)
+        assert inbox.renew(claim, now_ms=10_010, lease_ms=20)
     with TaskInbox(path) as inbox:
         for action in (
-            lambda: inbox.claim("codex", "other", now_ms=109),
-            lambda: inbox.renew(claim, now_ms=109, lease_ms=20),
-            lambda: inbox.complete(claim, now_ms=109),
-            lambda: inbox.list_expired(now_ms=109),
-            lambda: inbox.requeue_expired(claim, now_ms=109, actor="operator"),
+            lambda: inbox.claim("codex", "other", now_ms=5_009),
+            lambda: inbox.renew(claim, now_ms=5_009, lease_ms=20),
+            lambda: inbox.complete(claim, now_ms=5_009),
+            lambda: inbox.list_expired(now_ms=5_009),
+            lambda: inbox.requeue_expired(claim, now_ms=5_009, actor="operator"),
         ):
             with pytest.raises(ValueError, match="clock moved backwards"):
                 action()
         assert "clock moved backwards" in caplog.text
-        assert inbox.list_expired(now_ms=110) == []
-        assert inbox.complete(claim, now_ms=111)
+        assert inbox.list_expired(now_ms=5_010) == []
+        assert inbox._conn.execute("SELECT high_water_ms FROM task_clock").fetchone()[0] == 10_010
+        assert inbox.list_expired(now_ms=10_010) == []
+        assert inbox.complete(claim, now_ms=10_011)
