@@ -97,8 +97,13 @@ class TaskInbox:
         require_safe_sqlite(allow_unsafe_sqlite=allow_unsafe_sqlite)
         path = Path(path)
         resolved_path = path.resolve()
-        self.workspace = (Path(workspace).resolve() if workspace is not None else
-                          resolved_path.parent.parent if resolved_path.parent.name == ".agentbus" else resolved_path.parent)
+        if workspace is not None:
+            self.workspace = Path(workspace).resolve()
+        elif resolved_path.parent.name == ".agentbus":
+            self.workspace = resolved_path.parent.parent
+        else:
+            self.workspace = next((parent for parent in resolved_path.parents
+                                   if (parent / ".agentbus").is_dir()), None)
         self._restore_lock_fd: int | None = None
         if self.workspace is not None:
             from agentbus.restore_lock import acquire_startup_restore_lock

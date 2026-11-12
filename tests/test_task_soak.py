@@ -43,13 +43,13 @@ def kill_after_commit(self, *args, **kwargs):
     return result
 TaskInbox.enqueue = kill_after_commit
 with sqlite3.connect(sys.argv[1]) as source:
-    route_pending(source, Path(sys.argv[2]))
+    route_pending(source, Path(sys.argv[2]), workspace=Path(sys.argv[2]).parent)
 '''
         inbox_path = tmp_path / "inbox.db"
         child = subprocess.run([sys.executable, "-c", code, str(store.db_path), str(inbox_path)], check=False, timeout=60)
         assert child.returncode == -9
         assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
-        assert route_pending(store._conn, inbox_path) == 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=inbox_path) == 1
         with sqlite3.connect(inbox_path) as inbox:
             assert inbox.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 1
         assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "DELIVERED"
@@ -105,7 +105,7 @@ def test_burst_drains_without_losing_keys(tmp_path: Path) -> None:
         delivered = 0
         now = 0
         for cycle in range(10):
-            delivered += route_pending(store._conn, inbox_path, limit=100, high_water_mark=5)
+            delivered += route_pending(store._conn, workspace=tmp_path, inbox_path=inbox_path, limit=100, high_water_mark=5)
             if cycle == 0:
                 assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 35
             with TaskInbox(inbox_path) as inbox:
@@ -127,7 +127,7 @@ def test_burst_drains_without_losing_keys(tmp_path: Path) -> None:
         store.close()
 
 
-def test_concurrent_capture_and_shadow_routing_multiple_cycles(tmp_path: Path) -> None:
+def test_concurrent_capture_and_shadow_routing_multiple_cycles(tmp_path: Path, monkeypatch) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -141,6 +141,17 @@ def test_concurrent_capture_and_shadow_routing_multiple_cycles(tmp_path: Path) -
 
         publisher_ready = Event()
         route_completed = Event()
+        route_started = Event()
+        publish_during_route = Event()
+        original_enqueue = TaskInbox.enqueue
+
+        def coordinated_enqueue(self, *args, **kwargs):
+            route_started.set()
+            if not publish_during_route.wait(timeout=30):
+                raise TimeoutError("publisher did not write during routing")
+            return original_enqueue(self, *args, **kwargs)
+
+        monkeypatch.setattr(TaskInbox, "enqueue", coordinated_enqueue)
 
         def publish_batch(start: int) -> None:
             with sqlite3.connect(store.db_path, timeout=30) as conn:
@@ -155,24 +166,30 @@ def test_concurrent_capture_and_shadow_routing_multiple_cycles(tmp_path: Path) -
                     conn.commit()
                     if number == start:
                         publisher_ready.set()
+                        if not route_started.wait(timeout=30):
+                            raise TimeoutError("router did not start")
+                    elif number == start + 1:
+                        publish_during_route.set()
                         if not route_completed.wait(timeout=30):
-                            raise TimeoutError("router did not run while publisher was active")
+                            raise TimeoutError("router did not complete")
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             for cycle in range(4):
                 publisher_ready.clear()
                 route_completed.clear()
+                route_started.clear()
+                publish_during_route.clear()
                 writers = [pool.submit(publish_batch, cycle * 50 + offset) for offset in (0, 25)]
                 try:
                     assert publisher_ready.wait(timeout=30)
-                    route_pending(store._conn, inbox_path, limit=20, high_water_mark=1000)
+                    route_pending(store._conn, workspace=tmp_path, inbox_path=inbox_path, limit=20, high_water_mark=1000)
                 finally:
                     route_completed.set()
                 while not all(writer.done() for writer in writers):
-                    route_pending(store._conn, inbox_path, limit=20, high_water_mark=1000)
+                    route_pending(store._conn, workspace=tmp_path, inbox_path=inbox_path, limit=20, high_water_mark=1000)
                 for writer in writers:
                     writer.result()
-                while route_pending(store._conn, inbox_path, limit=100, high_water_mark=1000):
+                while route_pending(store._conn, workspace=tmp_path, inbox_path=inbox_path, limit=100, high_water_mark=1000):
                     pass
                 with sqlite3.connect(inbox_path) as inbox:
                     assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox)).values())

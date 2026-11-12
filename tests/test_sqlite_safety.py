@@ -34,3 +34,16 @@ def test_store_journal_modes_respect_runtime_guard(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
     with pytest.raises(UnsafeSQLiteRuntimeError):
         EventStore(tmp_path, auto_prune=False)
+
+
+def test_existing_wal_rejected_even_when_delete_requested(tmp_path, monkeypatch):
+    from agentbus.store import EventStore
+
+    monkeypatch.setenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", "1")
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
+    EventStore(tmp_path, auto_prune=False).close()
+    monkeypatch.setattr("agentbus.sqlite_safety.sqlite3.sqlite_version_info", (3, 50, 4))
+    monkeypatch.delenv("AGENTBUS_ALLOW_UNSAFE_SQLITE")
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+    with pytest.raises(UnsafeSQLiteRuntimeError):
+        EventStore(tmp_path, auto_prune=False)

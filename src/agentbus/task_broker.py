@@ -8,6 +8,7 @@ or against untrusted code in the broker process. Sessions do not survive restart
 from __future__ import annotations
 
 import secrets
+import time
 from dataclasses import dataclass
 
 from agentbus.task_inbox import Claim, TaskInbox
@@ -41,7 +42,7 @@ class TaskBroker:
 
     def claim(
         self, session: str, recipient: str, worker_id: str, *,
-        now_ms: int | None = None, lease_ms: int = 60_000,
+        lease_ms: int = 60_000,
     ) -> BrokerClaim | None:
         principal = self._sessions.get(session)
         if principal is None or principal != recipient:
@@ -50,7 +51,7 @@ class TaskBroker:
             raise ValueError("worker_id is required")
         # A distinct owner prevents workers using the same label from sharing a lease.
         owner = f"{worker_id}:{secrets.token_urlsafe(16)}"
-        claim = self._inbox.claim(recipient, owner, now_ms=now_ms, lease_ms=lease_ms)
+        claim = self._inbox.claim(recipient, owner, now_ms=int(time.time() * 1000), lease_ms=lease_ms)
         if claim is None:
             return None
         token = secrets.token_urlsafe(32)
@@ -62,13 +63,13 @@ class TaskBroker:
             raise PermissionError("invalid session or claim capability")
         return capability.claim
 
-    def renew(self, session: str, capability: BrokerClaim, *, now_ms: int, lease_ms: int) -> bool:
+    def renew(self, session: str, capability: BrokerClaim, *, lease_ms: int) -> bool:
         claim = self._authorize(session, capability)
-        return self._inbox.renew(claim, now_ms=now_ms, lease_ms=lease_ms)
+        return self._inbox.renew(claim, now_ms=int(time.time() * 1000), lease_ms=lease_ms)
 
-    def complete(self, session: str, capability: BrokerClaim, *, now_ms: int) -> bool:
+    def complete(self, session: str, capability: BrokerClaim) -> bool:
         claim = self._authorize(session, capability)
-        result = self._inbox.complete(claim, now_ms=now_ms)
+        result = self._inbox.complete(claim, now_ms=int(time.time() * 1000))
         if result:
             del self._claims[capability.claim_token]
         return result

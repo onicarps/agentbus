@@ -116,7 +116,7 @@ def test_invalid_payload_rejected():
         validate_payload("okf/handoff", {"from": "grok"})
 
 
-def test_existing_wal_remains_usable_when_switch_is_locked(tmp_path, monkeypatch):
+def test_existing_wal_remains_usable_when_switch_is_locked(tmp_path, monkeypatch, caplog):
     from agentbus.store import EventStore
 
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
@@ -126,6 +126,10 @@ def test_existing_wal_remains_usable_when_switch_is_locked(tmp_path, monkeypatch
         second = EventStore(tmp_path, auto_prune=False)
         try:
             assert second._journal_mode == "WAL"
+            assert "SQLite retained journal mode" in caplog.text
+            event, _ = second.publish(topic="okf/handoff", producer_id="grok", schema_version="1.0",
+                                      payload={"from": "grok", "to": "agy", "summary": "fallback"})
+            assert first.poll("okf/handoff", since_id=0)["events"][0]["event_id"] == event.event_id
         finally:
             second.close()
     finally:

@@ -27,7 +27,7 @@ def test_restore_cli_installs_snapshot_and_reports_generation(tmp_path):
             inbox.enqueue(2, "codex", {"body": "live"})
     runner = CliRunner()
     prefix = ["task", "restore", str(backup), "--workspace", str(tmp_path)]
-    assert runner.invoke(main, prefix).exit_code != 0
+    assert runner.invoke(main, prefix).exit_code == 2
     result = runner.invoke(main, prefix + ["--actor", "operator", "--reason", "recovery", "--keep-previous"])
     assert result.exit_code == 0, result.output
     output = json.loads(result.output)
@@ -51,9 +51,9 @@ def test_restore_cli_recovery_and_argument_validation(tmp_path):
     result = runner.invoke(main, prefix + ["--recover"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output) == {"recovered": False}
-    assert runner.invoke(main, prefix).exit_code != 0
-    assert runner.invoke(main, prefix + ["--recover", str(tmp_path)]).exit_code != 0
-    assert runner.invoke(main, prefix + ["--recover", "--keep-previous"]).exit_code != 0
+    assert runner.invoke(main, prefix).exit_code == 2
+    assert runner.invoke(main, prefix + ["--recover", str(tmp_path)]).exit_code == 2
+    assert runner.invoke(main, prefix + ["--recover", "--keep-previous"]).exit_code == 2
     (tmp_path / ".agentbus" / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").touch()
     result = runner.invoke(main, prefix + ["--recover"])
     assert result.exit_code != 0
@@ -118,3 +118,34 @@ def test_external_inbox_cli_respects_workspace_restore_lock(tmp_path):
         assert isinstance(result.exception, OSError)
     finally:
         release_restore_lock(lock)
+
+
+def test_command_inbox_override_selects_and_checks_workspace(tmp_path, monkeypatch):
+    from agentbus import task_backup, workspace_guard
+
+    root = tmp_path / "other"
+    inbox = root / ".agentbus" / "task_inbox.db"
+    inbox.parent.mkdir(parents=True)
+    inbox.touch()
+    checked = []
+    calls = []
+    monkeypatch.setenv("AGENTBUS_WORKSPACE", str(tmp_path))
+    original = workspace_guard.assert_workspace_supported
+
+    def check(path):
+        checked.append(path.resolve())
+        return original(path)
+
+    monkeypatch.setattr(workspace_guard, "assert_workspace_supported", check)
+    monkeypatch.setattr(task_backup, "backup_paired_databases", lambda events, path, out: calls.append((events, path)) or out)
+    monkeypatch.setattr(task_backup, "recover_interrupted_restore", lambda workspace, path: calls.append((workspace, path)) or False)
+    runner = CliRunner()
+    result = runner.invoke(main, ["task", "backup", "--inbox", str(inbox), "--out", str(tmp_path / "snapshot")])
+    assert result.exit_code == 0, result.output
+    assert calls[-1] == (root / ".agentbus" / "events.db", inbox)
+    result = runner.invoke(main, ["task", "restore", "--inbox", str(inbox), "--recover"])
+    assert result.exit_code == 0, result.output
+    assert calls[-1] == (root, inbox)
+    result = runner.invoke(main, ["task", "--inbox", str(inbox), "list"])
+    assert result.exit_code != 0  # touched file is not an initialized inbox
+    assert root in checked

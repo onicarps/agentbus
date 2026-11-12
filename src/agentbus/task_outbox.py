@@ -207,7 +207,7 @@ def install_capture(
 
 def route_pending(
     connection: sqlite3.Connection, inbox_path: Path, *, limit: int = 100,
-    high_water_mark: int = 100, workspace: Path | None = None,
+    high_water_mark: int = 100, workspace: Path,
 ) -> int:
     """Idempotently copy a bounded page. Source acknowledgment follows inbox commit."""
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
@@ -384,7 +384,7 @@ def discard_quarantined(
 
 def adopt_quarantined(
     connection: sqlite3.Connection, event_id: int, recipient: str, *,
-    inbox_path: Path, actor: str, reason: str, workspace: Path | None = None,
+    inbox_path: Path, actor: str, reason: str, workspace: Path,
 ) -> bool:
     """Adopt a conflict with a durable reservation and replayable inbox receipt.
 

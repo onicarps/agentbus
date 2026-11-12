@@ -28,7 +28,7 @@ def test_shadow_routes_and_detects_damage(tmp_path: Path) -> None:
             )
         store._conn.commit()
         for _ in range(6):
-            route_pending(store._conn, path, limit=100, high_water_mark=1000)
+            route_pending(store._conn, workspace=tmp_path, inbox_path=path, limit=100, high_water_mark=1000)
         with TaskInbox(path) as inbox:
             with pytest.raises(ValueError, match="claims are disabled"):
                 inbox.claim("codex", "worker", now_ms=1)
@@ -88,7 +88,7 @@ def test_watermark_and_route_archetypes(tmp_path: Path) -> None:
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox WHERE event_id=?", (approval,)).fetchone()[0] == 0
         store._conn.execute("UPDATE events SET status='PUBLISHED' WHERE event_id=?", (approval,))
         store._conn.commit()
-        assert route_pending(store._conn, path) == 4
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 4
         with sqlite3.connect(path) as inbox:
             assert verify_inbox_shadow_parity(store._conn, inbox).missing_capture == ((historical, "codex"),)
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=historical)).values())
@@ -110,3 +110,16 @@ def test_shadow_rejects_existing_empty_inbox(tmp_path: Path) -> None:
         assert not inbox._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE name='task_shadow_mode'"
         ).fetchone()
+
+
+def test_shadow_initialization_cleans_up_on_failure(tmp_path, monkeypatch):
+    from agentbus import task_shadow
+
+    path = tmp_path / "shadow.db"
+    original = task_shadow.TaskInbox._write
+    monkeypatch.setattr(task_shadow.TaskInbox, "_write", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("mark failed")))
+    with pytest.raises(RuntimeError, match="mark failed"):
+        initialize_shadow(path)
+    assert not any(Path(str(path) + suffix).exists() for suffix in ("", "-wal", "-shm", "-journal"))
+    monkeypatch.setattr(task_shadow.TaskInbox, "_write", original)
+    initialize_shadow(path)

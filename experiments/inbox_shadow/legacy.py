@@ -237,7 +237,7 @@ def run_legacy_comparison(root: Path, *, run_token: str, worker_binary: Path | N
     assert_private_dir(workspace)
 
     config = _write_config(workspace)
-    binary = worker_binary if worker_binary is not None else resolve_worker_binary()
+    binary = worker_binary.resolve() if worker_binary is not None else resolve_worker_binary()
     worker_record: dict[str, Any]
     spawned: list[dict[str, Any]] = []
     fallback = False

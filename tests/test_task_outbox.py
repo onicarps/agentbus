@@ -54,8 +54,8 @@ def test_event_commit_and_approval_capture(tmp_path: Path) -> None:
             pending.event_id,
             prefix.event_id,
         ]
-        assert route_pending(store._conn, tmp_path / "inbox.db") == 3
-        assert route_pending(store._conn, tmp_path / "inbox.db") == 0
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db") == 3
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db") == 0
         with TaskInbox(tmp_path / "inbox.db") as inbox:
             claim = inbox.claim("codex", "worker", now_ms=1)
             assert claim is not None and claim.event_id == published.event_id
@@ -109,7 +109,7 @@ def test_router_detects_conflict_without_source_ack(tmp_path: Path) -> None:
         with TaskInbox(tmp_path / "inbox.db") as inbox:
             inbox.enqueue(event.event_id, "codex", {"wrong": True})
         with pytest.raises(InboxConflict):
-            route_pending(store._conn, tmp_path / "inbox.db")
+            route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db")
         states = store._conn.execute(
             "SELECT event_id,state FROM inbox_outbox ORDER BY event_id"
         ).fetchall()
@@ -117,7 +117,7 @@ def test_router_detects_conflict_without_source_ack(tmp_path: Path) -> None:
             (event.event_id, "QUARANTINED_DETACHED"),
             (later.event_id, "DELIVERED"),
         ]
-        assert route_pending(store._conn, tmp_path / "inbox.db") == 0
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db") == 0
         assert (
             store._conn.execute(
                 "SELECT envelope_json FROM inbox_outbox_quarantine WHERE event_id=?",
@@ -129,7 +129,7 @@ def test_router_detects_conflict_without_source_ack(tmp_path: Path) -> None:
             store._conn, event.event_id, "codex", actor="operator", reason="retry"
         )
         with pytest.raises(InboxConflict):
-            route_pending(store._conn, tmp_path / "inbox.db")
+            route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db")
         audit = store._conn.execute(
             "SELECT operation,actor FROM inbox_outbox_audit ORDER BY audit_id"
         ).fetchall()
@@ -157,7 +157,7 @@ def test_router_recovers_after_inbox_commit_before_source_ack(tmp_path: Path) ->
             store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0]
             == "PENDING"
         )
-        assert route_pending(store._conn, tmp_path / "inbox.db") == 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db") == 1
         with sqlite3.connect(tmp_path / "inbox.db") as connection:
             assert connection.execute("SELECT task_id FROM task_inbox").fetchall() == [
                 (task_id,)
@@ -279,7 +279,7 @@ def test_prune_keeps_pinned_chain_suffix_until_routed(
         assert store.get_event(second.event_id) is not None
         assert store.get_event(third.event_id) is not None
         assert store.verify_chain(since_checkpoint=True)["ok"] is True
-        assert route_pending(store._conn, tmp_path / "inbox.db") == 2
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db") == 2
         digests = [row[0] for row in store._conn.execute(
             "SELECT envelope_digest FROM inbox_outbox ORDER BY event_id"
         )]
@@ -322,7 +322,7 @@ def test_router_preserves_separately_stored_artifacts(tmp_path: Path) -> None:
             skip_rbac=True,
             skip_intercept=True,
         )
-        assert route_pending(store._conn, tmp_path / "inbox.db") == 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db") == 1
         state, body, digest = store._conn.execute(
             "SELECT state,envelope_json,envelope_digest FROM inbox_outbox WHERE event_id=?",
             (event.event_id,),
@@ -356,7 +356,7 @@ def test_prune_preserves_expired_quarantine_payloads(tmp_path: Path, monkeypatch
         with TaskInbox(tmp_path / "inbox.db") as inbox:
             inbox.enqueue(event.event_id, "codex", {"different": True})
         with pytest.raises(InboxConflict):
-            route_pending(store._conn, tmp_path / "inbox.db")
+            route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db")
         assert store.prune_expired() == 2
         assert store.get_event(event.event_id) is None
         assert store.get_event(later.event_id) is None
@@ -484,11 +484,11 @@ def test_detached_artifacts_survive_redrive_within_retention(
         with TaskInbox(tmp_path / "inbox.db") as inbox:
             inbox.enqueue(event.event_id, "codex", {"different": True})
         with pytest.raises(InboxConflict):
-            route_pending(store._conn, tmp_path / "inbox.db")
+            route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db")
         assert redrive_quarantined(
             store._conn, event.event_id, "codex", actor="operator", reason="new inbox"
         )
-        assert route_pending(store._conn, tmp_path / "restored.db") == 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "restored.db") == 1
         with TaskInbox(tmp_path / "restored.db") as inbox:
             claim = inbox.claim("codex", "worker", now_ms=0)
             assert claim is not None
@@ -498,7 +498,7 @@ def test_detached_artifacts_survive_redrive_within_retention(
             (event.event_id,),
         )
         store._conn.commit()
-        assert route_pending(store._conn, tmp_path / "restored-again.db") == 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "restored-again.db") == 1
         with TaskInbox(tmp_path / "restored-again.db") as inbox:
             claim = inbox.claim("codex", "worker", now_ms=0)
             assert claim is not None
@@ -605,7 +605,7 @@ def test_discard_quarantine_is_audited_and_cannot_be_redriven(tmp_path: Path) ->
         with TaskInbox(tmp_path / "inbox.db") as inbox:
             inbox.enqueue(event.event_id, "codex", {"wrong": True})
         with pytest.raises(InboxConflict):
-            route_pending(store._conn, tmp_path / "inbox.db")
+            route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db")
         assert discard_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="rejected")
         assert not discard_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="again")
         assert not redrive_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="retry")
@@ -621,12 +621,12 @@ def test_backpressure_pauses_without_blocking_source_and_resumes(tmp_path: Path)
         install_capture(store._conn, [("codex", "agy")])
         first = publish(store, "first")
         second = publish(store, "second")
-        assert route_pending(store._conn, tmp_path / "inbox.db", high_water_mark=1) == 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 1
         assert store._conn.execute("SELECT state FROM inbox_outbox_backpressure WHERE event_id=?", (second.event_id,)).fetchone()[0] == "BACKPRESSURE_PAUSED"
         third = publish(store, "source remains writable")
         store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (third.event_id,))
         store._conn.commit()
-        assert route_pending(store._conn, tmp_path / "inbox.db", high_water_mark=1) == 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 1
         with TaskInbox(tmp_path / "inbox.db") as inbox:
             claim = inbox.claim("codex", "worker", now_ms=1)
             assert claim is not None and claim.event_id == first.event_id
@@ -634,7 +634,7 @@ def test_backpressure_pauses_without_blocking_source_and_resumes(tmp_path: Path)
             claim = inbox.claim("codex", "worker", now_ms=3)
             assert claim is not None and claim.event_id == third.event_id
             assert inbox.complete(claim, now_ms=4)
-        assert route_pending(store._conn, tmp_path / "inbox.db", high_water_mark=1) == 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 1
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 0
     finally:
         store.close()
@@ -654,7 +654,7 @@ def test_backpressure_exemption_for_control_envelopes(tmp_path: Path, topic: str
         envelope["topic"] = topic
         store._conn.execute("UPDATE inbox_outbox SET envelope_json=? WHERE event_id=?", (json.dumps(envelope), control.event_id))
         store._conn.commit()
-        assert route_pending(store._conn, tmp_path / "inbox.db", high_water_mark=1) == 2
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 2
     finally:
         store.close()
 
@@ -668,8 +668,8 @@ def test_adopt_quarantined_replaces_unclaimed_content_and_audits(tmp_path: Path)
         with TaskInbox(path) as inbox:
             task_id = inbox.enqueue(event.event_id, "codex", {"wrong": True})
         with pytest.raises(InboxConflict):
-            route_pending(store._conn, path)
-        assert adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path, actor="operator", reason="accept source")
+            route_pending(store._conn, workspace=tmp_path, inbox_path=path)
+        assert adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path, inbox_path=path, actor="operator", reason="accept source")
         with TaskInbox(path) as inbox:
             task = inbox.task_details(task_id)
             assert task["envelope"]["payload"]["summary"] == "adopt this"
@@ -690,15 +690,15 @@ def test_adoption_recovers_after_inbox_commit(tmp_path: Path) -> None:
         with TaskInbox(path) as inbox:
             task_id = inbox.enqueue(event.event_id, "codex", {"wrong": True})
         with pytest.raises(InboxConflict):
-            route_pending(store._conn, path)
+            route_pending(store._conn, workspace=tmp_path, inbox_path=path)
         store._conn.execute("CREATE TRIGGER inject_adoption_failure BEFORE UPDATE OF state ON inbox_outbox WHEN NEW.state='DELIVERED' BEGIN SELECT RAISE(ABORT,'injected'); END")
         store._conn.commit()
         with pytest.raises(sqlite3.IntegrityError, match="injected"):
-            adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path, actor="operator", reason="recover")
+            adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path, inbox_path=path, actor="operator", reason="recover")
         assert not discard_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="discard")
         store._conn.execute("DROP TRIGGER inject_adoption_failure")
         store._conn.commit()
-        assert adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path, actor="operator", reason="recover")
+        assert adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path, inbox_path=path, actor="operator", reason="recover")
         with TaskInbox(path) as inbox:
             assert inbox.task_details(task_id)["fence"] == 1
             assert inbox._conn.execute("SELECT count(*) FROM task_adoption_receipts").fetchone()[0] == 1
@@ -716,13 +716,13 @@ def test_adoption_does_not_replace_claimed_task(tmp_path: Path) -> None:
             inbox.enqueue(event.event_id, "codex", {"wrong": True})
             claim = inbox.claim("codex", "worker", now_ms=1)
         with pytest.raises(InboxConflict):
-            route_pending(store._conn, path)
+            route_pending(store._conn, workspace=tmp_path, inbox_path=path)
         with pytest.raises(ValueError, match="unclaimed"):
-            adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path, actor="operator", reason="replace")
+            adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path, inbox_path=path, actor="operator", reason="replace")
         with TaskInbox(path) as inbox:
             assert inbox.complete(claim, now_ms=2)
         with pytest.raises(ValueError, match="READY or QUARANTINE"):
-            adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path, actor="operator", reason="replace")
+            adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path, inbox_path=path, actor="operator", reason="replace")
         with TaskInbox(path) as inbox:
             assert inbox.task_details(claim.task_id)["status"] == "DONE"
         assert discard_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="discard")
@@ -744,10 +744,10 @@ def test_prune_waits_for_every_fanout_recipient(tmp_path: Path) -> None:
         )
         event_id = cursor.lastrowid
         store._conn.commit()
-        assert route_pending(store._conn, tmp_path / "inbox.db", limit=1) == 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", limit=1) == 1
         assert store.prune_expired() == 0
         assert store.get_event(event_id) is not None
-        assert route_pending(store._conn, tmp_path / "inbox.db", limit=1) == 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", limit=1) == 1
         assert store.prune_expired() == 1
         assert store.get_event(event_id) is None
     finally:

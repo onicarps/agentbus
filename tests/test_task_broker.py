@@ -14,38 +14,47 @@ def test_session_capabilities_and_audit(tmp_path):
         other_alice = broker.open_session("alice")
         bob = broker.open_session("bob")
         with pytest.raises(PermissionError):
-            broker.claim(bob, "alice", "worker", now_ms=100)
-        cap = broker.claim(alice, "alice", "worker", now_ms=100, lease_ms=100)
+            broker.claim(bob, "alice", "worker")
+        with pytest.raises(TypeError):
+            broker.claim(alice, "alice", "worker", now_ms=9_999_999_999_999)
+        cap = broker.claim(alice, "alice", "worker", lease_ms=10000)
         assert cap is not None
+        with pytest.raises(TypeError):
+            broker.renew(alice, cap, now_ms=9_999_999_999_999, lease_ms=1)
+        with pytest.raises(TypeError):
+            broker.complete(alice, cap, now_ms=9_999_999_999_999)
         for session, forged in [
             (bob, cap), (other_alice, cap),
             (alice, BrokerClaim(cap.claim, "forged")),
             (alice, BrokerClaim(replace(cap.claim, fence=cap.claim.fence + 1), cap.claim_token)),
         ]:
             with pytest.raises(PermissionError):
-                broker.complete(session, forged, now_ms=101)
-        assert broker.renew(alice, cap, now_ms=101, lease_ms=100)
-        assert broker.complete(alice, cap, now_ms=102)
+                broker.complete(session, forged)
+        assert broker.renew(alice, cap, lease_ms=10000)
+        assert broker.complete(alice, cap)
         assert [row[0] for row in inbox._conn.execute(
             "SELECT operation FROM task_audit ORDER BY audit_id"
         )] == ["enqueue", "claim", "renew", "complete"]
         with pytest.raises(PermissionError):
-            broker.complete(alice, cap, now_ms=103)
+            broker.complete(alice, cap)
 
 
-def test_closed_session_and_stale_fence(tmp_path):
+def test_closed_session_and_stale_fence(tmp_path, monkeypatch):
+    wall = [1000.0]
+    monkeypatch.setattr("agentbus.task_broker.time.time", lambda: wall[0])
     with TaskInbox(tmp_path / "inbox.db") as inbox:
         inbox.enqueue(1, "alice", {})
         broker = TaskBroker(inbox)
         session = broker.open_session("alice")
-        cap = broker.claim(session, "alice", "worker", now_ms=100, lease_ms=5)
+        cap = broker.claim(session, "alice", "worker", lease_ms=5)
         assert cap is not None
-        assert inbox.requeue_expired(cap.claim, now_ms=105, actor="operator")
-        assert broker.claim(session, "alice", "worker", now_ms=105) is not None
-        assert not broker.complete(session, cap, now_ms=106)
+        wall[0] += 0.005
+        assert inbox.requeue_expired(cap.claim, now_ms=1_000_005, actor="operator")
+        assert broker.claim(session, "alice", "worker") is not None
+        assert not broker.complete(session, cap)
         broker.close_session(session)
         with pytest.raises(PermissionError):
-            broker.renew(session, cap, now_ms=107, lease_ms=5)
+            broker.renew(session, cap, lease_ms=5)
 
 
 def test_forward_wall_clock_jump_latches_and_preserves_lease(tmp_path, monkeypatch, caplog):

@@ -154,10 +154,16 @@ def test_claim_burst_multiple_processes(tmp_path: Path) -> None:
     ]
     for process in processes:
         process.start()
-    outcomes = [results.get(timeout=30) for _ in processes]
-    for process in processes:
-        process.join(timeout=30)
-        assert process.exitcode == 0
+    try:
+        outcomes = [results.get(timeout=30) for _ in processes]
+        for process in processes:
+            process.join(timeout=30)
+            assert process.exitcode == 0
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+            process.join()
     successful = [
         value for state, value in outcomes if state == "ok" and value is not None
     ]
@@ -539,12 +545,26 @@ def test_workspace_inferred_for_external_inbox_restore_lock(tmp_path: Path) -> N
     from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
 
     path = tmp_path / "external" / "inbox.db"
+    (tmp_path / ".agentbus").mkdir()
     with TaskInbox(path):
         with pytest.raises(OSError):
-            acquire_exclusive_restore_lock(path.parent)
-    lock = acquire_exclusive_restore_lock(path.parent)
+            acquire_exclusive_restore_lock(tmp_path)
+    lock = acquire_exclusive_restore_lock(tmp_path)
     try:
         with pytest.raises(OSError):
             TaskInbox(path)
     finally:
         release_restore_lock(lock)
+
+
+def test_workspace_inference_for_nested_and_unmanaged_inboxes(tmp_path):
+    root = tmp_path / "workspace"
+    (root / ".agentbus").mkdir(parents=True)
+    with TaskInbox(root / "nested" / "inbox.db") as inbox:
+        assert inbox.workspace == root
+        assert (root / ".agentbus" / "restore.lock").exists()
+        assert not (root / "nested" / ".agentbus").exists()
+    other = tmp_path / "unmanaged"
+    with TaskInbox(other / "inbox.db") as inbox:
+        assert inbox.workspace is None
+        assert not (other / ".agentbus").exists()
