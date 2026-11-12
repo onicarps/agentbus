@@ -1,4 +1,5 @@
 import multiprocessing
+import os
 import sqlite3
 import threading
 import time
@@ -47,6 +48,22 @@ def test_concurrent_cold_start(tmp_path: Path) -> None:
                     process.terminate()
                 process.join()
             results.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX unlink semantics")
+def test_sidecar_removed_after_open_is_not_treated_as_hard_link(tmp_path, monkeypatch):
+    path = tmp_path / "inbox.db"
+    sidecar = Path(str(path) + "-wal")
+    sidecar.touch()
+    real_fstat = os.fstat
+
+    def unlink_before_stat(fd):
+        monkeypatch.setattr(os, "fstat", real_fstat)
+        sidecar.unlink()
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "fstat", unlink_before_stat)
+    TaskInbox._secure_sidecars(path)
 
 
 def test_initialized_open_does_not_take_write_lock(tmp_path: Path) -> None:

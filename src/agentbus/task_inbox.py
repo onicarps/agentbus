@@ -315,6 +315,9 @@ class TaskInbox:
                 continue
             try:
                 info = os.fstat(fd)
+                # SQLite can unlink its sidecars as the last connection closes.
+                if info.st_nlink == 0 and not os.path.lexists(sidecar):
+                    continue
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ValueError(
                         "inbox sidecar must be a regular file without hard links"
