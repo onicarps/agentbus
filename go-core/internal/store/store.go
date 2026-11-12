@@ -133,9 +133,6 @@ func Open(workspace string) (*EventStore, error) {
 }
 
 func (s *EventStore) configurePRAGMAs() error {
-	if _, err := s.db.Exec(`PRAGMA synchronous = NORMAL`); err != nil {
-		return err
-	}
 	journal := "WAL"
 	busy := 5000
 	if runtime.GOOS == "windows" {
@@ -153,11 +150,18 @@ func (s *EventStore) configurePRAGMAs() error {
 	if v := os.Getenv("AGENTBUS_SQLITE_BUSY_TIMEOUT"); v != "" {
 		fmt.Sscanf(v, "%d", &busy)
 	}
-	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA journal_mode = %s`, journal)); err != nil {
-		return err
-	}
 	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA busy_timeout = %d`, busy)); err != nil {
 		return err
+	}
+	if _, err := s.db.Exec(`PRAGMA synchronous = NORMAL`); err != nil {
+		return err
+	}
+	var actual string
+	if err := s.db.QueryRow(fmt.Sprintf(`PRAGMA journal_mode = %s`, journal)).Scan(&actual); err != nil {
+		return err
+	}
+	if !strings.EqualFold(actual, journal) {
+		return fmt.Errorf("SQLite journal mode %q does not match requested %s", actual, journal)
 	}
 	return nil
 }

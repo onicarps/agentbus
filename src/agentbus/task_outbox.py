@@ -389,7 +389,7 @@ def adopt_quarantined(
     """Adopt a conflict with a durable reservation and replayable inbox receipt.
 
     An interrupted adoption must be retried with the same actor, reason and
-    inbox path. Claimed tasks are never replaced while a worker holds a lease.
+    inbox path. Only READY and QUARANTINE tasks may be replaced.
     """
     if connection.in_transaction:
         raise ValueError("adoption requires no active source transaction")
@@ -433,8 +433,8 @@ def adopt_quarantined(
                     raise ValueError("adoption receipt mismatch")
                 return
             current = inbox._conn.execute("SELECT task_id,envelope_json,status FROM task_inbox WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()
-            if current is None or current["status"] == "CLAIMED":
-                raise ValueError("adoption requires an existing unclaimed inbox task")
+            if current is None or current["status"] not in ("READY", "QUARANTINE"):
+                raise ValueError("adoption requires an existing unclaimed READY or QUARANTINE inbox task")
             inbox._conn.execute("UPDATE task_inbox SET envelope_json=?,status='READY',available_ms=0,owner=NULL,lease_until_ms=NULL,fence=fence+1,consecutive_crashes=0,consecutive_unknown=0 WHERE task_id=?", (body, current["task_id"]))
             inbox._audit(current["task_id"], int(time.time()*1000), actor, "adopt", {"reason": reason, "token": token, "previous_digest": hashlib.sha256(current["envelope_json"].encode("utf-8")).hexdigest(), "digest": digest})
             inbox._conn.execute("INSERT INTO task_adoption_receipts VALUES (?,?,?,?)", (token,event_id,recipient,digest))

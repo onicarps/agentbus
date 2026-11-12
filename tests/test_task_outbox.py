@@ -724,7 +724,10 @@ def test_adoption_does_not_replace_claimed_task(tmp_path: Path) -> None:
             adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path, actor="operator", reason="replace")
         with TaskInbox(path) as inbox:
             assert inbox.complete(claim, now_ms=2)
-        assert adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path, actor="operator", reason="replace")
+        with pytest.raises(ValueError, match="READY or QUARANTINE"):
+            adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path, actor="operator", reason="replace")
+        with TaskInbox(path) as inbox:
+            assert inbox.task_details(claim.task_id)["status"] == "DONE"
         with pytest.raises(sqlite3.IntegrityError, match="immutable inbox audit"):
             store._conn.execute("DELETE FROM inbox_outbox_audit")
         store._conn.rollback()

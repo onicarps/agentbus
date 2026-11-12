@@ -177,8 +177,6 @@ class EventStore:
         Optional ``AGENTBUS_SQLITE_BUSY_TIMEOUT`` (milliseconds).
         Prefer a single MCP writer process; PRAGMAs only reduce lock storms.
         """
-        self._conn.execute("PRAGMA synchronous = NORMAL")
-        self._conn.execute("PRAGMA foreign_keys = ON")
         # Whitelist must match the docstring above.
         _JOURNAL_MODES = frozenset(
             {"WAL", "MEMORY", "DELETE", "TRUNCATE", "PERSIST", "OFF"}
@@ -196,8 +194,12 @@ class EventStore:
             busy = 0
         if busy <= 0:
             busy = 10000 if os.name == "nt" else 5000
-        self._conn.execute(f"PRAGMA journal_mode = {journal}")
         self._conn.execute(f"PRAGMA busy_timeout = {busy}")
+        self._conn.execute("PRAGMA synchronous = NORMAL")
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        actual = self._conn.execute(f"PRAGMA journal_mode = {journal}").fetchone()[0]
+        if actual.upper() != journal:
+            raise RuntimeError(f"SQLite journal mode {actual!r} does not match requested {journal}")
         self._journal_mode = journal
         self._busy_timeout_ms = busy
 

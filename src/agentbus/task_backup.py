@@ -164,6 +164,8 @@ def _validate_restore_preflight(
         raise ValueError("rollback artifacts already exist; move or archive them before restore")
     events = (state / "events.db").resolve(strict=True)
     inbox = Path(inbox_path).resolve(strict=True)
+    if not inbox.is_relative_to(workspace):
+        raise ValueError("inbox path must be inside the locked workspace")
     if not events.is_file() or not inbox.is_file() or os.path.samefile(events, inbox):
         raise ValueError("events and inbox must be distinct existing files")
     manifest = validate_paired_backup(snapshot_path)
@@ -214,6 +216,7 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
                         if target.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                             raise ValueError(f"integrity check failed for {name}")
                 with closing(sqlite3.connect(staging / "events.db.bak")) as events, closing(sqlite3.connect(staging / "inbox.db.bak")) as inbox:
+                    epochs = _epochs(events, inbox)
                     manifest = {
                         "manifest_version": 2,
                         "snapshot_generation_id": generation,
@@ -221,10 +224,10 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
                         "backup_timestamp": datetime.now(timezone.utc).isoformat(),
                         "schema_version": {"events.db": events.execute("PRAGMA user_version").fetchone()[0], "inbox.db": inbox.execute("PRAGMA user_version").fetchone()[0]},
                         "checksums": {name: _digest(staging / (name + ".bak")) for name in ("events.db", "inbox.db")},
-                        "store_epochs": _epochs(events, inbox),
+                        "store_epochs": epochs,
                         "watermarks": {
-                            "oldest_pending_event_id": events.execute("SELECT min(event_id) FROM inbox_outbox WHERE state='PENDING'").fetchone()[0],
-                            "latest_delivered_event_id": events.execute("SELECT max(event_id) FROM inbox_outbox WHERE state='DELIVERED'").fetchone()[0],
+                            "oldest_pending_event_id": epochs["events"]["oldest_pending_event_id"],
+                            "latest_delivered_event_id": epochs["events"]["max_delivered_event_id"],
                             "latest_inbox_task_id": inbox.execute("SELECT max(task_id) FROM task_inbox").fetchone()[0],
                             "clock_high_water_ms": (inbox.execute("SELECT high_water_ms FROM task_clock WHERE id=1").fetchone() or (None,))[0] if inbox.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_clock'").fetchone() else None,
                         },
@@ -534,6 +537,8 @@ def recover_interrupted_restore(
             _mark_restore_corrupt(state, "invalid restore journal", None, [str(exc)])
         events = (state / "events.db").resolve()
         inbox = Path(journal["inbox_path"]).resolve()
+        if not inbox.is_relative_to(workspace):
+            _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["inbox path is outside locked workspace"])
         if inbox_path is not None and Path(inbox_path).resolve() != inbox:
             raise ValueError("inbox path mismatch with restore journal")
         if events == inbox:

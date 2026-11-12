@@ -17,6 +17,51 @@ from agentbus.task_inbox import TaskInbox
 from agentbus.task_outbox import install_capture
 
 
+def test_backup_without_optional_outbox(tmp_path):
+    store = EventStore(tmp_path, auto_prune=False)
+    inbox_path = tmp_path / "inbox.db"
+    try:
+        with TaskInbox(inbox_path):
+            pass
+        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        watermarks = validate_paired_backup(backup)["watermarks"]
+        assert watermarks["oldest_pending_event_id"] is None
+        assert watermarks["latest_delivered_event_id"] is None
+    finally:
+        store.close()
+
+
+def test_restore_rejects_external_inbox_even_with_identity_override(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    external = tmp_path / "external.db"
+    external.write_bytes(b"unchanged")
+    store = EventStore(workspace, auto_prune=False)
+    try:
+        with pytest.raises(ValueError, match="inside the locked workspace"):
+            _validate_restore_preflight(workspace, external, tmp_path / "missing", actor="operator", reason="test", allow_cross_workspace_restore=True)
+        assert external.read_bytes() == b"unchanged"
+    finally:
+        store.close()
+
+
+def test_recovery_rejects_external_journal_path(tmp_path):
+    from agentbus.restore_lock import DatabaseInconsistentError
+    from agentbus.task_backup import recover_interrupted_restore
+
+    state = tmp_path / ".agentbus"
+    state.mkdir()
+    external = tmp_path.parent / (tmp_path.name + "-external.db")
+    external.write_bytes(b"unchanged")
+    (state / "restore_journal.json").write_text(json.dumps({"state": "INITIALIZED", "keep_previous": False, "inbox_path": str(external)}))
+    try:
+        with pytest.raises(DatabaseInconsistentError):
+            recover_interrupted_restore(tmp_path)
+        assert external.read_bytes() == b"unchanged"
+    finally:
+        external.unlink()
+
+
 def test_restore_preflight_identity_and_unresolved_state(tmp_path):
     store = EventStore(tmp_path, auto_prune=False)
     inbox_path = tmp_path / "inbox.db"

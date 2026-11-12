@@ -98,9 +98,10 @@ class TaskInbox:
         finally:
             os.close(fd)
         self._secure_sidecars(path)
-        self._conn = sqlite3.connect(path, isolation_level=None, timeout=0.1)
+        self._conn = sqlite3.connect(path, isolation_level=None, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA busy_timeout = 100")
+        self._conn.execute("PRAGMA busy_timeout = 5000")
+        self._conn.execute("PRAGMA synchronous = NORMAL")
         self._conn.execute("PRAGMA foreign_keys = ON")
         try:
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
@@ -115,7 +116,9 @@ class TaskInbox:
                 raise ValueError(
                     "unversioned inbox database; explicit migration is required"
                 )
-            self._conn.execute("PRAGMA journal_mode = WAL")
+            mode = self._conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            if mode.lower() != "wal":
+                raise RuntimeError(f"SQLite journal mode {mode!r} does not match requested WAL")
             self._secure_sidecars(path)
         except BaseException:
             self._conn.close()
