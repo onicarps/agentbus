@@ -302,29 +302,23 @@ class TaskInbox:
     def _secure_sidecars(path: Path) -> None:
         if os.name == "nt":
             return
+        # Closing any descriptor to SQLite's shm file drops this process's
+        # POSIX record locks, including locks held by SQLite itself.
         for suffix in ("-wal", "-shm"):
             sidecar = Path(str(path) + suffix)
             try:
-                fd = os.open(
-                    sidecar,
-                    os.O_RDONLY
-                    | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_NONBLOCK", 0),
-                )
-            except FileNotFoundError:
-                continue
-            try:
-                info = os.fstat(fd)
-                # SQLite can unlink its sidecars as the last connection closes.
-                if info.st_nlink == 0 and not os.path.lexists(sidecar):
-                    continue
+                info = os.lstat(sidecar)
+                if stat.S_ISLNK(info.st_mode):
+                    raise ValueError("inbox sidecar must not be a symlink")
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ValueError(
                         "inbox sidecar must be a regular file without hard links"
                     )
-                os.fchmod(fd, 0o600)
-            finally:
-                os.close(fd)
+                if info.st_mode & 0o077:
+                    os.chmod(sidecar, 0o600, follow_symlinks=False)
+            except FileNotFoundError:
+                # SQLite may unlink a sidecar between inspection and chmod.
+                continue
 
     def _write(self, operation: Callable[[], _T]) -> _T:
         """Retry a complete rolled-back SQLite write within a bounded deadline."""

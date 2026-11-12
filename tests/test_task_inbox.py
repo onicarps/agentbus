@@ -51,19 +51,54 @@ def test_concurrent_cold_start(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX unlink semantics")
-def test_sidecar_removed_after_open_is_not_treated_as_hard_link(tmp_path, monkeypatch):
+def test_sidecar_removed_before_chmod_is_ignored(tmp_path, monkeypatch):
     path = tmp_path / "inbox.db"
     sidecar = Path(str(path) + "-wal")
     sidecar.touch()
-    real_fstat = os.fstat
+    sidecar.chmod(0o666)
+    real_chmod = os.chmod
 
-    def unlink_before_stat(fd):
-        monkeypatch.setattr(os, "fstat", real_fstat)
+    def unlink_before_chmod(path, mode, **kwargs):
         sidecar.unlink()
-        return real_fstat(fd)
+        return real_chmod(path, mode, **kwargs)
 
-    monkeypatch.setattr(os, "fstat", unlink_before_stat)
+    monkeypatch.setattr(os, "chmod", unlink_before_chmod)
     TaskInbox._secure_sidecars(path)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX record locks")
+def test_sidecar_check_preserves_record_locks(tmp_path):
+    import fcntl
+    import subprocess
+    import sys
+
+    path = tmp_path / "inbox.db"
+    sidecar = Path(str(path) + "-shm")
+    sidecar.touch(mode=0o600)
+    with sidecar.open("r+") as locked:
+        fcntl.lockf(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        TaskInbox._secure_sidecars(path)
+        probe = subprocess.run(
+            [sys.executable, "-c", "import fcntl, sys; f = open(sys.argv[1], 'r+'); fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)", str(sidecar)],
+            capture_output=True,
+            check=False,
+        )
+        assert probe.returncode != 0 and b"BlockingIOError" in probe.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX sidecar security")
+def test_sidecar_rejects_links(tmp_path):
+    path = tmp_path / "inbox.db"
+    sidecar = Path(str(path) + "-wal")
+    target = tmp_path / "target"
+    target.touch()
+    sidecar.symlink_to(target)
+    with pytest.raises(ValueError, match="symlink"):
+        TaskInbox._secure_sidecars(path)
+    sidecar.unlink()
+    os.link(target, sidecar)
+    with pytest.raises(ValueError, match="hard links"):
+        TaskInbox._secure_sidecars(path)
 
 
 def test_initialized_open_does_not_take_write_lock(tmp_path: Path) -> None:
