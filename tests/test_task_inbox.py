@@ -19,6 +19,48 @@ def _claim(path: str, barrier, results, worker: int) -> None:
         results.put(("error", type(exc).__name__))
 
 
+def _cold_open(path: str, barrier, results) -> None:
+    try:
+        barrier.wait(timeout=30)
+        with TaskInbox(Path(path)):
+            results.put("ok")
+    except Exception as exc:  # noqa: BLE001 - report child errors
+        results.put(repr(exc))
+
+
+def test_concurrent_cold_start(tmp_path: Path) -> None:
+    ctx = multiprocessing.get_context("spawn")
+    for trial in range(2):
+        barrier = ctx.Barrier(16)
+        results = ctx.Queue()
+        processes = [ctx.Process(target=_cold_open, args=(str(tmp_path / f"{trial}.db"), barrier, results)) for _ in range(16)]
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(45)
+        try:
+            assert all(process.exitcode == 0 for process in processes)
+            assert [results.get(timeout=5) for _ in processes] == ["ok"] * 16
+        finally:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+                process.join()
+            results.close()
+
+
+def test_initialized_open_does_not_take_write_lock(tmp_path: Path) -> None:
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path):
+        with sqlite3.connect(path, isolation_level=None) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            try:
+                with TaskInbox(path):
+                    pass
+            finally:
+                writer.rollback()
+
+
 def test_enqueue_idempotent_and_conflict(tmp_path: Path) -> None:
     with TaskInbox(tmp_path / "inbox.db") as inbox:
         first = inbox.enqueue(1, "codex", {"b": 2, "a": 1})

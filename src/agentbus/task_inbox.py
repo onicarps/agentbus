@@ -75,7 +75,27 @@ class TaskInbox:
         # other file creation in multithreaded processes.
         previous_umask = os.umask(0o077)
         try:
-            self._initialize(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            from agentbus.restore_lock import _lock
+
+            lock_path = path.parent / ("inbox_init.lock" if path.name == "task_inbox.db" else path.name + ".init.lock")
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("inbox initialization lock must be a regular file without hard links")
+                deadline = time.monotonic() + 30
+                while True:
+                    try:
+                        _lock(fd, exclusive=True)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("inbox initialization lock deadline exceeded") from None
+                        time.sleep(0.02)
+                self._initialize(path)
+            finally:
+                os.close(fd)
         except BaseException:
             if self._restore_lock_fd is not None:
                 os.close(self._restore_lock_fd)
@@ -245,8 +265,16 @@ class TaskInbox:
             self._conn.execute("PRAGMA user_version = 4")
 
         try:
-            self._write(initialize)
-            self._write(self._protect_clock_audit)
+            if version == 4:
+                initialize()
+            else:
+                self._write(initialize)
+            triggers = {row[0] for row in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN "
+                "('task_clock_audit_no_update', 'task_clock_audit_no_delete')"
+            )}
+            if len(triggers) != 2:
+                self._write(self._protect_clock_audit)
             self._secure_sidecars(path)
         except BaseException:
             self._conn.close()
