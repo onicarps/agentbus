@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -36,11 +37,19 @@ def test_shadow_routes_and_detects_damage(tmp_path: Path) -> None:
             assert not any(vars(report).values())
             store._conn.execute("UPDATE inbox_outbox SET envelope_json=NULL WHERE state='DELIVERED'")
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox._conn)).values())
+            key1 = tuple(inbox._conn.execute("SELECT event_id,recipient FROM task_inbox WHERE task_id=1").fetchone())
+            key2 = tuple(inbox._conn.execute("SELECT event_id,recipient FROM task_inbox WHERE task_id=2").fetchone())
+            key3 = tuple(inbox._conn.execute("SELECT event_id,recipient FROM task_inbox WHERE task_id=3").fetchone())
+            key4 = tuple(inbox._conn.execute("SELECT event_id,recipient FROM task_inbox WHERE task_id=4").fetchone())
             inbox._conn.execute("UPDATE task_inbox SET envelope_json='{}' WHERE task_id=1")
-            assert verify_inbox_shadow_parity(store._conn, inbox._conn).digest_mismatch
+            assert verify_inbox_shadow_parity(store._conn, inbox._conn).digest_mismatch == (key1,)
             inbox._conn.execute("PRAGMA foreign_keys=OFF")
             inbox._conn.execute("DELETE FROM task_inbox WHERE task_id=2")
-            assert verify_inbox_shadow_parity(store._conn, inbox._conn).missing_inbox
+            assert verify_inbox_shadow_parity(store._conn, inbox._conn).missing_inbox == (key2,)
+            inbox._conn.execute("UPDATE task_inbox SET status='QUARANTINE' WHERE task_id=3")
+            assert verify_inbox_shadow_parity(store._conn, inbox._conn).state_divergence == (key3,)
+            store._conn.execute("DELETE FROM inbox_outbox WHERE event_id=? AND recipient=?", key4)
+            assert verify_inbox_shadow_parity(store._conn, inbox._conn).orphan_inbox == (key4,)
         with pytest.raises(ValueError, match="must not exist"):
             initialize_shadow(path)
     finally:
@@ -59,7 +68,7 @@ def test_shadow_detects_missing_capture(tmp_path: Path) -> None:
         )
         store._conn.execute("DELETE FROM inbox_outbox")
         store._conn.commit()
-        with sqlite3.connect(path) as inbox:
+        with closing(sqlite3.connect(path)) as inbox:
             assert verify_inbox_shadow_parity(store._conn, inbox).missing_capture
     finally:
         store.close()
@@ -89,7 +98,7 @@ def test_watermark_and_route_archetypes(tmp_path: Path) -> None:
         store._conn.execute("UPDATE events SET status='PUBLISHED' WHERE event_id=?", (approval,))
         store._conn.commit()
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 4
-        with sqlite3.connect(path) as inbox:
+        with closing(sqlite3.connect(path)) as inbox:
             assert verify_inbox_shadow_parity(store._conn, inbox).missing_capture == ((historical, "codex"),)
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=historical)).values())
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=approval)).values())
@@ -123,3 +132,26 @@ def test_shadow_initialization_cleans_up_on_failure(tmp_path, monkeypatch):
     assert not any(Path(str(path) + suffix).exists() for suffix in ("", "-wal", "-shm", "-journal"))
     monkeypatch.setattr(task_shadow.TaskInbox, "_write", original)
     initialize_shadow(path)
+
+
+def test_shadow_matches_sqlite_json_and_whitespace(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    path = tmp_path / "shadow.db"
+    try:
+        install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
+        initialize_shadow(path)
+        for payload in (
+            '{"from":"agy","to":"codex,\\tfactory","summary":"work"}',
+            '{"from":"agy","to":"codex","summary":"work","value":NaN}',
+            '{"from":"agy","to":"codex","summary":"\\nRUNNER_ACK work"}',
+        ):
+            store._conn.execute(
+                "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
+                ("okf/handoff", "agy", "2026-01-01", "1.0", payload, "PUBLISHED", "verified"),
+            )
+        store._conn.commit()
+        route_pending(store._conn, workspace=tmp_path, inbox_path=path, limit=100, high_water_mark=1000)
+        with TaskInbox(path) as inbox:
+            assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox._conn)).values())
+    finally:
+        store.close()

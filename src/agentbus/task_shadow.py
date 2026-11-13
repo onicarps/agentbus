@@ -80,16 +80,16 @@ def verify_inbox_shadow_parity(
         "WHERE topic='okf/handoff' AND event_id > ?", (baseline,)
     ):
         try:
-            payload = json.loads(payload_text)
+            payload = json.loads(payload_text, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
         except (TypeError, ValueError):
             continue
         if not isinstance(payload, dict) or status != "PUBLISHED" or verification != "verified":
             continue
         sender, to, summary = (payload.get(k) for k in ("from", "to", "summary"))
-        if not all(isinstance(x, str) for x in (sender, to, summary)) or sender != producer or not summary.strip() or summary.strip().upper().startswith(prefixes):
+        if not all(isinstance(x, str) for x in (sender, to, summary)) or sender != producer or not summary.strip(" ") or summary.strip(" ").translate(str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")).startswith(prefixes):
             continue
         recipients = routes.get(sender, set())
-        for recipient in recipients if to.strip() == "*" else recipients.intersection(part.strip() for part in to.split(",")):
+        for recipient in recipients if to.strip(" ") == "*" else recipients.intersection(part.strip(" ") for part in to.split(",")):
             expected.add((event_id, recipient))
     outbox = {(event_id, recipient): (body, digest, state) for event_id, recipient, body, digest, state in events_conn.execute(
         "SELECT event_id,recipient,envelope_json,envelope_digest,state FROM inbox_outbox WHERE event_id > ?",

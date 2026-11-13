@@ -458,6 +458,33 @@ def _restore_paths(events: Path, inbox: Path) -> tuple[Path, Path]:
     return tuple(path.with_name(f".{path.name}.staged_rst") for path in (events, inbox))
 
 
+def _preserve_live_event_state(live: Path, staged: Path) -> None:
+    """Carry forward cursor and replay protection state before installing a snapshot."""
+    with closing(sqlite3.connect(staged)) as conn:
+        conn.execute("ATTACH DATABASE ? AS live", (str(live),))
+        with conn:
+            high = conn.execute(
+                "SELECT MAX(COALESCE((SELECT MAX(event_id) FROM live.events), 0), "
+                "COALESCE((SELECT seq FROM live.sqlite_sequence WHERE name='events'), 0), "
+                "COALESCE((SELECT MAX(event_id) FROM main.events), 0), "
+                "COALESCE((SELECT seq FROM main.sqlite_sequence WHERE name='events'), 0))"
+            ).fetchone()[0]
+            conn.execute("UPDATE sqlite_sequence SET seq=? WHERE name='events'", (high,))
+            if conn.execute("SELECT changes()").fetchone()[0] == 0:
+                conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('events', ?)", (high,))
+            conn.execute(
+                "INSERT OR IGNORE INTO identity_nonces(key_id, nonce, timestamp, event_id) "
+                "SELECT key_id, nonce, timestamp, event_id FROM live.identity_nonces"
+            )
+            conn.execute(
+                "INSERT INTO identity_key_high_water(key_id, max_timestamp) "
+                "SELECT key_id, max_timestamp FROM live.identity_key_high_water WHERE 1 "
+                "ON CONFLICT(key_id) DO UPDATE SET max_timestamp=MAX(max_timestamp, excluded.max_timestamp)"
+            )
+    with staged.open("rb") as stream:
+        os.fsync(stream.fileno())
+
+
 def restore_paired_databases(
     workspace: Path, inbox_path: Path, snapshot_path: Path, *, actor: str, reason: str,
     keep_previous: bool = False, allow_cross_workspace_restore: bool = False,
@@ -491,6 +518,7 @@ def restore_paired_databases(
             _copy_restore_file(snapshot / (name + ".bak"), target)
             if _digest(target) != manifest["checksums"][name]:
                 raise ValueError("snapshot changed during restore")
+        _preserve_live_event_state(events, staged[0])
         _prepare_restored_inbox(staged[1], actor=actor, reason=reason,
                                 snapshot_timestamp=manifest["backup_timestamp"],
                                 quarantine_active=quarantine_active)

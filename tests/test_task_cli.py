@@ -115,7 +115,7 @@ def test_external_inbox_cli_respects_workspace_restore_lock(tmp_path):
     try:
         result = runner.invoke(main, ["task", "--inbox", str(path), "list"])
         assert result.exit_code != 0
-        assert isinstance(result.exception, OSError)
+        assert "Database restore is currently in progress" in result.output
     finally:
         release_restore_lock(lock)
 

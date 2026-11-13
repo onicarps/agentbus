@@ -154,7 +154,7 @@ class EventStore:
                 if auto_prune:
                     try:
                         self.prune_expired()
-                    except sqlite3.IntegrityError as exc:
+                    except (sqlite3.IntegrityError, sqlite3.OperationalError) as exc:
                         logging.getLogger(__name__).warning("Startup retention pruning skipped: %s", exc)
             except BaseException:
                 self._conn.close()
@@ -550,8 +550,13 @@ class EventStore:
         cutoff_str = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
         # An empty precheck is only an optimization: all decisions about an
         # actual deletion are made again under the write lock below.
+        tables = {row[0] for row in self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('inbox_capture_meta', 'inbox_outbox')"
+        )}
+        bound = (" AND event_id < COALESCE((SELECT MIN(event_id) FROM inbox_outbox "
+                 "WHERE state='PENDING'), 9223372036854775807)" if len(tables) == 2 else "")
         if self._conn.execute(
-            "SELECT 1 FROM events WHERE timestamp < ? LIMIT 1", (cutoff_str,)
+            "SELECT 1 FROM events WHERE timestamp < ?" + bound + " LIMIT 1", (cutoff_str,)
         ).fetchone() is None:
             return 0
         self._conn.execute("BEGIN IMMEDIATE")

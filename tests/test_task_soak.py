@@ -50,7 +50,7 @@ with sqlite3.connect(sys.argv[1]) as source:
         assert child.returncode == -9
         assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=inbox_path) == 1
-        with sqlite3.connect(inbox_path) as inbox:
+        with closing(sqlite3.connect(inbox_path)) as inbox:
             assert inbox.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 1
         assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "DELIVERED"
     finally:
@@ -121,7 +121,7 @@ def test_burst_drains_without_losing_keys(tmp_path: Path) -> None:
         assert delivered == 40
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox WHERE state!='DELIVERED'").fetchone()[0] == 0
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 0
-        with sqlite3.connect(inbox_path) as inbox:
+        with closing(sqlite3.connect(inbox_path)) as inbox:
             assert inbox.execute("SELECT count(*), count(DISTINCT event_id) FROM task_inbox WHERE status='DONE'").fetchone() == (40, 40)
     finally:
         store.close()
@@ -154,7 +154,7 @@ def test_concurrent_capture_and_shadow_routing_multiple_cycles(tmp_path: Path, m
         monkeypatch.setattr(TaskInbox, "enqueue", coordinated_enqueue)
 
         def publish_batch(start: int) -> None:
-            with sqlite3.connect(store.db_path, timeout=30) as conn:
+            with closing(sqlite3.connect(store.db_path, timeout=30)) as conn:
                 for number in range(start, start + 25):
                     conn.execute(
                         "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
@@ -191,7 +191,7 @@ def test_concurrent_capture_and_shadow_routing_multiple_cycles(tmp_path: Path, m
                     writer.result()
                 while route_pending(store._conn, workspace=tmp_path, inbox_path=inbox_path, limit=100, high_water_mark=1000):
                     pass
-                with sqlite3.connect(inbox_path) as inbox:
+                with closing(sqlite3.connect(inbox_path)) as inbox:
                     assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox)).values())
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 400
     finally:

@@ -68,23 +68,25 @@ CREATE INDEX IF NOT EXISTS idx_events_topic_id ON events(topic, event_id);
 
 SHADOW_SCHEMA = """
 CREATE TABLE IF NOT EXISTS shadow_events (
-  event_id INTEGER PRIMARY KEY,
+  event_id INTEGER NOT NULL,
   recipient TEXT NOT NULL,
   status TEXT NOT NULL,
   reason TEXT NOT NULL,
   checkpoint TEXT NOT NULL,
-  observed_at TEXT NOT NULL
+  observed_at TEXT NOT NULL,
+  PRIMARY KEY (event_id, recipient)
 );
 """
 
 OUTBOX_SCHEMA = """
 CREATE TABLE IF NOT EXISTS outbox (
-  event_id INTEGER PRIMARY KEY,
+  event_id INTEGER NOT NULL,
   recipient TEXT NOT NULL,
   status TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
-  acknowledged_at TEXT
+  acknowledged_at TEXT,
+  PRIMARY KEY (event_id, recipient)
 );
 """
 

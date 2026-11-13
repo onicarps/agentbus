@@ -1108,6 +1108,28 @@ def sla_clear(ctx: click.Context, event_id: int) -> None:
         store.close()
 
 
+def resolve_workspace_from_inbox(inbox_path: Path) -> Path:
+    inbox_path = inbox_path.resolve()
+    if inbox_path.parent.name == ".agentbus":
+        return inbox_path.parent.parent
+    for parent in inbox_path.parents:
+        if (parent / ".agentbus").is_dir():
+            return parent
+    return inbox_path.parent
+
+
+def _task_error(exc: Exception) -> click.ClickException:
+    import errno
+
+    from agentbus.restore_lock import DatabaseLockedError
+
+    if isinstance(exc, TimeoutError):
+        return click.ClickException("Inbox operation timed out due to lock contention; please retry.")
+    if isinstance(exc, DatabaseLockedError) or (isinstance(exc, OSError) and exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)):
+        return click.ClickException("Database restore is currently in progress; please retry shortly.")
+    return click.ClickException(str(exc))
+
+
 @main.group("task")
 @click.option("--inbox", "inbox_path", required=False, type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--workspace", default=None, envvar="AGENTBUS_WORKSPACE")
@@ -1121,7 +1143,7 @@ def task_group(ctx: click.Context, inbox_path: Path | None, workspace: str | Non
     if inbox_path is not None:
         resolved = inbox_path.resolve()
         if not explicit_workspace:
-            target = _cli_workspace(str(resolved.parent.parent if resolved.parent.name == ".agentbus" else resolved.parent))
+            target = _cli_workspace(str(resolve_workspace_from_inbox(resolved)))
         elif not resolved.is_relative_to(target.resolve()):
             raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
     ctx.obj = {"inbox_path": inbox_path, "workspace": target, "explicit_workspace": explicit_workspace}
@@ -1144,7 +1166,7 @@ def task_backup(ctx: click.Context, inbox_path: Path | None, output_path: Path, 
         if (inbox_path is not None and ctx.get_parameter_source("workspace") != click.core.ParameterSource.COMMANDLINE
                 and not ctx.obj["explicit_workspace"]):
             resolved = inbox_path.resolve()
-            target_workspace = _cli_workspace(str(resolved.parent.parent if resolved.parent.name == ".agentbus" else resolved.parent))
+            target_workspace = _cli_workspace(str(resolve_workspace_from_inbox(resolved)))
         result = backup_paired_databases(target_workspace / ".agentbus" / "events.db", path, output_path)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise click.ClickException(str(exc)) from exc
@@ -1175,7 +1197,7 @@ def task_restore(ctx: click.Context, snapshot_dir: Path | None, workspace: str |
     if (inbox_path is not None and ctx.get_parameter_source("workspace") != click.core.ParameterSource.COMMANDLINE
             and not ctx.obj["explicit_workspace"]):
         resolved = inbox_path.resolve()
-        target = _cli_workspace(str(resolved.parent.parent if resolved.parent.name == ".agentbus" else resolved.parent))
+        target = _cli_workspace(str(resolve_workspace_from_inbox(resolved)))
     path = inbox_path or ctx.obj["inbox_path"] or target / ".agentbus" / "task_inbox.db"
     if recover and snapshot_dir is not None:
         raise click.UsageError("--recover cannot be combined with a snapshot")
@@ -1215,8 +1237,8 @@ def task_list(ctx: click.Context, recipient: str | None, status: str | None, aft
         with TaskInbox(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
             rows = inbox.list_tasks(recipient=recipient, status=status, after_id=after_id, limit=limit)
         click.echo(json.dumps(rows))
-    except ValueError as exc:
-        raise click.ClickException(str(exc)) from exc
+    except (ValueError, OSError) as exc:
+        raise _task_error(exc) from exc
 
 
 @task_group.command("show")
@@ -1227,8 +1249,11 @@ def task_show(ctx: click.Context, task_id: int, show_envelope: bool) -> None:
     """Show task details; the envelope is hidden unless explicitly requested."""
     from agentbus.task_inbox import TaskInbox
 
-    with TaskInbox(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
-        row = inbox.task_details(task_id)
+    try:
+        with TaskInbox(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
+            row = inbox.task_details(task_id)
+    except OSError as exc:
+        raise _task_error(exc) from exc
     if row is None:
         raise click.ClickException("task not found")
     if not show_envelope:
@@ -1252,8 +1277,8 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str) -> N
     try:
         with TaskInbox(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
             changed = inbox.redrive_quarantined(task_id, now_ms=int(time.time() * 1000), actor=actor, reason=reason)
-    except ValueError as exc:
-        raise click.ClickException(str(exc)) from exc
+    except (ValueError, OSError) as exc:
+        raise _task_error(exc) from exc
     if not changed:
         raise click.ClickException("task not found or not quarantined")
     click.echo(json.dumps({"task_id": task_id, "status": "READY"}))
@@ -1275,14 +1300,14 @@ def task_clock_recover(ctx: click.Context, inbox_path: Path | None, actor: str, 
     if inbox_path is not None:
         resolved = inbox_path.resolve()
         if not ctx.obj["explicit_workspace"]:
-            target = _cli_workspace(str(resolved.parent.parent if resolved.parent.name == ".agentbus" else resolved.parent))
+            target = _cli_workspace(str(resolve_workspace_from_inbox(resolved)))
         elif not resolved.is_relative_to(target.resolve()):
             raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
     try:
         with TaskInbox(path, workspace=target) as inbox:
             inbox.recover_clock(actor=actor, reason=reason)
-    except ValueError as exc:
-        raise click.ClickException(str(exc)) from exc
+    except (ValueError, OSError) as exc:
+        raise _task_error(exc) from exc
     click.echo(json.dumps({"status": "recovered"}))
 
 
