@@ -965,3 +965,12 @@ def test_protected_ingress_requires_runtime_capability_and_store_event(
         server.server_close()
         server.store.close()
         thread.join(timeout=1)
+
+
+def test_workspace_id_rejects_mismatch_with_trust_state(tmp_path):
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    bootstrap_workspace_identity(tmp_path)
+    (tmp_path / ".agentbus" / "workspace_id").write_text("12345678-1234-4234-8234-123456789abc\n")
+    with pytest.raises(ValueError, match="mismatch between file and trust state"):
+        ensure_workspace_id(tmp_path)

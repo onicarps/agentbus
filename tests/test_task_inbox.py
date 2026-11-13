@@ -613,3 +613,11 @@ def test_workspace_inference_for_nested_and_unmanaged_inboxes(tmp_path):
     with TaskInbox(other / "inbox.db") as inbox:
         assert inbox.workspace is None
         assert not (other / ".agentbus").exists()
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "invalid"])
+def test_invalid_inbox_write_timeout(tmp_path, monkeypatch, value):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        monkeypatch.setenv("AGENTBUS_INBOX_WRITE_TIMEOUT", value)
+        with pytest.raises(ValueError, match="positive finite number"):
+            inbox.enqueue(1, "codex", {})

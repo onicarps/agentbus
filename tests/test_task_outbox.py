@@ -855,3 +855,44 @@ def test_paused_recipients_rotate_with_single_row_page(tmp_path: Path) -> None:
         with TaskInbox(path) as inbox:
             claim = inbox.claim("factory", "worker", now_ms=3)
             assert claim is not None and claim.event_id == 2
+
+
+def test_router_holds_lock_during_routing(tmp_path, monkeypatch):
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    original = TaskInbox.enqueue
+    errors = []
+
+    def paused_enqueue(self, *args, **kwargs):
+        entered.set()
+        if not release.wait(10):
+            raise TimeoutError("router test timed out")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(TaskInbox, "enqueue", paused_enqueue)
+    with __import__("contextlib").closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        publish(store, "pending")
+        path = tmp_path / "inbox.db"
+
+        def route():
+            try:
+                with __import__("contextlib").closing(EventStore(tmp_path, auto_prune=False)) as other:
+                    route_pending(other._conn, workspace=tmp_path, inbox_path=path)
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=route)
+        thread.start()
+        try:
+            assert entered.wait(10)
+            with pytest.raises(OSError):
+                route_pending(store._conn, workspace=tmp_path, inbox_path=path)
+        finally:
+            release.set()
+            thread.join(15)
+        assert not thread.is_alive()
+        assert not errors
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 0

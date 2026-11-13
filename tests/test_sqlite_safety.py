@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from agentbus.sqlite_safety import UnsafeSQLiteRuntimeError, require_safe_sqlite, sqlite_runtime_safe
@@ -36,6 +38,7 @@ def test_store_journal_modes_respect_runtime_guard(tmp_path, monkeypatch):
         EventStore(tmp_path, auto_prune=False)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows defaults to MEMORY journal mode")
 def test_unset_journal_defaults_to_delete_on_unsafe_runtime(tmp_path, monkeypatch, caplog):
     from agentbus.store import EventStore
 

@@ -41,6 +41,11 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
         uuid.UUID(value)
     except (ValueError, TypeError, AttributeError) as exc:
         raise ValueError(f"workspace_id in {target} is not a valid UUID: {value!r}") from exc
+    if preferred is None:
+        from agentbus.identity import configured, load_trust_state
+
+        if configured(workspace) and value != load_trust_state(workspace).workspace_id:
+            raise ValueError("workspace identity mismatch between file and trust state")
     if preferred is not None and value != preferred:
         raise ValueError("workspace identity mismatch or empty workspace_id")
     return value

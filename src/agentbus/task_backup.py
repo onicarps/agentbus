@@ -132,11 +132,13 @@ def validate_paired_backup(backup_dir: Path) -> dict:
                     raise ValueError(f"snapshot generation mismatch for {name}")
         with closing(sqlite3.connect(f"{(backup_dir / 'events.db.bak').as_uri()}?mode=ro&immutable=1", uri=True)) as events, closing(sqlite3.connect(f"{(backup_dir / 'inbox.db.bak').as_uri()}?mode=ro&immutable=1", uri=True)) as inbox:
             epochs = _epochs(events, inbox)
+            has_outbox = events.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'").fetchone()
+            max_pending = events.execute("SELECT max(event_id) FROM inbox_outbox WHERE state='PENDING'").fetchone()[0] if has_outbox else None
         if epochs != manifest["store_epochs"]:
             raise ValueError("snapshot store epochs mismatch")
         event_epochs = epochs["events"]
         max_known = max(event_epochs["latest_event_id"], event_epochs["checkpoint_event_id"])
-        for watermark in (epochs["inbox"]["max_event_id"], event_epochs["max_delivered_event_id"], event_epochs["oldest_pending_event_id"]):
+        for watermark in (epochs["inbox"]["max_event_id"], event_epochs["max_delivered_event_id"], event_epochs["oldest_pending_event_id"], max_pending):
             if watermark is not None and watermark > max_known:
                 raise ValueError("causal generation mismatch")
     except (OSError, KeyError, TypeError, AttributeError, json.JSONDecodeError, sqlite3.DatabaseError) as exc:

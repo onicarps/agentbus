@@ -735,3 +735,24 @@ def test_workspace_id_is_bootstrapped_and_used_for_same_workspace_restore(tmp_pa
         backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
         assert json.loads((backup / "manifest.json").read_text())["workspace_id"] == workspace_id
         _validate_restore_preflight(tmp_path, inbox_path, backup, actor="operator", reason="test", allow_cross_workspace_restore=False)
+
+
+def test_backup_rejects_mixed_pending_outbox_ahead_of_events(tmp_path):
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        store._set_meta("checkpoint_event_id", "1")
+        for event_id in (1, 10):
+            store._conn.execute(
+                "INSERT INTO inbox_outbox(event_id, recipient, envelope_json, state) VALUES(?, ?, ?, ?)",
+                (event_id, "codex", "{}", "PENDING"),
+            )
+        store._conn.commit()
+        inbox_path = tmp_path / "inbox.db"
+        with TaskInbox(inbox_path):
+            pass
+        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        with pytest.raises(ValueError, match="causal generation mismatch"):
+            validate_paired_backup(backup)
+    finally:
+        store.close()

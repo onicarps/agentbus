@@ -234,6 +234,12 @@ Decision: `initiatives/agentbus/decisions/agy-resilient-messaging-go-2026-07-22.
 - Dual workspaces (`projects/agentbus` vs OKF root) for the same swarm  
 - **`tmux send-keys` / stdin injection for autonomous multi-agent turns**  
 
+### Inbox write contention
+
+`AGENTBUS_INBOX_WRITE_TIMEOUT` sets the maximum retry time in seconds for an
+inbox write under SQLite lock contention. It must be a positive finite number;
+the default is 5 seconds on POSIX and 10 seconds on Windows.
+
 ### Experimental inbox clock recovery
 
 If an inbox reports an unhealthy clock, stop its workers and investigate the

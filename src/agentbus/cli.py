@@ -1141,12 +1141,11 @@ def task_group(ctx: click.Context, inbox_path: Path | None, workspace: str | Non
     if inbox_path is None and ctx.invoked_subcommand not in {"clock-recover", "backup", "restore"}:
         raise click.UsageError("--inbox is required")
     explicit_workspace = ctx.get_parameter_source("workspace") == click.core.ParameterSource.COMMANDLINE
-    target = _cli_workspace(workspace)
-    if inbox_path is not None:
-        resolved = inbox_path.resolve()
-        if not explicit_workspace:
-            target = _cli_workspace(str(resolve_workspace_from_inbox(resolved)))
-        elif not resolved.is_relative_to(target.resolve()):
+    if inbox_path is not None and not explicit_workspace:
+        target = _cli_workspace(str(resolve_workspace_from_inbox(inbox_path.resolve())))
+    else:
+        target = _cli_workspace(workspace)
+        if inbox_path is not None and not inbox_path.resolve().is_relative_to(target.resolve()):
             raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
     ctx.obj = {"inbox_path": inbox_path, "workspace": target, "explicit_workspace": explicit_workspace}
 

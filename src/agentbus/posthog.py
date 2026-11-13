@@ -397,25 +397,9 @@ def _atomic_json(path: Path, data: dict[str, Any]) -> None:
 
 
 def workspace_id(workspace: Path) -> str:
-    path = workspace / ".agentbus" / "workspace_id"
-    try:
-        value = path.read_text(encoding="utf-8").strip()
-        return str(uuid.UUID(value))
-    except (OSError, ValueError):
-        value = str(uuid.uuid4())
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            # Avoid two concurrent initializers replacing each other's ID.
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            return str(uuid.UUID(path.read_text(encoding="utf-8").strip()))
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(value + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        _fsync_dir(path.parent)
-        return value
+    from agentbus.workspace_identity import ensure_workspace_id
 
+    return ensure_workspace_id(workspace)
 
 @dataclass
 class Cursor:

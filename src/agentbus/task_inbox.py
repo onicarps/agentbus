@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import random
 import sqlite3
@@ -365,7 +366,14 @@ class TaskInbox:
 
     def _write(self, operation: Callable[[], _T]) -> _T:
         """Retry a complete rolled-back SQLite write within a bounded deadline."""
-        deadline = time.monotonic() + 3.0
+        raw_timeout = os.environ.get("AGENTBUS_INBOX_WRITE_TIMEOUT", "10.0" if os.name == "nt" else "5.0")
+        try:
+            timeout = float(raw_timeout)
+        except ValueError as exc:
+            raise ValueError("AGENTBUS_INBOX_WRITE_TIMEOUT must be a positive finite number") from exc
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("AGENTBUS_INBOX_WRITE_TIMEOUT must be a positive finite number")
+        deadline = time.monotonic() + timeout
         attempt = 0
         while True:
             remaining = deadline - time.monotonic()
