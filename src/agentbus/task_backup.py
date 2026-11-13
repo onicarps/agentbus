@@ -492,6 +492,10 @@ def _preserve_live_inbox_sequence(live: Path, staged: Path) -> None:
     with closing(sqlite3.connect(staged)) as conn:
         conn.execute("ATTACH DATABASE ? AS live", (str(live),))
         with conn:
+            conn.execute(
+                "UPDATE main.task_inbox SET fence=MAX(fence, COALESCE("
+                "(SELECT fence FROM live.task_inbox WHERE task_id=main.task_inbox.task_id), fence))"
+            )
             high = conn.execute(
                 "SELECT MAX(COALESCE((SELECT seq FROM live.sqlite_sequence WHERE name='task_inbox'),0), "
                 "COALESCE((SELECT seq FROM main.sqlite_sequence WHERE name='task_inbox'),0))"

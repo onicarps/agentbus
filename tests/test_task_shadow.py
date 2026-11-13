@@ -74,6 +74,30 @@ def test_shadow_detects_missing_capture(tmp_path: Path) -> None:
         store.close()
 
 
+def test_shadow_detects_unexpected_capture(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    path = tmp_path / "shadow.db"
+    try:
+        install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
+        initialize_shadow(path)
+        store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
+            ("okf/handoff", "agy", "2026-01-01", "1.0", json.dumps({"from": "agy", "to": "codex", "summary": "work"}), "PUBLISHED", "verified"),
+        )
+        event_id = store._conn.execute("SELECT MAX(event_id) FROM events").fetchone()[0]
+        store._conn.execute(
+            "INSERT INTO inbox_outbox(event_id,recipient,state,envelope_json) "
+            "SELECT event_id,'factory',state,envelope_json FROM inbox_outbox WHERE event_id=? AND recipient='codex'",
+            (event_id,),
+        )
+        store._conn.commit()
+        with TaskInbox(path) as inbox:
+            report = verify_inbox_shadow_parity(store._conn, inbox._conn)
+            assert report.unexpected_capture == ((event_id, "factory"),)
+    finally:
+        store.close()
+
+
 def test_watermark_and_route_archetypes(tmp_path: Path) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     path = tmp_path / "shadow.db"
@@ -159,5 +183,12 @@ def test_shadow_matches_sqlite_json_and_whitespace(tmp_path: Path) -> None:
         route_pending(store._conn, workspace=tmp_path, inbox_path=path, limit=100, high_water_mark=1000)
         with TaskInbox(path) as inbox:
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox._conn)).values())
+            expected = [(1, "codex"), (3, "codex")]
+            assert [tuple(row) for row in store._conn.execute(
+                "SELECT event_id,recipient FROM inbox_outbox ORDER BY event_id,recipient"
+            )] == expected
+            assert [tuple(row) for row in inbox._conn.execute(
+                "SELECT event_id,recipient FROM task_inbox ORDER BY event_id,recipient"
+            )] == expected
     finally:
         store.close()

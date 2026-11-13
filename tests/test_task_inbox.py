@@ -68,6 +68,25 @@ def test_sidecar_removed_before_chmod_is_ignored(tmp_path, monkeypatch):
     TaskInbox._secure_sidecars(path)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX sidecar security")
+def test_unlinked_regular_sidecar_is_ignored(tmp_path, monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    path = tmp_path / "inbox.db"
+    sidecar = Path(str(path) + "-wal")
+    sidecar.touch(mode=0o600)
+    real_lstat = os.lstat
+
+    def unlinked_stat(target):
+        if target == sidecar:
+            return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_nlink=0)
+        return real_lstat(target)
+
+    monkeypatch.setattr(os, "lstat", unlinked_stat)
+    TaskInbox._secure_sidecars(path)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX record locks")
 def test_sidecar_check_preserves_record_locks(tmp_path):
     import fcntl
@@ -524,8 +543,8 @@ def test_v2_migration_preserves_tasks_and_audit(tmp_path: Path) -> None:
             CREATE TABLE task_audit (audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
               task_id INTEGER NOT NULL REFERENCES task_inbox(task_id), at_ms INTEGER NOT NULL,
               actor TEXT NOT NULL, operation TEXT NOT NULL, detail_json TEXT NOT NULL);
-            INSERT INTO task_inbox(event_id,recipient,envelope_json,status,available_ms)
-              VALUES(1,'codex','{}','DONE',0);
+            INSERT INTO task_inbox(event_id,recipient,envelope_json,status,available_ms,fence,attempts)
+              VALUES(1,'codex','{"task":1}','DONE',23,7,4);
             INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json)
               VALUES(1,0,'worker','complete','{}');
             PRAGMA user_version=2;
@@ -533,6 +552,9 @@ def test_v2_migration_preserves_tasks_and_audit(tmp_path: Path) -> None:
     path.chmod(0o600)
     with TaskInbox(path) as inbox:
         assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert tuple(inbox._conn.execute(
+            "SELECT event_id,recipient,envelope_json,status,available_ms,fence,attempts FROM task_inbox"
+        ).fetchone()) == (1, "codex", '{"task":1}', "DONE", 23, 7, 4)
         assert (
             inbox._conn.execute("SELECT operation FROM task_audit").fetchone()[0]
             == "complete"

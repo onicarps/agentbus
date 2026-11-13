@@ -50,3 +50,19 @@ def test_existing_wal_switches_to_delete_on_unpatched_runtime(tmp_path, monkeypa
         assert store._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
     finally:
         store.close()
+
+
+def test_unsafe_runtime_rejects_wal_retained_by_open_store(tmp_path, monkeypatch):
+    from agentbus.store import EventStore
+
+    monkeypatch.setenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", "1")
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        monkeypatch.setattr("agentbus.sqlite_safety.sqlite3.sqlite_version_info", (3, 50, 4))
+        monkeypatch.delenv("AGENTBUS_ALLOW_UNSAFE_SQLITE")
+        monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+        with pytest.raises(UnsafeSQLiteRuntimeError):
+            EventStore(tmp_path, auto_prune=False)
+    finally:
+        store.close()

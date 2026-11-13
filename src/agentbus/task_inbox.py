@@ -170,7 +170,9 @@ class TaskInbox:
         self._conn = sqlite3.connect(path, isolation_level=None, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout = 5000")
-        self._conn.execute("PRAGMA synchronous = NORMAL")
+        # An outbox delivery is acknowledged only after this commit; FULL
+        # makes that acknowledgement safe across an OS crash or power loss.
+        self._conn.execute("PRAGMA synchronous = FULL")
         self._conn.execute("PRAGMA foreign_keys = ON")
         try:
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
@@ -349,7 +351,9 @@ class TaskInbox:
                 info = os.lstat(sidecar)
                 if stat.S_ISLNK(info.st_mode):
                     raise ValueError("inbox sidecar must not be a symlink")
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                if info.st_nlink == 0 and stat.S_ISREG(info.st_mode):
+                    continue  # SQLite unlinked the inode during inspection.
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
                     raise ValueError(
                         "inbox sidecar must be a regular file without hard links"
                     )

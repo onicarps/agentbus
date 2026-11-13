@@ -1222,7 +1222,7 @@ def task_restore(ctx: click.Context, snapshot_dir: Path | None, workspace: str |
             click.echo(json.dumps({"snapshot_generation_id": generation,
                                    "previous": str(target / ".agentbus" / ".rollback") if keep_previous else None}))
     except (ValueError, OSError, sqlite3.Error) as exc:
-        raise click.ClickException(str(exc)) from exc
+        raise _task_error(exc) from exc
 
 
 @task_group.command("list")

@@ -3,6 +3,7 @@
 import os
 import secrets
 import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -17,12 +18,21 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
             if configured(workspace):
                 preferred = load_trust_state(workspace).workspace_id
         value = preferred or secrets.token_hex(16)
+        try:
+            uuid.UUID(value)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("workspace_id must be a valid UUID") from exc
         fd, name = tempfile.mkstemp(prefix=".workspace-id-", dir=state)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 stream.write(value + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
             try:
                 os.link(name, target)
+                from agentbus.task_backup import _fsync_directory
+
+                _fsync_directory(state)
             except FileExistsError:
                 pass
         finally:

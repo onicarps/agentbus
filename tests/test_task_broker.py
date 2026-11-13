@@ -50,11 +50,14 @@ def test_closed_session_and_stale_fence(tmp_path, monkeypatch):
         assert cap is not None
         wall[0] += 0.005
         assert inbox.requeue_expired(cap.claim, now_ms=1_000_005, actor="operator")
-        assert broker.claim(session, "alice", "worker") is not None
+        replacement = broker.claim(session, "alice", "worker")
+        assert replacement is not None
         assert not broker.complete(session, cap)
         broker.close_session(session)
         with pytest.raises(PermissionError):
-            broker.renew(session, cap, lease_ms=5)
+            broker.renew(session, replacement, lease_ms=5)
+        with pytest.raises(PermissionError):
+            broker.claim(session, "alice", "worker")
 
 
 def test_forward_wall_clock_jump_latches_and_preserves_lease(tmp_path, monkeypatch, caplog):

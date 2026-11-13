@@ -22,6 +22,7 @@ from agentbus.task_inbox import TaskInbox
 @dataclass(frozen=True)
 class DiscrepancyReport:
     missing_capture: tuple[tuple[int, str], ...]
+    unexpected_capture: tuple[tuple[int, str], ...]
     missing_inbox: tuple[tuple[int, str], ...]
     orphan_inbox: tuple[tuple[int, str], ...]
     digest_mismatch: tuple[tuple[int, str], ...]
@@ -100,6 +101,8 @@ def verify_inbox_shadow_parity(
         (baseline,),
     )}
     missing_capture = expected - outbox.keys()
+    retained = {row[0] for row in events_conn.execute("SELECT event_id FROM events WHERE event_id > ?", (baseline,))}
+    unexpected_capture = {key for key in outbox.keys() - expected if key[0] in retained}
     missing_inbox = {key for key, (_, _, state) in outbox.items() if state in ("PENDING", "DELIVERED") and key not in inbox}
     orphan = inbox.keys() - outbox.keys()
     mismatch = set()
@@ -113,4 +116,4 @@ def verify_inbox_shadow_parity(
             actual = hashlib.sha256(inbox_body.encode("utf-8")).hexdigest()
             if digest != actual or (body is not None and hashlib.sha256(body.encode("utf-8")).hexdigest() != digest):
                 mismatch.add(key)
-    return DiscrepancyReport(*(tuple(sorted(keys)) for keys in (missing_capture, missing_inbox, orphan, mismatch, divergence)))
+    return DiscrepancyReport(*(tuple(sorted(keys)) for keys in (missing_capture, unexpected_capture, missing_inbox, orphan, mismatch, divergence)))

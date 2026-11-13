@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 from contextlib import closing
 
 import pytest
@@ -15,6 +16,34 @@ from agentbus.task_backup import (
 )
 from agentbus.task_inbox import TaskInbox
 from agentbus.task_outbox import install_capture
+
+
+def test_workspace_identity_rejects_invalid_preferred_id(tmp_path):
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    with pytest.raises(ValueError, match="valid UUID"):
+        ensure_workspace_id(tmp_path, preferred="not-a-uuid")
+    assert not (tmp_path / ".agentbus" / "workspace_id").exists()
+
+
+def test_restore_does_not_reuse_live_claim_fence(tmp_path):
+    from agentbus.task_backup import restore_paired_databases
+
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
+        with TaskInbox(inbox_path) as inbox:
+            inbox.enqueue(1, "codex", {})
+        snapshot = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+    with TaskInbox(inbox_path) as inbox:
+        stale = inbox.claim("codex", "worker")
+        assert stale is not None
+    restore_paired_databases(tmp_path, inbox_path, snapshot, actor="op", reason="test")
+    with TaskInbox(inbox_path) as inbox:
+        current = inbox.claim("codex", "worker")
+        assert current is not None and current.fence > stale.fence
+        assert not inbox.complete(stale, now_ms=int(time.time() * 1000))
+        assert inbox.task_details(current.task_id)["status"] == "CLAIMED"
 
 
 def test_backup_without_optional_outbox(tmp_path, monkeypatch):

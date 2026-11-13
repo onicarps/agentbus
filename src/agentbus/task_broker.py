@@ -51,7 +51,7 @@ class TaskBroker:
             raise ValueError("worker_id is required")
         # A distinct owner prevents workers using the same label from sharing a lease.
         owner = f"{worker_id}:{secrets.token_urlsafe(16)}"
-        claim = self._inbox.claim(recipient, owner, now_ms=int(time.time() * 1000), lease_ms=lease_ms)
+        claim = self._inbox.claim(recipient, owner, lease_ms=lease_ms)
         if claim is None:
             return None
         token = secrets.token_urlsafe(32)
