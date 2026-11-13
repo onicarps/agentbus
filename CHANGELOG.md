@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.30.0] - 2026-11-13
+
+### Added
+
+- Durable task inbox with fenced leases, outbox routing, backpressure controls,
+  paired backup and recovery, and shadow-mode evaluation.
+- SQLite runtime safety checks and restore locking for the event store and inbox.
+
 ## [0.29.0] - 2026-10-30
 
 ### Added — Hermetic sandboxed multi-agent swarm testing & expanded client discovery
