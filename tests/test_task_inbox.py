@@ -1,6 +1,8 @@
 import multiprocessing
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -108,7 +110,13 @@ def test_initialized_open_does_not_take_write_lock(tmp_path: Path) -> None:
             writer.execute("BEGIN IMMEDIATE")
             try:
                 with TaskInbox(path):
-                    pass
+                    if os.name == "posix":
+                        # SQLite holds a read lock in its SHARED byte range.
+                        probe = subprocess.run(
+                            [sys.executable, "-c", "import fcntl,os,sys; f=os.open(sys.argv[1],os.O_RDWR); fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1,0x40000002)", str(path)],
+                            capture_output=True, check=False,
+                        )
+                        assert probe.returncode != 0 and b"BlockingIOError" in probe.stderr
             finally:
                 writer.rollback()
 

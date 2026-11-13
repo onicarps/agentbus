@@ -416,11 +416,16 @@ def run_simulation(fixture: SimulationFixture) -> dict[str, Any]:
         try:
             _wait_for_ready(proc, ready)
             exit_code = _kill_child(proc)
-        except Exception:
-            if proc.poll() is None:
-                proc.kill()
+        finally:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
                 proc.wait(timeout=5)
-            raise
+            finally:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
 
         harden_file_permissions(fixture.source_db)
         if fixture.mode == "split_store":

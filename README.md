@@ -578,3 +578,7 @@ Explore complete, ready-to-run examples in the **[`examples/`](examples/)** fold
 ## License
 
 MIT - see [LICENSE](LICENSE).
+
+### SQLite runtime and journal mode
+
+EventStore WAL mode requires SQLite 3.44.6–3.44.x, 3.50.7–3.50.x, or 3.51.3 and later. On an older or otherwise unpatched runtime, set `AGENTBUS_SQLITE_JOURNAL=DELETE` to switch an existing WAL database and operate without WAL. `AGENTBUS_ALLOW_UNSAFE_SQLITE=1` overrides the WAL safety check for non-authoritative use; it does not patch SQLite. Durable TaskInbox uses WAL and has its own runtime safety requirements.

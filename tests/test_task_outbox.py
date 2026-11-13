@@ -373,6 +373,16 @@ def test_prune_preserves_expired_quarantine_payloads(tmp_path: Path, monkeypatch
         assert redrive_quarantined(
             store._conn, event.event_id, "codex", actor="operator", reason="expired"
         )
+        retained = store._conn.execute(
+            "SELECT envelope_json FROM inbox_outbox WHERE event_id=?", (event.event_id,)
+        ).fetchone()[0]
+        fresh = tmp_path / "fresh.db"
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=fresh) >= 1
+        with TaskInbox(fresh) as inbox:
+            delivered = inbox._conn.execute(
+                "SELECT envelope_json FROM task_inbox WHERE event_id=? AND recipient='codex'", (event.event_id,)
+            ).fetchone()
+            assert json.loads(delivered[0]) == json.loads(retained)
     finally:
         store.close()
 

@@ -126,7 +126,8 @@ def test_command_inbox_override_selects_and_checks_workspace(tmp_path, monkeypat
     root = tmp_path / "other"
     inbox = root / ".agentbus" / "task_inbox.db"
     inbox.parent.mkdir(parents=True)
-    inbox.touch()
+    inbox.write_bytes(b"not a sqlite database")
+    inbox.chmod(0o600)
     checked = []
     calls = []
     monkeypatch.setenv("AGENTBUS_WORKSPACE", str(tmp_path))
@@ -146,6 +147,13 @@ def test_command_inbox_override_selects_and_checks_workspace(tmp_path, monkeypat
     result = runner.invoke(main, ["task", "restore", "--inbox", str(inbox), "--recover"])
     assert result.exit_code == 0, result.output
     assert calls[-1] == (root, inbox)
+    result = runner.invoke(main, ["task", "--inbox", str(inbox), "backup", "--out", str(tmp_path / "snapshot")])
+    assert result.exit_code == 0, result.output
+    assert calls[-1] == (root / ".agentbus" / "events.db", inbox)
+    result = runner.invoke(main, ["task", "--inbox", str(inbox), "restore", "--recover"])
+    assert result.exit_code == 0, result.output
+    assert calls[-1] == (root, inbox)
     result = runner.invoke(main, ["task", "--inbox", str(inbox), "list"])
-    assert result.exit_code != 0  # touched file is not an initialized inbox
+    assert result.exit_code != 0
+    assert "file is not a database" in result.output
     assert root in checked

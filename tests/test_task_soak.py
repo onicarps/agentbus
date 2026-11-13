@@ -209,11 +209,12 @@ def test_killed_restore_recovers_pair_at_startup(tmp_path: Path, phase: str) -> 
         install_capture(store._conn, [("codex", "agy")])
         _insert(store, 1)
         with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
-            inbox.enqueue(1, "codex", {"body": "snapshot"})
+            inbox.enqueue(1, "codex", json.loads(store._conn.execute("SELECT envelope_json FROM inbox_outbox WHERE event_id=1 AND recipient='codex'").fetchone()[0]))
         backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
         _insert(store, 2)
+        live_envelope = json.loads(store._conn.execute("SELECT envelope_json FROM inbox_outbox WHERE event_id=2 AND recipient='codex'").fetchone()[0])
     with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
-        inbox.enqueue(2, "codex", {"body": "live"})
+        inbox.enqueue(2, "codex", live_envelope)
     with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as conn:
         expected_events = conn.execute("SELECT event_id, payload FROM events ORDER BY event_id").fetchall()
         expected_outbox = conn.execute("SELECT event_id, recipient, state, envelope_json FROM inbox_outbox ORDER BY event_id, recipient").fetchall()
@@ -269,4 +270,6 @@ except OSError:
             assert [tuple(row) for row in inbox._conn.execute("SELECT event_id, recipient, status, envelope_json FROM task_inbox ORDER BY event_id")] == expected_tasks
             assert inbox._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert store._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=inbox_path) == 2
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox WHERE state != 'DELIVERED'").fetchone()[0] == 0
     assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()

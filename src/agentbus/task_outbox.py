@@ -429,16 +429,16 @@ def adopt_quarantined(
 
     # Serialize retries through receipt creation and source finalization. The
     # reservation was committed first, so a crash still leaves a replay token.
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        reservation = connection.execute(
-            "SELECT token FROM inbox_outbox_adoption WHERE event_id=? AND recipient=? AND state='ADOPTING'",
-            (event_id, recipient),
-        ).fetchone()
-        if reservation is None or reservation[0] != token:
-            raise ValueError("adoption reservation changed")
+    with TaskInbox(inbox_path, workspace=workspace) as inbox:
+        connection.execute("BEGIN IMMEDIATE")
         try:
-            with TaskInbox(inbox_path, workspace=workspace) as inbox:
+            reservation = connection.execute(
+                "SELECT token FROM inbox_outbox_adoption WHERE event_id=? AND recipient=? AND state='ADOPTING'",
+                (event_id, recipient),
+            ).fetchone()
+            if reservation is None or reservation[0] != token:
+                raise ValueError("adoption reservation changed")
+            try:
                 def replace() -> None:
                     inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_adoption_receipts (token TEXT PRIMARY KEY, event_id INTEGER NOT NULL, recipient TEXT NOT NULL, digest TEXT NOT NULL)")
                     receipt = inbox._conn.execute("SELECT event_id,recipient,digest FROM task_adoption_receipts WHERE token=?", (token,)).fetchone()
@@ -453,20 +453,20 @@ def adopt_quarantined(
                     inbox._audit(current["task_id"], int(time.time()*1000), actor, "adopt", {"reason": reason, "token": token, "previous_digest": hashlib.sha256(current["envelope_json"].encode("utf-8")).hexdigest(), "digest": digest})
                     inbox._conn.execute("INSERT INTO task_adoption_receipts VALUES (?,?,?,?)", (token,event_id,recipient,digest))
                 inbox._write(replace)
-        except _IneligibleAdoption:
-            connection.execute(
-                "DELETE FROM inbox_outbox_adoption WHERE event_id=? AND recipient=? AND token=? AND state='ADOPTING'",
-                (event_id, recipient, token),
-            )
+            except _IneligibleAdoption:
+                connection.execute(
+                    "DELETE FROM inbox_outbox_adoption WHERE event_id=? AND recipient=? AND token=? AND state='ADOPTING'",
+                    (event_id, recipient, token),
+                )
+                connection.commit()
+                raise
+            cursor = connection.execute("UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? WHERE event_id=? AND recipient=? AND state IN ('QUARANTINE','QUARANTINED_DETACHED')", (body,digest,event_id,recipient))
+            if cursor.rowcount != 1:
+                raise ValueError("adoption source state changed")
+            connection.execute("UPDATE inbox_outbox_adoption SET state='ADOPTED' WHERE event_id=? AND recipient=? AND token=?", (event_id,recipient,token))
+            connection.execute("INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) VALUES(?,?,?,'adopt',?)", (event_id,recipient,actor,reason))
             connection.commit()
+            return True
+        except BaseException:
+            connection.rollback()
             raise
-        cursor = connection.execute("UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? WHERE event_id=? AND recipient=? AND state IN ('QUARANTINE','QUARANTINED_DETACHED')", (body,digest,event_id,recipient))
-        if cursor.rowcount != 1:
-            raise ValueError("adoption source state changed")
-        connection.execute("UPDATE inbox_outbox_adoption SET state='ADOPTED' WHERE event_id=? AND recipient=? AND token=?", (event_id,recipient,token))
-        connection.execute("INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) VALUES(?,?,?,'adopt',?)", (event_id,recipient,actor,reason))
-        connection.commit()
-        return True
-    except BaseException:
-        connection.rollback()
-        raise

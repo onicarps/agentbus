@@ -90,7 +90,8 @@ def test_watermark_and_route_archetypes(tmp_path: Path) -> None:
         install_capture(store._conn, [("codex", "agy"), ("pi", "agy")])
         initialize_shadow(path)
         approval = insert({"from": "agy", "to": "codex", "summary": "approve"}, "PENDING_APPROVAL")
-        insert({"from": "agy", "to": "codex,pi", "summary": "broadcast"})
+        broadcast = insert({"from": "agy", "to": "*", "summary": "broadcast"})
+        assert {row[0] for row in store._conn.execute("SELECT routing_type FROM event_recipients WHERE event_id=?", (broadcast,))} == {"BROADCAST"}
         insert({"from": "agy", "to": "pi", "summary": "resume", "resume": {"event_id": 1}})
         insert({"from": "agy", "to": "codex", "summary": "RUNNER_ACK: control"})
         insert({"from": "agy", "to": "codex", "summary": "unverified"}, verification="legacy_unverified")

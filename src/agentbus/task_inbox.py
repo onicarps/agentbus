@@ -148,16 +148,24 @@ class TaskInbox:
     def _initialize(self, path: Path) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        # The surrounding workspace is cooperative; this is not an RBAC boundary.
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        # Inspect existing files without closing a descriptor: POSIX close can
+        # release SQLite locks held by another connection in this process.
         try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError("inbox must be a regular file without hard links")
-            if os.name != "nt" and info.st_mode & 0o077:
-                raise ValueError("inbox file permissions must be private")
-        finally:
-            os.close(fd)
+            info = os.lstat(path)
+        except FileNotFoundError:
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            except FileExistsError:
+                info = os.lstat(path)
+            else:
+                try:
+                    info = os.fstat(fd)
+                finally:
+                    os.close(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("inbox must be a regular file without hard links")
+        if os.name != "nt" and info.st_mode & 0o077:
+            raise ValueError("inbox file permissions must be private")
         self._secure_sidecars(path)
         self._conn = sqlite3.connect(path, isolation_level=None, timeout=5.0)
         self._conn.row_factory = sqlite3.Row

@@ -1121,8 +1121,10 @@ def resolve_workspace_from_inbox(inbox_path: Path) -> Path:
 def _task_error(exc: Exception) -> click.ClickException:
     import errno
 
-    from agentbus.restore_lock import DatabaseLockedError
+    from agentbus.restore_lock import DatabaseInconsistentError, DatabaseLockedError
 
+    if isinstance(exc, DatabaseInconsistentError):
+        return click.ClickException(f"{exc} Manual recovery is required; inspect the restore journal and recover the database pair.")
     if isinstance(exc, TimeoutError):
         return click.ClickException("Inbox operation timed out due to lock contention; please retry.")
     if isinstance(exc, DatabaseLockedError) or (isinstance(exc, OSError) and exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)):
@@ -1162,7 +1164,7 @@ def task_backup(ctx: click.Context, inbox_path: Path | None, output_path: Path, 
     if path is None:
         raise click.UsageError("--inbox is required")
     try:
-        target_workspace = _cli_workspace(workspace) if workspace else ctx.obj["workspace"]
+        target_workspace = _cli_workspace(workspace) if ctx.get_parameter_source("workspace") == click.core.ParameterSource.COMMANDLINE else ctx.obj["workspace"]
         if (inbox_path is not None and ctx.get_parameter_source("workspace") != click.core.ParameterSource.COMMANDLINE
                 and not ctx.obj["explicit_workspace"]):
             resolved = inbox_path.resolve()
@@ -1193,7 +1195,7 @@ def task_restore(ctx: click.Context, snapshot_dir: Path | None, workspace: str |
 
     from agentbus.task_backup import recover_interrupted_restore, restore_paired_databases
 
-    target = _cli_workspace(workspace) if workspace else ctx.obj["workspace"]
+    target = _cli_workspace(workspace) if ctx.get_parameter_source("workspace") == click.core.ParameterSource.COMMANDLINE else ctx.obj["workspace"]
     if (inbox_path is not None and ctx.get_parameter_source("workspace") != click.core.ParameterSource.COMMANDLINE
             and not ctx.obj["explicit_workspace"]):
         resolved = inbox_path.resolve()
@@ -1237,7 +1239,7 @@ def task_list(ctx: click.Context, recipient: str | None, status: str | None, aft
         with TaskInbox(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
             rows = inbox.list_tasks(recipient=recipient, status=status, after_id=after_id, limit=limit)
         click.echo(json.dumps(rows))
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
 
 
@@ -1252,7 +1254,7 @@ def task_show(ctx: click.Context, task_id: int, show_envelope: bool) -> None:
     try:
         with TaskInbox(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
             row = inbox.task_details(task_id)
-    except OSError as exc:
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
     if row is None:
         raise click.ClickException("task not found")
@@ -1277,7 +1279,7 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str) -> N
     try:
         with TaskInbox(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
             changed = inbox.redrive_quarantined(task_id, now_ms=int(time.time() * 1000), actor=actor, reason=reason)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
     if not changed:
         raise click.ClickException("task not found or not quarantined")

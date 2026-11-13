@@ -652,10 +652,14 @@ def test_restore_preserves_live_sequence_and_replay_state(tmp_path):
 
     store = EventStore(tmp_path, auto_prune=False)
     inbox_path = tmp_path / "inbox.db"
-    with TaskInbox(inbox_path):
-        pass
+    store._conn.execute("INSERT INTO events(topic, producer_id, timestamp, schema_version, payload) VALUES ('t', 'p', '2026', '1', '{}')")
+    store._conn.commit()
+    with TaskInbox(inbox_path) as inbox:
+        inbox.enqueue(1, "codex", {"snapshot": True})
     (tmp_path / ".agentbus" / "workspace_id").write_text("source\n")
     snapshot = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+    with TaskInbox(inbox_path) as inbox:
+        live_id = inbox.enqueue(1, "agy", {"live": True})
     store._conn.execute("INSERT INTO identity_nonces VALUES ('key', 'nonce', '2026-01-01', NULL)")
     store._conn.execute("INSERT INTO identity_key_high_water VALUES ('key', '2026-01-01')")
     store._conn.execute("INSERT INTO events(topic, producer_id, timestamp, schema_version, payload) VALUES ('t', 'p', '2026', '1', '{}')")
@@ -664,6 +668,8 @@ def test_restore_preserves_live_sequence_and_replay_state(tmp_path):
     store._conn.commit()
     store.close()
     restore_paired_databases(tmp_path, inbox_path, snapshot, actor="op", reason="test")
+    with TaskInbox(inbox_path) as inbox:
+        assert inbox.enqueue(1, "pi", {"after": True}) > live_id
     with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as conn:
         assert conn.execute("SELECT nonce FROM identity_nonces WHERE key_id='key'").fetchone() == ("nonce",)
         assert conn.execute("SELECT max_timestamp FROM identity_key_high_water WHERE key_id='key'").fetchone() == ("2026-01-01",)

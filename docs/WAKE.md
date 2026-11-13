@@ -254,3 +254,7 @@ For shadow parity, `since_event_id` is an exclusive event creation baseline
 applied to events, outbox, and inbox alike. An approval published later for an
 older event remains excluded; choose a baseline before the oldest pending
 approval of interest, or omit it to check all retained history.
+
+### SQLite runtime and journal mode
+
+EventStore WAL mode requires SQLite 3.44.6–3.44.x, 3.50.7–3.50.x, or 3.51.3 and later. On an older or otherwise unpatched runtime, set `AGENTBUS_SQLITE_JOURNAL=DELETE` to switch an existing WAL database and operate without WAL. `AGENTBUS_ALLOW_UNSAFE_SQLITE=1` overrides the WAL safety check for non-authoritative use; it does not patch SQLite. Durable TaskInbox uses WAL and has its own runtime safety requirements.

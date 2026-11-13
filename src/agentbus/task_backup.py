@@ -447,10 +447,12 @@ def _abort_early_restore(state_dir: Path, journal: dict, events: Path, inbox: Pa
 
 def _copy_restore_file(source: Path, target: Path) -> None:
     """Create a durable private file beside its eventual destination."""
-    with source.open("rb") as original, target.open("xb") as output:
-        shutil.copyfileobj(original, output)
-        output.flush()
-        os.fsync(output.fileno())
+    with source.open("rb") as original:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as output:
+            shutil.copyfileobj(original, output)
+            output.flush()
+            os.fsync(output.fileno())
     _fsync_directory(target.parent)
 
 
@@ -481,6 +483,21 @@ def _preserve_live_event_state(live: Path, staged: Path) -> None:
                 "SELECT key_id, max_timestamp FROM live.identity_key_high_water WHERE 1 "
                 "ON CONFLICT(key_id) DO UPDATE SET max_timestamp=MAX(max_timestamp, excluded.max_timestamp)"
             )
+    with staged.open("rb") as stream:
+        os.fsync(stream.fileno())
+
+
+def _preserve_live_inbox_sequence(live: Path, staged: Path) -> None:
+    """Prevent reuse of task IDs issued after the snapshot."""
+    with closing(sqlite3.connect(staged)) as conn:
+        conn.execute("ATTACH DATABASE ? AS live", (str(live),))
+        with conn:
+            high = conn.execute(
+                "SELECT MAX(COALESCE((SELECT seq FROM live.sqlite_sequence WHERE name='task_inbox'),0), "
+                "COALESCE((SELECT seq FROM main.sqlite_sequence WHERE name='task_inbox'),0))"
+            ).fetchone()[0]
+            if conn.execute("UPDATE sqlite_sequence SET seq=? WHERE name='task_inbox'", (high,)).rowcount == 0:
+                conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_inbox', ?)", (high,))
     with staged.open("rb") as stream:
         os.fsync(stream.fileno())
 
@@ -519,6 +536,7 @@ def restore_paired_databases(
             if _digest(target) != manifest["checksums"][name]:
                 raise ValueError("snapshot changed during restore")
         _preserve_live_event_state(events, staged[0])
+        _preserve_live_inbox_sequence(inbox, staged[1])
         _prepare_restored_inbox(staged[1], actor=actor, reason=reason,
                                 snapshot_timestamp=manifest["backup_timestamp"],
                                 quarantine_active=quarantine_active)

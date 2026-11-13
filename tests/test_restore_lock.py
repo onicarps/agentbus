@@ -22,13 +22,13 @@ def test_native_restore_lock_path_when_os_name_is_mocked(tmp_path):
 def test_exclusive_lock_conflicts_with_lifetime_shared_lock(tmp_path):
     shared = acquire_shared_restore_lock(tmp_path)
     try:
-        with pytest.raises(OSError):
+        with pytest.raises((BlockingIOError, PermissionError)):
             acquire_exclusive_restore_lock(tmp_path)
     finally:
         release_restore_lock(shared)
     exclusive = acquire_exclusive_restore_lock(tmp_path)
     try:
-        with pytest.raises(OSError):
+        with pytest.raises((BlockingIOError, PermissionError)):
             acquire_shared_restore_lock(tmp_path)
     finally:
         release_restore_lock(exclusive)
