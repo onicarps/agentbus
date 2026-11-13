@@ -120,7 +120,8 @@ def test_twelve_workers_claim_renew_complete_and_reopen(tmp_path):
         for event_id in range(1, 1201):
             inbox.enqueue(event_id, "codex", {"event": event_id})
     results = _workers(path, "work", 12)
-    assert all(row["exit_code"] == 0 for row in results), results
+    bad = [row for row in results if row["exit_code"] != 0]
+    assert not bad, bad
     assert sum(row["done"] for row in results) == 1200
     with TaskInbox(path) as inbox:
         assert inbox._conn.execute(

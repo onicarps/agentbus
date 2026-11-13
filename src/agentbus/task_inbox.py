@@ -366,7 +366,7 @@ class TaskInbox:
 
     def _write(self, operation: Callable[[], _T]) -> _T:
         """Retry a complete rolled-back SQLite write within a bounded deadline."""
-        raw_timeout = os.environ.get("AGENTBUS_INBOX_WRITE_TIMEOUT", "10.0" if os.name == "nt" else "5.0")
+        raw_timeout = os.environ.get("AGENTBUS_INBOX_WRITE_TIMEOUT", "10.0")
         try:
             timeout = float(raw_timeout)
         except ValueError as exc:

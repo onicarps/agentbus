@@ -238,7 +238,7 @@ Decision: `initiatives/agentbus/decisions/agy-resilient-messaging-go-2026-07-22.
 
 `AGENTBUS_INBOX_WRITE_TIMEOUT` sets the maximum retry time in seconds for an
 inbox write under SQLite lock contention. It must be a positive finite number;
-the default is 5 seconds on POSIX and 10 seconds on Windows.
+the default is 10 seconds on all platforms.
 
 ### Experimental inbox clock recovery
 
