@@ -242,21 +242,29 @@ def _route_pending_locked(
         raise ValueError("high_water_mark must be a positive integer")
     if connection.in_transaction:
         raise ValueError("router requires no active source transaction")
-    # Snapshot outbox rows and separately stored artifacts together before
-    # touching inbox.db. Source pruning may proceed after another router acks.
+    # Persist a round-robin cursor so a small page cannot repeatedly choose a
+    # saturated recipient ahead of other paused recipients.
+    connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_router_cursor "
+                       "(singleton INTEGER PRIMARY KEY CHECK(singleton=1), recipient TEXT NOT NULL)")
+    connection.commit()
+    # Snapshot rows and artifacts together before touching inbox.db.
     connection.execute("BEGIN")
     try:
+        row = connection.execute("SELECT recipient FROM inbox_outbox_router_cursor WHERE singleton=1").fetchone()
+        last_recipient = row[0] if row else ""
         rows = connection.execute(
-            "SELECT o.event_id,o.recipient,o.envelope_json,e.status FROM inbox_outbox o "
-            "LEFT JOIN events e ON e.event_id=o.event_id "
-            "WHERE o.state='PENDING' ORDER BY EXISTS (SELECT 1 FROM inbox_outbox_backpressure prior "
+            "WITH candidates AS (SELECT o.event_id,o.recipient,o.envelope_json,e.status, "
+            "EXISTS (SELECT 1 FROM inbox_outbox_backpressure prior "
             "JOIN inbox_outbox pending ON pending.event_id=prior.event_id AND pending.recipient=prior.recipient "
-            "WHERE prior.recipient=o.recipient AND prior.event_id<=o.event_id AND pending.state='PENDING'), "
-            "o.event_id,o.recipient LIMIT ?",
-            (limit,),
+            "WHERE prior.recipient=o.recipient AND prior.event_id<=o.event_id AND pending.state='PENDING') AS paused "
+            "FROM inbox_outbox o LEFT JOIN events e ON e.event_id=o.event_id WHERE o.state='PENDING') "
+            "SELECT event_id,recipient,envelope_json,status,paused FROM candidates "
+            "ORDER BY paused, CASE WHEN paused THEN recipient<=? ELSE 0 END, "
+            "CASE WHEN paused THEN recipient ELSE '' END,event_id,recipient LIMIT ?",
+            (last_recipient, limit),
         ).fetchall()
         prepared = []
-        for event_id, recipient, envelope_json, event_status in rows:
+        for event_id, recipient, envelope_json, event_status, paused in rows:
             envelope = json.loads(envelope_json)
             artifact_rows = connection.execute(
                 "SELECT type,name,content_blob FROM artifacts WHERE event_id=? ORDER BY id",
@@ -267,7 +275,7 @@ def _route_pending_locked(
                     {"type": row[0], "name": row[1], "content": row[2]}
                     for row in artifact_rows
                 ]
-            prepared.append((event_id, recipient, envelope_json, envelope, event_status))
+            prepared.append((event_id, recipient, envelope_json, envelope, event_status, paused))
         connection.commit()
     except BaseException:
         connection.rollback()
@@ -275,8 +283,11 @@ def _route_pending_locked(
     delivered = 0
     conflicts: list[tuple[int, str]] = []
     blocked_recipients: set[str] = set()
+    last_paused_recipient = None
     with TaskInbox(inbox_path, workspace=workspace) as inbox:
-        for event_id, recipient, envelope_json, envelope, event_status in prepared:
+        for event_id, recipient, envelope_json, envelope, event_status, paused in prepared:
+            if paused:
+                last_paused_recipient = recipient
             if recipient in blocked_recipients:
                 continue
             canonical = json.dumps(
@@ -344,6 +355,11 @@ def _route_pending_locked(
             except BaseException:
                 connection.rollback()
                 raise
+    if last_paused_recipient is not None:
+        connection.execute("INSERT INTO inbox_outbox_router_cursor VALUES (1,?) "
+                           "ON CONFLICT(singleton) DO UPDATE SET recipient=excluded.recipient",
+                           (last_paused_recipient,))
+        connection.commit()
     if conflicts:
         raise InboxConflict(
             f"{len(conflicts)} delivery conflicts quarantined: {conflicts}"

@@ -805,3 +805,26 @@ def test_router_serializes_concurrent_pages(tmp_path: Path) -> None:
         finally:
             os.close(fd)
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db") == 1
+
+
+def test_paused_recipients_rotate_with_single_row_page(tmp_path: Path) -> None:
+    with __import__("contextlib").closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
+        for text in ("first", "second"):
+            payload = json.dumps({"from": "agy", "to": "codex, factory", "summary": text})
+            store._conn.execute(
+                "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
+                ("okf/handoff", "agy", "2026-01-01T00:00:00Z", "1.0", payload, "PUBLISHED", "verified"),
+            )
+        store._conn.commit()
+        path = tmp_path / "inbox.db"
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path, high_water_mark=1) == 2
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 2
+        with TaskInbox(path) as inbox:
+            claim = inbox.claim("factory", "worker", now_ms=1)
+            assert claim is not None and inbox.complete(claim, now_ms=2)
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path, high_water_mark=1, limit=1) == 0
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path, high_water_mark=1, limit=1) == 1
+        with TaskInbox(path) as inbox:
+            claim = inbox.claim("factory", "worker", now_ms=3)
+            assert claim is not None and claim.event_id == 2
