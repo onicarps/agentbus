@@ -107,7 +107,7 @@ def test_burst_drains_without_losing_keys(tmp_path: Path) -> None:
         for cycle in range(10):
             delivered += route_pending(store._conn, workspace=tmp_path, inbox_path=inbox_path, limit=100, high_water_mark=5)
             if cycle == 0:
-                assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 35
+                assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 1
             with TaskInbox(inbox_path) as inbox:
                 while True:
                     now += 1

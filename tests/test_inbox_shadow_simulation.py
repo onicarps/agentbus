@@ -219,3 +219,19 @@ def test_unwritable_destination_is_reported(tmp_path: Path) -> None:
             )
     finally:
         fixture.root.chmod(0o700)
+
+
+def test_split_outbox_acknowledges_only_one_recipient(tmp_path: Path) -> None:
+    from experiments.inbox_shadow.simulate import _ack_outbox
+
+    fixture = _sim(tmp_path, "split_store")
+    with sqlite3.connect(fixture.source_db) as conn:
+        conn.executemany(
+            "INSERT INTO outbox(event_id,recipient,status,created_at) VALUES (?,?,?,?)",
+            [(42, "alice", "PENDING", "now"), (42, "bob", "PENDING", "now")],
+        )
+    _ack_outbox(fixture.source_db, event_id=42, recipient="alice")
+    with sqlite3.connect(fixture.source_db) as conn:
+        assert conn.execute("SELECT recipient,status FROM outbox ORDER BY recipient").fetchall() == [
+            ("alice", "ACKNOWLEDGED"), ("bob", "PENDING"),
+        ]

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 import secrets
 import time
 import sqlite3
@@ -209,7 +211,31 @@ def route_pending(
     connection: sqlite3.Connection, inbox_path: Path, *, limit: int = 100,
     high_water_mark: int = 100, workspace: Path,
 ) -> int:
-    """Idempotently copy a bounded page. Source acknowledgment follows inbox commit."""
+    """Route one page while serializing routers for the workspace.
+
+    A concurrent router receives a nonblocking lock error and may retry.
+    """
+    from agentbus.restore_lock import _lock
+
+    directory = Path(workspace) / ".agentbus"
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory / "outbox_router.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("unsafe outbox router lock")
+        _lock(fd, exclusive=True)
+        return _route_pending_locked(connection, inbox_path, limit=limit,
+                                     high_water_mark=high_water_mark, workspace=workspace)
+    finally:
+        os.close(fd)
+
+
+def _route_pending_locked(
+    connection: sqlite3.Connection, inbox_path: Path, *, limit: int,
+    high_water_mark: int, workspace: Path,
+) -> int:
+    """Copy a bounded page; acknowledge the source after inbox commit."""
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
         raise ValueError("limit must be between 1 and 1000")
     if isinstance(high_water_mark, bool) or not isinstance(high_water_mark, int) or high_water_mark < 1:
@@ -223,8 +249,10 @@ def route_pending(
         rows = connection.execute(
             "SELECT o.event_id,o.recipient,o.envelope_json,e.status FROM inbox_outbox o "
             "LEFT JOIN events e ON e.event_id=o.event_id "
-            "LEFT JOIN inbox_outbox_backpressure b ON b.event_id=o.event_id AND b.recipient=o.recipient "
-            "WHERE o.state='PENDING' ORDER BY (b.event_id IS NOT NULL),o.event_id,o.recipient LIMIT ?",
+            "WHERE o.state='PENDING' ORDER BY EXISTS (SELECT 1 FROM inbox_outbox_backpressure prior "
+            "JOIN inbox_outbox pending ON pending.event_id=prior.event_id AND pending.recipient=prior.recipient "
+            "WHERE prior.recipient=o.recipient AND prior.event_id<=o.event_id AND pending.state='PENDING'), "
+            "o.event_id,o.recipient LIMIT ?",
             (limit,),
         ).fetchall()
         prepared = []
@@ -246,8 +274,11 @@ def route_pending(
         raise
     delivered = 0
     conflicts: list[tuple[int, str]] = []
+    blocked_recipients: set[str] = set()
     with TaskInbox(inbox_path, workspace=workspace) as inbox:
         for event_id, recipient, envelope_json, envelope, event_status in prepared:
+            if recipient in blocked_recipients:
+                continue
             canonical = json.dumps(
                 envelope,
                 sort_keys=True,
@@ -261,6 +292,7 @@ def route_pending(
                 exempt = (isinstance(topic, str) and (topic.startswith("sys/") or topic == "okf/approval")) or event_status == "TIMEOUT_FAILED" or envelope.get("status") == "TIMEOUT_FAILED"
                 task_id = inbox.enqueue(event_id, recipient, envelope, max_depth=None if exempt else high_water_mark)
                 if task_id is None:
+                    blocked_recipients.add(recipient)
                     connection.execute(
                         "INSERT OR IGNORE INTO inbox_outbox_backpressure VALUES (?,?,'BACKPRESSURE_PAUSED')",
                         (event_id, recipient),

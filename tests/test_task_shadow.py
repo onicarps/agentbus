@@ -127,7 +127,12 @@ def test_shadow_initialization_cleans_up_on_failure(tmp_path, monkeypatch):
 
     path = tmp_path / "shadow.db"
     original = task_shadow.TaskInbox._write
-    monkeypatch.setattr(task_shadow.TaskInbox, "_write", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("mark failed")))
+    def fail_mark(self, operation):
+        if operation.__name__ == "mark":
+            raise RuntimeError("mark failed")
+        return original(self, operation)
+
+    monkeypatch.setattr(task_shadow.TaskInbox, "_write", fail_mark)
     with pytest.raises(RuntimeError, match="mark failed"):
         initialize_shadow(path)
     assert not any(Path(str(path) + suffix).exists() for suffix in ("", "-wal", "-shm", "-journal"))

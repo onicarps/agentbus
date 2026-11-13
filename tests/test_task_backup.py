@@ -575,6 +575,9 @@ def test_backup_pins_pair_and_allows_writes_during_copy(tmp_path, monkeypatch):
                     acquire_exclusive_restore_lock(tmp_path)
                 with TaskInbox(inbox_path) as writer:
                     writer.enqueue(2, "codex", {"body": "after"})
+                if os.name == "posix":
+                    with closing(EventStore(tmp_path, auto_prune=False)) as writer:
+                        writer.publish(topic="later", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
             self.connection.backup(target)
 
     def connect(path, *, readonly=False):
@@ -582,15 +585,15 @@ def test_backup_pins_pair_and_allows_writes_during_copy(tmp_path, monkeypatch):
         return Reader(conn) if readonly else conn
 
     monkeypatch.setattr(backup_module, "_connect", connect)
-    try:
-        snapshot = backup_paired_databases(db_path, inbox_path, tmp_path / "backup")
-        assert copied
-        with closing(sqlite3.connect(snapshot / "inbox.db.bak")) as conn:
-            assert conn.execute("SELECT event_id FROM task_inbox").fetchall() == [(1,)]
-        with TaskInbox(inbox_path) as inbox:
-            assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 2
-    finally:
-        pass
+    snapshot = backup_paired_databases(db_path, inbox_path, tmp_path / "backup")
+    assert copied
+    with closing(sqlite3.connect(snapshot / "inbox.db.bak")) as conn:
+        assert conn.execute("SELECT event_id FROM task_inbox").fetchall() == [(1,)]
+    if os.name == "posix":
+        with closing(sqlite3.connect(snapshot / "events.db.bak")) as conn:
+            assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+    with TaskInbox(inbox_path) as inbox:
+        assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 2
 
 
 def test_recovery_completes_swap_after_both_replacements(tmp_path, monkeypatch):
@@ -675,3 +678,18 @@ def test_restore_preserves_live_sequence_and_replay_state(tmp_path):
         assert conn.execute("SELECT max_timestamp FROM identity_key_high_water WHERE key_id='key'").fetchone() == ("2026-01-01",)
         cursor = conn.execute("INSERT INTO events(topic, producer_id, timestamp, schema_version, payload) VALUES ('t', 'p', '2026', '1', '{}')")
         assert cursor.lastrowid > high
+
+
+def test_workspace_id_is_bootstrapped_and_used_for_same_workspace_restore(tmp_path):
+    from agentbus.identity import bootstrap_workspace_identity
+
+    inbox_path = tmp_path / ".agentbus" / "task_inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        workspace_id = (tmp_path / ".agentbus" / "workspace_id").read_text().strip()
+        assert workspace_id
+        assert bootstrap_workspace_identity(tmp_path).workspace_id == workspace_id
+        with TaskInbox(inbox_path, workspace=tmp_path):
+            pass
+        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        assert json.loads((backup / "manifest.json").read_text())["workspace_id"] == workspace_id
+        _validate_restore_preflight(tmp_path, inbox_path, backup, actor="operator", reason="test", allow_cross_workspace_restore=False)

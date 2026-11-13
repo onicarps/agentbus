@@ -127,15 +127,15 @@ def ensure_shadow_row(
     harden_file_permissions(shadow_db)
 
 
-def _ack_outbox(source_db: Path, *, event_id: int) -> None:
+def _ack_outbox(source_db: Path, *, event_id: int, recipient: str) -> None:
     try:
         conn = _connect(source_db)
         try:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "UPDATE outbox SET status = 'ACKNOWLEDGED', acknowledged_at = ? "
-                "WHERE event_id = ? AND status = 'PENDING'",
-                (_now(), event_id),
+                "WHERE event_id = ? AND recipient = ? AND status = 'PENDING'",
+                (_now(), event_id, recipient),
             )
             conn.execute("COMMIT")
         finally:
@@ -273,7 +273,7 @@ def resume(fixture: SimulationFixture) -> None:
             checkpoint="resume_split_store",
         )
         if status_value == "PENDING":
-            _ack_outbox(fixture.source_db, event_id=event_id)
+            _ack_outbox(fixture.source_db, event_id=event_id, recipient=recipient)
     harden_file_permissions(fixture.source_db)
     harden_file_permissions(fixture.shadow_db)
 

@@ -111,7 +111,7 @@ def test_initialized_open_does_not_take_write_lock(tmp_path: Path) -> None:
             try:
                 with TaskInbox(path):
                     if os.name == "posix":
-                        # SQLite holds a read lock in its SHARED byte range.
+                        # Verify the original writer retains its process lock after the inner open.
                         probe = subprocess.run(
                             [sys.executable, "-c", "import fcntl,os,sys; f=os.open(sys.argv[1],os.O_RDWR); fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1,0x40000002)", str(path)],
                             capture_output=True, check=False,
@@ -213,6 +213,21 @@ def test_inbox_refuses_symlink(tmp_path: Path) -> None:
     symlink.symlink_to(target)
     with pytest.raises((OSError, ValueError)):
         TaskInbox(symlink)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX link security")
+@pytest.mark.parametrize("name,lock_name", [("task_inbox.db", "inbox_init.lock"), ("other.db", "other.db.init.lock")])
+@pytest.mark.parametrize("link_type", ["symlink", "hardlink"])
+def test_inbox_refuses_linked_init_lock(tmp_path, name, lock_name, link_type):
+    target = tmp_path / "target"
+    target.touch(mode=0o600)
+    lock = tmp_path / lock_name
+    if link_type == "symlink":
+        lock.symlink_to(target)
+    else:
+        os.link(target, lock)
+    with pytest.raises((OSError, ValueError)):
+        TaskInbox(tmp_path / name)
 
 
 def test_inbox_refuses_hardlinks_and_nonprivate_file(tmp_path: Path) -> None:

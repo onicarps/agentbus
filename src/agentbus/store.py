@@ -145,6 +145,9 @@ class EventStore:
 
         self._restore_lock_fd = acquire_startup_restore_lock(self.workspace)
         try:
+            from agentbus.workspace_identity import ensure_workspace_id
+
+            ensure_workspace_id(self.workspace)
             self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
             try:
                 self._conn.row_factory = sqlite3.Row

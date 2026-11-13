@@ -227,3 +227,18 @@ def test_v3_clock_and_audit_migrate_without_losing_history(tmp_path):
         assert "boot_id" in {r[1] for r in inbox._conn.execute("PRAGMA table_info(task_clock_sample)")}
         with pytest.raises(sqlite3.IntegrityError):
             inbox._conn.execute("DELETE FROM task_audit WHERE operation='clock_recover'")
+
+
+@pytest.mark.parametrize("operation", ["renew", "complete"])
+def test_lost_claim_releases_capability(tmp_path, monkeypatch, operation):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.enqueue(1, "alice", {})
+        broker = TaskBroker(inbox)
+        session = broker.open_session("alice")
+        claim = broker.claim(session, "alice", "worker")
+        assert claim is not None
+        monkeypatch.setattr(inbox, operation, lambda *args, **kwargs: False)
+        result = broker.renew(session, claim, lease_ms=1000) if operation == "renew" else broker.complete(session, claim)
+        assert result is False
+        with pytest.raises(PermissionError):
+            broker.complete(session, claim)

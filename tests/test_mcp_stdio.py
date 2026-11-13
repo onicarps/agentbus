@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from pathlib import Path
+import sys
 
 import pytest
 from mcp import ClientSession, StdioServerParameters
@@ -15,22 +15,16 @@ from mcp.server.mcpserver.exceptions import ToolError
 import agentbus.server as server
 from agentbus.rbac import ensure_default_roles
 
-ROOT = Path(__file__).resolve().parents[1]
-VENV_PYTHON = ROOT / ".venv" / "bin" / "python"
-
-
 @pytest.fixture
 def server_params(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
-    agentbus_bin = ROOT / ".venv" / "bin" / "agentbus"
-    if not agentbus_bin.exists():
-        pytest.skip("agentbus not installed — run pip install -e '.[dev]'")
     params = StdioServerParameters(
-        command=str(agentbus_bin),
-        args=["serve", "--workspace", str(ws)],
+        command=sys.executable,
+        args=["-c", "from agentbus.fast_cli import main; main()", "serve", "--workspace", str(ws)],
         env={
             "AGENTBUS_PRODUCER_ID": "pytest",
+            **({"LD_LIBRARY_PATH": os.environ["LD_LIBRARY_PATH"]} if "LD_LIBRARY_PATH" in os.environ else {}),
             **({"AGENTBUS_ALLOW_UNSAFE_SQLITE": "1"} if os.environ.get("AGENTBUS_ALLOW_UNSAFE_SQLITE") == "1" else {}),
         },
     )

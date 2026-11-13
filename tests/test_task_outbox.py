@@ -377,7 +377,7 @@ def test_prune_preserves_expired_quarantine_payloads(tmp_path: Path, monkeypatch
             "SELECT envelope_json FROM inbox_outbox WHERE event_id=?", (event.event_id,)
         ).fetchone()[0]
         fresh = tmp_path / "fresh.db"
-        assert route_pending(store._conn, workspace=tmp_path, inbox_path=fresh) >= 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=fresh) == 1
         with TaskInbox(fresh) as inbox:
             delivered = inbox._conn.execute(
                 "SELECT envelope_json FROM task_inbox WHERE event_id=? AND recipient='codex'", (event.event_id,)
@@ -636,15 +636,18 @@ def test_backpressure_pauses_without_blocking_source_and_resumes(tmp_path: Path)
         third = publish(store, "source remains writable")
         store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (third.event_id,))
         store._conn.commit()
-        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 0
         with TaskInbox(tmp_path / "inbox.db") as inbox:
             claim = inbox.claim("codex", "worker", now_ms=1)
             assert claim is not None and claim.event_id == first.event_id
             assert inbox.complete(claim, now_ms=2)
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 2
+        with TaskInbox(tmp_path / "inbox.db") as inbox:
             claim = inbox.claim("codex", "worker", now_ms=3)
-            assert claim is not None and claim.event_id == third.event_id
+            assert claim is not None and claim.event_id == second.event_id
             assert inbox.complete(claim, now_ms=4)
-        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 1
+            claim = inbox.claim("codex", "worker", now_ms=5)
+            assert claim is not None and claim.event_id == third.event_id
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 0
     finally:
         store.close()
@@ -762,3 +765,43 @@ def test_prune_waits_for_every_fanout_recipient(tmp_path: Path) -> None:
         assert store.get_event(event_id) is None
     finally:
         store.close()
+
+
+def test_paused_recipient_does_not_starve_other_recipient(tmp_path: Path) -> None:
+    with __import__("contextlib").closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
+        publish(store, "first")
+        publish(store, "paused")
+        path = tmp_path / "inbox.db"
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path, high_water_mark=1) == 1
+        publish(store, "newer")
+        payload = json.dumps({"from": "agy", "to": "factory", "summary": "other"})
+        cursor = store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
+            ("okf/handoff", "agy", "2026-01-01T00:00:00Z", "1.0", payload, "PUBLISHED", "verified"),
+        )
+        other_id = cursor.lastrowid
+        store._conn.commit()
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path, limit=1, high_water_mark=1) == 1
+        with TaskInbox(path) as inbox:
+            claim = inbox.claim("factory", "worker", now_ms=1)
+            assert claim is not None and claim.event_id == other_id
+
+
+def test_router_serializes_concurrent_pages(tmp_path: Path) -> None:
+    import os
+
+    from agentbus.restore_lock import _lock
+
+    with __import__("contextlib").closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        publish(store, "pending")
+        fd = os.open(tmp_path / ".agentbus" / "outbox_router.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _lock(fd, exclusive=True)
+            with pytest.raises(OSError):
+                route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db")
+            assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
+        finally:
+            os.close(fd)
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db") == 1

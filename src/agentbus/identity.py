@@ -246,7 +246,9 @@ def bootstrap_workspace_identity(workspace: Path, *, mode: str = "audit") -> Tru
         },
     )
 
-    workspace_id = secrets.token_hex(16)
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    workspace_id = ensure_workspace_id(workspace)
     registry = {
         "registry_version": "1",
         "workspace_id": workspace_id,

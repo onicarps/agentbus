@@ -1170,8 +1170,8 @@ def task_backup(ctx: click.Context, inbox_path: Path | None, output_path: Path, 
             resolved = inbox_path.resolve()
             target_workspace = _cli_workspace(str(resolve_workspace_from_inbox(resolved)))
         result = backup_paired_databases(target_workspace / ".agentbus" / "events.db", path, output_path)
-    except (ValueError, OSError, sqlite3.Error) as exc:
-        raise click.ClickException(str(exc)) from exc
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        raise _task_error(exc) from exc
     click.echo(json.dumps({"backup": str(result)}))
 
 
@@ -1308,7 +1308,7 @@ def task_clock_recover(ctx: click.Context, inbox_path: Path | None, actor: str, 
     try:
         with TaskInbox(path, workspace=target) as inbox:
             inbox.recover_clock(actor=actor, reason=reason)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
     click.echo(json.dumps({"status": "recovered"}))
 

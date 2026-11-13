@@ -91,14 +91,26 @@ def check_workspace(workspace: Path) -> DiagnosticCheck:
     return DiagnosticCheck("workspace", "OK", "workspace resolution and filesystem are usable")
 
 
-def check_sqlite_runtime() -> DiagnosticCheck:
+def check_sqlite_runtime(workspace: Path | None = None) -> DiagnosticCheck:
     from agentbus.sqlite_safety import sqlite_runtime_safe
 
     safe = sqlite_runtime_safe()
     override = os.getenv("AGENTBUS_ALLOW_UNSAFE_SQLITE") == "1"
-    return DiagnosticCheck("sqlite_runtime", "OK" if safe else "WARN" if override else "FAIL",
-                           f"SQLite {sqlite3.sqlite_version}: {'safe' if safe else 'vulnerable'}",
-                           {"version": sqlite3.sqlite_version, "safe": safe, "override": override})
+    journal = None
+    if workspace is not None:
+        try:
+            with (workspace / ".agentbus" / "events.db").open("rb") as stream:
+                header = stream.read(20)
+            if len(header) == 20:
+                journal = "WAL" if header[18:20] == b"\x02\x02" else "non-WAL"
+        except OSError:
+            pass
+    status = "OK" if safe else "WARN" if override or journal == "non-WAL" else "FAIL"
+    message = f"SQLite {sqlite3.sqlite_version}: {'safe' if safe else 'vulnerable'}"
+    if not safe and journal == "non-WAL":
+        message += "; events database is non-WAL, but WAL inboxes remain affected"
+    return DiagnosticCheck("sqlite_runtime", status, message,
+                           {"version": sqlite3.sqlite_version, "safe": safe, "override": override, "events_journal": journal})
 
 
 def check_database(workspace: Path) -> DiagnosticCheck:
@@ -592,7 +604,7 @@ def check_runtime_consistency(workspace: Path) -> DiagnosticCheck:
 
 def run_doctor(workspace: Path) -> DoctorReport:
     checks = [
-        check_workspace(workspace), check_sqlite_runtime(), check_database(workspace), check_rbac(workspace),
+        check_workspace(workspace), check_sqlite_runtime(workspace), check_database(workspace), check_rbac(workspace),
         check_identity(workspace),
         check_schema_registry(workspace), check_go_binaries(), check_process_state(workspace),
         check_optional_extras(workspace), check_runtime_consistency(workspace),

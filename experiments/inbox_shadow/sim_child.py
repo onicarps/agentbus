@@ -153,8 +153,8 @@ def run_split_store(
 
         source.execute(
             "UPDATE outbox SET status = 'ACKNOWLEDGED', acknowledged_at = ? "
-            "WHERE event_id = ? AND status = 'PENDING'",
-            (_now(), event_id),
+            "WHERE event_id = ? AND recipient = ? AND status = 'PENDING'",
+            (_now(), event_id, recipient),
         )
         if boundary == "post_ack":
             _marker_path(ready)
