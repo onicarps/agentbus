@@ -592,6 +592,7 @@ def test_backup_pins_pair_and_allows_writes_during_copy(tmp_path, monkeypatch):
     import agentbus.task_backup as backup_module
     from agentbus.restore_lock import acquire_exclusive_restore_lock
 
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
     store = EventStore(tmp_path, auto_prune=False)
     inbox_path = tmp_path / "inbox.db"
     with TaskInbox(inbox_path) as inbox:
