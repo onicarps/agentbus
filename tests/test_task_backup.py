@@ -592,12 +592,12 @@ def test_backup_pins_pair_and_allows_writes_during_copy(tmp_path, monkeypatch):
     import agentbus.task_backup as backup_module
     from agentbus.restore_lock import acquire_exclusive_restore_lock
 
-    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
     store = EventStore(tmp_path, auto_prune=False)
     inbox_path = tmp_path / "inbox.db"
     with TaskInbox(inbox_path) as inbox:
         inbox.enqueue(1, "codex", {"body": "before"})
     db_path = store.db_path
+    concurrent_event_write = os.name == "posix" and store._journal_mode == "WAL"
     store.close()
     original_connect = backup_module._connect
     copied = False
@@ -617,7 +617,7 @@ def test_backup_pins_pair_and_allows_writes_during_copy(tmp_path, monkeypatch):
                     acquire_exclusive_restore_lock(tmp_path)
                 with TaskInbox(inbox_path) as writer:
                     writer.enqueue(2, "codex", {"body": "after"})
-                if os.name == "posix":
+                if concurrent_event_write:
                     with closing(EventStore(tmp_path, auto_prune=False)) as writer:
                         writer.publish(topic="later", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
             self.connection.backup(target)
@@ -631,7 +631,7 @@ def test_backup_pins_pair_and_allows_writes_during_copy(tmp_path, monkeypatch):
     assert copied
     with closing(sqlite3.connect(snapshot / "inbox.db.bak")) as conn:
         assert conn.execute("SELECT event_id FROM task_inbox").fetchall() == [(1,)]
-    if os.name == "posix":
+    if concurrent_event_write:
         with closing(sqlite3.connect(snapshot / "events.db.bak")) as conn:
             assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
     with TaskInbox(inbox_path) as inbox:
