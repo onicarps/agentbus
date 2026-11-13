@@ -226,6 +226,9 @@ def bootstrap_workspace_identity(workspace: Path, *, mode: str = "audit") -> Tru
     root = _identity_dir(workspace)
     if (root / "trust-root.json").exists():
         raise IdentityError("identity_already_initialized")
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    workspace_id = ensure_workspace_id(workspace)
     root.mkdir(parents=True, exist_ok=True)
     os.chmod(root, 0o700)
     (root / "private").mkdir(mode=0o700)
@@ -246,9 +249,6 @@ def bootstrap_workspace_identity(workspace: Path, *, mode: str = "audit") -> Tru
         },
     )
 
-    from agentbus.workspace_identity import ensure_workspace_id
-
-    workspace_id = ensure_workspace_id(workspace)
     registry = {
         "registry_version": "1",
         "workspace_id": workspace_id,

@@ -967,6 +967,17 @@ def test_protected_ingress_requires_runtime_capability_and_store_event(
         thread.join(timeout=1)
 
 
+def test_bootstrap_can_retry_after_invalid_workspace_id(tmp_path):
+    workspace_id = tmp_path / ".agentbus" / "workspace_id"
+    workspace_id.parent.mkdir()
+    workspace_id.write_text("invalid\n")
+    with pytest.raises(ValueError, match="not a valid UUID"):
+        bootstrap_workspace_identity(tmp_path)
+    assert not (tmp_path / ".agentbus" / "identity").exists()
+    workspace_id.write_text("12345678-1234-4234-8234-123456789abc\n")
+    assert bootstrap_workspace_identity(tmp_path).workspace_id == workspace_id.read_text().strip()
+
+
 def test_workspace_id_rejects_mismatch_with_trust_state(tmp_path):
     from agentbus.workspace_identity import ensure_workspace_id
 
