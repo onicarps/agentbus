@@ -1,7 +1,6 @@
 """Persistent workspace identifier shared by backup and identity bootstrap."""
 
 import os
-import secrets
 import tempfile
 import uuid
 from pathlib import Path
@@ -17,7 +16,7 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
 
             if configured(workspace):
                 preferred = load_trust_state(workspace).workspace_id
-        value = preferred or secrets.token_hex(16)
+        value = preferred or str(uuid.uuid4())
         try:
             uuid.UUID(value)
         except (ValueError, TypeError, AttributeError) as exc:
@@ -38,6 +37,10 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
         finally:
             os.unlink(name)
     value = target.read_text(encoding="utf-8").strip()
-    if not value or (preferred is not None and value != preferred):
+    try:
+        uuid.UUID(value)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError(f"workspace_id in {target} is not a valid UUID: {value!r}") from exc
+    if preferred is not None and value != preferred:
         raise ValueError("workspace identity mismatch or empty workspace_id")
     return value

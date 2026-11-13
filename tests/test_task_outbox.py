@@ -636,18 +636,20 @@ def test_backpressure_pauses_without_blocking_source_and_resumes(tmp_path: Path)
         third = publish(store, "source remains writable")
         store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (third.event_id,))
         store._conn.commit()
-        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 0
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 1
         with TaskInbox(tmp_path / "inbox.db") as inbox:
             claim = inbox.claim("codex", "worker", now_ms=1)
             assert claim is not None and claim.event_id == first.event_id
             assert inbox.complete(claim, now_ms=2)
-        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 2
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 0
         with TaskInbox(tmp_path / "inbox.db") as inbox:
             claim = inbox.claim("codex", "worker", now_ms=3)
-            assert claim is not None and claim.event_id == second.event_id
-            assert inbox.complete(claim, now_ms=4)
-            claim = inbox.claim("codex", "worker", now_ms=5)
             assert claim is not None and claim.event_id == third.event_id
+            assert inbox.complete(claim, now_ms=4)
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 1
+        with TaskInbox(tmp_path / "inbox.db") as inbox:
+            claim = inbox.claim("codex", "worker", now_ms=5)
+            assert claim is not None and claim.event_id == second.event_id
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 0
     finally:
         store.close()
@@ -659,7 +661,9 @@ def test_backpressure_exemption_for_control_envelopes(tmp_path: Path, topic: str
     try:
         install_capture(store._conn, [("codex", "agy")])
         publish(store, "ordinary")
+        blocked = publish(store, "blocked")
         control = publish(store, "control fixture")
+        later = publish(store, "later data")
         # The experimental capture currently accepts handoffs only; model an
         # already-captured control envelope to exercise the router in isolation.
         row = store._conn.execute("SELECT envelope_json FROM inbox_outbox WHERE event_id=?", (control.event_id,)).fetchone()
@@ -668,6 +672,29 @@ def test_backpressure_exemption_for_control_envelopes(tmp_path: Path, topic: str
         store._conn.execute("UPDATE inbox_outbox SET envelope_json=? WHERE event_id=?", (json.dumps(envelope), control.event_id))
         store._conn.commit()
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 2
+        states = dict(store._conn.execute("SELECT event_id,state FROM inbox_outbox"))
+        assert states[blocked.event_id] == states[later.event_id] == "PENDING"
+        assert states[control.event_id] == "DELIVERED"
+    finally:
+        store.close()
+
+
+def test_control_frame_reaches_inbox_with_single_row_pages(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    path = tmp_path / "inbox.db"
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        publish(store, "first")
+        blocked = publish(store, "blocked")
+        control = publish(store, "timeout")
+        store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (control.event_id,))
+        store._conn.commit()
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path, high_water_mark=1, limit=1) == 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path, high_water_mark=1, limit=1) == 0
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path, high_water_mark=1, limit=1) == 1
+        states = dict(store._conn.execute("SELECT event_id,state FROM inbox_outbox"))
+        assert states[blocked.event_id] == "PENDING"
+        assert states[control.event_id] == "DELIVERED"
     finally:
         store.close()
 

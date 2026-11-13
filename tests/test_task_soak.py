@@ -205,7 +205,7 @@ def test_killed_restore_recovers_pair_at_startup(tmp_path: Path, phase: str) -> 
 
     inbox_path = tmp_path / "external" / "inbox.db"
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
-        (tmp_path / ".agentbus" / "workspace_id").write_text("source\n")
+        (tmp_path / ".agentbus" / "workspace_id").write_text("12345678-1234-4234-8234-123456789abc\n")
         install_capture(store._conn, [("codex", "agy")])
         _insert(store, 1)
         with TaskInbox(inbox_path, workspace=tmp_path) as inbox:

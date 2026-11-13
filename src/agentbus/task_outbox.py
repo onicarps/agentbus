@@ -258,7 +258,10 @@ def _route_pending_locked(
             "JOIN inbox_outbox pending ON pending.event_id=prior.event_id AND pending.recipient=prior.recipient "
             "WHERE prior.recipient=o.recipient AND prior.event_id<=o.event_id AND pending.state='PENDING') AS paused "
             "FROM inbox_outbox o LEFT JOIN events e ON e.event_id=o.event_id WHERE o.state='PENDING') "
-            ", ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY recipient ORDER BY event_id) AS position FROM candidates) "
+            ", ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY recipient ORDER BY "
+            "CASE WHEN paused AND (substr(json_extract(envelope_json,'$.topic'),1,4)='sys/' "
+            "OR json_extract(envelope_json,'$.topic')='okf/approval' OR status='TIMEOUT_FAILED' "
+            "OR json_extract(envelope_json,'$.status')='TIMEOUT_FAILED') THEN 0 ELSE 1 END, event_id) AS position FROM candidates) "
             "SELECT event_id,recipient,envelope_json,status,paused FROM ranked "
             "ORDER BY position, recipient<=?, recipient LIMIT ?",
             (last_recipient, limit),
@@ -287,7 +290,9 @@ def _route_pending_locked(
     with TaskInbox(inbox_path, workspace=workspace) as inbox:
         for event_id, recipient, envelope_json, envelope, event_status, paused in prepared:
             last_recipient = recipient
-            if recipient in blocked_recipients:
+            topic = envelope.get("topic", "")
+            exempt = (isinstance(topic, str) and (topic.startswith("sys/") or topic == "okf/approval")) or event_status == "TIMEOUT_FAILED" or envelope.get("status") == "TIMEOUT_FAILED"
+            if recipient in blocked_recipients and not exempt:
                 continue
             canonical = json.dumps(
                 envelope,
@@ -298,8 +303,6 @@ def _route_pending_locked(
             )
             digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
             try:
-                topic = envelope.get("topic", "")
-                exempt = (isinstance(topic, str) and (topic.startswith("sys/") or topic == "okf/approval")) or event_status == "TIMEOUT_FAILED" or envelope.get("status") == "TIMEOUT_FAILED"
                 task_id = inbox.enqueue(event_id, recipient, envelope, max_depth=None if exempt else high_water_mark)
                 if task_id is None:
                     blocked_recipients.add(recipient)

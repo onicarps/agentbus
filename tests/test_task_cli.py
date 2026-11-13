@@ -17,7 +17,7 @@ def test_restore_cli_installs_snapshot_and_reports_generation(tmp_path):
     inbox_path = tmp_path / ".agentbus" / "task_inbox.db"
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         install_capture(store._conn, [("codex", "agy")])
-        (tmp_path / ".agentbus" / "workspace_id").write_text("source\n")
+        (tmp_path / ".agentbus" / "workspace_id").write_text("12345678-1234-4234-8234-123456789abc\n")
         store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={"body": "snapshot"}, skip_rbac=True)
         with TaskInbox(inbox_path) as inbox:
             inbox.enqueue(1, "codex", {"body": "snapshot"})

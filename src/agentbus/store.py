@@ -175,7 +175,8 @@ class EventStore:
         """OS-aware SQLite PRAGMAs (Windows avoids WAL under concurrent AV locks).
 
         Defaults:
-        - POSIX: ``WAL`` + ``busy_timeout=5000``
+        - POSIX: ``WAL`` on safe SQLite runtimes, otherwise ``DELETE``,
+          + ``busy_timeout=5000``
         - Windows: ``MEMORY`` + ``busy_timeout=10000`` (best-effort under EDR/AV;
           weaker durability than DELETE/WAL on hard crash)
 
@@ -188,13 +189,20 @@ class EventStore:
         _JOURNAL_MODES = frozenset(
             {"WAL", "MEMORY", "DELETE", "TRUNCATE", "PERSIST", "OFF"}
         )
+        from agentbus.sqlite_safety import require_safe_sqlite, sqlite_runtime_safe
+
         override = (os.environ.get("AGENTBUS_SQLITE_JOURNAL") or "").strip().upper()
         if override in _JOURNAL_MODES:
             journal = override
         elif os.name == "nt":
             journal = "MEMORY"
-        else:
+        elif sqlite_runtime_safe():
             journal = "WAL"
+        else:
+            journal = "DELETE"
+            logging.getLogger(__name__).warning(
+                "SQLite runtime is vulnerable to the WAL-reset bug; defaulting to DELETE journal mode"
+            )
         try:
             busy = int(os.environ.get("AGENTBUS_SQLITE_BUSY_TIMEOUT") or "0")
         except ValueError:
@@ -204,8 +212,6 @@ class EventStore:
         self._conn.execute(f"PRAGMA busy_timeout = {busy}")
         self._conn.execute("PRAGMA synchronous = NORMAL")
         self._conn.execute("PRAGMA foreign_keys = ON")
-        from agentbus.sqlite_safety import require_safe_sqlite
-
         if journal == "WAL":
             require_safe_sqlite(allow_unsafe_sqlite=allow_unsafe_sqlite, journal_mode=journal)
         try:

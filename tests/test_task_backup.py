@@ -26,6 +26,18 @@ def test_workspace_identity_rejects_invalid_preferred_id(tmp_path):
     assert not (tmp_path / ".agentbus" / "workspace_id").exists()
 
 
+def test_workspace_identity_validates_existing_and_generates_uuid(tmp_path):
+    import uuid
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    value = ensure_workspace_id(tmp_path)
+    assert str(uuid.UUID(value)) == value
+    target = tmp_path / ".agentbus" / "workspace_id"
+    target.write_text("invalid\n")
+    with pytest.raises(ValueError, match="not a valid UUID"):
+        ensure_workspace_id(tmp_path)
+
+
 def test_restore_does_not_reuse_live_claim_fence(tmp_path):
     from agentbus.task_backup import restore_paired_databases
 
@@ -98,14 +110,14 @@ def test_restore_preflight_identity_and_unresolved_state(tmp_path):
     try:
         install_capture(store._conn, [("codex", "agy")])
         identity = tmp_path / ".agentbus" / "workspace_id"
-        identity.write_text("source\n")
+        identity.write_text("12345678-1234-4234-8234-123456789abc\n")
         with TaskInbox(inbox_path):
             pass
         backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
     finally:
         store.close()
     kwargs = {"actor": "operator", "reason": "recovery"}
-    assert _validate_restore_preflight(tmp_path, inbox_path, backup, **kwargs)[2]["workspace_id"] == "source"
+    assert _validate_restore_preflight(tmp_path, inbox_path, backup, **kwargs)[2]["workspace_id"] == "12345678-1234-4234-8234-123456789abc"
     retained = tmp_path / ".agentbus" / ".rollback"
     retained.mkdir()
     (retained / "events.db").write_bytes(b"retained")
@@ -238,13 +250,13 @@ def test_checkpoint_watermark_allows_pruned_events_and_records_workspace(tmp_pat
         install_capture(store._conn, [("codex", "agy")])
         store._set_meta("checkpoint_event_id", "10")
         store._conn.commit()
-        (tmp_path / ".agentbus" / "workspace_id").write_text("example-workspace\n")
+        (tmp_path / ".agentbus" / "workspace_id").write_text("12345678-1234-4234-8234-123456789abc\n")
         with TaskInbox(inbox_path) as inbox:
             inbox.enqueue(10, "codex", {"body": "pruned"})
         backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
         manifest = validate_paired_backup(backup)
         assert manifest["store_epochs"]["events"]["checkpoint_event_id"] == 10
-        assert manifest["workspace_id"] == "example-workspace"
+        assert manifest["workspace_id"] == "12345678-1234-4234-8234-123456789abc"
     finally:
         store.close()
 
@@ -502,7 +514,7 @@ def test_paired_restore_and_interrupted_swap_recovery(tmp_path, monkeypatch, int
     inbox_path = tmp_path / "inbox.db"
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         install_capture(store._conn, [("codex", "agy")])
-        (tmp_path / ".agentbus" / "workspace_id").write_text("source\n")
+        (tmp_path / ".agentbus" / "workspace_id").write_text("12345678-1234-4234-8234-123456789abc\n")
         store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
         with TaskInbox(inbox_path) as inbox:
             inbox.enqueue(1, "codex", {"body": "snapshot"})
@@ -630,7 +642,7 @@ def test_recovery_completes_swap_after_both_replacements(tmp_path, monkeypatch):
 
     inbox_path = tmp_path / "inbox.db"
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
-        (tmp_path / ".agentbus" / "workspace_id").write_text("source\n")
+        (tmp_path / ".agentbus" / "workspace_id").write_text("12345678-1234-4234-8234-123456789abc\n")
         store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
         with TaskInbox(inbox_path) as inbox:
             inbox.enqueue(1, "codex", {"body": "snapshot"})
@@ -688,7 +700,7 @@ def test_restore_preserves_live_sequence_and_replay_state(tmp_path):
     store._conn.commit()
     with TaskInbox(inbox_path) as inbox:
         inbox.enqueue(1, "codex", {"snapshot": True})
-    (tmp_path / ".agentbus" / "workspace_id").write_text("source\n")
+    (tmp_path / ".agentbus" / "workspace_id").write_text("12345678-1234-4234-8234-123456789abc\n")
     snapshot = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
     with TaskInbox(inbox_path) as inbox:
         live_id = inbox.enqueue(1, "agy", {"live": True})

@@ -36,6 +36,20 @@ def test_store_journal_modes_respect_runtime_guard(tmp_path, monkeypatch):
         EventStore(tmp_path, auto_prune=False)
 
 
+def test_unset_journal_defaults_to_delete_on_unsafe_runtime(tmp_path, monkeypatch, caplog):
+    from agentbus.store import EventStore
+
+    monkeypatch.setattr("agentbus.sqlite_safety.sqlite3.sqlite_version_info", (3, 50, 4))
+    monkeypatch.delenv("AGENTBUS_SQLITE_JOURNAL", raising=False)
+    monkeypatch.delenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", raising=False)
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        assert store._journal_mode == "DELETE"
+        assert "defaulting to DELETE" in caplog.text
+    finally:
+        store.close()
+
+
 def test_existing_wal_switches_to_delete_on_unpatched_runtime(tmp_path, monkeypatch):
     from agentbus.store import EventStore
 
