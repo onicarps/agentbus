@@ -1141,6 +1141,10 @@ def task_group(ctx: click.Context, inbox_path: Path | None, workspace: str | Non
     if inbox_path is None and ctx.invoked_subcommand not in {"clock-recover", "backup", "restore"}:
         raise click.UsageError("--inbox is required")
     explicit_workspace = ctx.get_parameter_source("workspace") == click.core.ParameterSource.COMMANDLINE
+    if ctx.invoked_subcommand in {"clock-recover", "backup", "restore"}:
+        ctx.obj = {"inbox_path": inbox_path, "workspace_arg": workspace,
+                   "explicit_workspace": explicit_workspace}
+        return
     if inbox_path is not None and not explicit_workspace:
         target = _cli_workspace(str(resolve_workspace_from_inbox(inbox_path.resolve())))
     else:
@@ -1148,6 +1152,20 @@ def task_group(ctx: click.Context, inbox_path: Path | None, workspace: str | Non
         if inbox_path is not None and not inbox_path.resolve().is_relative_to(target.resolve()):
             raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
     ctx.obj = {"inbox_path": inbox_path, "workspace": target, "explicit_workspace": explicit_workspace}
+
+
+def _task_child_workspace(ctx: click.Context, workspace: str | None, path: Path | None) -> Path:
+    if ctx.get_parameter_source("workspace") == click.core.ParameterSource.COMMANDLINE:
+        target = _cli_workspace(workspace)
+    elif ctx.obj["explicit_workspace"]:
+        target = _cli_workspace(ctx.obj["workspace_arg"])
+    elif path is not None:
+        target = _cli_workspace(str(resolve_workspace_from_inbox(path)))
+    else:
+        target = _cli_workspace(workspace or ctx.obj["workspace_arg"])
+    if path is not None and not path.resolve().is_relative_to(target.resolve()):
+        raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
+    return target
 
 
 @task_group.command("backup")
@@ -1163,11 +1181,7 @@ def task_backup(ctx: click.Context, inbox_path: Path | None, output_path: Path, 
     if path is None:
         raise click.UsageError("--inbox is required")
     try:
-        target_workspace = _cli_workspace(workspace) if ctx.get_parameter_source("workspace") == click.core.ParameterSource.COMMANDLINE else ctx.obj["workspace"]
-        if (inbox_path is not None and ctx.get_parameter_source("workspace") != click.core.ParameterSource.COMMANDLINE
-                and not ctx.obj["explicit_workspace"]):
-            resolved = inbox_path.resolve()
-            target_workspace = _cli_workspace(str(resolve_workspace_from_inbox(resolved)))
+        target_workspace = _task_child_workspace(ctx, workspace, path)
         result = backup_paired_databases(target_workspace / ".agentbus" / "events.db", path, output_path)
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
@@ -1194,11 +1208,7 @@ def task_restore(ctx: click.Context, snapshot_dir: Path | None, workspace: str |
 
     from agentbus.task_backup import recover_interrupted_restore, restore_paired_databases
 
-    target = _cli_workspace(workspace) if ctx.get_parameter_source("workspace") == click.core.ParameterSource.COMMANDLINE else ctx.obj["workspace"]
-    if (inbox_path is not None and ctx.get_parameter_source("workspace") != click.core.ParameterSource.COMMANDLINE
-            and not ctx.obj["explicit_workspace"]):
-        resolved = inbox_path.resolve()
-        target = _cli_workspace(str(resolve_workspace_from_inbox(resolved)))
+    target = _task_child_workspace(ctx, workspace, inbox_path or ctx.obj["inbox_path"])
     path = inbox_path or ctx.obj["inbox_path"] or target / ".agentbus" / "task_inbox.db"
     if recover and snapshot_dir is not None:
         raise click.UsageError("--recover cannot be combined with a snapshot")
@@ -1287,23 +1297,19 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str) -> N
 
 @task_group.command("clock-recover")
 @click.option("--inbox", "inbox_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--workspace", default=None, envvar="AGENTBUS_WORKSPACE")
 @click.option("--actor", required=True)
 @click.option("--reason", required=True)
 @click.pass_context
-def task_clock_recover(ctx: click.Context, inbox_path: Path | None, actor: str, reason: str) -> None:
+def task_clock_recover(ctx: click.Context, inbox_path: Path | None, workspace: str | None,
+                       actor: str, reason: str) -> None:
     """Record an operator-approved system clock baseline."""
     from agentbus.task_inbox import TaskInbox
 
     path = inbox_path or ctx.obj["inbox_path"]
     if path is None:
         raise click.UsageError("--inbox is required")
-    target = ctx.obj["workspace"]
-    if inbox_path is not None:
-        resolved = inbox_path.resolve()
-        if not ctx.obj["explicit_workspace"]:
-            target = _cli_workspace(str(resolve_workspace_from_inbox(resolved)))
-        elif not resolved.is_relative_to(target.resolve()):
-            raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
+    target = _task_child_workspace(ctx, workspace, path)
     try:
         with TaskInbox(path, workspace=target) as inbox:
             inbox.recover_clock(actor=actor, reason=reason)

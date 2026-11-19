@@ -1,12 +1,66 @@
 import json
+import inspect
 import sqlite3
 from contextlib import closing
 
 from click.testing import CliRunner
+import pytest
 
 from agentbus.cli import main
 from agentbus.task_inbox import TaskInbox
 from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
+
+
+def _runner():
+    # Click 8.0/8.1 need opt-in stream separation; 8.2 removed this argument.
+    options = {"mix_stderr": False} if "mix_stderr" in inspect.signature(CliRunner).parameters else {}
+    return CliRunner(**options)
+
+
+@pytest.mark.parametrize("command", ["backup", "restore", "clock-recover"])
+@pytest.mark.parametrize("selection", ["child_workspace", "child_inbox", "group_inbox", "default"])
+def test_child_workspace_resolution_ignores_unsupported_default(tmp_path, monkeypatch, command, selection):
+    from agentbus import task_backup, workspace_guard
+
+    root = tmp_path / "supported"
+    inbox_path = root / ".agentbus" / "task_inbox.db"
+    with TaskInbox(inbox_path):
+        pass
+    unsupported = tmp_path / "unsupported"
+    checked = []
+    original = workspace_guard.assert_workspace_supported
+
+    def check(path):
+        checked.append(path.resolve())
+        if path.resolve() == unsupported:
+            raise ValueError("unsupported default filesystem")
+        return original(path)
+
+    monkeypatch.setattr(workspace_guard, "assert_workspace_supported", check)
+    monkeypatch.setenv("AGENTBUS_WORKSPACE", str(unsupported if selection != "default" else root))
+    monkeypatch.setattr(task_backup, "backup_paired_databases", lambda events, path, out: out)
+    monkeypatch.setattr(task_backup, "recover_interrupted_restore", lambda workspace, path: False)
+    prefix = ["task"]
+    if selection == "group_inbox":
+        prefix += ["--inbox", str(inbox_path)]
+    args = prefix + [command]
+    if selection == "child_workspace":
+        args += ["--workspace", str(root)]
+    if selection in {"child_workspace", "child_inbox", "default"} and command != "restore":
+        args += ["--inbox", str(inbox_path)]
+    elif selection == "child_inbox":
+        args += ["--inbox", str(inbox_path)]
+    if command == "backup":
+        args += ["--out", str(tmp_path / "backup")]
+    elif command == "restore":
+        args += ["--recover"]
+    else:
+        args += ["--actor", "op", "--reason", "checked"]
+    result = _runner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert root in checked
+    assert unsupported not in checked
+    assert isinstance(json.loads(result.stdout), dict)
 
 
 def test_restore_cli_installs_snapshot_and_reports_generation(tmp_path):
@@ -25,12 +79,12 @@ def test_restore_cli_installs_snapshot_and_reports_generation(tmp_path):
         store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={"body": "live"}, skip_rbac=True)
         with TaskInbox(inbox_path) as inbox:
             inbox.enqueue(2, "codex", {"body": "live"})
-    runner = CliRunner()
+    runner = _runner()
     prefix = ["task", "restore", str(backup), "--workspace", str(tmp_path)]
     assert runner.invoke(main, prefix).exit_code == 2
     result = runner.invoke(main, prefix + ["--actor", "operator", "--reason", "recovery", "--keep-previous"])
     assert result.exit_code == 0, result.output
-    output = json.loads(result.output)
+    output = json.loads(result.stdout)
     assert output["snapshot_generation_id"] == json.loads((backup / "manifest.json").read_text())["snapshot_generation_id"]
     assert (tmp_path / ".agentbus" / ".rollback" / "inbox.db").exists()
     assert output["previous"] == str(tmp_path / ".agentbus" / ".rollback")
@@ -46,11 +100,11 @@ def test_restore_cli_installs_snapshot_and_reports_generation(tmp_path):
 
 
 def test_restore_cli_recovery_and_argument_validation(tmp_path):
-    runner = CliRunner()
+    runner = _runner()
     prefix = ["task", "restore", "--workspace", str(tmp_path)]
     result = runner.invoke(main, prefix + ["--recover"])
     assert result.exit_code == 0, result.output
-    assert json.loads(result.output) == {"recovered": False}
+    assert json.loads(result.stdout) == {"recovered": False}
     assert runner.invoke(main, prefix).exit_code == 2
     assert runner.invoke(main, prefix + ["--recover", str(tmp_path)]).exit_code == 2
     assert runner.invoke(main, prefix + ["--recover", "--keep-previous"]).exit_code == 2
@@ -66,17 +120,17 @@ def test_task_cli_inspection_and_audited_redrive(tmp_path):
         task_id = inbox.enqueue(1, "worker", {"secret": "private-value"})
         claim = inbox.claim("worker", "owner", now_ms=1, lease_ms=1)
         assert inbox.quarantine_expired(claim, now_ms=2, actor="operator", reason="unknown outcome")
-    runner = CliRunner()
+    runner = _runner()
     prefix = ["task", "--inbox", str(path)]
     listing = runner.invoke(main, prefix + ["list", "--limit", "1"])
     assert listing.exit_code == 0, listing.output
-    assert json.loads(listing.output)[0]["task_id"] == task_id
+    assert json.loads(listing.stdout)[0]["task_id"] == task_id
     assert "private-value" not in listing.output
     hidden = runner.invoke(main, prefix + ["show", str(task_id)])
     assert hidden.exit_code == 0
     assert "private-value" not in hidden.output
     shown = runner.invoke(main, prefix + ["show", str(task_id), "--show-envelope"])
-    assert json.loads(shown.output)["envelope"]["secret"] == "private-value"
+    assert json.loads(shown.stdout)["envelope"]["secret"] == "private-value"
     blank = runner.invoke(main, prefix + ["unstick", str(task_id), "--reason", " ", "--actor", "op"])
     assert blank.exit_code != 0
     done = runner.invoke(main, prefix + ["unstick", str(task_id), "--reason", "investigated", "--actor", "op"])
@@ -92,7 +146,7 @@ def test_clock_recovery_cli_on_empty_inbox(tmp_path):
     path = tmp_path / "inbox.db"
     with TaskInbox(path):
         pass
-    runner = CliRunner()
+    runner = _runner()
     args = ["task", "clock-recover", "--inbox", str(path), "--actor", "op", "--reason", "verified"]
     result = runner.invoke(main, args)
     assert result.exit_code == 0, result.output
@@ -107,7 +161,7 @@ def test_external_inbox_cli_respects_workspace_restore_lock(tmp_path):
     path = tmp_path / "inbox.db"
     with TaskInbox(path):
         pass
-    runner = CliRunner()
+    runner = _runner()
     rejected = runner.invoke(main, ["task", "--workspace", str(workspace), "--inbox", str(path), "list"])
     assert rejected.exit_code != 0
     assert "inbox path must be inside" in rejected.output
@@ -140,7 +194,7 @@ def test_command_inbox_override_selects_and_checks_workspace(tmp_path, monkeypat
     monkeypatch.setattr(workspace_guard, "assert_workspace_supported", check)
     monkeypatch.setattr(task_backup, "backup_paired_databases", lambda events, path, out: calls.append((events, path)) or out)
     monkeypatch.setattr(task_backup, "recover_interrupted_restore", lambda workspace, path: calls.append((workspace, path)) or False)
-    runner = CliRunner()
+    runner = _runner()
     checked.clear()
     result = runner.invoke(main, ["task", "backup", "--inbox", str(inbox), "--out", str(tmp_path / "snapshot")])
     assert result.exit_code == 0, result.output
@@ -175,5 +229,5 @@ def test_group_inbox_ignores_missing_default_workspace(tmp_path, monkeypatch):
     inbox.write_bytes(b"invalid")
     inbox.chmod(0o600)
     monkeypatch.setenv("AGENTBUS_WORKSPACE", str(tmp_path / "missing"))
-    result = CliRunner().invoke(main, ["task", "--inbox", str(inbox), "list"])
+    result = _runner().invoke(main, ["task", "--inbox", str(inbox), "list"])
     assert "file is not a database" in result.output

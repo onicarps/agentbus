@@ -249,7 +249,9 @@ sample under the write lock, avoiding stale-clock rejection after contention.
 ### Experimental inbox backup and restore
 
 Paired backups sync both snapshot files, the manifest, and the publication
-directories before returning success. Restore preflight checks the retained
+directories before returning success. The staged pair must pass the same
+generation, checksum and causal-watermark validation used by restore before
+publication. Restore preflight checks the retained
 event hash links from the recorded checkpoint, not consecutive numeric event
 IDs. `verify-chain` still reports numeric `gaps` for diagnostics, but a gap
 alone does not invalidate an otherwise linked chain. Missing predecessors
@@ -257,6 +259,15 @@ and altered event bodies are rejected.
 Both resolved restore targets, events and inbox, must remain inside the locked
 workspace. Recovery rejects an external target and records manual intervention
 before touching either database.
+
+Stop all publishers, routers and inbox users before restore. After a crash,
+`agentbus task restore SNAPSHOT --workspace WORKSPACE --inbox PATH --reason TEXT`
+recovers hot rollback journals and checkpoints committed WAL frames while holding
+the exclusive workspace restore lock. SQLite, not manual sidecar deletion, makes
+the live pair standalone before rollback copies are made. Busy checkpoints,
+unsafe sidecar links or failed integrity checks abort before replacement.
+Never delete `-wal`, `-shm` or `-journal` files to force restore. Use
+`--keep-previous` to retain the recovered pre-restore pair in `.agentbus/.rollback`.
 
 Restore remains snapshot-bounded: post-snapshot tasks and events are rolled
 back, while issued ID high-water marks are retained to prevent reuse.
@@ -301,7 +312,9 @@ DELETE-mode commit and is equivalent to FULL in WAL mode
 TaskInbox uses WAL with `synchronous=FULL`.
 Capture installation and reopening a capture-enabled store select `DELETE`
 instead of non-durable `MEMORY` or `OFF` journaling. Stop publishers before
-installing capture so every writer reopens with this configuration.
+installing capture so every writer reopens with this configuration. A Go writer
+opened earlier in MEMORY/OFF mode rejects publication after capture installation;
+reopen it to obtain durable journaling.
 
 Experimental outbox capture supports exact, single direct recipients only.
 Wildcard, broadcast, comma-separated, and whitespace-padded destinations are
@@ -313,6 +326,14 @@ Routing and quarantine adoption require the source connection's main database
 to resolve to that workspace's `.agentbus/events.db`. An explicit
 `TaskInbox(path, workspace=workspace)` requires the resolved inbox path to stay
 inside the workspace, before taking its restore lock.
+Routing holds a shared restore lock across the source snapshot, inbox commit and
+source acknowledgment, even for raw SQLite callers. Each attempted delivery is
+durably bound to its resolved inbox path before enqueue; interrupted delivery
+must retry that path, not a second inbox. Preserve that path and database across
+retries. An unconfirmed delivery from an older version must be reconciled before
+switching destinations. Routing and adoption reject shadow-marked inboxes without
+acknowledging delivery or reserving an adoption decision. Use isolated operational
+copies for routing parity checks.
 
 Before routing, artifact names, types, UTF-8 sizes and content hashes must match
 the complete `identity_envelope.signed.artifact_digests` set authenticated at

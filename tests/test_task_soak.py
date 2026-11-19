@@ -127,17 +127,20 @@ def test_burst_drains_without_losing_keys(tmp_path: Path) -> None:
         store.close()
 
 
-def test_concurrent_capture_and_shadow_routing_multiple_cycles(tmp_path: Path, monkeypatch) -> None:
+def test_concurrent_capture_and_routing_parity_multiple_cycles(tmp_path: Path, monkeypatch) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    from agentbus.task_shadow import initialize_shadow, verify_inbox_shadow_parity
+    from agentbus.task_shadow import verify_inbox_shadow_parity
 
     store = EventStore(tmp_path, auto_prune=False)
-    inbox_path = tmp_path / "shadow.db"
+    inbox_path = tmp_path / "parity.db"
     try:
         install_capture(store._conn, [("codex", "agy"), ("pi", "agy")])
-        initialize_shadow(inbox_path)
+        # Routing must not acknowledge delivery to a non-executable shadow.
+        # Exercise the same oracle on a disposable operational inbox instead.
+        with TaskInbox(inbox_path):
+            pass
 
         publisher_ready = Event()
         route_completed = Event()

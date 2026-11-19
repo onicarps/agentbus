@@ -19,6 +19,144 @@ from agentbus.task_inbox import TaskInbox
 from agentbus.task_outbox import install_capture
 
 
+def _symlink_or_skip(link, target):
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows test account lacks symlink privilege")
+        raise
+
+
+def test_backup_rejects_causally_inconsistent_pair_before_publication(tmp_path):
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        with TaskInbox(inbox_path) as inbox:
+            inbox.enqueue(11, "codex", {})
+        before = [path.read_bytes() for path in (store.db_path, inbox_path)]
+        with pytest.raises(ValueError, match="causal generation mismatch"):
+            backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        assert not (tmp_path / "backup").exists()
+        assert not list(tmp_path.glob(".agentbus-backup-*"))
+        assert [path.read_bytes() for path in (store.db_path, inbox_path)] == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="abrupt child exit leaves real SQLite sidecars")
+@pytest.mark.parametrize("journal", ["WAL", "DELETE"])
+def test_restore_recovers_crashed_live_pair_without_discarding_commits(tmp_path, journal):
+    import subprocess
+    import sys
+    from agentbus.task_backup import restore_paired_databases
+
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        events_path = store.db_path
+        store.publish(topic="snapshot", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
+        with TaskInbox(inbox_path) as inbox:
+            inbox.enqueue(1, "codex", {"snapshot": True})
+        snapshot = backup_paired_databases(events_path, inbox_path, tmp_path / "backup")
+    code = """
+import os, sqlite3, sys
+from pathlib import Path
+from agentbus.store import EventStore
+from agentbus.task_inbox import TaskInbox
+root=Path(sys.argv[1])
+s=EventStore(root, auto_prune=False)
+s.publish(topic='post-snapshot', producer_id='codex', schema_version='1.0', payload={}, skip_rbac=True)
+i=TaskInbox(root/'inbox.db')
+i.enqueue(2, 'codex', {'committed': True})
+if sys.argv[2] == 'DELETE':
+    i.close()
+    c=sqlite3.connect(root/'inbox.db')
+    c.execute('PRAGMA journal_mode=DELETE')
+    c.execute('PRAGMA cache_size=1')
+    c.execute('BEGIN IMMEDIATE')
+    # Spill pages so startup must actually replay a hot rollback journal.
+    c.execute("UPDATE task_inbox SET envelope_json=?", ('x'*200000,))
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-c", code, str(tmp_path), journal], check=True, timeout=30)
+    suffix = "-wal" if journal == "WAL" else "-journal"
+    assert Path(str(inbox_path) + suffix).stat().st_size > 0
+    restore_paired_databases(tmp_path, inbox_path, snapshot, actor="op", reason="recover crash", keep_previous=True)
+    rollback = tmp_path / ".agentbus" / ".rollback"
+    with closing(sqlite3.connect(rollback / "inbox.db")) as inbox:
+        assert [json.loads(row[0]) for row in inbox.execute("SELECT envelope_json FROM task_inbox ORDER BY task_id")] == [{"snapshot": True}, {"committed": True}]
+    with closing(sqlite3.connect(rollback / "events.db")) as events:
+        assert events.execute("SELECT topic FROM events ORDER BY event_id").fetchall() == [("snapshot",), ("post-snapshot",)]
+    with closing(EventStore(tmp_path, auto_prune=False)) as restored:
+        assert restored.verify_chain()["ok"]
+        event = restored.publish(topic="after-restore", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)[0]
+        assert event.event_id > 2
+    with TaskInbox(inbox_path) as inbox:
+        assert inbox.enqueue(3, "codex", {}) > 2
+
+
+def test_restore_busy_checkpoint_preserves_live_data_and_can_retry(tmp_path, monkeypatch):
+    from agentbus import task_backup
+
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        events_path = store.db_path
+        store.publish(topic="snapshot", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
+        with TaskInbox(inbox_path) as inbox:
+            inbox.enqueue(1, "codex", {})
+        snapshot = backup_paired_databases(events_path, inbox_path, tmp_path / "backup")
+        store.publish(topic="later", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
+    connect = task_backup._connect
+    def quick_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.execute("PRAGMA busy_timeout=50")
+        return conn
+    monkeypatch.setattr(task_backup, "_connect", quick_connect)
+    with closing(sqlite3.connect(inbox_path)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 1
+        with TaskInbox(inbox_path) as inbox:
+            inbox.enqueue(2, "codex", {"committed": True})
+        with pytest.raises(ValueError, match="checkpoint is busy"):
+            task_backup.restore_paired_databases(tmp_path, inbox_path, snapshot, actor="op", reason="test")
+        state = tmp_path / ".agentbus"
+        assert not (state / "restore_journal.json").exists()
+        assert not (state / ".rollback").exists()
+        assert Path(str(inbox_path) + "-wal").exists()
+        with closing(sqlite3.connect(inbox_path)) as fresh:
+            assert fresh.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 2
+        reader.rollback()
+    task_backup.restore_paired_databases(tmp_path, inbox_path, snapshot, actor="op", reason="retry",
+                                        keep_previous=True)
+    with closing(sqlite3.connect(state / ".rollback" / "inbox.db")) as previous:
+        assert previous.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX link security")
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+def test_restore_refuses_unsafe_crash_sidecar_before_recovery(tmp_path, kind):
+    from agentbus.task_backup import restore_paired_databases
+
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        events_path = store.db_path
+        with TaskInbox(inbox_path):
+            pass
+        snapshot = backup_paired_databases(events_path, inbox_path, tmp_path / "backup")
+    before = [path.read_bytes() for path in (events_path, inbox_path)]
+    external = tmp_path / "unrelated"
+    external.write_bytes(b"must remain unchanged")
+    sidecar = Path(str(inbox_path) + "-wal")
+    if kind == "symlink":
+        sidecar.symlink_to(external)
+    else:
+        sidecar.hardlink_to(external)
+    with pytest.raises(ValueError, match="unsafe live database or sidecar"):
+        restore_paired_databases(tmp_path, inbox_path, snapshot, actor="op", reason="test")
+    assert external.read_bytes() == b"must remain unchanged"
+    assert [path.read_bytes() for path in (events_path, inbox_path)] == before
+    assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()
+    assert not (tmp_path / ".agentbus" / ".rollback").exists()
+
+
+
 @pytest.mark.parametrize("operation", ["backup", "prepare", "event_state", "inbox_sequence", "restore"])
 def test_staged_files_are_synced_through_nontruncating_writable_handles(tmp_path, monkeypatch, operation):
     from agentbus import task_backup
@@ -394,7 +532,7 @@ def test_restore_rejects_events_symlink_outside_locked_workspace(tmp_path, phase
             pass
         snapshot = backup_paired_databases(events_path, inbox_path, tmp_path / "backup")
     events_path.unlink()
-    events_path.symlink_to(external)
+    _symlink_or_skip(events_path, external)
     state = workspace / ".agentbus"
     before = inbox_path.read_bytes()
     if phase == "preflight":
@@ -431,7 +569,7 @@ def test_restore_preflight_accepts_events_symlink_inside_locked_workspace(tmp_pa
         snapshot = backup_paired_databases(events_path, inbox_path, tmp_path / "backup")
     target = tmp_path / "internal-events.db"
     events_path.rename(target)
-    events_path.symlink_to(target)
+    _symlink_or_skip(events_path, target)
     fd = acquire_exclusive_restore_lock(tmp_path)
     try:
         events, inbox, _ = _validate_restore_preflight(tmp_path, inbox_path, snapshot,
@@ -590,9 +728,9 @@ def test_backup_rejects_inbox_ahead_of_events(tmp_path):
         install_capture(store._conn, [("codex", "agy")])
         with TaskInbox(inbox_path) as inbox:
             inbox.enqueue(1, "codex", {"body": "work"})
-        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
         with pytest.raises(ValueError, match="causal generation mismatch"):
-            validate_paired_backup(backup)
+            backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        assert not (tmp_path / "backup").exists()
     finally:
         store.close()
 
@@ -628,9 +766,9 @@ def test_backup_rejects_outbox_ahead_of_known_events(tmp_path, state):
         store._conn.commit()
         with TaskInbox(inbox_path):
             pass
-        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
         with pytest.raises(ValueError, match="causal generation mismatch"):
-            validate_paired_backup(backup)
+            backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        assert not (tmp_path / "backup").exists()
     finally:
         store.close()
 
@@ -1096,6 +1234,7 @@ def test_backup_pins_pair_and_allows_writes_during_copy(tmp_path, monkeypatch):
 
     store = EventStore(tmp_path, auto_prune=False)
     inbox_path = tmp_path / "inbox.db"
+    store.publish(topic="before", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
     with TaskInbox(inbox_path) as inbox:
         inbox.enqueue(1, "codex", {"body": "before"})
     db_path = store.db_path
@@ -1130,12 +1269,13 @@ def test_backup_pins_pair_and_allows_writes_during_copy(tmp_path, monkeypatch):
 
     monkeypatch.setattr(backup_module, "_connect", connect)
     snapshot = backup_paired_databases(db_path, inbox_path, tmp_path / "backup")
+    validate_paired_backup(snapshot)
     assert copied
     with closing(sqlite3.connect(snapshot / "inbox.db.bak")) as conn:
         assert conn.execute("SELECT event_id FROM task_inbox").fetchall() == [(1,)]
     if concurrent_event_write:
         with closing(sqlite3.connect(snapshot / "events.db.bak")) as conn:
-            assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+            assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 1
     with TaskInbox(inbox_path) as inbox:
         assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 2
 
@@ -1252,8 +1392,8 @@ def test_backup_rejects_mixed_pending_outbox_ahead_of_events(tmp_path):
         inbox_path = tmp_path / "inbox.db"
         with TaskInbox(inbox_path):
             pass
-        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
         with pytest.raises(ValueError, match="causal generation mismatch"):
-            validate_paired_backup(backup)
+            backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        assert not (tmp_path / "backup").exists()
     finally:
         store.close()

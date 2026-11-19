@@ -3,7 +3,6 @@ import os
 import sqlite3
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -108,30 +107,40 @@ def test_enqueue_commit_error_rolls_back_before_returning_success(tmp_path):
 
 
 @pytest.mark.parametrize("expired", [False, True])
-def test_renew_samples_after_sqlite_lock_wait(tmp_path, expired):
+def test_renew_samples_after_sqlite_lock_wait(tmp_path, expired, monkeypatch, sqlite_contention):
+    from agentbus import task_inbox
+
+    wall, continuity = [1000.0], [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: continuity[0])
+    def advance():
+        wall[0] += 0.25
+        continuity[0] += 0.25
+
     path = tmp_path / "inbox.db"
     with TaskInbox(path) as inbox:
         inbox.enqueue(1, "codex", {})
         claim = inbox.claim("codex", "worker", lease_ms=100 if expired else 3000)
-        lock = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
-        lock.execute("BEGIN IMMEDIATE")
-        released = []
-        def release():
-            time.sleep(0.25)
-            released.append(int(time.time() * 1000))
-            lock.rollback()
-        thread = threading.Thread(target=release)
-        thread.start()
-        try:
+        with sqlite_contention(inbox, path, advance):
             assert inbox.renew(claim, lease_ms=5000) is not expired
             details = inbox.task_details(claim.task_id)
             if expired:
                 assert details["lease_until_ms"] == claim.lease_until_ms
             else:
-                assert details["lease_until_ms"] >= released[0] + 5000
-        finally:
-            thread.join()
-            lock.close()
+                assert details["lease_until_ms"] == 1_005_250
+
+
+def test_initialization_does_not_mutate_process_umask(tmp_path, monkeypatch):
+    def forbidden(*args):
+        raise AssertionError("TaskInbox must not mutate process-wide umask")
+    monkeypatch.setattr(os, "umask", forbidden)
+    path = tmp_path / "private" / "nested" / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "codex", {})
+        if os.name != "nt":
+            assert all(path.stat().st_mode & 0o077 == 0 for path in (
+                path, path.parent, path.parent.parent, Path(str(path) + "-wal"), Path(str(path) + "-shm"),
+            ))
 
 
 def _claim(path: str, barrier, results, worker: int) -> None:
@@ -324,25 +333,13 @@ def test_claim_burst_multiple_processes(tmp_path: Path) -> None:
         ).fetchone()[0] == len(successful)
 
 
-def test_claim_retries_after_write_lock_is_released(tmp_path: Path) -> None:
+def test_claim_retries_after_write_lock_is_released(tmp_path: Path, sqlite_contention) -> None:
     path = tmp_path / "inbox.db"
     with TaskInbox(path) as inbox:
         inbox.enqueue(1, "codex", {})
-        lock = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
-        lock.execute("BEGIN IMMEDIATE")
-
-        def release() -> None:
-            time.sleep(0.25)
-            lock.rollback()
-
-        thread = threading.Thread(target=release)
-        thread.start()
-        try:
+        with sqlite_contention(inbox, path):
             claim = inbox.claim("codex", "worker", now_ms=100)
             assert claim is not None and claim.event_id == 1
-        finally:
-            thread.join()
-            lock.close()
 
 
 @pytest.mark.skipif(__import__("os").name == "nt", reason="Windows symlinks require elevated privilege")
@@ -388,22 +385,23 @@ def test_inbox_refuses_hardlinks_and_nonprivate_file(tmp_path: Path) -> None:
             TaskInbox(public)
 
 
-def test_default_lease_starts_after_lock_acquisition(tmp_path: Path) -> None:
+def test_default_lease_starts_after_lock_acquisition(tmp_path: Path, monkeypatch, sqlite_contention) -> None:
+    from agentbus import task_inbox
+
+    wall, continuity = [1000.0], [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: continuity[0])
+    def advance():
+        wall[0] += 6
+        continuity[0] += 6
+
     path = tmp_path / "inbox.db"
     with TaskInbox(path) as inbox:
         inbox.enqueue(1, "codex", {})
-        lock = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
-        lock.execute("BEGIN IMMEDIATE")
-        thread = threading.Thread(target=lambda: (time.sleep(0.25), lock.rollback()))
-        start_ms = int(time.time() * 1000)
-        thread.start()
-        try:
+        with sqlite_contention(inbox, path, advance):
             claim = inbox.claim("codex", "worker", lease_ms=500)
             assert claim is not None
-            assert claim.lease_until_ms >= start_ms + 700
-        finally:
-            thread.join()
-            lock.close()
+            assert claim.lease_until_ms == 1_006_500
 
 
 def test_refuses_unknown_and_unversioned_schemas(tmp_path: Path) -> None:

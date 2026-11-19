@@ -42,9 +42,11 @@ def install_capture(
     # A trigger is atomic with its source write, but NORMAL WAL commits need
     # not survive power loss. EXTRA also syncs DELETE-mode journal removal.
     if connection.execute("PRAGMA journal_mode").fetchone()[0].lower() in {"memory", "off"}:
-        connection.execute("PRAGMA journal_mode=DELETE")
+        mode = connection.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+        if mode.lower() != "delete":
+            raise ValueError("capture installation requires durable journaling")
     connection.execute("PRAGMA synchronous=EXTRA")
-    connection.execute("BEGIN IMMEDIATE")
+    connection.execute("BEGIN EXCLUSIVE")
     try:
         has_outbox = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'"
@@ -272,21 +274,58 @@ def route_pending(
 
     A concurrent router receives a nonblocking lock error and may retry.
     """
-    from agentbus.restore_lock import _lock
+    from agentbus.restore_lock import _lock, acquire_shared_restore_lock, release_restore_lock
 
     workspace = _validate_source_workspace(connection, workspace)
     directory = workspace / ".agentbus"
     directory.mkdir(parents=True, exist_ok=True)
-    fd = os.open(directory / "outbox_router.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    restore_fd = acquire_shared_restore_lock(workspace)
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("unsafe outbox router lock")
-        _lock(fd, exclusive=True)
-        return _route_pending_locked(connection, inbox_path, limit=limit,
-                                     high_water_mark=high_water_mark, workspace=workspace)
+        fd = os.open(directory / "outbox_router.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("unsafe outbox router lock")
+            _lock(fd, exclusive=True)
+            return _route_pending_locked(connection, inbox_path, limit=limit,
+                                         high_water_mark=high_water_mark, workspace=workspace)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        release_restore_lock(restore_fd)
+
+
+def _require_operational_inbox(inbox: TaskInbox) -> None:
+    if inbox._conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_shadow_mode'"
+    ).fetchone():
+        raise ValueError("delivery to a shadow inbox is disabled")
+
+
+def _bind_delivery_destination(
+    connection: sqlite3.Connection, event_id: int, recipient: str, inbox_path: Path,
+) -> None:
+    """Commit the retry destination before any possibly committed inbox write."""
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS inbox_outbox_destinations ("
+            "event_id INTEGER NOT NULL, recipient TEXT NOT NULL, inbox_path TEXT NOT NULL, "
+            "PRIMARY KEY(event_id,recipient))"
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO inbox_outbox_destinations VALUES(?,?,?)",
+            (event_id, recipient, str(inbox_path)),
+        )
+        if connection.execute(
+            "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+            (event_id, recipient),
+        ).fetchone()[0] != str(inbox_path):
+            raise ValueError("delivery is already bound to a different inbox")
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
 
 
 def _route_pending_locked(
@@ -300,6 +339,11 @@ def _route_pending_locked(
         raise ValueError("high_water_mark must be a positive integer")
     if connection.in_transaction:
         raise ValueError("router requires no active source transaction")
+    if connection.execute("PRAGMA journal_mode").fetchone()[0].lower() in {"memory", "off"}:
+        raise ValueError("routing requires durable source journaling; reopen the source")
+    # The destination reservation must survive any power loss that preserves
+    # the subsequent FULL inbox commit, including for raw SQLite callers.
+    connection.execute("PRAGMA synchronous=EXTRA")
     # Persist a round-robin cursor so a small page cannot repeatedly choose a
     # saturated recipient ahead of other paused recipients.
     connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_router_cursor "
@@ -353,6 +397,8 @@ def _route_pending_locked(
     blocked_recipients: set[str] = set()
     last_recipient = None
     with TaskInbox(inbox_path, workspace=workspace) as inbox:
+        _require_operational_inbox(inbox)
+        destination = Path(inbox_path).resolve(strict=True)
         for event_id, recipient, envelope_json, envelope, event_status, paused, valid_artifacts in prepared:
             last_recipient = recipient
             topic = envelope.get("topic", "")
@@ -372,6 +418,7 @@ def _route_pending_locked(
                                      canonical, digest, "artifact_digest_mismatch")
                 continue
             try:
+                _bind_delivery_destination(connection, event_id, recipient, destination)
                 task_id = inbox.enqueue(event_id, recipient, envelope, max_depth=None if exempt else high_water_mark)
                 if task_id is None:
                     blocked_recipients.add(recipient)
@@ -504,6 +551,7 @@ def adopt_quarantined(
     # Opening can reject an invalid database before any receipt is possible.
     # Do not persist a reservation until that validation has succeeded.
     with TaskInbox(inbox_path, workspace=workspace) as inbox:
+        _require_operational_inbox(inbox)
         return _adopt_open_inbox(connection, event_id, recipient, inbox=inbox,
                                 inbox_path=inbox_path, actor=actor, reason=reason)
 

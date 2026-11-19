@@ -1,8 +1,9 @@
 """Experimental shadow inbox and read-only coverage diagnostics.
 
 Run the oracle with routing and publishers quiesced: the two connections do not
-share a snapshot. Routing acknowledges source outbox entries, so use an isolated
-source copy, never a production outbox serving a separate inbox. Shadow mode is
+share a snapshot. Direct routing and adoption reject shadow-marked inboxes.
+For routing parity tests use an isolated source and operational inbox copy,
+never a production outbox serving a separate inbox. Shadow mode is
 an operational guard, not an access boundary against direct SQLite writes.
 Use since_event_id to exclude all keys at or below a known capture baseline.
 """

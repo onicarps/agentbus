@@ -35,6 +35,134 @@ def publish(store: EventStore, summary: str, **options):
     )[0]
 
 
+def test_delivery_retry_rejects_other_inbox_after_committed_enqueue(tmp_path):
+    path = tmp_path / "first.db"
+    other = tmp_path / "second.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "bind before delivery")
+        store._conn.execute("CREATE TRIGGER interrupt_ack BEFORE UPDATE OF state ON inbox_outbox "
+                            "WHEN NEW.state='DELIVERED' BEGIN SELECT RAISE(ABORT,'ack interrupted'); END")
+        store._conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="ack interrupted"):
+            route_pending(store._conn, path, workspace=tmp_path)
+        with closing(sqlite3.connect(path)) as reader:
+            original = reader.execute("SELECT task_id,event_id FROM task_inbox").fetchall()
+            assert original == [(1, event.event_id)]
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
+        store._conn.execute("DROP TRIGGER interrupt_ack")
+        store._conn.commit()
+        with pytest.raises(ValueError, match="different inbox"):
+            route_pending(store._conn, other, workspace=tmp_path)
+        if other.exists():
+            with closing(sqlite3.connect(other)) as reader:
+                assert reader.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+        with TaskInbox(path) as inbox:
+            assert [tuple(row) for row in inbox._conn.execute("SELECT task_id,event_id FROM task_inbox")] == original
+            assert inbox.claim("codex", "worker").event_id == event.event_id
+
+
+def test_destination_binding_commit_precedes_enqueue_and_uses_durable_sync(tmp_path):
+    path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        publish(store, "binding durability")
+        store._conn.execute("CREATE TABLE inbox_outbox_destinations (event_id INTEGER, recipient TEXT, "
+                            "inbox_path TEXT, PRIMARY KEY(event_id,recipient))")
+        store._conn.execute("CREATE TRIGGER interrupt_binding BEFORE INSERT ON inbox_outbox_destinations "
+                            "BEGIN SELECT RAISE(ABORT,'binding interrupted'); END")
+        store._conn.commit()
+        store._conn.execute("PRAGMA synchronous=NORMAL")
+        with pytest.raises(sqlite3.IntegrityError, match="binding interrupted"):
+            route_pending(store._conn, path, workspace=tmp_path)
+        assert not store._conn.in_transaction
+        assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 3
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
+        with TaskInbox(path) as inbox:
+            assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
+        store._conn.execute("DROP TRIGGER interrupt_binding")
+        store._conn.commit()
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+
+
+@pytest.mark.parametrize("operation", ["route", "adopt"])
+def test_delivery_rejects_shadow_before_source_decision(tmp_path, operation):
+    from agentbus.task_shadow import initialize_shadow
+
+    shadow = tmp_path / "shadow.db"
+    operational = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "must remain claimable")
+        initialize_shadow(shadow, workspace=tmp_path)
+        if operation == "adopt":
+            with TaskInbox(operational) as inbox:
+                inbox.enqueue(event.event_id, "codex", {"wrong": True})
+            with pytest.raises(InboxConflict):
+                route_pending(store._conn, operational, workspace=tmp_path)
+            with TaskInbox(shadow) as inbox:
+                inbox.enqueue(event.event_id, "codex", {"wrong": True})
+        before = store._conn.execute("SELECT state,envelope_json,envelope_digest FROM inbox_outbox").fetchone()
+        with pytest.raises(ValueError, match="shadow inbox"):
+            if operation == "route":
+                route_pending(store._conn, shadow, workspace=tmp_path)
+            else:
+                adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=shadow,
+                                  actor="op", reason="accept", workspace=tmp_path)
+        assert tuple(store._conn.execute("SELECT state,envelope_json,envelope_digest FROM inbox_outbox").fetchone()) == tuple(before)
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox_adoption").fetchone()[0] == 0
+        with TaskInbox(shadow) as inbox:
+            rows = inbox._conn.execute("SELECT envelope_json FROM task_inbox").fetchall()
+            assert [json.loads(row[0]) for row in rows] == ([] if operation == "route" else [{"wrong": True}])
+        if operation == "route":
+            assert route_pending(store._conn, operational, workspace=tmp_path) == 1
+        else:
+            assert adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=operational,
+                                     actor="op", reason="accept", workspace=tmp_path)
+
+
+def test_router_holds_restore_lock_across_raw_source_snapshot_and_ack(tmp_path, monkeypatch):
+    from agentbus import task_outbox
+    from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
+
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        publish(store, "raw caller still excludes restore")
+        db = store.db_path
+    initialized = []
+    original = TaskInbox.__init__
+
+    def open_inbox(self, *args, **kwargs):
+        with pytest.raises(OSError):
+            fd = acquire_exclusive_restore_lock(tmp_path)
+            release_restore_lock(fd)
+        initialized.append(True)
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(task_outbox.TaskInbox, "__init__", open_inbox)
+    with closing(sqlite3.connect(db)) as raw:
+        observed = []
+        class CheckLock:
+            def __getattr__(self, name):
+                return getattr(raw, name)
+
+            def execute(self, sql, *args):
+                if sql == "BEGIN" or sql.startswith("UPDATE inbox_outbox SET state='DELIVERED'"):
+                    with pytest.raises(OSError):
+                        fd = acquire_exclusive_restore_lock(tmp_path)
+                        release_restore_lock(fd)
+                    observed.append(sql)
+                return raw.execute(sql, *args)
+
+        assert route_pending(CheckLock(), tmp_path / "inbox.db", workspace=tmp_path) == 1
+        assert len(observed) == 2
+        assert raw.execute("SELECT state FROM inbox_outbox").fetchone() == ("DELIVERED",)
+    assert initialized == [True]
+    release_restore_lock(acquire_exclusive_restore_lock(tmp_path))
+
+
 @pytest.mark.parametrize("journal", ["WAL", "DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"])
 def test_source_capture_is_durable_on_install_and_reopen(tmp_path, monkeypatch, journal):
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", journal)
@@ -491,7 +619,11 @@ def test_prune_preserves_expired_quarantine_payloads(tmp_path: Path, monkeypatch
         retained = store._conn.execute(
             "SELECT envelope_json FROM inbox_outbox WHERE event_id=?", (event.event_id,)
         ).fetchone()[0]
-        fresh = tmp_path / "fresh.db"
+        # Resolve the conflict at the bound destination before redriving.
+        fresh = tmp_path / "inbox.db"
+        with TaskInbox(fresh) as inbox:
+            inbox._conn.execute("UPDATE task_inbox SET envelope_json=? WHERE event_id=?",
+                                (retained, event.event_id))
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=fresh) == 1
         with TaskInbox(fresh) as inbox:
             delivered = inbox._conn.execute(
@@ -613,8 +745,12 @@ def test_detached_artifacts_survive_redrive_within_retention(
         assert redrive_quarantined(
             store._conn, event.event_id, "codex", actor="operator", reason="new inbox"
         )
-        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "restored.db") == 1
-        with TaskInbox(tmp_path / "restored.db") as inbox:
+        path = tmp_path / "inbox.db"
+        retained = store._conn.execute("SELECT envelope_json FROM inbox_outbox").fetchone()[0]
+        with TaskInbox(path) as inbox:
+            inbox._conn.execute("UPDATE task_inbox SET envelope_json=?", (retained,))
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 1
+        with TaskInbox(path) as inbox:
             claim = inbox.claim("codex", "worker", now_ms=0)
             assert claim is not None
             assert json.loads(claim.envelope_json)["payload"]["artifacts"] == [artifact]
@@ -623,11 +759,13 @@ def test_detached_artifacts_survive_redrive_within_retention(
             (event.event_id,),
         )
         store._conn.commit()
-        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "restored-again.db") == 1
-        with TaskInbox(tmp_path / "restored-again.db") as inbox:
-            claim = inbox.claim("codex", "worker", now_ms=0)
-            assert claim is not None
-            assert json.loads(claim.envelope_json)["payload"]["artifacts"] == [artifact]
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 1
+        with TaskInbox(path) as inbox:
+            details = inbox.task_details(claim.task_id)
+            assert details["envelope"]["payload"]["artifacts"] == [artifact]
+            assert details["status"] == "CLAIMED"
+            assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 1
+            assert inbox.claim("codex", "worker", now_ms=0) is None
     finally:
         store.close()
 
@@ -1112,7 +1250,12 @@ def test_router_checks_signed_retained_artifacts_after_source_pruning(tmp_path, 
         store._conn.execute("DELETE FROM events WHERE event_id=?", (event.event_id,))
         store._conn.commit()
         assert redrive_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="new inbox")
-        new_path = tmp_path / "new-inbox.db"
+        new_path = path
+        with TaskInbox(path) as inbox:
+            if retained_damage:
+                inbox._conn.execute("UPDATE task_inbox SET status='QUARANTINE'")
+            else:
+                inbox._conn.execute("UPDATE task_inbox SET envelope_json=?", (body,))
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=new_path) == int(not retained_damage)
         with TaskInbox(new_path) as inbox:
             claim = inbox.claim("codex", "worker", now_ms=1)

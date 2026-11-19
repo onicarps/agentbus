@@ -629,6 +629,26 @@ func (s *EventStore) handlePublish(req PublishRequest) {
 		}
 	}()
 
+	// Capture may have been installed after this connection was configured.
+	// Check under the writer reservation so installation cannot race this guard.
+	// An unsafe connection must reopen; no database write has occurred yet.
+	var journal string
+	if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journal); err != nil {
+		res.Err = err
+		return
+	}
+	if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") {
+		var capture int
+		if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'`).Scan(&capture); err != nil {
+			res.Err = err
+			return
+		}
+		if capture != 0 {
+			res.Err = fmt.Errorf("inbox capture requires durable journaling; reopen this store before publishing")
+			return
+		}
+	}
+
 	var checkpointID int64
 	var checkpointHash string
 	if err := conn.QueryRowContext(ctx, `

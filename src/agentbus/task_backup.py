@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import tempfile
 import uuid
 from contextlib import closing
@@ -313,6 +314,7 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
             finally:
                 inbox_reader.rollback()
                 event_reader.rollback()
+        validate_paired_backup(staging)
         # mkdir is an exclusive reservation, avoiding overwrite of another backup.
         for name in ("events.db.bak", "inbox.db.bak", "manifest.json"):
             # Windows FlushFileBuffers requires write access, without truncation.
@@ -400,6 +402,53 @@ def _check_standalone_database(path: Path) -> None:
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
         if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError(f"database integrity check failed: {path}")
+
+
+def _checkpoint_live_database(path: Path) -> None:
+    """Recover SQLite-owned crash sidecars, never deleting them ourselves.
+
+    The caller holds the exclusive workspace restore lock. Non-cooperating
+    SQLite users still cause checkpoint or journal-mode conversion to refuse.
+    No restore journal or replacement is permitted until both stores are clean.
+    """
+    candidates = (path, *(Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")))
+    sidecars = False
+    for candidate in candidates:
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            if candidate == path:
+                raise
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"unsafe live database or sidecar: {candidate}")
+        sidecars |= candidate != path
+    if not sidecars:
+        _check_standalone_database(path)
+        return
+    with closing(_connect(path)) as conn:
+        conn.execute("PRAGMA synchronous=EXTRA")
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+        if mode == "wal":
+            from agentbus.sqlite_safety import require_safe_sqlite
+
+            require_safe_sqlite(journal_mode=mode)
+            result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if result[0] != 0:
+                raise ValueError(f"live database checkpoint is busy: {path}")
+        # SQLite performs hot-journal recovery and removes its own sidecars.
+        # DELETE also eliminates an inactive PERSIST journal. It refuses while
+        # another WAL connection prevents a safe standalone conversion.
+        if conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower() != "delete":
+            raise ValueError(f"live database cannot be made standalone: {path}")
+        conn.execute("BEGIN EXCLUSIVE")
+        try:
+            if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise ValueError(f"database integrity check failed: {path}")
+        finally:
+            conn.rollback()
+    _check_standalone_database(path)
+    _fsync_directory(path.parent)
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -593,7 +642,7 @@ def restore_paired_databases(
                 raise ValueError(f"restore staging file already exists: {path}")
         owned_staging = staged
         for path in (events, inbox):
-            _check_standalone_database(path)
+            _checkpoint_live_database(path)
         state = workspace / ".agentbus"
         journal = {"state": "INITIALIZED", "inbox_path": str(inbox),
                    "keep_previous": keep_previous, "generation": manifest["snapshot_generation_id"]}

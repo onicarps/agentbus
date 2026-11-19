@@ -6,6 +6,38 @@ from agentbus.task_broker import BrokerClaim, TaskBroker
 from agentbus.task_inbox import TaskInbox
 
 
+def test_broker_evicts_superseded_claim_generations_but_keeps_renewed(tmp_path, monkeypatch):
+    from agentbus import task_inbox
+
+    wall, continuity = [1000.0], [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: continuity[0])
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.enqueue(1, "alice", {})
+        inbox.enqueue(2, "alice", {})
+        broker = TaskBroker(inbox)
+        first_session = broker.open_session("alice")
+        second_session = broker.open_session("alice")
+        renewed = broker.claim(first_session, "alice", "worker", lease_ms=10)
+        assert broker.renew(first_session, renewed, lease_ms=10000)
+        old = None
+        for _ in range(20):
+            cap = broker.claim(second_session, "alice", "worker", lease_ms=1)
+            assert cap is not None
+            if old is not None:
+                with pytest.raises(PermissionError):
+                    broker.complete(second_session, old)
+            assert set(broker._claims) == {renewed.claim_token, cap.claim_token}
+            wall[0] += 0.002
+            continuity[0] += 0.002
+            assert inbox.requeue_expired(cap.claim, now_ms=int(wall[0] * 1000), actor="op")
+            if inbox.task_details(cap.claim.task_id)["status"] == "POISON_QUARANTINE":
+                assert inbox.redrive_quarantined(cap.claim.task_id, now_ms=int(wall[0] * 1000),
+                                                actor="op", reason="investigated")
+            old = cap
+        assert broker.complete(first_session, renewed)
+
+
 @pytest.mark.parametrize("caller", ["broker", "inbox", "explicit_stale", "explicit_future"])
 def test_completion_samples_after_contended_write_lock(tmp_path, monkeypatch, caller):
     import sqlite3
@@ -84,10 +116,15 @@ def test_completion_samples_after_contended_write_lock(tmp_path, monkeypatch, ca
 
 
 @pytest.mark.parametrize("expired", [False, True])
-def test_broker_renew_uses_transaction_acquisition_time(tmp_path, expired):
-    import sqlite3
-    import threading
-    import time
+def test_broker_renew_uses_transaction_acquisition_time(tmp_path, expired, monkeypatch, sqlite_contention):
+    from agentbus import task_inbox
+
+    wall, continuity = [1000.0], [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: continuity[0])
+    def advance():
+        wall[0] += 0.25
+        continuity[0] += 0.25
 
     path = tmp_path / "inbox.db"
     with TaskInbox(path) as inbox:
@@ -95,16 +132,7 @@ def test_broker_renew_uses_transaction_acquisition_time(tmp_path, expired):
         broker = TaskBroker(inbox)
         session = broker.open_session("alice")
         cap = broker.claim(session, "alice", "worker", lease_ms=100 if expired else 3000)
-        lock = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
-        lock.execute("BEGIN IMMEDIATE")
-        released = []
-        def release():
-            time.sleep(0.25)
-            released.append(int(time.time() * 1000))
-            lock.rollback()
-        thread = threading.Thread(target=release)
-        thread.start()
-        try:
+        with sqlite_contention(inbox, path, advance):
             assert broker.renew(session, cap, lease_ms=5000) is not expired
             details = inbox.task_details(cap.claim.task_id)
             if expired:
@@ -112,10 +140,7 @@ def test_broker_renew_uses_transaction_acquisition_time(tmp_path, expired):
                 with pytest.raises(PermissionError):
                     broker.renew(session, cap, lease_ms=5000)
             else:
-                assert details["lease_until_ms"] >= released[0] + 5000
-        finally:
-            thread.join()
-            lock.close()
+                assert details["lease_until_ms"] == 1_005_250
 
 
 def test_session_capabilities_and_audit(tmp_path):
@@ -164,7 +189,8 @@ def test_closed_session_and_stale_fence(tmp_path, monkeypatch):
         assert inbox.requeue_expired(cap.claim, now_ms=1_000_005, actor="operator")
         replacement = broker.claim(session, "alice", "worker")
         assert replacement is not None
-        assert not broker.complete(session, cap)
+        with pytest.raises(PermissionError):
+            broker.complete(session, cap)
         broker.close_session(session)
         with pytest.raises(PermissionError):
             broker.renew(session, replacement, lease_ms=5)

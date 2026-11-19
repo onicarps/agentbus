@@ -112,15 +112,17 @@ class TaskInbox:
             from agentbus.restore_lock import acquire_startup_restore_lock
 
             self._restore_lock_fd = acquire_startup_restore_lock(self.workspace, resolved_path)
-        previous_umask: int | None = None
         try:
             self._clock_wall = time.time()
             self._clock_mono = _continuity_time()
             self._clock_unhealthy = False
-            # umask is process-wide: callers must serialize initialization with
-            # other file creation in multithreaded processes.
-            previous_umask = os.umask(0o077)
-            path.parent.mkdir(parents=True, exist_ok=True)
+            missing = []
+            parent = path.parent
+            while not parent.exists():
+                missing.append(parent)
+                parent = parent.parent
+            for directory in reversed(missing):
+                directory.mkdir(mode=0o700, exist_ok=True)
             from agentbus.restore_lock import _lock
 
             lock_path = path.parent / ("inbox_init.lock" if path.name == "task_inbox.db" else path.name + ".init.lock")
@@ -146,13 +148,9 @@ class TaskInbox:
                 os.close(self._restore_lock_fd)
                 self._restore_lock_fd = None
             raise
-        finally:
-            if previous_umask is not None:
-                os.umask(previous_umask)
 
     def _initialize(self, path: Path) -> None:
         path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
         # Inspect existing files without closing a descriptor: POSIX close can
         # release SQLite locks held by another connection in this process.
         try:

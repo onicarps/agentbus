@@ -76,12 +76,13 @@ def test_shadow_failure_removes_private_database_and_sidecars(tmp_path, monkeypa
     assert list(tmp_path.iterdir()) == []
 
 
-def test_shadow_routes_and_detects_damage(tmp_path: Path) -> None:
+def test_parity_oracle_routes_and_detects_damage(tmp_path: Path) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     path = tmp_path / "shadow.db"
     try:
         install_capture(store._conn, [("codex", "agy"), ("pi", "agy")])
-        initialize_shadow(path)
+        with TaskInbox(path):
+            pass
         for number in range(300):
             for recipient in ("codex", "pi"):
                 payload = {"from": "agy", "to": recipient, "summary": f"task {number}"}
@@ -96,8 +97,7 @@ def test_shadow_routes_and_detects_damage(tmp_path: Path) -> None:
             route_pending(store._conn, workspace=tmp_path, inbox_path=path, limit=100, high_water_mark=1000)
         with TaskInbox(path) as inbox:
             assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 600
-            with pytest.raises(ValueError, match="claims are disabled"):
-                inbox.claim("codex", "worker", now_ms=1)
+            assert not inbox._conn.execute("SELECT 1 FROM sqlite_master WHERE name='task_shadow_mode'").fetchone()
             report = verify_inbox_shadow_parity(store._conn, inbox._conn)
             assert not any(vars(report).values())
             store._conn.execute("UPDATE inbox_outbox SET envelope_json=NULL WHERE state='DELIVERED'")
@@ -177,7 +177,8 @@ def test_watermark_and_route_archetypes(tmp_path: Path) -> None:
         historical = insert({"from": "agy", "to": "codex", "summary": "old"})
         store._conn.commit()
         install_capture(store._conn, [("codex", "agy"), ("pi", "agy")])
-        initialize_shadow(path)
+        with TaskInbox(path):
+            pass
         approval = insert({"from": "agy", "to": "codex", "summary": "approve"}, "PENDING_APPROVAL")
         broadcast = insert({"from": "agy", "to": "*", "summary": "broadcast"})
         multi = insert({"from": "agy", "to": "codex, pi", "summary": "multi-recipient"})
@@ -236,7 +237,8 @@ def test_shadow_matches_sqlite_json_and_whitespace(tmp_path: Path) -> None:
     path = tmp_path / "shadow.db"
     try:
         install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
-        initialize_shadow(path)
+        with TaskInbox(path):
+            pass
         for payload in (
             '{"from":"agy","to":"codex,\\tfactory","summary":"work"}',
             '{"from":"agy","to":"codex","summary":"work","value":NaN}',

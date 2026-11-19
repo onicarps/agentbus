@@ -53,6 +53,12 @@ class TaskBroker:
         claim = self._inbox.claim(recipient, owner, lease_ms=lease_ms)
         if claim is None:
             return None
+        # A newly acquired fence supersedes every old session's capability for
+        # this task. Do not use the original lease deadline: renew may extend it.
+        self._claims = {
+            token: entry for token, entry in self._claims.items()
+            if entry[1].task_id != claim.task_id
+        }
         token = secrets.token_urlsafe(32)
         self._claims[token] = (session, claim)
         return BrokerClaim(claim, token)

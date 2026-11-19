@@ -6,6 +6,7 @@ import dataclasses
 import os
 import sqlite3
 import stat
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,30 @@ def test_marker_scan_finds_value_across_read_boundary(tmp_path: Path) -> None:
     data.write_bytes(b"x" * (1024 * 1024 - 5) + marker.encode() + b"z")
     assert scan_for_marker((data,), marker) is True
     assert scan_for_marker((data,), "not-present") is False
+
+
+def test_fixture_requires_confirmed_wal_mode(tmp_path, monkeypatch):
+    from experiments.inbox_shadow import fixture
+
+    original = sqlite3.connect
+    closed = []
+
+    class RefuseWAL(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if sql == "PRAGMA journal_mode = WAL":
+                return super().execute("PRAGMA journal_mode=DELETE")
+            return super().execute(sql, *args, **kwargs)
+
+        def close(self):
+            closed.append(True)
+            super().close()
+
+    monkeypatch.setattr(fixture.sqlite3, "connect", lambda path: original(path, factory=RefuseWAL))
+    with pytest.raises(FixtureSafetyError, match="WAL"):
+        fixture.create_exclusive_db(tmp_path / "fixture.db", "CREATE TABLE should_not_exist(id)")
+    assert closed == [True]
+    with closing(original(tmp_path / "fixture.db")) as conn:
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='should_not_exist'").fetchone()
 
 
 def _sim(tmp_path: Path, mode: str):
