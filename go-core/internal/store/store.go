@@ -189,7 +189,15 @@ func (s *EventStore) configurePRAGMAs() error {
 			return err
 		}
 		if capture != 0 {
-			journal = "DELETE"
+			// Retain an existing durable mode, especially WAL with active
+			// readers. Forcing DELETE here would require an exclusive lock.
+			if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&journal); err != nil {
+				return err
+			}
+			journal = strings.ToUpper(journal)
+			if journal == "MEMORY" || journal == "OFF" {
+				journal = "DELETE"
+			}
 		}
 	}
 	var actual string

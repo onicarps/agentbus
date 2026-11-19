@@ -51,6 +51,7 @@ class TaskBroker:
         # A distinct owner prevents workers using the same label from sharing a lease.
         owner = f"{worker_id}:{secrets.token_urlsafe(16)}"
         claim = self._inbox.claim(recipient, owner, lease_ms=lease_ms)
+        self._evict_inactive_claims()
         if claim is None:
             return None
         # A newly acquired fence supersedes every old session's capability for
@@ -63,7 +64,23 @@ class TaskBroker:
         self._claims[token] = (session, claim)
         return BrokerClaim(claim, token)
 
+    def _evict_inactive_claims(self) -> None:
+        if not self._claims:
+            return
+        # The claimed-only index keeps this independent of completed history.
+        # Read current owner/fence, not the original (possibly renewed) deadline.
+        active = {
+            tuple(row) for row in self._inbox._conn.execute(
+                "SELECT task_id,owner,fence FROM task_inbox WHERE status='CLAIMED'"
+            )
+        }
+        self._claims = {
+            token: entry for token, entry in self._claims.items()
+            if (entry[1].task_id, entry[1].owner, entry[1].fence) in active
+        }
+
     def _authorize(self, session: str, capability: BrokerClaim) -> Claim:
+        self._evict_inactive_claims()
         if session not in self._sessions or self._claims.get(capability.claim_token) != (session, capability.claim):
             raise PermissionError("invalid session or claim capability")
         return capability.claim

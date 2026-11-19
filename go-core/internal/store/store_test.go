@@ -12,6 +12,71 @@ import (
 	"time"
 )
 
+func TestCaptureRetainsWALWithActiveReader(t *testing.T) {
+	for _, requested := range []string{"MEMORY", "OFF"} {
+		t.Run(requested, func(t *testing.T) {
+			t.Setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
+			workspace := t.TempDir()
+			s, err := Open(workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.db.Exec(`CREATE TABLE inbox_capture_meta(singleton INTEGER PRIMARY KEY, version INTEGER);
+INSERT INTO inbox_capture_meta VALUES(1,2)`); err != nil {
+				s.Close()
+				t.Fatal(err)
+			}
+			reader, err := sql.Open("sqlite", s.dbPath)
+			if err != nil {
+				s.Close()
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			reader.SetMaxOpenConns(1)
+			tx, err := reader.Begin()
+			if err != nil {
+				s.Close()
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			var version int
+			if err := tx.QueryRow(`SELECT version FROM inbox_capture_meta`).Scan(&version); err != nil {
+				s.Close()
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AGENTBUS_SQLITE_JOURNAL", requested)
+			t.Setenv("AGENTBUS_SQLITE_BUSY_TIMEOUT", "50")
+			reopened, err := Open(workspace)
+			if err != nil {
+				t.Fatalf("capture reopen with active WAL reader: %v", err)
+			}
+			defer reopened.Close()
+			var mode string
+			var synchronous int
+			if err := reopened.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := reopened.db.QueryRow(`PRAGMA synchronous`).Scan(&synchronous); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "wal" || synchronous != 3 {
+				t.Fatalf("capture lost durable WAL: mode=%s synchronous=%d", mode, synchronous)
+			}
+			if _, _, err := reopened.Publish(context.Background(), PublishRequest{
+				Topic: "test", ProducerID: "codex", Payload: map[string]any{},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.QueryRow(`SELECT version FROM inbox_capture_meta`).Scan(&version); err != nil || version != 2 {
+				t.Fatalf("reader snapshot damaged: version=%d err=%v", version, err)
+			}
+		})
+	}
+}
+
 func TestSourceDurabilityOnReopen(t *testing.T) {
 	for _, journal := range []string{"WAL", "DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"} {
 		t.Run(journal, func(t *testing.T) {

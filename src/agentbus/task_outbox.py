@@ -14,12 +14,33 @@ import stat
 import secrets
 import time
 import sqlite3
-from collections.abc import Iterable
+from collections import deque
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, closing
+from heapq import merge
 from pathlib import Path
 
 from agentbus.task_inbox import InboxConflict, TaskInbox
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_CONTROL_ENVELOPE = (
+    "(substr(json_extract(envelope_json,'$.topic'),1,4)='sys/' "
+    "OR json_extract(envelope_json,'$.topic')='okf/approval' "
+    "OR json_extract(envelope_json,'$.status')='TIMEOUT_FAILED')"
+)
+
+
+def _routing_indexes(connection: sqlite3.Connection) -> None:
+    # Additive, also used when routing a capture installed by an older version.
+    connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_recipient_pending "
+                       "ON inbox_outbox(recipient,event_id) WHERE state='PENDING'")
+    connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_control_pending "
+                       "ON inbox_outbox(recipient,event_id) WHERE state='PENDING' AND "
+                       + _CONTROL_ENVELOPE)
+    connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_paused_recipient "
+                       "ON inbox_outbox_backpressure(recipient,event_id)")
+    connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_source_timeout "
+                       "ON events(event_id) WHERE status='TIMEOUT_FAILED'")
 
 
 def install_capture(
@@ -201,6 +222,7 @@ def install_capture(
             BEFORE DELETE ON events WHEN EXISTS (
                 SELECT 1 FROM inbox_outbox WHERE event_id=OLD.event_id AND state='PENDING')
             BEGIN SELECT RAISE(ABORT,'inbox_outbox_pending'); END""")
+        _routing_indexes(connection)
         connection.commit()
     except BaseException:
         connection.rollback()
@@ -328,6 +350,94 @@ def _bind_delivery_destination(
         raise
 
 
+def _recipient_candidates(
+    connection: sqlite3.Connection, recipient: str, limit: int,
+) -> Iterator[tuple]:
+    paused = connection.execute(
+        "SELECT prior.event_id FROM inbox_outbox_backpressure prior "
+        "JOIN inbox_outbox o ON o.event_id=prior.event_id AND o.recipient=prior.recipient "
+        "WHERE prior.recipient=? AND o.state='PENDING' ORDER BY prior.event_id LIMIT 1",
+        (recipient,),
+    ).fetchone()
+    cutoff = paused[0] if paused else None
+    columns = "o.event_id,o.recipient,o.envelope_json,e.status "
+    with ExitStack() as stack:
+        def query(sql, parameters):
+            return stack.enter_context(closing(connection.execute(sql, parameters)))
+
+        priority_ids = set()
+        if cutoff is not None:
+            # Two indexed streams cover envelope controls and live source
+            # timeouts. Merge only their bounded heads, never rank the backlog.
+            controls = query(
+                "SELECT " + columns
+                + "FROM inbox_outbox o INDEXED BY inbox_outbox_control_pending "
+                "LEFT JOIN events e ON e.event_id=o.event_id "
+                "WHERE o.state='PENDING' AND o.recipient=? AND o.event_id>=? AND "
+                + _CONTROL_ENVELOPE + " ORDER BY o.event_id LIMIT ?",
+                (recipient, cutoff, limit),
+            )
+            timeouts = query(
+                "SELECT " + columns
+                + "FROM events e INDEXED BY inbox_outbox_source_timeout "
+                "CROSS JOIN inbox_outbox o "
+                "WHERE e.status='TIMEOUT_FAILED' AND e.event_id>=? "
+                "AND o.event_id=e.event_id AND o.recipient=? AND o.state='PENDING' "
+                "ORDER BY e.event_id LIMIT ?",
+                (cutoff, recipient, limit),
+            )
+            for row in merge(controls, timeouts, key=lambda row: row[0]):
+                if row[0] not in priority_ids:
+                    priority_ids.add(row[0])
+                    yield (*row, True)
+        ordinary = query(
+            "SELECT " + columns + "FROM inbox_outbox o "
+            "LEFT JOIN events e ON e.event_id=o.event_id "
+            "WHERE o.state='PENDING' AND o.recipient=? ORDER BY o.event_id LIMIT ?",
+            (recipient, limit),
+        )
+        for row in ordinary:
+            if row[0] not in priority_ids:
+                yield (*row, cutoff is not None and row[0] >= cutoff)
+
+
+def _pending_page(
+    connection: sqlite3.Connection, last_recipient: str, limit: int,
+) -> list[tuple]:
+    # Seek distinct recipients through the pending recipient index. GROUP BY
+    # or DISTINCT would still visit every pending row of a saturated recipient.
+    recipients = []
+    for comparison in (">", "<="):
+        previous = None
+        while len(recipients) < limit:
+            sql = ("SELECT recipient FROM inbox_outbox WHERE state='PENDING' "
+                   f"AND recipient{comparison}?")
+            parameters = [previous if comparison == ">" and previous is not None else last_recipient]
+            if comparison == "<=" and previous is not None:
+                sql += " AND recipient>?"
+                parameters.append(previous)
+            row = connection.execute(sql + " ORDER BY recipient LIMIT 1", parameters).fetchone()
+            if row is None:
+                break
+            previous = row[0]
+            recipients.append(previous)
+    streams = [_recipient_candidates(connection, recipient, limit) for recipient in recipients]
+    remaining = deque(streams)
+    rows = []
+    try:
+        while remaining and len(rows) < limit:
+            stream = remaining.popleft()
+            row = next(stream, None)
+            if row is not None:
+                rows.append(row)
+                remaining.append(stream)
+        return rows
+    finally:
+        # Finish every read statement before committing the snapshot.
+        for stream in streams:
+            stream.close()
+
+
 def _route_pending_locked(
     connection: sqlite3.Connection, inbox_path: Path, *, limit: int,
     high_water_mark: int, workspace: Path,
@@ -348,26 +458,14 @@ def _route_pending_locked(
     # saturated recipient ahead of other paused recipients.
     connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_router_cursor "
                        "(singleton INTEGER PRIMARY KEY CHECK(singleton=1), recipient TEXT NOT NULL)")
+    _routing_indexes(connection)
     connection.commit()
     # Snapshot rows and artifacts together before touching inbox.db.
     connection.execute("BEGIN")
     try:
         row = connection.execute("SELECT recipient FROM inbox_outbox_router_cursor WHERE singleton=1").fetchone()
         last_recipient = row[0] if row else ""
-        rows = connection.execute(
-            "WITH candidates AS (SELECT o.event_id,o.recipient,o.envelope_json,e.status, "
-            "EXISTS (SELECT 1 FROM inbox_outbox_backpressure prior "
-            "JOIN inbox_outbox pending ON pending.event_id=prior.event_id AND pending.recipient=prior.recipient "
-            "WHERE prior.recipient=o.recipient AND prior.event_id<=o.event_id AND pending.state='PENDING') AS paused "
-            "FROM inbox_outbox o LEFT JOIN events e ON e.event_id=o.event_id WHERE o.state='PENDING') "
-            ", ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY recipient ORDER BY "
-            "CASE WHEN paused AND (substr(json_extract(envelope_json,'$.topic'),1,4)='sys/' "
-            "OR json_extract(envelope_json,'$.topic')='okf/approval' OR status='TIMEOUT_FAILED' "
-            "OR json_extract(envelope_json,'$.status')='TIMEOUT_FAILED') THEN 0 ELSE 1 END, event_id) AS position FROM candidates) "
-            "SELECT event_id,recipient,envelope_json,status,paused FROM ranked "
-            "ORDER BY position, recipient<=?, recipient LIMIT ?",
-            (last_recipient, limit),
-        ).fetchall()
+        rows = _pending_page(connection, last_recipient, limit)
         prepared = []
         for event_id, recipient, envelope_json, event_status, paused in rows:
             envelope = json.loads(envelope_json)

@@ -35,6 +35,205 @@ def publish(store: EventStore, summary: str, **options):
     )[0]
 
 
+@pytest.mark.parametrize("control", ["none", "sys/health", "okf/approval", "envelope_timeout", "live_timeout"])
+@pytest.mark.parametrize("backlog", [2000, 30000])
+def test_routing_page_work_is_bounded_with_saturated_backlog(tmp_path, control, backlog):
+    import time
+
+    path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
+        with TaskInbox(path) as inbox:
+            seed = inbox.enqueue(backlog + 3, "codex", {})
+        envelope = json.dumps({"topic": "okf/handoff", "payload": {}})
+        store._conn.execute("BEGIN")
+        store._conn.executemany(
+            "INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,'codex',?)",
+            ((event_id, envelope) for event_id in range(1, backlog + 1)),
+        )
+        store._conn.execute("INSERT INTO inbox_outbox_backpressure VALUES(1,'codex','BACKPRESSURE_PAUSED')")
+        control_id = backlog + 1
+        if control != "none":
+            body = {"topic": control if "/" in control else "okf/handoff", "payload": {}}
+            if control == "envelope_timeout":
+                body["status"] = "TIMEOUT_FAILED"
+            if control == "live_timeout":
+                store._conn.execute(
+                    "INSERT INTO events(event_id,topic,producer_id,timestamp,schema_version,payload,status) "
+                    "VALUES(?,'test','agy','2026-01-01T00:00:00Z','1.0','{}','TIMEOUT_FAILED')",
+                    (control_id,),
+                )
+            store._conn.execute(
+                "INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,'codex',?)",
+                (control_id, json.dumps(body)),
+            )
+        store._conn.execute(
+            "INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,'factory',?)",
+            (backlog + 2, envelope),
+        )
+        store._conn.commit()
+        steps = [0]
+
+        def progress():
+            steps[0] += 100
+            return int(steps[0] > 100_000)
+
+        # Measure the real first routing call, not just an extracted SELECT.
+        store._conn.set_progress_handler(progress, 100)
+        started = time.perf_counter()
+        try:
+            assert route_pending(
+                store._conn, path, workspace=tmp_path, high_water_mark=1, limit=1
+            ) == int(control != "none")
+        finally:
+            elapsed = time.perf_counter() - started
+            store._conn.set_progress_handler(None, 0)
+        print(f"backlog={backlog} control={control} vm_steps={steps[0]} route_seconds={elapsed:.6f}")
+        assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1, limit=1) == 1
+        with TaskInbox(path) as inbox:
+            rows = inbox._conn.execute(
+                "SELECT event_id,recipient FROM task_inbox ORDER BY task_id"
+            ).fetchall()
+            expected = [(backlog + 3, "codex")]
+            if control != "none":
+                expected.append((control_id, "codex"))
+            expected.append((backlog + 2, "factory"))
+            assert [tuple(row) for row in rows] == expected
+            claim = inbox.claim("codex", "worker")
+            assert claim.task_id == seed and inbox.complete(claim)
+            if control != "none":
+                claim = inbox.claim("codex", "worker")
+                assert claim.event_id == control_id and inbox.complete(claim)
+        assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1, limit=1) == 1
+        assert store._conn.execute(
+            "SELECT state FROM inbox_outbox WHERE event_id=1 AND recipient='codex'"
+        ).fetchone()[0] == "DELIVERED"
+
+
+@pytest.mark.parametrize("legacy_indexes", [False, True])
+def test_maximum_routing_page_and_first_legacy_index_migration(tmp_path, legacy_indexes):
+    import time
+
+    path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        names = (
+            "inbox_outbox_recipient_pending", "inbox_outbox_control_pending",
+            "inbox_outbox_paused_recipient", "inbox_outbox_source_timeout",
+        )
+        if legacy_indexes:
+            for name in names:
+                store._conn.execute(f"DROP INDEX {name}")
+        with TaskInbox(path) as inbox:
+            inbox.enqueue(30001, "codex", {})
+        body = json.dumps({"topic": "okf/handoff", "payload": {"body": "x" * 1024}})
+        store._conn.execute("BEGIN")
+        store._conn.executemany(
+            "INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,'codex',?)",
+            ((event_id, body) for event_id in range(1, 30001)),
+        )
+        store._conn.execute("INSERT INTO inbox_outbox_backpressure VALUES(1,'codex','BACKPRESSURE_PAUSED')")
+        store._conn.commit()
+        steps = [0]
+
+        def progress():
+            steps[0] += 100
+            return 0
+
+        store._conn.set_progress_handler(progress, 100)
+        started = time.perf_counter()
+        try:
+            assert route_pending(store._conn, path, workspace=tmp_path, limit=1000, high_water_mark=1) == 0
+        finally:
+            elapsed = time.perf_counter() - started
+            store._conn.set_progress_handler(None, 0)
+        print(f"legacy={legacy_indexes} backlog=30000 limit=1000 vm_steps={steps[0]} route_seconds={elapsed:.6f}")
+        assert set(names) <= {
+            row[0] for row in store._conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+        if not legacy_indexes:
+            assert steps[0] < 100_000
+        # A later source status transition must enter the indexed priority path.
+        store._conn.execute(
+            "INSERT INTO events(event_id,topic,producer_id,timestamp,schema_version,payload,status) "
+            "VALUES(30000,'test','agy','2026-01-01T00:00:00Z','1.0','{}','PUBLISHED')"
+        )
+        store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=30000")
+        store._conn.commit()
+        assert route_pending(store._conn, path, workspace=tmp_path, limit=1, high_water_mark=1) == 1
+        with TaskInbox(path) as inbox:
+            assert [row[0] for row in inbox._conn.execute(
+                "SELECT event_id FROM task_inbox ORDER BY task_id"
+            )] == [30001, 30000]
+        assert store._conn.execute(
+            "SELECT count(*) FROM inbox_outbox WHERE state='PENDING'"
+        ).fetchone()[0] == 29999
+
+
+@pytest.mark.parametrize("limit", [1, 7, 1000])
+def test_bounded_routing_preserves_reference_round_robin_and_control_order(tmp_path, limit):
+    import random
+
+    rng = random.Random(63827)
+    path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        # Include persisted legacy recipients that are not in today's routes.
+        install_capture(store._conn, [("codex", "agy")])
+        store._conn.execute("BEGIN")
+        for event_id in range(1, 1061):
+            recipient = f"worker-{rng.randrange(30):02}"
+            topic = rng.choice(["okf/handoff"] * 4 + ["sys/health", "okf/approval"])
+            body = {"topic": topic, "payload": {}}
+            if event_id % 17 == 0:
+                body["status"] = "TIMEOUT_FAILED"
+            if event_id % 13 == 0:
+                store._conn.execute(
+                    "INSERT INTO events(event_id,topic,producer_id,timestamp,schema_version,payload,status) "
+                    "VALUES(?,'test','agy','2026-01-01T00:00:00Z','1.0','{}','TIMEOUT_FAILED')",
+                    (event_id,),
+                )
+            store._conn.execute(
+                "INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,?,?)",
+                (event_id, recipient, json.dumps(body)),
+            )
+            if event_id % 19 == 0:
+                store._conn.execute(
+                    "INSERT INTO inbox_outbox_backpressure VALUES(?,?,'BACKPRESSURE_PAUSED')",
+                    (event_id, recipient),
+                )
+        store._conn.commit()
+        seen = []
+        for _ in range(min(1061 // limit + 2, 6)):
+            cursor = store._conn.execute(
+                "SELECT recipient FROM inbox_outbox_router_cursor WHERE singleton=1"
+            ).fetchone() if seen else None
+            # Independent reference: the original unbounded window query.
+            expected = [tuple(row) for row in store._conn.execute(
+                "WITH candidates AS (SELECT o.event_id,o.recipient,o.envelope_json,e.status, "
+                "EXISTS (SELECT 1 FROM inbox_outbox_backpressure prior "
+                "JOIN inbox_outbox pending ON pending.event_id=prior.event_id AND pending.recipient=prior.recipient "
+                "WHERE prior.recipient=o.recipient AND prior.event_id<=o.event_id AND pending.state='PENDING') AS paused "
+                "FROM inbox_outbox o LEFT JOIN events e ON e.event_id=o.event_id WHERE o.state='PENDING'), "
+                "ranked AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY recipient ORDER BY "
+                "CASE WHEN paused AND (substr(json_extract(envelope_json,'$.topic'),1,4)='sys/' "
+                "OR json_extract(envelope_json,'$.topic')='okf/approval' OR status='TIMEOUT_FAILED' "
+                "OR json_extract(envelope_json,'$.status')='TIMEOUT_FAILED') THEN 0 ELSE 1 END,event_id) AS position FROM candidates) "
+                "SELECT event_id,recipient FROM ranked ORDER BY position,recipient<=?,recipient LIMIT ?",
+                (cursor[0] if cursor else "", limit),
+            )]
+            assert route_pending(
+                store._conn, path, workspace=tmp_path, high_water_mark=2000, limit=limit
+            ) == len(expected)
+            with TaskInbox(path) as inbox:
+                actual = [tuple(row) for row in inbox._conn.execute(
+                    "SELECT event_id,recipient FROM task_inbox ORDER BY task_id"
+                )]
+            assert actual == seen + expected
+            seen = actual
+        if limit == 1000:
+            assert len(seen) == 1060
+
+
 def test_delivery_retry_rejects_other_inbox_after_committed_enqueue(tmp_path):
     path = tmp_path / "first.db"
     other = tmp_path / "second.db"

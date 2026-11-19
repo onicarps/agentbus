@@ -6,6 +6,72 @@ from agentbus.task_broker import BrokerClaim, TaskBroker
 from agentbus.task_inbox import TaskInbox
 
 
+@pytest.mark.parametrize("transition", ["quarantine", "complete", "recover"])
+def test_broker_evicts_inactive_distinct_tasks_on_next_claim(tmp_path, monkeypatch, transition):
+    from agentbus import task_inbox
+
+    wall, continuity = [1000.0], [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: continuity[0])
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        broker = TaskBroker(inbox)
+        session = broker.open_session("alice")
+        stale = []
+        for event_id in range(1, 21):
+            inbox.enqueue(event_id, "alice", {"body": "x" * 10000})
+            cap = broker.claim(session, "alice", "worker", lease_ms=1)
+            assert cap is not None
+            if transition == "complete":
+                assert inbox.complete(cap.claim)
+            elif transition == "recover":
+                inbox.recover_clock(actor="op", reason="verified clock correction")
+                replacement = inbox.claim("alice", "external")
+                assert replacement is not None
+                assert replacement.fence != cap.claim.fence
+                assert inbox.complete(replacement)
+            else:
+                wall[0] += 0.002
+                continuity[0] += 0.002
+                assert inbox.quarantine_expired(
+                    cap.claim, now_ms=int(wall[0] * 1000), actor="op", reason="investigated"
+                )
+            stale.append(cap)
+            # Even an empty poll must release capabilities for distinct tasks.
+            assert broker.claim(session, "alice", "idle") is None
+            assert not broker._claims
+        for cap in stale:
+            with pytest.raises(PermissionError):
+                broker.complete(session, cap)
+
+
+def test_broker_cleanup_preserves_renewed_claim_and_evicts_foreign_fence(tmp_path, monkeypatch):
+    from agentbus import task_inbox
+
+    wall, continuity = [1000.0], [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: continuity[0])
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.enqueue(1, "alice", {})
+        inbox.enqueue(2, "alice", {})
+        broker = TaskBroker(inbox)
+        session = broker.open_session("alice")
+        renewed = broker.claim(session, "alice", "worker", lease_ms=1)
+        stale = broker.claim(session, "alice", "worker", lease_ms=1)
+        assert broker.renew(session, renewed, lease_ms=10000)
+        wall[0] += 0.002
+        continuity[0] += 0.002
+        assert inbox.requeue_expired(stale.claim, now_ms=int(wall[0] * 1000), actor="op")
+        # Another broker/caller owns the new generation, still CLAIMED.
+        external = inbox.claim("alice", "external")
+        assert external is not None and external.task_id == stale.claim.task_id
+        assert broker.claim(session, "alice", "idle") is None
+        assert set(broker._claims) == {renewed.claim_token}
+        with pytest.raises(PermissionError):
+            broker.complete(session, stale)
+        assert broker.complete(session, renewed)
+        assert inbox.complete(external)
+
+
 def test_broker_evicts_superseded_claim_generations_but_keeps_renewed(tmp_path, monkeypatch):
     from agentbus import task_inbox
 
