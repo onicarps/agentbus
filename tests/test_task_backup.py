@@ -126,6 +126,59 @@ def test_restore_accepts_hash_linked_numeric_gaps_and_preserves_future_ids(tmp_p
         assert report["gaps"]
 
 
+@pytest.mark.parametrize("version", [2, 3])
+def test_restored_legacy_inbox_keeps_issued_ids_and_immutable_audit(tmp_path, version):
+    from agentbus.task_backup import restore_paired_databases
+
+    inbox_path = tmp_path / "inbox.db"
+    with closing(sqlite3.connect(inbox_path)) as connection:
+        connection.executescript("""
+            CREATE TABLE task_inbox (
+                task_id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL,
+                recipient TEXT NOT NULL, envelope_json TEXT NOT NULL, status TEXT NOT NULL,
+                available_ms INTEGER NOT NULL, owner TEXT, lease_until_ms INTEGER,
+                fence INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(event_id,recipient));
+            CREATE TABLE task_audit (
+                audit_id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER REFERENCES task_inbox(task_id),
+                at_ms INTEGER NOT NULL, actor TEXT NOT NULL, operation TEXT NOT NULL, detail_json TEXT NOT NULL);
+        """)
+        if version == 3:
+            connection.execute("ALTER TABLE task_inbox ADD COLUMN consecutive_crashes INTEGER NOT NULL DEFAULT 0")
+            connection.execute("ALTER TABLE task_inbox ADD COLUMN consecutive_unknown INTEGER NOT NULL DEFAULT 0")
+        connection.executemany(
+            "INSERT INTO task_inbox(event_id,recipient,envelope_json,status,available_ms) VALUES(?,'codex','{}','DONE',0)",
+            [(n,) for n in range(1, 11)],
+        )
+        connection.execute("INSERT INTO task_audit VALUES(1,1,0,'worker','complete','{}')")
+        connection.execute(f"PRAGMA user_version={version}")
+        connection.commit()
+    inbox_path.chmod(0o600)
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        for n in range(10):
+            store.publish(topic="snapshot", producer_id="codex", schema_version="1.0", payload={"n": n}, skip_rbac=True)
+        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        for n in range(10, 20):
+            store.publish(topic="later", producer_id="codex", schema_version="1.0", payload={"n": n}, skip_rbac=True)
+    with TaskInbox(inbox_path) as inbox:
+        for n in range(11, 21):
+            assert inbox.enqueue(n, "codex", {}) == n
+    restore_paired_databases(tmp_path, inbox_path, backup, actor="operator", reason="legacy snapshot")
+    with closing(sqlite3.connect(inbox_path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == version
+        assert connection.execute("SELECT max(task_id) FROM task_inbox").fetchone()[0] == 10
+        assert connection.execute("SELECT seq FROM sqlite_sequence WHERE name='task_inbox'").fetchone()[0] == 20
+    with TaskInbox(inbox_path) as inbox:
+        assert inbox.enqueue(21, "codex", {}) == 21
+        assert inbox._conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='restore'").fetchone()[0] == 1
+        for sql in ("UPDATE task_audit SET actor='changed' WHERE operation='restore'",
+                    "DELETE FROM task_audit WHERE operation='restore'"):
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                inbox._conn.execute(sql)
+            inbox._conn.rollback()
+
+
 @pytest.mark.parametrize("point", ["copy", "prepare"])
 def test_aborted_restore_removes_owned_staging_sidecars_and_recovers(tmp_path, monkeypatch, point):
     from agentbus import task_backup
@@ -701,6 +754,84 @@ def test_recovery_infers_external_inbox_and_preserves_caller_lock(tmp_path):
         os.fstat(fd)
     finally:
         release_restore_lock(fd)
+
+
+@pytest.mark.parametrize("sync_error", [None, "events", "inbox"])
+def test_forward_recovery_syncs_both_target_directories_before_swapped(tmp_path, monkeypatch, sync_error):
+    from agentbus import task_backup
+
+    inbox_path = tmp_path / "separate" / "inbox.db"
+    state = tmp_path / ".agentbus"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        store.publish(topic="snapshot", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
+        with TaskInbox(inbox_path) as inbox:
+            inbox.enqueue(1, "codex", {"body": "snapshot"})
+        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        store.publish(topic="later", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
+    with TaskInbox(inbox_path) as inbox:
+        inbox.enqueue(2, "codex", {"body": "later"})
+    real_sync, real_replace = task_backup._fsync_directory, os.replace
+    swapped_inbox = False
+
+    def replace(source, target):
+        nonlocal swapped_inbox
+        real_replace(source, target)
+        if target == inbox_path:
+            swapped_inbox = True
+
+    def interrupt(directory):
+        if swapped_inbox:
+            raise OSError("interrupted after both replacements")
+        real_sync(directory)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_backup.os, "replace", replace)
+        patch.setattr(task_backup, "_fsync_directory", interrupt)
+        with pytest.raises(OSError, match="after both replacements"):
+            task_backup.restore_paired_databases(tmp_path, inbox_path, backup, actor="operator", reason="test")
+    journal_path = state / "restore_journal.json"
+    journal = json.loads(journal_path.read_text())
+    assert journal["state"] == "SWAPPING"
+    assert [task_backup._digest(path) for path in (state / "events.db", inbox_path)] == journal["staged_digests"]
+    with closing(sqlite3.connect(inbox_path)) as connection:
+        assert connection.execute("SELECT event_id FROM task_inbox").fetchall() == [(1,)]
+    trace = []
+    real_advance = task_backup._advance_restore_journal
+    failed_directory = {"events": state, "inbox": inbox_path.parent}.get(sync_error)
+
+    def sync(directory):
+        trace.append(("sync", directory))
+        if directory == failed_directory:
+            raise OSError("target directory sync error")
+        real_sync(directory)
+
+    def advance(directory, record, phase):
+        if phase == "SWAPPED":
+            assert trace == [("sync", state), ("sync", inbox_path.parent)]
+        trace.append(("phase", phase))
+        return real_advance(directory, record, phase)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_backup, "_fsync_directory", sync)
+        patch.setattr(task_backup, "_advance_restore_journal", advance)
+        if sync_error:
+            with pytest.raises(OSError, match="target directory sync error"):
+                task_backup.recover_interrupted_restore(tmp_path)
+            assert json.loads(journal_path.read_text()) == journal
+            assert (state / ".rollback" / "events.db").exists()
+            assert (state / ".rollback" / "inbox.db").exists()
+            assert not any(kind == "phase" for kind, _ in trace)
+        else:
+            assert task_backup.recover_interrupted_restore(tmp_path)
+    if sync_error:
+        assert task_backup.recover_interrupted_restore(tmp_path)
+    assert not journal_path.exists()
+    assert not (state / ".rollback").exists()
+    with closing(sqlite3.connect(state / "events.db")) as connection:
+        assert connection.execute("SELECT topic FROM events ORDER BY event_id").fetchall() == [("snapshot",)]
+    with TaskInbox(inbox_path) as inbox:
+        assert [row["event_id"] for row in inbox.list_tasks()] == [1]
+        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='restore'").fetchone()[0] == 1
 
 
 def test_missing_rollback_creates_durable_marker_and_blocks_both_stores(tmp_path):

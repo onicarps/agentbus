@@ -179,7 +179,8 @@ func (s *EventStore) configurePRAGMAs() error {
 	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA busy_timeout = %d`, busy)); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(`PRAGMA synchronous = FULL`); err != nil {
+	// EXTRA syncs journal deletion in DELETE mode and is equivalent to FULL in WAL.
+	if _, err := s.db.Exec(`PRAGMA synchronous = EXTRA`); err != nil {
 		return err
 	}
 	if journal == "MEMORY" || journal == "OFF" {

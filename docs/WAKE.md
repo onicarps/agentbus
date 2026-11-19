@@ -264,6 +264,9 @@ publication, so an existing destination is never overwritten.
 
 ### Experimental inbox clock recovery
 
+Within the existing backward-clock tolerance, lease and operator transitions
+use the persisted time high-water mark so an observed expiry cannot be undone.
+
 If an inbox reports an unhealthy clock, stop its workers and investigate the
 host clock and outstanding leases before trusting a new baseline. An operator
 can record the intervention with `agentbus task clock-recover --inbox PATH
@@ -287,7 +290,11 @@ approval of interest, or omit it to check all retained history.
 
 EventStore WAL mode requires SQLite 3.44.6–3.44.x, 3.50.7–3.50.x, or 3.51.3 and later. On an older or otherwise unpatched runtime, set `AGENTBUS_SQLITE_JOURNAL=DELETE` to switch an existing WAL database and operate without WAL. `AGENTBUS_ALLOW_UNSAFE_SQLITE=1` overrides the WAL safety check for non-authoritative use; it does not patch SQLite. Durable TaskInbox uses WAL and has its own runtime safety requirements.
 
-Python and Go EventStore writers use `synchronous=FULL`, as does TaskInbox.
+Python and Go EventStore writers and capture installation use
+`synchronous=EXTRA`: this also syncs the rollback-journal directory after a
+DELETE-mode commit and is equivalent to FULL in WAL mode
+([SQLite documentation](https://www.sqlite.org/pragma.html#pragma_synchronous)).
+TaskInbox uses WAL with `synchronous=FULL`.
 Capture installation and reopening a capture-enabled store select `DELETE`
 instead of non-durable `MEMORY` or `OFF` journaling. Stop publishers before
 installing capture so every writer reopens with this configuration.

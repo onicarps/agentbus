@@ -706,6 +706,10 @@ def recover_interrupted_restore(
                 except (OSError, ValueError, sqlite3.DatabaseError):
                     pass
             if forward:
+                # Digest matches prove visibility, not durability of either
+                # rename. Keep SWAPPING and rollback data if either sync fails.
+                for live in (events, inbox):
+                    _fsync_directory(live.parent)
                 journal = _advance_restore_journal(state, journal, "SWAPPED")
             else:
                 journal = {**journal, "recovering_rollback": True}

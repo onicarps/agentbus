@@ -512,6 +512,140 @@ def test_renew_never_shortens_current_lease(tmp_path: Path) -> None:
         assert inbox.complete(claim, now_ms=199)
 
 
+@pytest.mark.parametrize("correction_ms", [1, 2000, 5000])
+@pytest.mark.parametrize("action", ["renew", "inspect", "requeue", "quarantine"])
+def test_observed_expiry_survives_backward_clock_correction(tmp_path, monkeypatch, correction_ms, action):
+    path = tmp_path / "inbox.db"
+    # Exercise production wall-clock sampling for renewal, not just now_ms.
+    wall = [100.0]
+    monkeypatch.setattr(time, "time", lambda: wall[0])
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "codex", {})
+        claim = inbox.claim("codex", "worker", lease_ms=2000)
+        assert claim.lease_until_ms == 102_000
+        wall[0] = 103.0
+        assert inbox.list_expired(now_ms=103_000) == [claim]
+    # The observation must survive both another connection and restart.
+    wall[0] = (103_000 - correction_ms) / 1000
+    with TaskInbox(path) as inbox:
+        now = 103_000 - correction_ms
+        if action == "renew":
+            assert not inbox.renew(claim, lease_ms=5000)
+            assert inbox.task_details(claim.task_id)["lease_until_ms"] == 102_000
+        elif action == "inspect":
+            assert inbox.list_expired(now_ms=now) == [claim]
+        elif action == "requeue":
+            assert inbox.requeue_expired(claim, now_ms=now, actor="operator")
+            replacement = inbox.claim("codex", "replacement", now_ms=now, lease_ms=2000)
+            assert replacement.fence == claim.fence + 1
+            assert replacement.lease_until_ms == 105_000
+            assert not inbox.renew(claim, now_ms=now, lease_ms=5000)
+        else:
+            assert inbox.quarantine_expired(claim, now_ms=now, actor="operator", reason="inspect")
+            assert inbox.redrive_quarantined(claim.task_id, now_ms=now, actor="operator", reason="retry")
+            assert inbox.task_details(claim.task_id)["available_ms"] == 103_000
+        assert inbox._conn.execute("SELECT high_water_ms FROM task_clock").fetchone()[0] == 103_000
+        assert all(row[0] == 103_000 for row in inbox._conn.execute(
+            "SELECT at_ms FROM task_audit WHERE operation IN ('requeue_expired','claim','quarantine','redrive') "
+            "AND audit_id > (SELECT min(audit_id) FROM task_audit WHERE operation='claim')"
+        ))
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("remaining", [0, 10])
+def test_legacy_rebuild_preserves_issued_task_sequence(tmp_path, version, remaining):
+    from contextlib import closing
+
+    path = tmp_path / "inbox.db"
+    with closing(sqlite3.connect(path)) as connection:
+        connection.executescript("""
+            CREATE TABLE task_inbox (
+                task_id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL,
+                recipient TEXT NOT NULL, envelope_json TEXT NOT NULL, status TEXT NOT NULL,
+                available_ms INTEGER NOT NULL, owner TEXT, lease_until_ms INTEGER,
+                fence INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(event_id,recipient));
+        """)
+        if version == 2:
+            connection.execute("""CREATE TABLE task_audit (
+                audit_id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER REFERENCES task_inbox(task_id),
+                at_ms INTEGER NOT NULL, actor TEXT NOT NULL, operation TEXT NOT NULL, detail_json TEXT NOT NULL)""")
+        connection.executemany(
+            "INSERT INTO task_inbox(event_id,recipient,envelope_json,status,available_ms) VALUES(?,'codex','{}','DONE',0)",
+            [(n,) for n in range(1, 21)],
+        )
+        connection.execute("DELETE FROM task_inbox WHERE task_id>?", (remaining,))
+        connection.execute(f"PRAGMA user_version={version}")
+        connection.commit()
+        assert connection.execute("SELECT seq FROM sqlite_sequence WHERE name='task_inbox'").fetchone() == (20,)
+    path.chmod(0o600)
+    with TaskInbox(path) as inbox:
+        assert inbox._conn.execute("SELECT seq FROM sqlite_sequence WHERE name='task_inbox'").fetchone()[0] == 20
+        assert inbox.enqueue(21, "codex", {}) == 21
+        assert inbox._conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    with TaskInbox(path) as inbox:
+        assert inbox.enqueue(22, "codex", {}) == 22
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_legacy_migration_preserves_restore_and_clock_audit_protection(tmp_path, version):
+    from contextlib import closing
+
+    from agentbus.task_backup import _prepare_restored_inbox
+
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "codex", {})
+        inbox.recover_clock(actor="operator", reason="baseline")
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute(f"PRAGMA user_version={version}")
+    _prepare_restored_inbox(path, actor="operator", reason="restore", snapshot_timestamp="2026-11-19T00:00:00Z")
+    # Preparation installed the protection before the migration drops task_audit.
+    for migrate in (False, True):
+        with closing(TaskInbox(path) if migrate else sqlite3.connect(path)) as opened:
+            connection = opened._conn if migrate else opened
+            for operation in ("restore", "clock_recover"):
+                assert connection.execute("SELECT count(*) FROM task_audit WHERE operation=?", (operation,)).fetchone()[0] == 1
+                for sql in ("UPDATE task_audit SET actor='changed' WHERE operation=?",
+                            "DELETE FROM task_audit WHERE operation=?"):
+                    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                        connection.execute(sql, (operation,))
+                    connection.rollback()
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_legacy_migration_rolls_back_if_audit_protection_cannot_be_restored(tmp_path, monkeypatch, version):
+    from contextlib import closing
+
+    from agentbus.task_backup import _prepare_restored_inbox
+
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path):
+        pass
+    _prepare_restored_inbox(path, actor="operator", reason="restore", snapshot_timestamp="2026-11-19T00:00:00Z")
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute(f"PRAGMA user_version={version}")
+        before = connection.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+    protect = TaskInbox._protect_audit
+
+    def interrupted(self):
+        assert self._conn.in_transaction
+        protect(self)
+        raise OSError("audit protection interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TaskInbox, "_protect_audit", interrupted)
+        with pytest.raises(OSError, match="audit protection interrupted"):
+            TaskInbox(path)
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == version
+        assert connection.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall() == before
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            connection.execute("DELETE FROM task_audit WHERE operation='restore'")
+    with TaskInbox(path) as inbox:
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 4
+
+
 def test_task_inspection_filters_and_paginates_without_payload(tmp_path: Path) -> None:
     with TaskInbox(tmp_path / "inbox.db") as inbox:
         first = inbox.enqueue(1, "codex", {"secret": "hidden"})

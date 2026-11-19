@@ -210,7 +210,9 @@ class EventStore:
         if busy <= 0:
             busy = 10000 if os.name == "nt" else 5000
         self._conn.execute(f"PRAGMA busy_timeout = {busy}")
-        self._conn.execute("PRAGMA synchronous = FULL")
+        # EXTRA also syncs the journal directory after DELETE-mode commits;
+        # in WAL mode it retains FULL's commit durability.
+        self._conn.execute("PRAGMA synchronous = EXTRA")
         # Capture is persistent, but synchronous is connection-local. Every
         # reopened writer must durably commit the source event and its outbox.
         if journal in {"MEMORY", "OFF"} and self._conn.execute(

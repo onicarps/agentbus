@@ -34,21 +34,21 @@ def publish(store: EventStore, summary: str, **options):
     )[0]
 
 
-@pytest.mark.parametrize("journal", ["WAL", "DELETE", "MEMORY", "OFF"])
+@pytest.mark.parametrize("journal", ["WAL", "DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"])
 def test_source_capture_is_durable_on_install_and_reopen(tmp_path, monkeypatch, journal):
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", journal)
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         install_capture(store._conn, [("codex", "agy")])
-        assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 2
-        assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] in {"wal", "delete"}
+        assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 3
+        assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == ("delete" if journal in {"MEMORY", "OFF"} else journal.lower())
         first = publish(store, "durable before ack")
         assert not store._conn.in_transaction
         with sqlite3.connect(store.db_path) as reader:
             assert reader.execute("SELECT state FROM inbox_outbox WHERE event_id=?",
                                   (first.event_id,)).fetchone() == ("PENDING",)
     with closing(EventStore(tmp_path, auto_prune=False)) as reopened:
-        assert reopened._conn.execute("PRAGMA synchronous").fetchone()[0] == 2
-        assert reopened._conn.execute("PRAGMA journal_mode").fetchone()[0] in {"wal", "delete"}
+        assert reopened._conn.execute("PRAGMA synchronous").fetchone()[0] == 3
+        assert reopened._conn.execute("PRAGMA journal_mode").fetchone()[0] == ("delete" if journal in {"MEMORY", "OFF"} else journal.lower())
         second = publish(reopened, "durable after reopen")
         with sqlite3.connect(reopened.db_path) as reader:
             assert reader.execute("SELECT count(*) FROM inbox_outbox WHERE event_id IN (?,?)",

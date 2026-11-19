@@ -244,6 +244,9 @@ class TaskInbox:
             if version in (1, 2):
                 # Rebuild the table to change its CHECK constraint while preserving
                 # IDs and audit references in the same transaction.
+                sequence = self._conn.execute(
+                    "SELECT coalesce(max(seq),0) FROM sqlite_sequence WHERE name='task_inbox'"
+                ).fetchone()[0]
                 if version == 2:
                     self._conn.execute(
                         "CREATE TEMP TABLE inbox_saved_audit AS SELECT * FROM task_audit"
@@ -268,6 +271,16 @@ class TaskInbox:
                 )
                 self._conn.execute("DROP TABLE task_inbox")
                 self._conn.execute("ALTER TABLE task_inbox_new RENAME TO task_inbox")
+                # A restore may preserve issued IDs beyond the surviving rows.
+                # DROP TABLE discarded the old AUTOINCREMENT high-water mark.
+                if not self._conn.execute(
+                    "UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='task_inbox'",
+                    (sequence,),
+                ).rowcount:
+                    self._conn.execute(
+                        "INSERT INTO sqlite_sequence(name,seq) VALUES('task_inbox',?)",
+                        (sequence,),
+                    )
                 self._conn.execute(
                     "CREATE INDEX task_ready ON task_inbox(recipient,available_ms,task_id) WHERE status='READY'"
                 )
@@ -314,6 +327,7 @@ class TaskInbox:
                     "INSERT INTO task_audit SELECT * FROM inbox_saved_audit"
                 )
                 self._conn.execute("DROP TABLE inbox_saved_audit")
+            self._protect_audit()
             self._conn.execute("PRAGMA user_version = 4")
 
         try:
@@ -323,22 +337,27 @@ class TaskInbox:
                 self._write(initialize)
             triggers = {row[0] for row in self._conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN "
-                "('task_clock_audit_no_update', 'task_clock_audit_no_delete')"
+                "('task_clock_audit_no_update', 'task_clock_audit_no_delete', "
+                "'task_restore_audit_no_update', 'task_restore_audit_no_delete')"
             )}
-            if len(triggers) != 2:
-                self._write(self._protect_clock_audit)
+            if len(triggers) != 4:
+                self._write(self._protect_audit)
             self._secure_sidecars(path)
         except BaseException:
             self._conn.close()
             raise
 
-    def _protect_clock_audit(self) -> None:
-        for operation in ("UPDATE", "DELETE"):
-            self._conn.execute(
-                f"CREATE TRIGGER IF NOT EXISTS task_clock_audit_no_{operation.lower()} "
-                f"BEFORE {operation} ON task_audit WHEN OLD.operation='clock_recover' "
-                "BEGIN SELECT RAISE(ABORT, 'clock recovery audit is immutable'); END"
-            )
+    def _protect_audit(self) -> None:
+        for kind, audit_operation, message in (
+            ("clock", "clock_recover", "clock recovery audit is immutable"),
+            ("restore", "restore", "restore audit is immutable"),
+        ):
+            for operation in ("UPDATE", "DELETE"):
+                self._conn.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS task_{kind}_audit_no_{operation.lower()} "
+                    f"BEFORE {operation} ON task_audit WHEN OLD.operation='{audit_operation}' "
+                    f"BEGIN SELECT RAISE(ABORT, '{message}'); END"
+                )
 
     @staticmethod
     def _secure_sidecars(path: Path) -> None:
@@ -496,8 +515,8 @@ class TaskInbox:
             "CREATE TABLE IF NOT EXISTS task_clock (id INTEGER PRIMARY KEY CHECK(id=1), high_water_ms INTEGER NOT NULL)"
         )
 
-    def _check_clock(self, now_ms: int) -> None:
-        """Serialize clock checks; explicit now_ms values are a trusted test hook."""
+    def _check_clock(self, now_ms: int) -> int:
+        """Return serialized effective time, never undoing an observed expiry."""
         if isinstance(now_ms, bool) or not isinstance(now_ms, int):
             raise ValueError("clock must be an integer")
         wall, mono, boot = time.time(), _continuity_time(), _boot_id()
@@ -524,11 +543,13 @@ class TaskInbox:
             "INSERT INTO task_clock_sample(id,wall,mono,boot_id) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET wall=excluded.wall,mono=excluded.mono,boot_id=excluded.boot_id",
             (wall, mono, boot),
         )
+        effective_ms = max(row[0], now_ms) if row is not None else now_ms
         self._conn.execute(
             "INSERT INTO task_clock VALUES(1,?) ON CONFLICT(id) DO UPDATE SET high_water_ms=excluded.high_water_ms",
-            (max(row[0], now_ms) if row is not None else now_ms,),
+            (effective_ms,),
         )
         self._clock_wall, self._clock_mono = wall, mono
+        return effective_ms
 
     def recover_clock(self, *, actor: str, reason: str) -> None:
         """Trust the current system clock and atomically record operator recovery."""
@@ -592,7 +613,7 @@ class TaskInbox:
             # Obtain wall time only after acquiring the write lock so contention
             # cannot consume the lease before the claim commits.
             now = int(time.time() * 1000) if now_ms is None else now_ms
-            self._check_clock(now)
+            now = self._check_clock(now)
             row = self._conn.execute(
                 """
                 UPDATE task_inbox SET status='CLAIMED', owner=?, lease_until_ms=?,
@@ -629,12 +650,12 @@ class TaskInbox:
         ):
             raise ValueError("limit must be between 1 and 1000")
         def operation() -> list[Claim]:
-            self._check_clock(now_ms)
+            now = self._check_clock(now_ms)
             rows = self._conn.execute(
                 "SELECT task_id,event_id,recipient,envelope_json,owner,fence,lease_until_ms,attempts "
                 "FROM task_inbox WHERE status='CLAIMED' AND lease_until_ms<=? "
                 "ORDER BY lease_until_ms,task_id LIMIT ?",
-                (now_ms, limit),
+                (now, limit),
             ).fetchall()
             return [Claim(**dict(row)) for row in rows]
 
@@ -702,7 +723,7 @@ class TaskInbox:
         # Production callers omit them so lock waits cannot stale the sample.
         def operation() -> bool:
             now = int(time.time() * 1000) if now_ms is None else now_ms
-            self._check_clock(now)
+            now = self._check_clock(now)
             changed = self._conn.execute(
                 "UPDATE task_inbox SET lease_until_ms=MAX(lease_until_ms,?) WHERE task_id=? AND status='CLAIMED' "
                 "AND owner=? AND fence=? AND lease_until_ms>?",
@@ -716,7 +737,7 @@ class TaskInbox:
 
     def complete(self, claim: Claim, *, now_ms: int) -> bool:
         def operation() -> bool:
-            self._check_clock(now_ms)
+            now = self._check_clock(now_ms)
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status='DONE', owner=NULL, lease_until_ms=NULL "
@@ -728,7 +749,7 @@ class TaskInbox:
             if changed:
                 self._audit(
                     claim.task_id,
-                    now_ms,
+                    now,
                     claim.owner,
                     "complete",
                     {"fence": claim.fence},
@@ -743,19 +764,19 @@ class TaskInbox:
             raise ValueError("actor is required")
 
         def operation() -> bool:
-            self._check_clock(now_ms)
+            now = self._check_clock(now_ms)
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status=CASE WHEN consecutive_crashes+1>=2 THEN 'POISON_QUARANTINE' ELSE 'READY' END, consecutive_crashes=consecutive_crashes+1, consecutive_unknown=consecutive_unknown+1, owner=NULL, lease_until_ms=NULL, available_ms=? "
                     "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND lease_until_ms<=?",
-                    (now_ms, claim.task_id, claim.owner, claim.fence, now_ms),
+                    (now, claim.task_id, claim.owner, claim.fence, now),
                 ).rowcount
                 == 1
             )
             if changed:
                 self._audit(
                     claim.task_id,
-                    now_ms,
+                    now,
                     actor,
                     "requeue_expired",
                     {"fence": claim.fence, "outcome": "unknown"},
@@ -772,19 +793,19 @@ class TaskInbox:
             raise ValueError("actor and a bounded reason are required")
 
         def operation() -> bool:
-            self._check_clock(now_ms)
+            now = self._check_clock(now_ms)
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status='QUARANTINE',owner=NULL,lease_until_ms=NULL "
                     "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND lease_until_ms<=?",
-                    (claim.task_id, claim.owner, claim.fence, now_ms),
+                    (claim.task_id, claim.owner, claim.fence, now),
                 ).rowcount
                 == 1
             )
             if changed:
                 self._audit(
                     claim.task_id,
-                    now_ms,
+                    now,
                     actor,
                     "quarantine",
                     {"fence": claim.fence, "reason": reason, "outcome": "unknown"},
@@ -801,17 +822,17 @@ class TaskInbox:
             raise ValueError("actor and a bounded reason are required")
 
         def operation() -> bool:
-            self._check_clock(now_ms)
+            now = self._check_clock(now_ms)
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status='READY',available_ms=?,consecutive_crashes=0,consecutive_unknown=0 "
                     "WHERE task_id=? AND status IN ('QUARANTINE','POISON_QUARANTINE')",
-                    (now_ms, task_id),
+                    (now, task_id),
                 ).rowcount
                 == 1
             )
             if changed:
-                self._audit(task_id, now_ms, actor, "redrive", {"reason": reason})
+                self._audit(task_id, now, actor, "redrive", {"reason": reason})
             return changed
 
         return self._write(operation)

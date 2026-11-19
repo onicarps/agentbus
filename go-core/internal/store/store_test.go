@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
 func TestSourceDurabilityOnReopen(t *testing.T) {
-	for _, journal := range []string{"WAL", "DELETE", "MEMORY", "OFF"} {
+	for _, journal := range []string{"WAL", "DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"} {
 		t.Run(journal, func(t *testing.T) {
 			t.Setenv("AGENTBUS_SQLITE_JOURNAL", journal)
 			dir := t.TempDir()
@@ -38,7 +39,11 @@ func TestSourceDurabilityOnReopen(t *testing.T) {
 			if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&actual); err != nil {
 				t.Fatal(err)
 			}
-			if synchronous != 2 || (actual != "wal" && actual != "delete") {
+			expectedJournal := strings.ToLower(journal)
+			if journal == "MEMORY" || journal == "OFF" {
+				expectedJournal = "delete"
+			}
+			if synchronous != 3 || actual != expectedJournal {
 				t.Fatalf("non-durable source configuration: synchronous=%d journal=%s", synchronous, actual)
 			}
 		})
