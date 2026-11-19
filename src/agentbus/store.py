@@ -619,23 +619,36 @@ class EventStore:
             if not expired_ids:
                 self._conn.commit()
                 return 0
-            placeholders = ",".join("?" for _ in expired_ids)
-            if self._conn.execute(
+            # The counter query also binds two statuses. Chunk statements, not
+            # transactions: the entire ordered prefix and checkpoint stay atomic.
+            batch_size = self._conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - 2
+            if batch_size < 1:
+                raise sqlite3.OperationalError("retention pruning requires at least three SQL variables")
+            has_capture = self._conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
-            ).fetchone():
-                self._conn.execute(
-                    f"UPDATE inbox_outbox SET envelope_json=NULL WHERE event_id IN ({placeholders}) AND state='DELIVERED'",
-                    expired_ids,
+            ).fetchone()
+            removed = []
+            deleted = 0
+            for start in range(0, len(expired_ids), batch_size):
+                batch = expired_ids[start:start + batch_size]
+                placeholders = ",".join("?" for _ in batch)
+                if has_capture:
+                    self._conn.execute(
+                        f"UPDATE inbox_outbox SET envelope_json=NULL WHERE event_id IN ({placeholders}) AND state='DELIVERED'",
+                        batch,
+                    )
+                removed.extend(self._conn.execute(
+                    f"SELECT topic, COUNT(*) AS total, "
+                    f"SUM(status = ?) AS pending, "
+                    f"SUM(status = ? AND sla_cleared = 0 AND sla_deadline IS NOT NULL) AS sla "
+                    f"FROM events WHERE event_id IN ({placeholders}) GROUP BY topic",
+                    (STATUS_PENDING, STATUS_PUBLISHED, *batch),
+                ).fetchall())
+                self._conn.execute(f"DELETE FROM artifacts WHERE event_id IN ({placeholders})", batch)
+                cur = self._conn.execute(
+                    f"DELETE FROM events WHERE event_id IN ({placeholders})", batch,
                 )
-            removed = self._conn.execute(
-                f"SELECT topic, COUNT(*) AS total, "
-                f"SUM(status = ?) AS pending, "
-                f"SUM(status = ? AND sla_cleared = 0 AND sla_deadline IS NOT NULL) AS sla "
-                f"FROM events WHERE event_id IN ({placeholders}) GROUP BY topic",
-                (STATUS_PENDING, STATUS_PUBLISHED, *expired_ids),
-            ).fetchall()
-            self._conn.execute(f"DELETE FROM artifacts WHERE event_id IN ({placeholders})", expired_ids)
-            cur = self._conn.execute(f"DELETE FROM events WHERE event_id IN ({placeholders})", expired_ids)
+                deleted += cur.rowcount
             if checkpoint_row is not None:
                 self._set_meta("checkpoint_event_id", str(checkpoint_row["event_id"]))
                 self._set_meta("checkpoint_hash", str(checkpoint_row["hash"]))
@@ -652,7 +665,7 @@ class EventStore:
                 self._conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0],
             )
             self._conn.commit()
-            return cur.rowcount
+            return deleted
         except BaseException:
             self._conn.rollback()
             raise

@@ -96,7 +96,7 @@ def _prepare_restored_inbox_transaction(
         except BaseException:
             conn.rollback()
             raise
-    with Path(staged_path).open("rb") as stream:
+    with Path(staged_path).open("r+b") as stream:
         os.fsync(stream.fileno())
 
 
@@ -313,7 +313,8 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
                 event_reader.rollback()
         # mkdir is an exclusive reservation, avoiding overwrite of another backup.
         for name in ("events.db.bak", "inbox.db.bak", "manifest.json"):
-            with (staging / name).open("rb") as stream:
+            # Windows FlushFileBuffers requires write access, without truncation.
+            with (staging / name).open("r+b") as stream:
                 os.fsync(stream.fileno())
         _fsync_directory(staging)
         backup_dir.mkdir(mode=0o700)
@@ -541,7 +542,7 @@ def _preserve_live_event_state(live: Path, staged: Path) -> None:
                 "SELECT key_id, max_timestamp FROM live.identity_key_high_water WHERE 1 "
                 "ON CONFLICT(key_id) DO UPDATE SET max_timestamp=MAX(max_timestamp, excluded.max_timestamp)"
             )
-    with staged.open("rb") as stream:
+    with staged.open("r+b") as stream:
         os.fsync(stream.fileno())
 
 
@@ -560,7 +561,7 @@ def _preserve_live_inbox_sequence(live: Path, staged: Path) -> None:
             ).fetchone()[0]
             if conn.execute("UPDATE sqlite_sequence SET seq=? WHERE name='task_inbox'", (high,)).rowcount == 0:
                 conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_inbox', ?)", (high,))
-    with staged.open("rb") as stream:
+    with staged.open("r+b") as stream:
         os.fsync(stream.fileno())
 
 

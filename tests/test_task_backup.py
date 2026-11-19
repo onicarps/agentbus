@@ -4,6 +4,7 @@ import os
 import sqlite3
 import time
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +17,109 @@ from agentbus.task_backup import (
 )
 from agentbus.task_inbox import TaskInbox
 from agentbus.task_outbox import install_capture
+
+
+@pytest.mark.parametrize("operation", ["backup", "prepare", "event_state", "inbox_sequence", "restore"])
+def test_staged_files_are_synced_through_nontruncating_writable_handles(tmp_path, monkeypatch, operation):
+    from agentbus import task_backup
+
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        store.publish(topic="test", producer_id="codex", schema_version="1.0",
+                      payload={"keep": "snapshot content"}, skip_rbac=True)
+        events_path = store.db_path
+        with TaskInbox(inbox_path) as inbox:
+            inbox.enqueue(1, "codex", {"keep": "inbox content"})
+        backup = backup_paired_databases(events_path, inbox_path, tmp_path / "backup")
+    opened, synced = {}, []
+    real_open, real_sync = Path.open, os.fsync
+
+    def track_open(path, *args, **kwargs):
+        stream = real_open(path, *args, **kwargs)
+        opened[stream.fileno()] = stream
+        return stream
+
+    def require_writable(fd):
+        stream = opened.get(fd)
+        if stream is not None and not stream.closed:
+            assert stream.writable(), "staged-file fsync requires Windows-compatible write access"
+            synced.append(stream.name)
+        real_sync(fd)
+
+    monkeypatch.setattr(Path, "open", track_open)
+    monkeypatch.setattr(task_backup.os, "fsync", require_writable)
+    if operation == "backup":
+        backup = backup_paired_databases(events_path, inbox_path, tmp_path / "second")
+        validate_paired_backup(backup)
+        assert len(synced) == 3
+    elif operation == "restore":
+        task_backup.restore_paired_databases(tmp_path, inbox_path, backup, actor="op", reason="test")
+        assert synced == [
+            str(tmp_path / ".agentbus" / ".rollback.staging" / "events.db"),
+            str(tmp_path / ".agentbus" / ".rollback.staging" / "inbox.db"),
+            str(events_path.with_name(".events.db.staged_rst")),
+            str(inbox_path.with_name(".inbox.db.staged_rst")),
+            str(inbox_path.with_name(".inbox.db.staged_rst")),
+        ]
+        with closing(EventStore(tmp_path, auto_prune=False)) as store:
+            assert store.verify_chain()["ok"]
+        with sqlite3.connect(inbox_path) as inbox:
+            assert inbox.execute("SELECT count(*) FROM task_audit WHERE operation='restore'").fetchone()[0] == 1
+    else:
+        staged = backup / ("events.db.bak" if operation == "event_state" else "inbox.db.bak")
+        if operation == "prepare":
+            _prepare_restored_inbox(staged, actor="op", reason="test", snapshot_timestamp="snapshot")
+        elif operation == "event_state":
+            task_backup._preserve_live_event_state(events_path, staged)
+        else:
+            task_backup._preserve_live_inbox_sequence(inbox_path, staged)
+        assert synced == [str(staged)]
+    with closing(sqlite3.connect(backup / "events.db.bak")) as events:
+        assert json.loads(events.execute("SELECT payload FROM events").fetchone()[0]) == {
+            "keep": "snapshot content"
+        }
+    with closing(sqlite3.connect(backup / "inbox.db.bak")) as inbox:
+        assert json.loads(inbox.execute("SELECT envelope_json FROM task_inbox").fetchone()[0]) == {
+            "keep": "inbox content"
+        }
+
+
+@pytest.mark.parametrize("point", [
+    "_preserve_live_event_state", "_preserve_live_inbox_sequence", "_prepare_restored_inbox_transaction",
+])
+def test_restore_staged_sync_error_preserves_live_pair_and_recovery(tmp_path, monkeypatch, point):
+    from agentbus import task_backup
+
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        events_path = store.db_path
+        with TaskInbox(inbox_path):
+            pass
+        backup = backup_paired_databases(events_path, inbox_path, tmp_path / "backup")
+        store.publish(topic="test", producer_id="codex", schema_version="1.0",
+                      payload={"keep": "newer live content"}, skip_rbac=True)
+    before = [path.read_bytes() for path in (events_path, inbox_path)]
+    original = getattr(task_backup, point)
+
+    def interrupt(*args, **kwargs):
+        def fail_sync(fd):
+            raise OSError("staged sync interrupted")
+        with monkeypatch.context() as patch:
+            patch.setattr(task_backup.os, "fsync", fail_sync)
+            return original(*args, **kwargs)
+
+    monkeypatch.setattr(task_backup, point, interrupt)
+    with pytest.raises(OSError, match="staged sync interrupted"):
+        task_backup.restore_paired_databases(tmp_path, inbox_path, backup, actor="op", reason="test")
+    assert [path.read_bytes() for path in (events_path, inbox_path)] == before
+    state = tmp_path / ".agentbus"
+    assert json.loads((state / "restore_journal.json").read_text())["state"] == "ROLLBACK_DURABLE"
+    assert (state / ".rollback" / "events.db").read_bytes() == before[0]
+    assert (state / ".rollback" / "inbox.db").read_bytes() == before[1]
+    assert not list(tmp_path.rglob("*.staged_rst*"))
+    assert task_backup.recover_interrupted_restore(tmp_path, inbox_path)
+    assert [path.read_bytes() for path in (events_path, inbox_path)] == before
+    assert not (state / "restore_journal.json").exists()
 
 
 def test_backup_fsyncs_files_before_publication_and_directories_after(tmp_path, monkeypatch):

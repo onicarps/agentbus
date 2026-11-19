@@ -311,11 +311,15 @@ def _route_pending_locked(
                 task_id = inbox.enqueue(event_id, recipient, envelope, max_depth=None if exempt else high_water_mark)
                 if task_id is None:
                     blocked_recipients.add(recipient)
-                    connection.execute(
-                        "INSERT OR IGNORE INTO inbox_outbox_backpressure VALUES (?,?,'BACKPRESSURE_PAUSED')",
-                        (event_id, recipient),
-                    )
-                    connection.commit()
+                    try:
+                        connection.execute(
+                            "INSERT OR IGNORE INTO inbox_outbox_backpressure VALUES (?,?,'BACKPRESSURE_PAUSED')",
+                            (event_id, recipient),
+                        )
+                        connection.commit()
+                    except BaseException:
+                        connection.rollback()
+                        raise
                     continue
             except InboxConflict:
                 connection.execute("BEGIN IMMEDIATE")
@@ -363,10 +367,14 @@ def _route_pending_locked(
                 connection.rollback()
                 raise
     if last_recipient is not None:
-        connection.execute("INSERT INTO inbox_outbox_router_cursor VALUES (1,?) "
-                           "ON CONFLICT(singleton) DO UPDATE SET recipient=excluded.recipient",
-                           (last_recipient,))
-        connection.commit()
+        try:
+            connection.execute("INSERT INTO inbox_outbox_router_cursor VALUES (1,?) "
+                               "ON CONFLICT(singleton) DO UPDATE SET recipient=excluded.recipient",
+                               (last_recipient,))
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
     if conflicts:
         raise InboxConflict(
             f"{len(conflicts)} delivery conflicts quarantined: {conflicts}"

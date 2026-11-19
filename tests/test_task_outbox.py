@@ -112,6 +112,72 @@ def test_event_commit_and_approval_capture(tmp_path: Path) -> None:
         store.close()
 
 
+@pytest.mark.parametrize("metadata", ["backpressure", "router_cursor"])
+@pytest.mark.parametrize("failure", ["busy_commit", "aborted_insert"])
+def test_router_metadata_errors_rollback_only_uncommitted_metadata(tmp_path, monkeypatch, metadata, failure):
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store, \
+            closing(sqlite3.connect(store.db_path)) as reader:
+        install_capture(store._conn, [("codex", "agy")])
+        first = publish(store, "committed delivery")
+        second = publish(store, "capacity blocked") if metadata == "backpressure" else None
+        # Pre-create the cursor so its old committed value must survive rollback.
+        store._conn.execute("CREATE TABLE inbox_outbox_router_cursor "
+                            "(singleton INTEGER PRIMARY KEY, recipient TEXT NOT NULL)")
+        store._conn.execute("INSERT INTO inbox_outbox_router_cursor VALUES(1,'before')")
+        store._conn.commit()
+        store._conn.execute("PRAGMA busy_timeout=0")
+        table = "inbox_outbox_" + metadata
+        if failure == "aborted_insert":
+            store._conn.execute(
+                f"CREATE TRIGGER interrupt_metadata BEFORE INSERT ON {table} "
+                "BEGIN SELECT RAISE(ABORT,'metadata interrupted'); END"
+            )
+            store._conn.commit()
+
+        class LockMetadata:
+            armed = True
+
+            def __getattr__(self, name):
+                return getattr(store._conn, name)
+
+            def execute(self, sql, *args):
+                cursor = store._conn.execute(sql, *args)
+                if self.armed and failure == "busy_commit" and sql.startswith("INSERT") and table in sql:
+                    self.armed = False
+                    reader.execute("BEGIN")
+                    reader.execute("SELECT count(*) FROM events").fetchone()
+                return cursor
+
+        connection = LockMetadata()
+        error = sqlite3.OperationalError if failure == "busy_commit" else sqlite3.IntegrityError
+        with pytest.raises(error, match="locked|metadata interrupted"):
+            route_pending(connection, workspace=tmp_path, inbox_path=inbox_path, high_water_mark=1)
+        try:
+            assert not connection.in_transaction
+            assert reader.execute("SELECT state FROM inbox_outbox WHERE event_id=?",
+                                  (first.event_id,)).fetchone() == ("DELIVERED",)
+            assert reader.execute("SELECT recipient FROM inbox_outbox_router_cursor").fetchone() == ("before",)
+            assert reader.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 0
+            with sqlite3.connect(inbox_path) as inbox:
+                assert inbox.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 1
+        finally:
+            reader.rollback()
+        if failure == "aborted_insert":
+            store._conn.execute("DROP TRIGGER interrupt_metadata")
+        if second is None:
+            # An empty retry is usable and does not invent a new cursor value.
+            assert route_pending(connection, workspace=tmp_path, inbox_path=inbox_path) == 0
+            second = publish(store, "next routing page")
+        assert route_pending(connection, workspace=tmp_path, inbox_path=inbox_path,
+                             high_water_mark=2) == 1
+        assert not connection.in_transaction
+        assert connection.execute("SELECT recipient FROM inbox_outbox_router_cursor").fetchone()[0] == "codex"
+        with sqlite3.connect(inbox_path) as inbox:
+            assert inbox.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 2
+
+
 def test_atomic_source_rollback_and_retention_guard(tmp_path: Path) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     try:
