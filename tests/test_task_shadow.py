@@ -244,6 +244,9 @@ def test_shadow_matches_sqlite_json_and_whitespace(tmp_path: Path) -> None:
             '{"from":"agy","to":"codex","summary":"work","value":NaN}',
             '{"from":"agy","to":"codex","summary":"\\nRUNNER_ACK work"}',
             '{"from":"agy","to":"codex","summary":"work"}',
+            '{"from":"agy","to":"codex","summary":"\\t"}',
+            '{"from":"agy","to":"codex","summary":"\\tRUNNER_ACK work"}',
+            '{"from":"agy","to":"codex","summary":"\\tordinary work"}',
         ):
             store._conn.execute(
                 "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
@@ -253,7 +256,9 @@ def test_shadow_matches_sqlite_json_and_whitespace(tmp_path: Path) -> None:
         route_pending(store._conn, workspace=tmp_path, inbox_path=path, limit=100, high_water_mark=1000)
         with TaskInbox(path) as inbox:
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox._conn)).values())
-            expected = [(3, "codex"), (4, "codex")]
+            # ASCII-whitespace-prefixed controls and blank summaries are not
+            # runnable; ordinary handoffs retain their original event keys.
+            expected = [(4, "codex"), (7, "codex")]
             assert [tuple(row) for row in store._conn.execute(
                 "SELECT event_id,recipient FROM inbox_outbox ORDER BY event_id,recipient"
             )] == expected

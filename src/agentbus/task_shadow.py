@@ -93,7 +93,10 @@ def verify_inbox_shadow_parity(
         if not isinstance(payload, dict) or status != "PUBLISHED" or verification != "verified":
             continue
         sender, to, summary = (payload.get(k) for k in ("from", "to", "summary"))
-        if not all(isinstance(x, str) for x in (sender, to, summary)) or sender != producer or not summary.strip(" ") or summary.strip(" ").translate(str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")).startswith(prefixes):
+        if not all(isinstance(x, str) for x in (sender, to, summary)) or sender != producer:
+            continue
+        summary = summary.strip(" \t\n\r\v\f")
+        if not summary or summary.translate(str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")).startswith(prefixes):
             continue
         recipients = routes.get(sender, set())
         if to in recipients:

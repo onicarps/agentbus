@@ -41,11 +41,13 @@ try:
             for i in range(100):
                 claim = inbox.claim("codex", worker, lease_ms=30000)
                 assert claim is not None
-                assert inbox.renew(claim, now_ms=int(time.time()*1000), lease_ms=30000)
+                # Use production sampling inside the acquired transaction.
+                # An explicit pre-lock timestamp goes stale under contention.
+                assert inbox.renew(claim, lease_ms=30000)
                 if i % 10 == 0:
                     with TaskInbox(path):
                         pass
-                assert inbox.complete(claim, now_ms=int(time.time()*1000))
+                assert inbox.complete(claim)
                 done += 1
 except BaseException as error:
     trace = error.__traceback__
