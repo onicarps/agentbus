@@ -28,6 +28,29 @@ from experiments.inbox_shadow.simulate import ensure_shadow_row, resume, run_sim
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="real SIGKILL requires POSIX")
 
 
+@pytest.mark.parametrize("mode,boundary", [
+    ("same_store", "typo"), ("split_store", "typo"),
+    ("same_store", "post_ack"), ("split_store", "pre_commit"),
+])
+def test_child_rejects_invalid_boundary_before_opening_stores(tmp_path, monkeypatch, mode, boundary):
+    from experiments.inbox_shadow import sim_child
+
+    opened = []
+    def unexpected_open(*args, **kwargs):
+        opened.append(args)
+        raise AssertionError("opened source before validating boundary")
+    monkeypatch.setattr(sim_child, "_connect", unexpected_open)
+    with pytest.raises(SystemExit) as error:
+        sim_child.main(["--mode", mode, "--boundary", boundary,
+                        "--source-db", str(tmp_path / "source.db"),
+                        "--shadow-db", str(tmp_path / "shadow.db"),
+                        "--event-id", "1", "--recipient", "codex_probe",
+                        "--marker", "synthetic", "--ready-file", str(tmp_path / "ready")])
+    assert error.value.code == 2
+    assert not opened
+    assert not list(tmp_path.iterdir())
+
+
 def test_marker_scan_finds_value_across_read_boundary(tmp_path: Path) -> None:
     marker = "synthetic-marker-across-boundary"
     data = tmp_path / "fixture.bin"

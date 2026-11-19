@@ -49,9 +49,13 @@ with sqlite3.connect(sys.argv[1]) as source:
         child = subprocess.run([sys.executable, "-c", code, str(store.db_path), str(inbox_path)], check=False, timeout=60)
         assert child.returncode == -9
         assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
+        with closing(sqlite3.connect(inbox_path)) as inbox:
+            committed = inbox.execute("SELECT task_id,event_id,recipient,envelope_json FROM task_inbox").fetchall()
+            assert len(committed) == 1
+            assert committed[0][1:3] == (1, "codex")
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=inbox_path) == 1
         with closing(sqlite3.connect(inbox_path)) as inbox:
-            assert inbox.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 1
+            assert inbox.execute("SELECT task_id,event_id,recipient,envelope_json FROM task_inbox").fetchall() == committed
         assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "DELIVERED"
     finally:
         store.close()

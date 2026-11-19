@@ -116,6 +116,7 @@ class TaskInbox:
             self._clock_wall = time.time()
             self._clock_mono = _continuity_time()
             self._clock_unhealthy = False
+            self._clock_generation = 0
             missing = []
             parent = path.parent
             while not parent.exists():
@@ -513,6 +514,10 @@ class TaskInbox:
         columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(task_clock_sample)")}
         if "boot_id" not in columns:
             self._conn.execute("ALTER TABLE task_clock_sample ADD COLUMN boot_id TEXT")
+        if "recovery_generation" not in columns:
+            self._conn.execute(
+                "ALTER TABLE task_clock_sample ADD COLUMN recovery_generation INTEGER NOT NULL DEFAULT 0"
+            )
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS task_clock (id INTEGER PRIMARY KEY CHECK(id=1), high_water_ms INTEGER NOT NULL)"
         )
@@ -523,12 +528,21 @@ class TaskInbox:
             raise ValueError("clock must be an integer")
         wall, mono, boot = time.time(), _continuity_time(), _boot_id()
         self._clock_tables()
-        sample = self._conn.execute("SELECT wall,mono,boot_id FROM task_clock_sample WHERE id=1").fetchone()
+        sample = self._conn.execute(
+            "SELECT wall,mono,boot_id,recovery_generation FROM task_clock_sample WHERE id=1"
+        ).fetchone()
         reboot = sample is not None and boot is not None and sample[2] is not None and boot != sample[2]
         if sample is not None and (boot is None or sample[2] is None) and mono < sample[1] and wall >= sample[0]:
             reboot = True
         if reboot and wall < sample[0]:
             raise ValueError("inbox clock moved backwards across reboot")
+        if sample is not None and sample[3] != self._clock_generation:
+            # Reset to the committed sample, not the current clock, so a new
+            # jump still fails closed. A prior boot's monotonic clock cannot
+            # serve as a baseline; retain the existing reboot checks above.
+            self._clock_wall, self._clock_mono = (wall, mono) if reboot else (sample[0], sample[1])
+            self._clock_generation = sample[3]
+            self._clock_unhealthy = False
         if (wall - self._clock_wall - (mono - self._clock_mono) > 60 or
             (sample is not None and not reboot and (
                 mono < sample[1] or wall - sample[0] - (mono - sample[1]) > 60
@@ -558,7 +572,7 @@ class TaskInbox:
         if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
             raise ValueError("actor and a non-blank reason of at most 500 characters are required")
 
-        def operation() -> tuple[float, float]:
+        def operation() -> tuple[float, float, int]:
             wall, mono, boot = time.time(), _continuity_time(), _boot_id()
             now_ms = int(wall * 1000)
             self._clock_tables()
@@ -568,9 +582,14 @@ class TaskInbox:
                 "UPDATE task_inbox SET status='READY', owner=NULL, lease_until_ms=NULL, fence=fence+1 WHERE status='CLAIMED'"
             ).rowcount
             self._conn.execute(
-                "INSERT INTO task_clock_sample(id,wall,mono,boot_id) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET wall=excluded.wall,mono=excluded.mono,boot_id=excluded.boot_id",
+                "INSERT INTO task_clock_sample(id,wall,mono,boot_id,recovery_generation) VALUES(1,?,?,?,1) "
+                "ON CONFLICT(id) DO UPDATE SET wall=excluded.wall,mono=excluded.mono,"
+                "boot_id=excluded.boot_id,recovery_generation=recovery_generation+1",
                 (wall, mono, boot),
             )
+            generation = self._conn.execute(
+                "SELECT recovery_generation FROM task_clock_sample WHERE id=1"
+            ).fetchone()[0]
             self._conn.execute(
                 "INSERT INTO task_clock VALUES(1,?) ON CONFLICT(id) DO UPDATE SET high_water_ms=excluded.high_water_ms",
                 (now_ms,),
@@ -578,10 +597,11 @@ class TaskInbox:
             self._audit(None, now_ms, actor, "clock_recover", {
                 "reason": reason, "old_high_water_ms": old_high_water_ms,
                 "new_high_water_ms": now_ms, "invalidated_claims": invalidated,
+                "recovery_generation": generation,
             })
-            return wall, mono
+            return wall, mono, generation
 
-        self._clock_wall, self._clock_mono = self._write(operation)
+        self._clock_wall, self._clock_mono, self._clock_generation = self._write(operation)
         self._clock_unhealthy = False
 
     def claim(

@@ -875,3 +875,71 @@ def test_invalid_inbox_write_timeout(tmp_path, monkeypatch, value):
         monkeypatch.setenv("AGENTBUS_INBOX_WRITE_TIMEOUT", value)
         with pytest.raises(ValueError, match="positive finite number"):
             inbox.enqueue(1, "codex", {})
+
+
+@pytest.mark.parametrize("peer_detects_before_recovery", [False, True])
+def test_clock_recovery_reaches_already_open_peers(tmp_path, monkeypatch, peer_detects_before_recovery):
+    import agentbus.task_inbox as module
+
+    clock = [1000.0, 100.0]
+    monkeypatch.setattr(module.time, "time", lambda: clock[0])
+    monkeypatch.setattr(module, "_continuity_time", lambda: clock[1])
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as operator, TaskInbox(path) as peer:
+        operator.enqueue(1, "codex", {})
+        operator.enqueue(2, "codex", {})
+        stale = peer.claim("codex", "old worker")
+        clock[0] += 120
+        with pytest.raises(ValueError, match="clock is unhealthy"):
+            operator.claim("codex", "operator")
+        if peer_detects_before_recovery:
+            with pytest.raises(ValueError, match="clock is unhealthy"):
+                peer.claim("codex", "peer")
+        operator.recover_clock(actor="op", reason="verified clock correction")
+        assert not peer.complete(stale)
+        claim = peer.claim("codex", "peer")
+        assert claim is not None
+        assert peer.complete(claim)
+        # A new jump is not licensed by the old recovery generation.
+        clock[0] += 120
+        with pytest.raises(ValueError, match="clock is unhealthy"):
+            peer.claim("codex", "peer")
+        with pytest.raises(ValueError, match="clock is unhealthy"):
+            operator.claim("codex", "operator")
+        operator.recover_clock(actor="op", reason="second correction")
+        assert peer.claim("codex", "peer") is not None
+
+
+@pytest.mark.parametrize("known_boot", [False, True])
+def test_recovered_clock_generation_allows_a_later_reboot(tmp_path, monkeypatch, known_boot):
+    import agentbus.task_inbox as module
+
+    wall, mono, boot = [1000.0], [500.0], ["old" if known_boot else None]
+    monkeypatch.setattr(module.time, "time", lambda: wall[0])
+    monkeypatch.setattr(module, "_continuity_time", lambda: mono[0])
+    monkeypatch.setattr(module, "_boot_id", lambda: boot[0])
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.recover_clock(actor="op", reason="verified")
+    wall[0], mono[0], boot[0] = 1100.0, 5.0, "new" if known_boot else None
+    with TaskInbox(path) as reopened:
+        assert reopened.claim("codex", "worker") is None
+
+
+def test_failed_recovery_does_not_publish_a_generation_to_peers(tmp_path, monkeypatch):
+    import agentbus.task_inbox as module
+
+    wall = [1000.0]
+    monkeypatch.setattr(module.time, "time", lambda: wall[0])
+    with TaskInbox(tmp_path / "inbox.db") as operator, TaskInbox(tmp_path / "inbox.db") as peer:
+        assert peer.claim("codex", "peer") is None
+        wall[0] += 120
+        with pytest.raises(ValueError, match="clock is unhealthy"):
+            peer.claim("codex", "peer")
+        operator._conn.execute("CREATE TRIGGER no_recovery BEFORE INSERT ON task_audit "
+                               "WHEN NEW.operation='clock_recover' BEGIN SELECT RAISE(ABORT,'no recovery'); END")
+        with pytest.raises(sqlite3.IntegrityError, match="no recovery"):
+            operator.recover_clock(actor="op", reason="test")
+        assert operator._conn.execute("SELECT recovery_generation FROM task_clock_sample").fetchone()[0] == 0
+        with pytest.raises(ValueError, match="clock is unhealthy"):
+            peer.claim("codex", "peer")

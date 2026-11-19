@@ -266,12 +266,14 @@ def test_backup_fsyncs_files_before_publication_and_directories_after(tmp_path, 
     inbox_path = tmp_path / "inbox.db"
     backup = tmp_path / "backup"
     synced = []
+    trace = []
     fsync, replace = os.fsync, os.replace
     expected = {"events.db.bak", "inbox.db.bak", "manifest.json"}
 
     def sync(fd):
         info = os.fstat(fd)
         synced.append((info.st_dev, info.st_ino))
+        trace.append(("sync", (info.st_dev, info.st_ino)))
         fsync(fd)
 
     def publish(source, target):
@@ -279,6 +281,7 @@ def test_backup_fsyncs_files_before_publication_and_directories_after(tmp_path, 
                  (source.parent / name).stat().st_ino)
                 for name in expected if (source.parent / name).exists()} <= set(synced)
         replace(source, target)
+        trace.append(("replace", target))
 
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         with TaskInbox(inbox_path):
@@ -288,6 +291,11 @@ def test_backup_fsyncs_files_before_publication_and_directories_after(tmp_path, 
         backup_paired_databases(store.db_path, inbox_path, backup)
     for path in [backup / name for name in expected] + ([backup, tmp_path] if os.name != "nt" else []):
         assert (path.stat().st_dev, path.stat().st_ino) in synced
+    if os.name != "nt":
+        manifest_index = trace.index(("replace", backup / "manifest.json"))
+        for path in (backup, tmp_path):
+            inode = (path.stat().st_dev, path.stat().st_ino)
+            assert ("sync", inode) in trace[manifest_index + 1:]
 
 
 def test_backup_fsync_error_does_not_publish_manifest(tmp_path, monkeypatch):
@@ -1332,6 +1340,119 @@ def test_paired_backup_supports_rollback_journals(tmp_path, monkeypatch):
         with closing(sqlite3.connect(backup / "inbox.db.bak")) as inbox:
             assert inbox.execute("SELECT COUNT(*) FROM task_inbox").fetchone()[0] == 1
         assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX advisory locks permit SQLite data in the lock inode")
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
+def test_restore_rejects_lock_destination_before_touching_live_pair(tmp_path, alias):
+    from agentbus.task_backup import restore_paired_databases
+
+    lock = tmp_path / ".agentbus" / "restore.lock"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        # This was a valid custom inbox path before restore preflight rejected it.
+        with TaskInbox(lock, workspace=tmp_path):
+            pass
+        snapshot = backup_paired_databases(store.db_path, lock, tmp_path / "backup")
+    target = lock
+    if alias != "direct":
+        target = tmp_path / "alias.db"
+        if alias == "symlink":
+            _symlink_or_skip(target, lock)
+        else:
+            os.link(lock, target)
+    events = tmp_path / ".agentbus" / "events.db"
+    before = [p.read_bytes() for p in (events, lock)]
+    with pytest.raises(ValueError, match="restore lock"):
+        restore_paired_databases(tmp_path, target, snapshot, actor="op", reason="test")
+    assert [p.read_bytes() for p in (events, lock)] == before
+    assert not (lock.parent / "restore_journal.json").exists()
+    assert not (lock.parent / ".rollback").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX advisory locks permit SQLite data in the lock inode")
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
+def test_recovery_rejects_lock_destination_without_replacing_its_inode(tmp_path, alias):
+    from agentbus.restore_lock import DatabaseInconsistentError
+    from agentbus.task_backup import recover_interrupted_restore, _stage_rollback_pair
+
+    state = tmp_path / ".agentbus"
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    lock = state / "restore.lock"
+    with TaskInbox(lock, workspace=tmp_path):
+        pass
+    _stage_rollback_pair(state, state / "events.db", lock)
+    target = lock
+    if alias != "direct":
+        target = tmp_path / "alias.db"
+        if alias == "symlink":
+            _symlink_or_skip(target, lock)
+        else:
+            os.link(lock, target)
+    inode = lock.stat().st_ino
+    (state / "restore_journal.json").write_text(json.dumps({
+        "state": "SWAPPING", "inbox_path": str(target), "keep_previous": False,
+    }))
+    with pytest.raises(DatabaseInconsistentError, match="manual intervention"):
+        recover_interrupted_restore(tmp_path)
+    assert lock.stat().st_ino == inode
+    marker = json.loads((state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").read_text())
+    assert "restore lock" in str(marker)
+    assert (state / "restore_journal.json").exists()
+
+
+@pytest.mark.parametrize("inbox_committed", [False, True])
+def test_restore_keeps_pending_destination_and_committed_task_identity(tmp_path, inbox_committed):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_backup import restore_paired_databases
+    from agentbus.task_outbox import route_pending, _bind_delivery_destination
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, "agy", capabilities=("message",), topics=("okf/handoff",))
+    original = tmp_path / "original.db"
+    other = tmp_path / "other.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                              payload={"from": "agy", "to": "codex", "summary": "restore binding"},
+                              skip_rbac=True, skip_intercept=True)[0]
+        with TaskInbox(original):
+            pass
+        with TaskInbox(other):
+            pass
+        if inbox_committed:
+            store._conn.execute("CREATE TRIGGER stop_ack BEFORE UPDATE OF state ON inbox_outbox "
+                                "WHEN NEW.state='DELIVERED' BEGIN SELECT RAISE(ABORT,'stop ack'); END")
+            store._conn.commit()
+            with pytest.raises(sqlite3.IntegrityError, match="stop ack"):
+                route_pending(store._conn, original, workspace=tmp_path)
+            store._conn.execute("DROP TRIGGER stop_ack")
+            store._conn.commit()
+            with TaskInbox(original) as inbox:
+                claim = inbox.claim("codex", "worker")
+                assert inbox.complete(claim)
+                original_task = inbox.task_details(claim.task_id)
+        else:
+            _bind_delivery_destination(store._conn, event.event_id, "codex", original.resolve())
+        snapshot = backup_paired_databases(store.db_path, original, tmp_path / "backup")
+    events = tmp_path / ".agentbus" / "events.db"
+    before = [p.read_bytes() for p in (events, original, other)]
+    with pytest.raises(ValueError, match="snapshot.*bound.*different inbox"):
+        restore_paired_databases(tmp_path, other, snapshot, actor="op", reason="wrong target")
+    assert [p.read_bytes() for p in (events, original, other)] == before
+    assert not (events.parent / "restore_journal.json").exists()
+    restore_paired_databases(tmp_path, original, snapshot, actor="op", reason="same target")
+    with closing(sqlite3.connect(events)) as source:
+        assert source.execute("SELECT inbox_path FROM inbox_outbox_destinations").fetchone() == (str(original),)
+        assert route_pending(source, original, workspace=tmp_path) == 1
+    with TaskInbox(original) as inbox:
+        details = inbox.task_details(1)
+        assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 1
+        if inbox_committed:
+            assert details["status"] == "DONE"
+            assert details["task_id"] == original_task["task_id"]
+            assert details["envelope"] == original_task["envelope"]
+            assert inbox.claim("codex", "another") is None
 
 
 def test_restore_preserves_live_sequence_and_replay_state(tmp_path):

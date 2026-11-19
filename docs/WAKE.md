@@ -257,8 +257,17 @@ IDs. `verify-chain` still reports numeric `gaps` for diagnostics, but a gap
 alone does not invalidate an otherwise linked chain. Missing predecessors
 and altered event bodies are rejected.
 Both resolved restore targets, events and inbox, must remain inside the locked
-workspace. Recovery rejects an external target and records manual intervention
-before touching either database.
+workspace and must not alias `.agentbus/restore.lock`. Recovery rejects unsafe
+targets and records manual intervention before touching either database.
+An unresolved snapshot delivery or adoption retains its destination binding,
+including when the inbox commit already completed. Restore refuses a different
+inbox path rather than clearing bindings or receipts. Complete/reconcile those
+intents at their original destination before moving a restored pair.
+
+Windows restore power-loss durability remains unverified: directory syncing is
+currently unavailable in this implementation, so journal/rollback rename order
+alone is not a durability guarantee. Do not rely on Windows paired restore for
+power-loss recovery pending a durable rename implementation and native validation.
 
 Stop all publishers, routers and inbox users before restore. After a crash,
 `agentbus task restore SNAPSHOT --workspace WORKSPACE --inbox PATH --reason TEXT`
@@ -286,10 +295,11 @@ If an inbox reports an unhealthy clock, stop its workers and investigate the
 host clock and outstanding leases before trusting a new baseline. An operator
 can record the intervention with `agentbus task clock-recover --inbox PATH
 --actor NAME --reason TEXT` (reason at most 500 characters). Recovery does not
-lower the stored time high-water mark, change leases, or decide their outcomes.
-Restart all inbox users after recovery: an already running instance that latched
-an error retains its own in-memory latch. If the real wall clock is still below
-the high-water mark, lease operations remain blocked until time catches up.
+decide task outcomes. It resets the time high-water mark to the trusted clock,
+fences outstanding claims back to READY, and atomically increments a persisted
+recovery generation. Already-open inboxes observe that generation and reset their
+local error latch and baseline on their next lease operation. A later clock jump
+without another operator recovery still blocks lease operations.
 Recovery audit entries are protected from normal SQL update and deletion, but
 an actor with database schema or file access remains trusted. On platforms
 without a readable boot identity, reset detection fails closed and may require

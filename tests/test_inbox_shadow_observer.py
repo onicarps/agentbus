@@ -103,6 +103,21 @@ def test_full_final_page_at_the_upper_bound_is_complete(tmp_path: Path) -> None:
     assert result.scan_upper_bound == 120
     assert result.errors == []
     assert result.candidate_ids == [101, 102, 118]
+    assert result.rows_scanned == 16
+
+
+def test_sender_allowlist_is_frozen_before_the_first_page(tmp_path):
+    fixture, _ = _fixture(tmp_path)
+    senders = ["agy_probe"]
+
+    def mutate_after_page(page_index, page_ids):
+        senders[:] = ["factory_probe"]
+
+    result = observe_snapshot(fixture.source_db, _config(sender_allowlist=senders, page_size=1),
+                              fixture_root=fixture.root, on_page=mutate_after_page)
+    assert result.candidate_ids == [101, 118]
+    assert result.config.sender_allowlist == ("agy_probe",)
+    assert result.config.as_dict()["sender_allowlist"] == ["agy_probe"]
 
 
 def test_pending_to_published_after_snapshot_is_unobserved_then_visible(tmp_path: Path) -> None:

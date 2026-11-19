@@ -156,7 +156,9 @@ def create_private_root(*, base: Path | None = None, prefix: str = "agentbus-inb
         _assert_native_path(base.resolve())
         root = Path(tempfile.mkdtemp(prefix=prefix, dir=str(base)))
     else:
-        root = Path(tempfile.mkdtemp(prefix=prefix))
+        base = Path(tempfile.gettempdir()).resolve(strict=True)
+        _assert_native_path(base)
+        root = Path(tempfile.mkdtemp(prefix=prefix, dir=str(base)))
     root = root.resolve()
     _assert_native_path(root)
     os.chmod(root, 0o700)

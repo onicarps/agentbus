@@ -177,6 +177,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--marker", required=True)
     parser.add_argument("--ready-file", required=True)
     args = parser.parse_args(argv)
+    boundaries = {
+        "same_store": {"pre_commit", "post_commit", "post_commit_reopen"},
+        "split_store": {"post_source_commit", "post_shadow_commit_pre_source_ack", "post_ack"},
+    }
+    if args.boundary not in boundaries[args.mode]:
+        parser.error(f"invalid boundary for {args.mode}: {args.boundary!r}")
 
     if os.name != "posix":
         print("sim_child_error: sigkill boundary requires POSIX", file=sys.stderr)

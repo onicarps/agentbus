@@ -199,6 +199,9 @@ def test_event_store_concurrent_close_and_finalization_do_not_close_reused_fd(tm
     old_fd = store._restore_lock_fd
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(lambda instance: instance.close(), [store] * 40))
+    # Prove close released the lock before dup2 can close the original fd.
+    fd = acquire_exclusive_restore_lock(tmp_path)
+    release_restore_lock(fd)
     # Explicitly reuse the old descriptor, rather than depend on OS allocation.
     replacement = os.open(tmp_path / ".agentbus" / "restore.lock", os.O_RDWR)
     if replacement != old_fd:

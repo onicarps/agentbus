@@ -111,7 +111,7 @@ def test_restore_cli_recovery_and_argument_validation(tmp_path):
     (tmp_path / ".agentbus" / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").touch()
     result = runner.invoke(main, prefix + ["--recover"])
     assert result.exit_code != 0
-    assert "manual intervention" in result.output
+    assert "manual intervention" in result.stderr
 
 
 def test_task_cli_inspection_and_audited_redrive(tmp_path):
@@ -126,9 +126,11 @@ def test_task_cli_inspection_and_audited_redrive(tmp_path):
     assert listing.exit_code == 0, listing.output
     assert json.loads(listing.stdout)[0]["task_id"] == task_id
     assert "private-value" not in listing.output
+    assert "private-value" not in listing.stderr
     hidden = runner.invoke(main, prefix + ["show", str(task_id)])
     assert hidden.exit_code == 0
     assert "private-value" not in hidden.output
+    assert "private-value" not in hidden.stderr
     shown = runner.invoke(main, prefix + ["show", str(task_id), "--show-envelope"])
     assert json.loads(shown.stdout)["envelope"]["secret"] == "private-value"
     blank = runner.invoke(main, prefix + ["unstick", str(task_id), "--reason", " ", "--actor", "op"])
@@ -164,12 +166,12 @@ def test_external_inbox_cli_respects_workspace_restore_lock(tmp_path):
     runner = _runner()
     rejected = runner.invoke(main, ["task", "--workspace", str(workspace), "--inbox", str(path), "list"])
     assert rejected.exit_code != 0
-    assert "inbox path must be inside" in rejected.output
+    assert "inbox path must be inside" in rejected.stderr
     lock = acquire_exclusive_restore_lock(tmp_path)
     try:
         result = runner.invoke(main, ["task", "--inbox", str(path), "list"])
         assert result.exit_code != 0
-        assert "Database restore is currently in progress" in result.output
+        assert "Database restore is currently in progress" in result.stderr
     finally:
         release_restore_lock(lock)
 
@@ -218,7 +220,7 @@ def test_command_inbox_override_selects_and_checks_workspace(tmp_path, monkeypat
     checked.clear()
     result = runner.invoke(main, ["task", "--inbox", str(inbox), "list"])
     assert result.exit_code != 0
-    assert "file is not a database" in result.output
+    assert "file is not a database" in result.stderr
     assert root in checked
 
 
@@ -230,4 +232,4 @@ def test_group_inbox_ignores_missing_default_workspace(tmp_path, monkeypatch):
     inbox.chmod(0o600)
     monkeypatch.setenv("AGENTBUS_WORKSPACE", str(tmp_path / "missing"))
     result = _runner().invoke(main, ["task", "--inbox", str(inbox), "list"])
-    assert "file is not a database" in result.output
+    assert "file is not a database" in result.stderr

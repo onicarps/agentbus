@@ -13,7 +13,7 @@ import os
 import sqlite3
 import stat
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -99,7 +99,7 @@ class ObservationConfig:
             or not (1 <= self.max_pages <= MAX_PAGES)
         ):
             raise ConfigError("max_pages is outside the allowed range")
-        return self
+        return replace(self, sender_allowlist=tuple(self.sender_allowlist))
 
     def as_dict(self) -> dict[str, Any]:
         return {

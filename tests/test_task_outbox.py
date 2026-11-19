@@ -71,19 +71,29 @@ def test_destination_binding_commit_precedes_enqueue_and_uses_durable_sync(tmp_p
         publish(store, "binding durability")
         store._conn.execute("CREATE TABLE inbox_outbox_destinations (event_id INTEGER, recipient TEXT, "
                             "inbox_path TEXT, PRIMARY KEY(event_id,recipient))")
-        store._conn.execute("CREATE TRIGGER interrupt_binding BEFORE INSERT ON inbox_outbox_destinations "
-                            "BEGIN SELECT RAISE(ABORT,'binding interrupted'); END")
         store._conn.commit()
         store._conn.execute("PRAGMA synchronous=NORMAL")
-        with pytest.raises(sqlite3.IntegrityError, match="binding interrupted"):
-            route_pending(store._conn, path, workspace=tmp_path)
+        source = store._conn
+        class InterruptedCommit:
+            def __getattr__(self, name):
+                return getattr(source, name)
+            def commit(self):
+                binding = source.execute("SELECT inbox_path FROM inbox_outbox_destinations").fetchone()
+                if not source.in_transaction or binding is None:
+                    source.commit()
+                    return
+                assert binding[0] == str(path)
+                with closing(sqlite3.connect(path)) as reader:
+                    assert reader.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
+                raise OSError("binding commit interrupted")
+        with pytest.raises(OSError, match="binding commit interrupted"):
+            route_pending(InterruptedCommit(), path, workspace=tmp_path)
         assert not store._conn.in_transaction
         assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 3
         assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox_destinations").fetchone()[0] == 0
         with TaskInbox(path) as inbox:
             assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
-        store._conn.execute("DROP TRIGGER interrupt_binding")
-        store._conn.commit()
         assert route_pending(store._conn, path, workspace=tmp_path) == 1
 
 
@@ -239,6 +249,22 @@ def test_event_commit_and_approval_capture(tmp_path: Path) -> None:
             assert json.loads(claim.envelope_json)["payload"]["summary"] == "ordinary"
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("summary,eligible", [
+    ("\t", False), ("\r\n\t ", False), ("\tRUNNER_ACK operational noise", False),
+    ("\n\tCHAIN_BREAK", False), ("\tordinary handoff", True),
+])
+def test_capture_normalizes_ascii_whitespace_for_eligibility(tmp_path, summary, eligible):
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        # Isolate trigger eligibility from application-level payload validation.
+        store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
+            "VALUES('okf/handoff','agy','2026-11-20','1.0',?,'PUBLISHED','verified')",
+            (json.dumps({"from": "agy", "to": "codex", "summary": summary}),),
+        )
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == int(eligible)
 
 
 @pytest.mark.parametrize("metadata", ["backpressure", "router_cursor"])
@@ -1005,9 +1031,14 @@ def test_adopt_quarantined_replaces_unclaimed_content_and_audits(tmp_path: Path)
         store.close()
 
 
-def test_adoption_recovers_after_inbox_commit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("raw_source", [False, True])
+def test_adoption_recovers_after_inbox_commit(tmp_path: Path, raw_source) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     path = tmp_path / "inbox.db"
+    source = store._conn
+    if raw_source:
+        source = sqlite3.connect(store.db_path)
+        source.execute("PRAGMA synchronous=NORMAL")
     try:
         install_capture(store._conn, [("codex", "agy")])
         event = publish(store, "recover adoption")
@@ -1018,21 +1049,76 @@ def test_adoption_recovers_after_inbox_commit(tmp_path: Path) -> None:
         store._conn.execute("CREATE TRIGGER inject_adoption_failure BEFORE UPDATE OF state ON inbox_outbox WHEN NEW.state='DELIVERED' BEGIN SELECT RAISE(ABORT,'injected'); END")
         store._conn.commit()
         with pytest.raises(sqlite3.IntegrityError, match="injected"):
-            adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path, inbox_path=path, actor="operator", reason="recover")
+            adopt_quarantined(source, event.event_id, "codex", workspace=tmp_path, inbox_path=path, actor="operator", reason="recover")
         with TaskInbox(path) as inbox:
             task = inbox.task_details(task_id)
             assert task["envelope"]["payload"]["summary"] == "recover adoption"
             assert task["fence"] == 1
             receipt = tuple(inbox._conn.execute("SELECT * FROM task_adoption_receipts").fetchone())
+            # Finishing work must not prevent finalization through the receipt.
+            claim = inbox.claim("codex", "worker")
+            assert inbox.complete(claim)
+            completed = inbox.task_details(task_id)
         assert not discard_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="discard")
         store._conn.execute("DROP TRIGGER inject_adoption_failure")
         store._conn.commit()
-        assert adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path, inbox_path=path, actor="operator", reason="recover")
+        assert adopt_quarantined(source, event.event_id, "codex", workspace=tmp_path, inbox_path=path, actor="operator", reason="recover")
         with TaskInbox(path) as inbox:
-            assert inbox.task_details(task_id)["fence"] == 1
+            assert inbox.task_details(task_id) == completed
+            assert inbox.task_details(task_id)["status"] == "DONE"
             assert [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_adoption_receipts")] == [receipt]
     finally:
+        if raw_source:
+            source.close()
         store.close()
+
+
+@pytest.mark.parametrize("journal", ["WAL", "MEMORY", "OFF"])
+def test_raw_adoption_source_is_durable_before_reservation(tmp_path, monkeypatch, journal):
+    path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "durable adoption")
+        with TaskInbox(path) as inbox:
+            inbox.enqueue(event.event_id, "codex", {"wrong": True})
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, path, workspace=tmp_path)
+        source_path = store.db_path
+    with closing(sqlite3.connect(source_path)) as source:
+        assert source.execute(f"PRAGMA journal_mode={journal}").fetchone()[0].upper() == journal
+        source.execute("PRAGMA synchronous=NORMAL")
+        writes = []
+        original_write = TaskInbox._write
+        from agentbus import task_outbox
+        original_adopt = task_outbox._adopt_open_inbox
+
+        def inspect_before_reservation(connection, *args, **kwargs):
+            assert not connection.in_transaction
+            assert connection.execute("PRAGMA synchronous").fetchone()[0] == 3
+            return original_adopt(connection, *args, **kwargs)
+
+        monkeypatch.setattr(task_outbox, "_adopt_open_inbox", inspect_before_reservation)
+
+        def inspect_reservation(inbox, operation):
+            # A fresh reader must see the token before the receipt can commit.
+            with closing(sqlite3.connect(source_path)) as reader:
+                reservation = reader.execute("SELECT token,state FROM inbox_outbox_adoption").fetchone()
+            writes.append(reservation)
+            assert reservation is not None and reservation[1] == "ADOPTING"
+            assert source.execute("PRAGMA synchronous").fetchone()[0] == 3
+            return original_write(inbox, operation)
+
+        monkeypatch.setattr(TaskInbox, "_write", inspect_reservation)
+        if journal != "WAL":
+            with pytest.raises(ValueError, match="durable source journaling"):
+                adopt_quarantined(source, event.event_id, "codex", workspace=tmp_path,
+                                  inbox_path=path, actor="operator", reason="checked")
+            assert not writes
+            assert source.execute("SELECT count(*) FROM inbox_outbox_adoption").fetchone()[0] == 0
+        else:
+            assert adopt_quarantined(source, event.event_id, "codex", workspace=tmp_path,
+                                     inbox_path=path, actor="operator", reason="checked")
+            assert len(writes) == 1
 
 
 @pytest.mark.parametrize("invalid", ["missing", "corrupt", "wrong_schema"])

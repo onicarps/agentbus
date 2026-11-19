@@ -154,14 +154,14 @@ def install_capture(
                   AND json_extract(NEW.payload,'$.to')=r.recipient
                   AND json_extract(NEW.payload,'$.from')=r.sender
                   AND NEW.producer_id=r.sender
-                  AND length(trim(json_extract(NEW.payload,'$.summary'))) > 0
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'RUNNER_ACK') <> 1
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'RUNNER_ERROR') <> 1
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'RUNNER_SUSPEND') <> 1
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'NO-OP') <> 1
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'TERMINAL_IDLE') <> 1
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'CHAIN_BREAK') <> 1
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'))),'SUPPRESS ACK') <> 1
+                  AND length(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))) > 0
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'RUNNER_ACK') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'RUNNER_ERROR') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'RUNNER_SUSPEND') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'NO-OP') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'TERMINAL_IDLE') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'CHAIN_BREAK') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'SUPPRESS ACK') <> 1
               ELSE 0 END"""
         normalize = f"""INSERT INTO event_recipients(event_id,recipient,routing_type)
             SELECT NEW.event_id,r.recipient,
@@ -548,6 +548,11 @@ def adopt_quarantined(
         raise ValueError("actor and a bounded reason are required")
     workspace = _validate_source_workspace(connection, workspace)
     inbox_path = Path(inbox_path).resolve(strict=True)
+    if connection.execute("PRAGMA journal_mode").fetchone()[0].lower() in {"memory", "off"}:
+        raise ValueError("adoption requires durable source journaling; reopen the source")
+    # The ADOPTING token must survive any crash that preserves its inbox
+    # receipt. Raw SQLite callers need the same durability as the router.
+    connection.execute("PRAGMA synchronous=EXTRA")
     # Opening can reject an invalid database before any receipt is possible.
     # Do not persist a reservation until that validation has succeeded.
     with TaskInbox(inbox_path, workspace=workspace) as inbox:

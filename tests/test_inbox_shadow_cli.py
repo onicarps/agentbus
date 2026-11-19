@@ -72,6 +72,24 @@ def _base_args(mode: str = "observe") -> list[str]:
     ]
 
 
+def test_default_temp_directory_is_validated_before_mkdtemp(tmp_path, monkeypatch):
+    from experiments.inbox_shadow import fixture
+
+    created = []
+    monkeypatch.setattr(fixture.tempfile, "gettempdir", lambda: str(tmp_path))
+    def reject_bridge(path):
+        assert path == tmp_path.resolve()
+        raise FixtureSafetyError("unsupported bridge mount")
+    monkeypatch.setattr(fixture, "_assert_native_path", reject_bridge)
+    def unexpected_create(**kwargs):
+        created.append(kwargs)
+        raise AssertionError("mkdtemp ran before native-path validation")
+    monkeypatch.setattr(fixture.tempfile, "mkdtemp", unexpected_create)
+    with pytest.raises(FixtureSafetyError, match="bridge mount"):
+        create_private_root()
+    assert not created
+
+
 def test_cli_observe_emits_versioned_json_and_retains_with_keep(tmp_path: Path) -> None:
     completed = _cli(tmp_path, *_base_args("observe"), "--keep")
     assert completed.returncode == 0, completed.stderr

@@ -196,6 +196,35 @@ def _validate_snapshot_chain(path: Path) -> None:
             previous = row["hash"]
 
 
+def _reject_restore_lock_target(workspace: Path, *targets: Path) -> None:
+    lock = workspace / ".agentbus" / "restore.lock"
+    for target in targets:
+        if target == lock.resolve() or (
+            target.exists() and lock.exists() and os.path.samefile(target, lock)
+        ):
+            raise ValueError("database destination must not alias the restore lock")
+
+
+def _validate_snapshot_destinations(snapshot_events: Path, inbox: Path) -> None:
+    """Refuse path changes for retry intents with potentially committed receipts.
+
+    Never clear a binding: the paired inbox may already contain a committed or
+    completed task whose source acknowledgement was interrupted.
+    """
+    with closing(sqlite3.connect(f"{snapshot_events.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "inbox_outbox_destinations" in tables and conn.execute(
+            "SELECT 1 FROM inbox_outbox_destinations d JOIN inbox_outbox o USING(event_id,recipient) "
+            "WHERE o.state<>'DELIVERED' AND d.inbox_path<>? LIMIT 1", (str(inbox),)
+        ).fetchone():
+            raise ValueError("snapshot delivery is already bound to a different inbox")
+        if "inbox_outbox_adoption" in tables and conn.execute(
+            "SELECT 1 FROM inbox_outbox_adoption WHERE state='ADOPTING' AND inbox_path<>? LIMIT 1",
+            (str(inbox),),
+        ).fetchone():
+            raise ValueError("snapshot adoption is already bound to a different inbox")
+
+
 def _validate_restore_preflight(
     workspace: Path, inbox_path: Path, snapshot_path: Path, *,
     actor: str, reason: str, allow_cross_workspace_restore: bool = False,
@@ -222,10 +251,12 @@ def _validate_restore_preflight(
         raise ValueError("events path must be inside the locked workspace")
     if not inbox.is_relative_to(workspace):
         raise ValueError("inbox path must be inside the locked workspace")
+    _reject_restore_lock_target(workspace, events, inbox)
     if not events.is_file() or not inbox.is_file() or os.path.samefile(events, inbox):
         raise ValueError("events and inbox must be distinct existing files")
     manifest = validate_paired_backup(snapshot_path)
     _validate_snapshot_chain(Path(snapshot_path).resolve(strict=True) / "events.db.bak")
+    _validate_snapshot_destinations(Path(snapshot_path).resolve(strict=True) / "events.db.bak", inbox)
     source_id = manifest.get("workspace_id")
     try:
         destination_id = (state / "workspace_id").read_text(encoding="utf-8").strip()
@@ -737,6 +768,10 @@ def recover_interrupted_restore(
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events path is outside locked workspace"])
         if not inbox.is_relative_to(workspace):
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["inbox path is outside locked workspace"])
+        try:
+            _reject_restore_lock_target(workspace, events, inbox)
+        except ValueError as exc:
+            _mark_restore_corrupt(state, "invalid restore journal paths", journal, [str(exc)])
         if inbox_path is not None and Path(inbox_path).resolve() != inbox:
             raise ValueError("inbox path mismatch with restore journal")
         if events == inbox:
