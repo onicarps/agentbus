@@ -12,6 +12,64 @@ import pytest
 from agentbus.task_inbox import InboxConflict, TaskInbox
 
 
+def test_initial_clock_error_releases_restore_descriptor(tmp_path, monkeypatch):
+    from agentbus import task_inbox
+    from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
+
+    def broken_clock():
+        raise OSError("continuity clock unavailable")
+
+    monkeypatch.setattr(task_inbox, "_continuity_time", broken_clock)
+    changes = []
+    original_umask = os.umask
+
+    def track_umask(mask):
+        changes.append(mask)
+        return original_umask(mask)
+
+    monkeypatch.setattr(os, "umask", track_umask)
+    with pytest.raises(OSError, match="continuity clock unavailable"):
+        TaskInbox(tmp_path / ".agentbus" / "task_inbox.db")
+    assert changes == []
+    fd = acquire_exclusive_restore_lock(tmp_path)
+    release_restore_lock(fd)
+
+
+@pytest.mark.parametrize("pragma", ["busy_timeout", "synchronous", "foreign_keys"])
+def test_setup_pragma_error_closes_connection_before_restore_unlock(tmp_path, monkeypatch, pragma):
+    from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
+
+    connections, closed = [], []
+    original_connect = sqlite3.connect
+
+    class BrokenSetup(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql.startswith("PRAGMA " + pragma):
+                raise sqlite3.OperationalError("setup pragma interrupted")
+            return super().execute(sql, *args)
+
+        def close(self):
+            # The SQLite owner must close before dropping the lifetime guard.
+            with pytest.raises(OSError):
+                acquire_exclusive_restore_lock(tmp_path)
+            super().close()
+            closed.append(self)
+
+    def connect(*args, **kwargs):
+        connection = original_connect(*args, **kwargs, factory=BrokenSetup)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    with pytest.raises(sqlite3.OperationalError, match="setup pragma interrupted"):
+        TaskInbox(tmp_path / ".agentbus" / "task_inbox.db")
+    assert closed == connections and len(closed) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connections[0].execute("SELECT 1")
+    fd = acquire_exclusive_restore_lock(tmp_path)
+    release_restore_lock(fd)
+
+
 def test_enqueue_is_full_synchronous_and_survives_process_exit(tmp_path):
     path = tmp_path / "inbox.db"
     program = """

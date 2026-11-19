@@ -8,7 +8,6 @@ or against untrusted code in the broker process. Sessions do not survive restart
 from __future__ import annotations
 
 import secrets
-import time
 from dataclasses import dataclass
 
 from agentbus.task_inbox import Claim, TaskInbox
@@ -72,6 +71,6 @@ class TaskBroker:
 
     def complete(self, session: str, capability: BrokerClaim) -> bool:
         claim = self._authorize(session, capability)
-        result = self._inbox.complete(claim, now_ms=int(time.time() * 1000))
+        result = self._inbox.complete(claim)
         self._claims.pop(capability.claim_token, None)
         return result

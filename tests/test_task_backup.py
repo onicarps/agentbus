@@ -378,6 +378,69 @@ def test_restore_rejects_external_inbox_even_with_identity_override(tmp_path):
         store.close()
 
 
+@pytest.mark.parametrize("phase", ["preflight", "INITIALIZED", "SWAPPING"])
+def test_restore_rejects_events_symlink_outside_locked_workspace(tmp_path, phase):
+    from agentbus.restore_lock import DatabaseInconsistentError
+    from agentbus.task_backup import recover_interrupted_restore, restore_paired_databases
+
+    workspace = tmp_path / "workspace"
+    external = tmp_path / "other-workspace" / "events.db"
+    external.parent.mkdir()
+    external.write_bytes(b"external database must remain untouched")
+    inbox_path = workspace / "inbox.db"
+    with closing(EventStore(workspace, auto_prune=False)) as store:
+        events_path = store.db_path
+        with TaskInbox(inbox_path):
+            pass
+        snapshot = backup_paired_databases(events_path, inbox_path, tmp_path / "backup")
+    events_path.unlink()
+    events_path.symlink_to(external)
+    state = workspace / ".agentbus"
+    before = inbox_path.read_bytes()
+    if phase == "preflight":
+        with pytest.raises(ValueError, match="events path must be inside the locked workspace"):
+            restore_paired_databases(workspace, inbox_path, snapshot, actor="op", reason="test",
+                                     allow_cross_workspace_restore=True)
+        assert not (state / "restore_journal.json").exists()
+        assert not (state / ".rollback").exists()
+        assert not (state / ".rollback.staging").exists()
+    else:
+        (state / "restore_journal.json").write_text(json.dumps({
+            "state": phase, "keep_previous": False, "inbox_path": str(inbox_path),
+        }))
+        with pytest.raises(DatabaseInconsistentError, match="manual intervention"):
+            recover_interrupted_restore(workspace, inbox_path)
+        marker = json.loads((state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").read_text())
+        assert marker["reason"] == "invalid restore journal paths"
+        assert marker["errors"] == ["events path is outside locked workspace"]
+        assert (state / "restore_journal.json").exists()
+    assert external.read_bytes() == b"external database must remain untouched"
+    assert inbox_path.read_bytes() == before
+    assert events_path.is_symlink()
+    assert not list(external.parent.glob(".*staged*"))
+
+
+def test_restore_preflight_accepts_events_symlink_inside_locked_workspace(tmp_path):
+    from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
+
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        events_path = store.db_path
+        with TaskInbox(inbox_path):
+            pass
+        snapshot = backup_paired_databases(events_path, inbox_path, tmp_path / "backup")
+    target = tmp_path / "internal-events.db"
+    events_path.rename(target)
+    events_path.symlink_to(target)
+    fd = acquire_exclusive_restore_lock(tmp_path)
+    try:
+        events, inbox, _ = _validate_restore_preflight(tmp_path, inbox_path, snapshot,
+                                                      actor="op", reason="test")
+        assert events == target and inbox == inbox_path
+    finally:
+        release_restore_lock(fd)
+
+
 def test_recovery_rejects_external_journal_path(tmp_path):
     from agentbus.restore_lock import DatabaseInconsistentError
     from agentbus.task_backup import recover_interrupted_restore

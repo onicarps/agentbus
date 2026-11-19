@@ -217,6 +217,8 @@ def _validate_restore_preflight(
         raise ValueError("rollback artifacts already exist; move or archive them before restore")
     events = (state / "events.db").resolve(strict=True)
     inbox = Path(inbox_path).resolve(strict=True)
+    if not events.is_relative_to(workspace):
+        raise ValueError("events path must be inside the locked workspace")
     if not inbox.is_relative_to(workspace):
         raise ValueError("inbox path must be inside the locked workspace")
     if not events.is_file() or not inbox.is_file() or os.path.samefile(events, inbox):
@@ -678,6 +680,8 @@ def recover_interrupted_restore(
             _mark_restore_corrupt(state, "invalid restore journal", None, [str(exc)])
         events = (state / "events.db").resolve()
         inbox = Path(journal["inbox_path"]).resolve()
+        if not events.is_relative_to(workspace):
+            _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events path is outside locked workspace"])
         if not inbox.is_relative_to(workspace):
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["inbox path is outside locked workspace"])
         if inbox_path is not None and Path(inbox_path).resolve() != inbox:

@@ -6,6 +6,83 @@ from agentbus.task_broker import BrokerClaim, TaskBroker
 from agentbus.task_inbox import TaskInbox
 
 
+@pytest.mark.parametrize("caller", ["broker", "inbox", "explicit_stale", "explicit_future"])
+def test_completion_samples_after_contended_write_lock(tmp_path, monkeypatch, caller):
+    import sqlite3
+    import threading
+
+    from agentbus import task_inbox
+
+    wall, continuity = [1000.0], [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: continuity[0])
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "alice", {})
+        broker = TaskBroker(inbox)
+        session = broker.open_session("alice")
+        cap = broker.claim(session, "alice", "worker")
+        assert cap is not None
+        connection = inbox._conn
+        blocked = threading.Event()
+        errors = []
+        lock = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        lock.execute("BEGIN IMMEDIATE")
+
+        class ObserveContention:
+            def __getattr__(self, name):
+                return getattr(connection, name)
+
+            def execute(self, sql, *args):
+                try:
+                    return connection.execute(sql, *args)
+                except sqlite3.OperationalError as exc:
+                    if sql == "BEGIN IMMEDIATE" and exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                        blocked.set()
+                    raise
+
+        inbox._conn = ObserveContention()
+
+        def release():
+            try:
+                assert blocked.wait(5), "completion did not reach the contended write lock"
+                wall[0] += 6
+                continuity[0] += 6
+                lock.execute("UPDATE task_clock SET high_water_ms=1006000")
+                lock.commit()
+            except BaseException as exc:
+                errors.append(exc)
+                lock.rollback()
+
+        thread = threading.Thread(target=release)
+        thread.start()
+        try:
+            if caller == "broker":
+                assert broker.complete(session, cap)
+                with pytest.raises(PermissionError):
+                    broker.complete(session, cap)
+            elif caller == "inbox":
+                assert inbox.complete(cap.claim)
+            elif caller == "explicit_stale":
+                with pytest.raises(ValueError, match="clock moved backwards"):
+                    inbox.complete(cap.claim, now_ms=1_000_000)
+                assert inbox.task_details(cap.claim.task_id)["status"] == "CLAIMED"
+                assert connection.execute("SELECT count(*) FROM task_audit WHERE operation='complete'").fetchone()[0] == 0
+                assert inbox.complete(cap.claim, now_ms=1_006_000)
+            else:
+                assert inbox.complete(cap.claim, now_ms=1_007_000)
+            assert blocked.is_set()
+            assert inbox.task_details(cap.claim.task_id)["status"] == "DONE"
+            expected = 1_007_000 if caller == "explicit_future" else 1_006_000
+            assert connection.execute("SELECT at_ms FROM task_audit WHERE operation='complete'").fetchone()[0] == expected
+            assert connection.execute("SELECT high_water_ms FROM task_clock").fetchone()[0] == expected
+        finally:
+            thread.join(10)
+            assert not thread.is_alive()
+            lock.close()
+        assert not errors, errors
+
+
 @pytest.mark.parametrize("expired", [False, True])
 def test_broker_renew_uses_transaction_acquisition_time(tmp_path, expired):
     import sqlite3
@@ -76,7 +153,7 @@ def test_session_capabilities_and_audit(tmp_path):
 
 def test_closed_session_and_stale_fence(tmp_path, monkeypatch):
     wall = [1000.0]
-    monkeypatch.setattr("agentbus.task_broker.time.time", lambda: wall[0])
+    monkeypatch.setattr("agentbus.task_inbox.time.time", lambda: wall[0])
     with TaskInbox(tmp_path / "inbox.db") as inbox:
         inbox.enqueue(1, "alice", {})
         broker = TaskBroker(inbox)

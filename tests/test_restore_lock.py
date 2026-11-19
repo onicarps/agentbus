@@ -2,6 +2,7 @@ try:
     import fcntl
 except ImportError:
     fcntl = None
+import errno
 import os
 from unittest import mock
 
@@ -10,6 +11,66 @@ import pytest
 from agentbus.task_inbox import TaskInbox
 from agentbus.store import EventStore
 from agentbus.restore_lock import acquire_exclusive_restore_lock, acquire_shared_restore_lock, release_restore_lock
+
+
+@pytest.mark.parametrize("journal", [False, True])
+@pytest.mark.parametrize("failure", ["open", "lock"])
+def test_startup_preserves_filesystem_permission_error(tmp_path, monkeypatch, journal, failure):
+    from agentbus import restore_lock
+
+    state = tmp_path / ".agentbus"
+    state.mkdir()
+    if journal:
+        (state / "restore_journal.json").write_text("{}")
+    error = PermissionError(errno.EACCES, "filesystem access denied")
+
+    def denied(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(restore_lock.os if failure == "open" else restore_lock,
+                        "open" if failure == "open" else "_lock", denied)
+    with pytest.raises(PermissionError) as raised:
+        restore_lock.acquire_startup_restore_lock(tmp_path)
+    assert raised.value is error
+
+
+@pytest.mark.parametrize("journal", [False, True])
+def test_startup_translates_actual_restore_lock_contention(tmp_path, journal):
+    from agentbus.restore_lock import DatabaseLockedError, acquire_startup_restore_lock
+
+    fd = acquire_exclusive_restore_lock(tmp_path)
+    try:
+        if journal:
+            (tmp_path / ".agentbus" / "restore_journal.json").write_text("{}")
+        with pytest.raises(DatabaseLockedError, match="workspace restore in progress"):
+            acquire_startup_restore_lock(tmp_path)
+    finally:
+        release_restore_lock(fd)
+
+
+@pytest.mark.parametrize("journal", [False, True])
+@pytest.mark.parametrize("winerror", [5, 33])
+def test_startup_discriminates_windows_lock_error_codes(tmp_path, monkeypatch, journal, winerror):
+    from agentbus import restore_lock
+
+    state = tmp_path / ".agentbus"
+    state.mkdir()
+    if journal:
+        (state / "restore_journal.json").write_text("{}")
+    error = OSError(errno.EACCES, "injected Windows lock error")
+    error.winerror = winerror
+
+    def lock_error(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(restore_lock, "_lock", lock_error)
+    expected = restore_lock.DatabaseLockedError if winerror == 33 else OSError
+    with pytest.raises(expected) as raised:
+        restore_lock.acquire_startup_restore_lock(tmp_path)
+    if winerror == 5:
+        assert raised.value is error
+    else:
+        assert raised.value.__cause__ is error
 
 
 def test_native_restore_lock_path_when_os_name_is_mocked(tmp_path):

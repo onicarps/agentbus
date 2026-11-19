@@ -243,7 +243,8 @@ the default is 10 seconds on all platforms.
 Production claims and renewals sample wall time after acquiring the write
 transaction. Lock waits therefore neither consume a new lease nor allow an
 expired lease to be renewed using a stale pre-lock timestamp. Explicit
-`now_ms` arguments remain trusted, deterministic test hooks.
+`now_ms` arguments remain trusted, deterministic test hooks. Completions also
+sample under the write lock, avoiding stale-clock rejection after contention.
 
 ### Experimental inbox backup and restore
 
@@ -253,6 +254,9 @@ event hash links from the recorded checkpoint, not consecutive numeric event
 IDs. `verify-chain` still reports numeric `gaps` for diagnostics, but a gap
 alone does not invalidate an otherwise linked chain. Missing predecessors
 and altered event bodies are rejected.
+Both resolved restore targets, events and inbox, must remain inside the locked
+workspace. Recovery rejects an external target and records manual intervention
+before touching either database.
 
 Restore remains snapshot-bounded: post-snapshot tasks and events are rolled
 back, while issued ID high-water marks are retained to prevent reuse.
@@ -298,3 +302,9 @@ TaskInbox uses WAL with `synchronous=FULL`.
 Capture installation and reopening a capture-enabled store select `DELETE`
 instead of non-durable `MEMORY` or `OFF` journaling. Stop publishers before
 installing capture so every writer reopens with this configuration.
+
+Experimental outbox capture supports exact, single direct recipients only.
+Wildcard, broadcast, comma-separated, and whitespace-padded destinations are
+not captured, including on approval. A direct resume keeps its `RESUME` routing
+type. Reinstall capture with publishers stopped to replace earlier triggers;
+this does not backfill events or delete previously captured rows.

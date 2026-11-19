@@ -110,13 +110,14 @@ class TaskInbox:
             from agentbus.restore_lock import acquire_startup_restore_lock
 
             self._restore_lock_fd = acquire_startup_restore_lock(self.workspace, resolved_path)
-        self._clock_wall = time.time()
-        self._clock_mono = _continuity_time()
-        self._clock_unhealthy = False
-        # umask is process-wide: callers must serialize initialization with
-        # other file creation in multithreaded processes.
-        previous_umask = os.umask(0o077)
+        previous_umask: int | None = None
         try:
+            self._clock_wall = time.time()
+            self._clock_mono = _continuity_time()
+            self._clock_unhealthy = False
+            # umask is process-wide: callers must serialize initialization with
+            # other file creation in multithreaded processes.
+            previous_umask = os.umask(0o077)
             path.parent.mkdir(parents=True, exist_ok=True)
             from agentbus.restore_lock import _lock
 
@@ -144,7 +145,8 @@ class TaskInbox:
                 self._restore_lock_fd = None
             raise
         finally:
-            os.umask(previous_umask)
+            if previous_umask is not None:
+                os.umask(previous_umask)
 
     def _initialize(self, path: Path) -> None:
         path = Path(path)
@@ -169,13 +171,13 @@ class TaskInbox:
             raise ValueError("inbox file permissions must be private")
         self._secure_sidecars(path)
         self._conn = sqlite3.connect(path, isolation_level=None, timeout=5.0)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA busy_timeout = 5000")
-        # An outbox delivery is acknowledged only after this commit; FULL
-        # makes that acknowledgement safe across an OS crash or power loss.
-        self._conn.execute("PRAGMA synchronous = FULL")
-        self._conn.execute("PRAGMA foreign_keys = ON")
         try:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA busy_timeout = 5000")
+            # An outbox delivery is acknowledged only after this commit; FULL
+            # makes that acknowledgement safe across an OS crash or power loss.
+            self._conn.execute("PRAGMA synchronous = FULL")
+            self._conn.execute("PRAGMA foreign_keys = ON")
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1, 2, 3, 4):
                 raise ValueError("unsupported inbox schema version")
@@ -735,9 +737,10 @@ class TaskInbox:
 
         return self._write(operation)
 
-    def complete(self, claim: Claim, *, now_ms: int) -> bool:
+    def complete(self, claim: Claim, *, now_ms: int | None = None) -> bool:
         def operation() -> bool:
-            now = self._check_clock(now_ms)
+            now = int(time.time() * 1000) if now_ms is None else now_ms
+            now = self._check_clock(now)
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status='DONE', owner=NULL, lease_until_ms=NULL "

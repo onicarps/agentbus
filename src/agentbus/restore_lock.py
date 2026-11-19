@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import sys
@@ -76,6 +77,15 @@ class DatabaseInconsistentError(sqlite3.DatabaseError, RuntimeError):
     """Restore recovery requires manual intervention."""
 
 
+def _is_lock_contention(exc: OSError) -> bool:
+    # LockFileEx reports ERROR_LOCK_VIOLATION; access-denied (5 / EACCES)
+    # is a filesystem error, not evidence that a restore owns the lock.
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return winerror == 33
+    return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
+
+
 def downgrade_exclusive_restore_lock(fd: int) -> None:
     """Convert an exclusive restore lock to a nonblocking shared lock."""
     if sys.platform == "win32":
@@ -111,6 +121,8 @@ def acquire_startup_restore_lock(workspace: Path, inbox_path: Path | None = None
         try:
             fd = acquire_exclusive_restore_lock(workspace)
         except OSError as exc:
+            if not _is_lock_contention(exc):
+                raise
             raise DatabaseLockedError("workspace restore in progress") from exc
         try:
             from agentbus.task_backup import recover_interrupted_restore
@@ -132,4 +144,6 @@ def acquire_startup_restore_lock(workspace: Path, inbox_path: Path | None = None
             raise DatabaseInconsistentError("database requires manual intervention: unrecoverable restore state") from exc
         raise DatabaseLockedError("workspace restore in progress") from exc
     except OSError as exc:
+        if not _is_lock_contention(exc):
+            raise
         raise DatabaseLockedError("workspace restore in progress") from exc

@@ -251,7 +251,8 @@ def test_reference_monitor_and_recovery_cli(tmp_path: Path) -> None:
     assert json.loads(recovered.output)["non_retroactive"] is True
 
 
-def test_policy_clock_workspace_and_rotation_replays_fail_closed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("elapsed_seconds", [0, 2])
+def test_policy_clock_workspace_and_rotation_replays_fail_closed(tmp_path: Path, monkeypatch, elapsed_seconds) -> None:
     workspace = tmp_path / "one"
     other = tmp_path / "two"
     bootstrap_workspace_identity(workspace)
@@ -286,16 +287,34 @@ def test_policy_clock_workspace_and_rotation_replays_fail_closed(tmp_path: Path)
         identity_envelope=first,
         skip_rbac=True,
     )
-    older = sign_event_envelope(
-        workspace,
-        topic="okf/handoff",
-        producer_id="codex",
-        schema_version="1.0",
-        payload={**payload, "summary": "older clock"},
-        timestamp=(datetime.now(timezone.utc) - timedelta(seconds=1))
-        .isoformat(timespec="microseconds")
-        .replace("+00:00", "Z"),
+    first_time = datetime.fromisoformat(current_timestamp.replace("Z", "+00:00"))
+
+    class DelayedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (first_time + timedelta(seconds=elapsed_seconds)).astimezone(tz)
+
+    # Model time spent in signing, schema setup and fsync without a slow sleep.
+    with monkeypatch.context() as clock_patch:
+        clock_patch.setitem(globals(), "datetime", DelayedClock)
+        older = sign_event_envelope(
+            workspace,
+            topic="okf/handoff",
+            producer_id="codex",
+            schema_version="1.0",
+            payload={**payload, "summary": "older clock"},
+            timestamp=(first_time - timedelta(seconds=1))
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z"),
+        )
+    assert older["signed"]["timestamp"] < current_timestamp
+    assert verify_envelope(workspace, older, stored_payload=older["signed"]["payload"]).verified
+    before_rollback = (
+        store._conn.execute("SELECT count(*) FROM events").fetchone()[0],
+        store._conn.execute("SELECT count(*) FROM identity_nonces").fetchone()[0],
     )
+    assert store._conn.execute("SELECT max_timestamp FROM identity_key_high_water WHERE key_id=?",
+                               (key_id,)).fetchone()[0] == current_timestamp
     with pytest.raises(IdentityError, match="event_timestamp_rollback"):
         store.publish(
             topic="okf/handoff",
@@ -305,6 +324,12 @@ def test_policy_clock_workspace_and_rotation_replays_fail_closed(tmp_path: Path)
             identity_envelope=older,
             skip_rbac=True,
         )
+    assert (
+        store._conn.execute("SELECT count(*) FROM events").fetchone()[0],
+        store._conn.execute("SELECT count(*) FROM identity_nonces").fetchone()[0],
+    ) == before_rollback
+    assert store._conn.execute("SELECT max_timestamp FROM identity_key_high_water WHERE key_id=?",
+                               (key_id,)).fetchone()[0] == current_timestamp
     store.close()
 
     before_rotate = sign_event_envelope(

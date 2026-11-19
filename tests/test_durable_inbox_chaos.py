@@ -33,6 +33,7 @@ print("ready", flush=True)
 assert sys.stdin.readline().strip() == "go"
 before = len(os.listdir("/proc/self/fd"))
 start = time.monotonic()
+cpu_start = time.process_time()
 done = 0
 try:
     with TaskInbox(path) as inbox:
@@ -60,6 +61,7 @@ except BaseException as error:
 after = len(os.listdir("/proc/self/fd"))
 assert after == before, (before, after)
 print(json.dumps({"done": done, "fd_delta": after-before,
+                  "cpu_seconds": round(time.process_time()-cpu_start, 4),
                   "seconds": round(time.monotonic()-start, 4)}), flush=True)
 """
 
@@ -79,9 +81,13 @@ def _workers(path, mode, count):
         for process in processes:
             process.stdin.write("go\n")
             process.stdin.flush()
+        # Twelve FULL-synchronous WAL writers measured 40-43s in isolation;
+        # the old 45s limit also expired on unchanged base under suite load.
+        # Use one work-phase budget, not a fresh timeout for every worker.
+        deadline = time.monotonic() + (75 if mode == "work" else 45)
         results = []
         for process in processes:
-            output, error = process.communicate(timeout=45)
+            output, error = process.communicate(timeout=max(0, deadline - time.monotonic()))
             row = json.loads(output) if process.returncode == 0 else {}
             results.append({**row, "exit_code": process.returncode, "stderr": error})
         return results
@@ -115,10 +121,12 @@ def test_twenty_synchronized_cold_start_trials(tmp_path):
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux fd accounting")
 def test_twelve_workers_claim_renew_complete_and_reopen(tmp_path):
+    start = time.monotonic()
     path = tmp_path / ".agentbus" / "task_inbox.db"
     with TaskInbox(path) as inbox:
         for event_id in range(1, 1201):
             inbox.enqueue(event_id, "codex", {"event": event_id})
+    seeded_seconds = time.monotonic() - start
     results = _workers(path, "work", 12)
     bad = [row for row in results if row["exit_code"] != 0]
     assert not bad, bad
@@ -129,6 +137,8 @@ def test_twelve_workers_claim_renew_complete_and_reopen(tmp_path):
         ).fetchall()[0][:] == ("DONE", 1200)
         assert inbox._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     print(json.dumps({"workers": 12, "completed": 1200, "nested_reopens": 120,
+                      "seed_seconds": round(seeded_seconds, 4),
+                      "total_worker_cpu_seconds": round(sum(row["cpu_seconds"] for row in results), 4),
                       "max_worker_seconds": max(row["seconds"] for row in results),
                       "fd_deltas": [row["fd_delta"] for row in results]}))
 

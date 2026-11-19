@@ -83,17 +83,19 @@ def test_shadow_routes_and_detects_damage(tmp_path: Path) -> None:
         install_capture(store._conn, [("codex", "agy"), ("pi", "agy")])
         initialize_shadow(path)
         for number in range(300):
-            payload = {"from": "agy", "to": "codex,pi", "summary": f"task {number}"}
-            if number == 1:
-                payload["resume"] = {"event_id": 1}
-            store._conn.execute(
-                "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
-                ("okf/handoff", "agy", "2026-01-01", "1.0", json.dumps(payload), "PUBLISHED", "verified"),
-            )
+            for recipient in ("codex", "pi"):
+                payload = {"from": "agy", "to": recipient, "summary": f"task {number}"}
+                if number == 1:
+                    payload["resume"] = {"event_id": 1}
+                store._conn.execute(
+                    "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
+                    ("okf/handoff", "agy", "2026-01-01", "1.0", json.dumps(payload), "PUBLISHED", "verified"),
+                )
         store._conn.commit()
         for _ in range(6):
             route_pending(store._conn, workspace=tmp_path, inbox_path=path, limit=100, high_water_mark=1000)
         with TaskInbox(path) as inbox:
+            assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 600
             with pytest.raises(ValueError, match="claims are disabled"):
                 inbox.claim("codex", "worker", now_ms=1)
             report = verify_inbox_shadow_parity(store._conn, inbox._conn)
@@ -178,21 +180,23 @@ def test_watermark_and_route_archetypes(tmp_path: Path) -> None:
         initialize_shadow(path)
         approval = insert({"from": "agy", "to": "codex", "summary": "approve"}, "PENDING_APPROVAL")
         broadcast = insert({"from": "agy", "to": "*", "summary": "broadcast"})
-        assert {row[0] for row in store._conn.execute("SELECT routing_type FROM event_recipients WHERE event_id=?", (broadcast,))} == {"BROADCAST"}
+        multi = insert({"from": "agy", "to": "codex, pi", "summary": "multi-recipient"})
+        assert store._conn.execute("SELECT count(*) FROM event_recipients WHERE event_id IN (?,?)",
+                                   (broadcast, multi)).fetchone()[0] == 0
         insert({"from": "agy", "to": "pi", "summary": "resume", "resume": {"event_id": 1}})
         insert({"from": "agy", "to": "codex", "summary": "RUNNER_ACK: control"})
         insert({"from": "agy", "to": "codex", "summary": "unverified"}, verification="legacy_unverified")
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox WHERE event_id=?", (approval,)).fetchone()[0] == 0
         store._conn.execute("UPDATE events SET status='PUBLISHED' WHERE event_id=?", (approval,))
         store._conn.commit()
-        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 4
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 2
         with closing(sqlite3.connect(path)) as inbox:
             assert verify_inbox_shadow_parity(store._conn, inbox).missing_capture == ((historical, "codex"),)
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=historical)).values())
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=approval)).values())
             with pytest.raises(ValueError, match="since_event_id"):
                 verify_inbox_shadow_parity(store._conn, inbox, since_event_id=-1)
-        assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 4
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 2
     finally:
         store.close()
 
@@ -237,6 +241,7 @@ def test_shadow_matches_sqlite_json_and_whitespace(tmp_path: Path) -> None:
             '{"from":"agy","to":"codex,\\tfactory","summary":"work"}',
             '{"from":"agy","to":"codex","summary":"work","value":NaN}',
             '{"from":"agy","to":"codex","summary":"\\nRUNNER_ACK work"}',
+            '{"from":"agy","to":"codex","summary":"work"}',
         ):
             store._conn.execute(
                 "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
@@ -246,7 +251,7 @@ def test_shadow_matches_sqlite_json_and_whitespace(tmp_path: Path) -> None:
         route_pending(store._conn, workspace=tmp_path, inbox_path=path, limit=100, high_water_mark=1000)
         with TaskInbox(path) as inbox:
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox._conn)).values())
-            expected = [(1, "codex"), (3, "codex")]
+            expected = [(3, "codex"), (4, "codex")]
             assert [tuple(row) for row in store._conn.execute(
                 "SELECT event_id,recipient FROM inbox_outbox ORDER BY event_id,recipient"
             )] == expected

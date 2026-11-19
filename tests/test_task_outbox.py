@@ -682,22 +682,36 @@ def test_malformed_identity_envelope_does_not_abort_capture(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize("target, resume, expected", [
-    ("codex, factory", None, [("codex", "DIRECT"), ("factory", "DIRECT")]),
-    ("*", None, [("codex", "BROADCAST"), ("factory", "BROADCAST")]),
+    ("codex, factory", None, []),
+    ("codex,codex", None, []),
+    ("codex,", None, []),
+    ("*", None, []),
+    (" * ", {"event_id": 1}, []),
+    ("all", None, []),
+    ("swarm", None, []),
+    (" codex ", None, []),
+    ("unconfigured", None, []),
+    ("codex", None, [("codex", "DIRECT")]),
+    ("factory", None, [("factory", "DIRECT")]),
     ("codex", {"event_id": 1}, [("codex", "RESUME")]),
     ("cod ex", None, []),
 ])
-def test_recipient_normalization(tmp_path: Path, target, resume, expected) -> None:
+@pytest.mark.parametrize("approved", [False, True])
+def test_recipient_normalization(tmp_path: Path, target, resume, expected, approved) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     try:
         install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
         payload = {"from": "agy", "to": target, "summary": "work"}
         if resume is not None:
             payload["resume"] = resume
-        store._conn.execute(
+        cursor = store._conn.execute(
             "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
-            ("okf/handoff", "agy", "2020-01-01T00:00:00Z", "1.0", json.dumps(payload), "PUBLISHED", "verified"),
+            ("okf/handoff", "agy", "2020-01-01T00:00:00Z", "1.0", json.dumps(payload),
+             "PENDING_APPROVAL" if approved else "PUBLISHED", "verified"),
         )
+        if approved:
+            assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
+            store._conn.execute("UPDATE events SET status='PUBLISHED' WHERE event_id=?", (cursor.lastrowid,))
         assert [tuple(row) for row in store._conn.execute(
             "SELECT recipient,routing_type FROM event_recipients ORDER BY recipient"
         )] == expected
@@ -706,6 +720,23 @@ def test_recipient_normalization(tmp_path: Path, target, resume, expected) -> No
         )] == [row[0] for row in expected]
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("target", ["*", "codex, factory"])
+def test_existing_broadcast_recipients_cannot_bypass_direct_capture(tmp_path, target):
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
+        cursor = store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
+            "VALUES(?,?,?,?,?,'PENDING_APPROVAL','verified')",
+            ("okf/handoff", "agy", "2020-01-01T00:00:00Z", "1.0",
+             json.dumps({"from": "agy", "to": target, "summary": "not a direct task"})),
+        )
+        event_id = cursor.lastrowid
+        store._conn.executemany("INSERT INTO event_recipients VALUES(?,?,'BROADCAST')",
+                                [(event_id, "codex"), (event_id, "factory")])
+        store._conn.execute("UPDATE events SET status='PUBLISHED' WHERE event_id=?", (event_id,))
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
 
 
 def test_malformed_payload_does_not_abort_normalization(tmp_path: Path) -> None:
@@ -887,7 +918,7 @@ def test_adoption_does_not_replace_claimed_task(tmp_path: Path) -> None:
         store.close()
 
 
-def test_prune_waits_for_every_fanout_recipient(tmp_path: Path) -> None:
+def test_prune_waits_for_every_legacy_fanout_recipient(tmp_path: Path) -> None:
     store = EventStore(tmp_path, retention_days=1, auto_prune=False)
     try:
         install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
@@ -897,6 +928,15 @@ def test_prune_waits_for_every_fanout_recipient(tmp_path: Path) -> None:
             ("okf/handoff", "agy", "2020-01-01T00:00:00Z", "1.0", payload, "PUBLISHED", "verified"),
         )
         event_id = cursor.lastrowid
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
+        # Direct-only capture must not erase the retention guarantees for
+        # fanout rows already persisted by an earlier capture policy.
+        envelope = json.dumps({"event_id": event_id, "topic": "okf/handoff",
+                               "payload": json.loads(payload)})
+        store._conn.executemany(
+            "INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,?,?)",
+            [(event_id, recipient, envelope) for recipient in ("codex", "factory")],
+        )
         store._conn.commit()
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", limit=1) == 1
         assert store.prune_expired() == 0
@@ -952,11 +992,12 @@ def test_paused_recipients_rotate_with_single_row_page(tmp_path: Path) -> None:
     with __import__("contextlib").closing(EventStore(tmp_path, auto_prune=False)) as store:
         install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
         for text in ("first", "second"):
-            payload = json.dumps({"from": "agy", "to": "codex, factory", "summary": text})
-            store._conn.execute(
-                "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
-                ("okf/handoff", "agy", "2026-01-01T00:00:00Z", "1.0", payload, "PUBLISHED", "verified"),
-            )
+            for recipient in ("codex", "factory"):
+                payload = json.dumps({"from": "agy", "to": recipient, "summary": text})
+                store._conn.execute(
+                    "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
+                    ("okf/handoff", "agy", "2026-01-01T00:00:00Z", "1.0", payload, "PUBLISHED", "verified"),
+                )
         store._conn.commit()
         path = tmp_path / "inbox.db"
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=path, high_water_mark=1) == 2
@@ -968,7 +1009,7 @@ def test_paused_recipients_rotate_with_single_row_page(tmp_path: Path) -> None:
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=path, high_water_mark=1, limit=1) == 1
         with TaskInbox(path) as inbox:
             claim = inbox.claim("factory", "worker", now_ms=3)
-            assert claim is not None and claim.event_id == 2
+            assert claim is not None and claim.event_id == 4
 
 
 def test_router_holds_lock_during_routing(tmp_path, monkeypatch):

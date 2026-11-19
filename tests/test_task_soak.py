@@ -156,13 +156,14 @@ def test_concurrent_capture_and_shadow_routing_multiple_cycles(tmp_path: Path, m
         def publish_batch(start: int) -> None:
             with closing(sqlite3.connect(store.db_path, timeout=30)) as conn:
                 for number in range(start, start + 25):
-                    conn.execute(
-                        "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
-                        "VALUES(?,?,?,?,?,?,?)",
-                        ("okf/handoff", "agy", "2026-01-01", "1.0",
-                         json.dumps({"from": "agy", "to": "codex,pi", "summary": f"task {number}"}),
-                         "PUBLISHED", "verified"),
-                    )
+                    for recipient in ("codex", "pi"):
+                        conn.execute(
+                            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
+                            "VALUES(?,?,?,?,?,?,?)",
+                            ("okf/handoff", "agy", "2026-01-01", "1.0",
+                             json.dumps({"from": "agy", "to": recipient, "summary": f"task {number}"}),
+                             "PUBLISHED", "verified"),
+                        )
                     conn.commit()
                     if number == start:
                         publisher_ready.set()

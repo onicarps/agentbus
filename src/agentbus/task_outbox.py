@@ -149,6 +149,7 @@ def install_capture(
                   AND json_type(NEW.payload,'$.to')='text'
                   AND json_type(NEW.payload,'$.from')='text'
                   AND json_type(NEW.payload,'$.summary')='text'
+                  AND json_extract(NEW.payload,'$.to')=r.recipient
                   AND json_extract(NEW.payload,'$.from')=r.sender
                   AND NEW.producer_id=r.sender
                   AND length(trim(json_extract(NEW.payload,'$.summary'))) > 0
@@ -164,19 +165,10 @@ def install_capture(
             SELECT NEW.event_id,r.recipient,
                 CASE WHEN json_type(NEW.payload,'$.resume') NOT IN ('null')
                           AND json_type(NEW.payload,'$.resume') IS NOT NULL THEN 'RESUME'
-                     WHEN trim(json_extract(NEW.payload,'$.to'))='*' THEN 'BROADCAST'
                      ELSE 'DIRECT' END
             FROM inbox_capture_routes r WHERE {eligibility}
-              AND CASE WHEN json_valid(NEW.payload) THEN (trim(json_extract(NEW.payload,'$.to'))='*' OR EXISTS (
-                  WITH RECURSIVE parts(value,rest) AS (
-                      SELECT '', json_extract(NEW.payload,'$.to') || ','
-                      UNION ALL
-                      SELECT trim(substr(rest,1,instr(rest,',')-1)),
-                             substr(rest,instr(rest,',')+1)
-                      FROM parts WHERE rest <> ''
-                  ) SELECT 1 FROM parts WHERE value=r.recipient
-              )) ELSE 0 END ON CONFLICT(event_id,recipient) DO NOTHING;"""
-        select = """INSERT INTO inbox_outbox(event_id,recipient,envelope_json)
+            ON CONFLICT(event_id,recipient) DO NOTHING;"""
+        select = f"""INSERT INTO inbox_outbox(event_id,recipient,envelope_json)
             SELECT NEW.event_id, r.recipient,
                 json_object('event_id',NEW.event_id,'topic',NEW.topic,
                             'producer_id',NEW.producer_id,'timestamp',NEW.timestamp,
@@ -186,8 +178,9 @@ def install_capture(
                             'identity_envelope',CASE WHEN json_valid(NEW.identity_envelope) THEN json(NEW.identity_envelope) ELSE NULL END,
                             'verification_status',NEW.verification_status,
                             'payload',json(NEW.payload))
-            FROM event_recipients r
-            WHERE r.event_id=NEW.event_id
+            FROM inbox_capture_routes r JOIN event_recipients recipients
+              ON recipients.event_id=NEW.event_id AND recipients.recipient=r.recipient
+            WHERE {eligibility}
             ON CONFLICT(event_id,recipient) DO NOTHING;"""
         # Replace prior prototype triggers so reinstalling cannot retain the
         # old, unauthenticated capture policy.
