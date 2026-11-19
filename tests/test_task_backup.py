@@ -825,6 +825,76 @@ def test_terminal_cleanup_requires_explicit_retention_flag(tmp_path):
         _cleanup_restore_artifacts(tmp_path, {"state": "CLEANUP"})
 
 
+def test_cleanup_syncs_visible_terminal_journal_before_removing_rollback(tmp_path, monkeypatch):
+    from agentbus import task_backup
+
+    state = tmp_path / ".agentbus"
+    state.mkdir()
+    events, inbox = state / "events.db", tmp_path / "inbox.db"
+    for path in (events, inbox):
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("CREATE TABLE marker(value)")
+    rollback = state / ".rollback"
+    rollback.mkdir()
+    (rollback / "retained").write_bytes(b"rollback data")
+    journal = {"state": "SWAPPING", "recovering_rollback": True,
+               "keep_previous": False, "inbox_path": str(inbox)}
+    task_backup._write_restore_journal(state, journal)
+    sync = task_backup._fsync_directory
+
+    def interrupted(path):
+        raise OSError("directory sync interrupted")
+
+    # Model a visible CLEANUP rename whose directory sync did not complete.
+    with monkeypatch.context() as patch:
+        patch.setattr(task_backup, "_fsync_directory", interrupted)
+        with pytest.raises(OSError, match="directory sync interrupted"):
+            task_backup._advance_restore_journal(state, journal, "CLEANUP")
+        with pytest.raises(OSError, match="directory sync interrupted"):
+            task_backup._cleanup_restore_artifacts(
+                state, json.loads((state / "restore_journal.json").read_text()),
+            )
+    assert (rollback / "retained").read_bytes() == b"rollback data"
+    assert json.loads((state / "restore_journal.json").read_text())["state"] == "CLEANUP"
+    trace = []
+    remove = task_backup.shutil.rmtree
+
+    def synced(path):
+        trace.append(("sync", path))
+        sync(path)
+
+    def removed(path):
+        trace.append(("remove", path))
+        remove(path)
+
+    monkeypatch.setattr(task_backup, "_fsync_directory", synced)
+    monkeypatch.setattr(task_backup.shutil, "rmtree", removed)
+    assert task_backup.recover_interrupted_restore(tmp_path, inbox)
+    assert trace.index(("sync", state)) < trace.index(("remove", rollback))
+    assert not rollback.exists()
+    assert not task_backup.recover_interrupted_restore(tmp_path, inbox)
+
+
+@pytest.mark.parametrize("phase", [[], {}, None, 1, True])
+def test_non_string_restore_journal_state_requires_manual_intervention(tmp_path, phase):
+    from agentbus import task_backup
+    from agentbus.restore_lock import DatabaseInconsistentError
+
+    state = tmp_path / ".agentbus"
+    state.mkdir()
+    (state / "restore_journal.json").write_text(json.dumps({
+        "state": phase, "keep_previous": False, "inbox_path": str(tmp_path / "inbox.db"),
+    }))
+    with pytest.raises(DatabaseInconsistentError, match="manual intervention"):
+        task_backup.recover_interrupted_restore(tmp_path)
+    marker = state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION"
+    assert json.loads(marker.read_text())["reason"] == "invalid restore journal"
+    assert not (state / "events.db").exists()
+    assert not (tmp_path / "inbox.db").exists()
+    with pytest.raises(DatabaseInconsistentError, match="manual intervention"):
+        task_backup.recover_interrupted_restore(tmp_path)
+
+
 @pytest.mark.parametrize("state", ["INITIALIZED", "ROLLBACK_STAGING"])
 def test_early_abort_removes_staging_and_post_rename_rollback(tmp_path, state):
     from agentbus.task_backup import _abort_early_restore, _write_restore_journal

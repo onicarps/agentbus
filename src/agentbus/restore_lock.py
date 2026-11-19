@@ -128,7 +128,12 @@ def acquire_startup_restore_lock(workspace: Path, inbox_path: Path | None = None
             from agentbus.task_backup import recover_interrupted_restore
 
             recover_interrupted_restore(workspace, inbox_path, lock_fd=fd)
-            downgrade_exclusive_restore_lock(fd)
+            try:
+                downgrade_exclusive_restore_lock(fd)
+            except OSError as exc:
+                if not _is_lock_contention(exc):
+                    raise
+                raise DatabaseLockedError("workspace restore in progress") from exc
             if marker.exists():
                 raise DatabaseInconsistentError("database requires manual intervention: unrecoverable restore state")
             if journal.exists():

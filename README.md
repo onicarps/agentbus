@@ -422,6 +422,11 @@ for ev in messages["events"]:
 store.close()
 ```
 
+`EventStore` also supports `with EventStore(workspace) as store:`. Context exit
+closes the SQLite connection before releasing the workspace restore lock,
+including on exceptions. Explicit `close()` is idempotent; collection also
+releases these resources, but explicit close or a context manager is preferred.
+
 ### TypeScript / Node.js SDK
 
 For Node.js projects, install [`@agentbus/agentbus-client`](https://www.npmjs.com/package/@agentbus/agentbus-client):

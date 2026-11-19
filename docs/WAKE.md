@@ -308,3 +308,22 @@ Wildcard, broadcast, comma-separated, and whitespace-padded destinations are
 not captured, including on approval. A direct resume keeps its `RESUME` routing
 type. Reinstall capture with publishers stopped to replace earlier triggers;
 this does not backfill events or delete previously captured rows.
+
+Routing and quarantine adoption require the source connection's main database
+to resolve to that workspace's `.agentbus/events.db`. An explicit
+`TaskInbox(path, workspace=workspace)` requires the resolved inbox path to stay
+inside the workspace, before taking its restore lock.
+
+Before routing, artifact names, types, UTF-8 sizes and content hashes must match
+the complete `identity_envelope.signed.artifact_digests` set authenticated at
+publication. Missing, extra, duplicate or damaged artifacts are quarantined and
+audited as `artifact_digest_mismatch`, without delivery. Detached events use
+their retained artifact copy after source pruning. This is not fresh signature
+or authorization verification; legacy captures without an identity envelope
+remain legacy, and unsigned digest metadata is not an authenticated declaration.
+Adoption also checks the retained artifact set before reserving a decision.
+
+An invalid adoption destination creates no reservation. Once an inbox write may
+have committed, its reservation remains pinned to the same decision and path;
+retry resumes from the durable receipt without replacing or fencing the task
+again. An ineligible task with no receipt cancels its reservation.

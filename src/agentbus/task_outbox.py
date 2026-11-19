@@ -205,6 +205,65 @@ def install_capture(
         raise
 
 
+def _validate_source_workspace(connection: sqlite3.Connection, workspace: Path) -> Path:
+    workspace = Path(workspace).resolve()
+    expected = (workspace / ".agentbus" / "events.db").resolve()
+    source = next((row[2] for row in connection.execute("PRAGMA database_list")
+                   if row[1] == "main"), "")
+    if (not source or not expected.is_relative_to(workspace)
+            or Path(source).resolve() != expected):
+        raise ValueError("source connection does not belong to the selected workspace")
+    return workspace
+
+
+def _artifact_set_matches(envelope: dict, artifacts: list[dict]) -> bool:
+    from agentbus.identity import IdentityError, artifact_digests
+
+    try:
+        actual = artifact_digests(artifacts)
+    except (IdentityError, UnicodeError, TypeError, AttributeError):
+        return False
+    identity = envelope.get("identity_envelope")
+    if identity is None:
+        # Retained legacy captures have no authenticated artifact declaration.
+        # Do not mistake an unsigned metadata field for a signed digest.
+        return True
+    # Publication authenticated identity_envelope.signed. Compare the entire
+    # representation (name, type, UTF-8 size and hash), not mutable row metadata.
+    signed = identity.get("signed") if isinstance(identity, dict) else None
+    return isinstance(signed, dict) and signed.get("artifact_digests") == actual
+
+
+def _quarantine_delivery(
+    connection: sqlite3.Connection, event_id: int, recipient: str,
+    original: str, canonical: str, digest: str, reason: str,
+) -> bool:
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        cursor = connection.execute(
+            "UPDATE inbox_outbox SET state='QUARANTINED_DETACHED' "
+            "WHERE event_id=? AND recipient=? AND envelope_json=? AND state='PENDING'",
+            (event_id, recipient, original),
+        )
+        if cursor.rowcount:
+            connection.execute("DELETE FROM inbox_outbox_backpressure WHERE event_id=? AND recipient=?", (event_id, recipient))
+            connection.execute(
+                "INSERT OR REPLACE INTO inbox_outbox_quarantine "
+                "(event_id,recipient,envelope_json,envelope_digest,resolution) "
+                "VALUES (?,?,?,?,'OPEN')",
+                (event_id, recipient, canonical, digest),
+            )
+            connection.execute(
+                "INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) "
+                "VALUES(?,?,'router','quarantine',?)", (event_id, recipient, reason),
+            )
+        connection.commit()
+        return cursor.rowcount == 1
+    except BaseException:
+        connection.rollback()
+        raise
+
+
 def route_pending(
     connection: sqlite3.Connection, inbox_path: Path, *, limit: int = 100,
     high_water_mark: int = 100, workspace: Path,
@@ -215,7 +274,8 @@ def route_pending(
     """
     from agentbus.restore_lock import _lock
 
-    directory = Path(workspace) / ".agentbus"
+    workspace = _validate_source_workspace(connection, workspace)
+    directory = workspace / ".agentbus"
     directory.mkdir(parents=True, exist_ok=True)
     fd = os.open(directory / "outbox_router.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
@@ -271,12 +331,19 @@ def _route_pending_locked(
                 "SELECT type,name,content_blob FROM artifacts WHERE event_id=? ORDER BY id",
                 (event_id,),
             ).fetchall()
-            if artifact_rows:
-                envelope["payload"]["artifacts"] = [
-                    {"type": row[0], "name": row[1], "content": row[2]}
-                    for row in artifact_rows
-                ]
-            prepared.append((event_id, recipient, envelope_json, envelope, event_status, paused))
+            # A detached, pruned event retains its artifacts in the envelope.
+            # While the source exists, even an empty table result is authoritative
+            # so a deleted row cannot hide behind an older embedded copy.
+            artifacts = [
+                {"type": row[0], "name": row[1], "content": row[2]}
+                for row in artifact_rows
+            ] if event_status is not None else envelope["payload"].get("artifacts", [])
+            valid_artifacts = _artifact_set_matches(envelope, artifacts)
+            if valid_artifacts and artifacts:
+                envelope["payload"]["artifacts"] = artifacts
+            elif valid_artifacts:
+                envelope["payload"].pop("artifacts", None)
+            prepared.append((event_id, recipient, envelope_json, envelope, event_status, paused, valid_artifacts))
         connection.commit()
     except BaseException:
         connection.rollback()
@@ -286,7 +353,7 @@ def _route_pending_locked(
     blocked_recipients: set[str] = set()
     last_recipient = None
     with TaskInbox(inbox_path, workspace=workspace) as inbox:
-        for event_id, recipient, envelope_json, envelope, event_status, paused in prepared:
+        for event_id, recipient, envelope_json, envelope, event_status, paused, valid_artifacts in prepared:
             last_recipient = recipient
             topic = envelope.get("topic", "")
             exempt = (isinstance(topic, str) and (topic.startswith("sys/") or topic == "okf/approval")) or event_status == "TIMEOUT_FAILED" or envelope.get("status") == "TIMEOUT_FAILED"
@@ -300,6 +367,10 @@ def _route_pending_locked(
                 allow_nan=False,
             )
             digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if not valid_artifacts:
+                _quarantine_delivery(connection, event_id, recipient, envelope_json,
+                                     canonical, digest, "artifact_digest_mismatch")
+                continue
             try:
                 task_id = inbox.enqueue(event_id, recipient, envelope, max_depth=None if exempt else high_water_mark)
                 if task_id is None:
@@ -315,31 +386,8 @@ def _route_pending_locked(
                         raise
                     continue
             except InboxConflict:
-                connection.execute("BEGIN IMMEDIATE")
-                try:
-                    cursor = connection.execute(
-                        "UPDATE inbox_outbox SET state='QUARANTINED_DETACHED' "
-                        "WHERE event_id=? AND recipient=? AND envelope_json=? AND state='PENDING'",
-                        (event_id, recipient, envelope_json),
-                    )
-                    if cursor.rowcount:
-                        connection.execute("DELETE FROM inbox_outbox_backpressure WHERE event_id=? AND recipient=?", (event_id, recipient))
-                        connection.execute(
-                            "INSERT OR REPLACE INTO inbox_outbox_quarantine "
-                            "(event_id,recipient,envelope_json,envelope_digest,resolution) "
-                            "VALUES (?,?,?,?,'OPEN')",
-                            (event_id, recipient, canonical, digest),
-                        )
-                        connection.execute(
-                            "INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) "
-                            "VALUES(?,?,'router','quarantine','conflicting immutable content')",
-                            (event_id, recipient),
-                        )
-                    connection.commit()
-                except BaseException:
-                    connection.rollback()
-                    raise
-                if cursor.rowcount:
+                if _quarantine_delivery(connection, event_id, recipient, envelope_json,
+                                        canonical, digest, "conflicting immutable content"):
                     conflicts.append((event_id, recipient))
                 continue
             # If this fails, retry inserts the same stable key; no source row is
@@ -451,7 +499,19 @@ def adopt_quarantined(
         raise ValueError("adoption requires no active source transaction")
     if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
         raise ValueError("actor and a bounded reason are required")
+    workspace = _validate_source_workspace(connection, workspace)
     inbox_path = Path(inbox_path).resolve(strict=True)
+    # Opening can reject an invalid database before any receipt is possible.
+    # Do not persist a reservation until that validation has succeeded.
+    with TaskInbox(inbox_path, workspace=workspace) as inbox:
+        return _adopt_open_inbox(connection, event_id, recipient, inbox=inbox,
+                                inbox_path=inbox_path, actor=actor, reason=reason)
+
+
+def _adopt_open_inbox(
+    connection: sqlite3.Connection, event_id: int, recipient: str, *,
+    inbox: TaskInbox, inbox_path: Path, actor: str, reason: str,
+) -> bool:
     connection.execute("BEGIN IMMEDIATE")
     try:
         row = connection.execute(
@@ -468,6 +528,9 @@ def adopt_quarantined(
         body, digest, token, prior_actor, prior_reason, prior_path = row
         if hashlib.sha256(body.encode("utf-8")).hexdigest() != digest:
             raise ValueError("quarantine digest mismatch")
+        envelope = json.loads(body)
+        if not _artifact_set_matches(envelope, envelope["payload"].get("artifacts", [])):
+            raise ValueError("artifact_digest_mismatch")
         if token is None:
             token = secrets.token_hex(16)
             connection.execute(
@@ -485,44 +548,43 @@ def adopt_quarantined(
 
     # Serialize retries through receipt creation and source finalization. The
     # reservation was committed first, so a crash still leaves a replay token.
-    with TaskInbox(inbox_path, workspace=workspace) as inbox:
-        connection.execute("BEGIN IMMEDIATE")
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        reservation = connection.execute(
+            "SELECT token FROM inbox_outbox_adoption WHERE event_id=? AND recipient=? AND state='ADOPTING'",
+            (event_id, recipient),
+        ).fetchone()
+        if reservation is None or reservation[0] != token:
+            raise ValueError("adoption reservation changed")
         try:
-            reservation = connection.execute(
-                "SELECT token FROM inbox_outbox_adoption WHERE event_id=? AND recipient=? AND state='ADOPTING'",
-                (event_id, recipient),
-            ).fetchone()
-            if reservation is None or reservation[0] != token:
-                raise ValueError("adoption reservation changed")
-            try:
-                def replace() -> None:
-                    inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_adoption_receipts (token TEXT PRIMARY KEY, event_id INTEGER NOT NULL, recipient TEXT NOT NULL, digest TEXT NOT NULL)")
-                    receipt = inbox._conn.execute("SELECT event_id,recipient,digest FROM task_adoption_receipts WHERE token=?", (token,)).fetchone()
-                    if receipt is not None:
-                        if tuple(receipt) != (event_id, recipient, digest):
-                            raise ValueError("adoption receipt mismatch")
-                        return
-                    current = inbox._conn.execute("SELECT task_id,envelope_json,status FROM task_inbox WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()
-                    if current is None or current["status"] not in ("READY", "QUARANTINE"):
-                        raise _IneligibleAdoption("adoption requires an existing unclaimed READY or QUARANTINE inbox task")
-                    inbox._conn.execute("UPDATE task_inbox SET envelope_json=?,status='READY',available_ms=0,owner=NULL,lease_until_ms=NULL,fence=fence+1,consecutive_crashes=0,consecutive_unknown=0 WHERE task_id=?", (body, current["task_id"]))
-                    inbox._audit(current["task_id"], int(time.time()*1000), actor, "adopt", {"reason": reason, "token": token, "previous_digest": hashlib.sha256(current["envelope_json"].encode("utf-8")).hexdigest(), "digest": digest})
-                    inbox._conn.execute("INSERT INTO task_adoption_receipts VALUES (?,?,?,?)", (token,event_id,recipient,digest))
-                inbox._write(replace)
-            except _IneligibleAdoption:
-                connection.execute(
-                    "DELETE FROM inbox_outbox_adoption WHERE event_id=? AND recipient=? AND token=? AND state='ADOPTING'",
-                    (event_id, recipient, token),
-                )
-                connection.commit()
-                raise
-            cursor = connection.execute("UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? WHERE event_id=? AND recipient=? AND state IN ('QUARANTINE','QUARANTINED_DETACHED')", (body,digest,event_id,recipient))
-            if cursor.rowcount != 1:
-                raise ValueError("adoption source state changed")
-            connection.execute("UPDATE inbox_outbox_adoption SET state='ADOPTED' WHERE event_id=? AND recipient=? AND token=?", (event_id,recipient,token))
-            connection.execute("INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) VALUES(?,?,?,'adopt',?)", (event_id,recipient,actor,reason))
+            def replace() -> None:
+                inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_adoption_receipts (token TEXT PRIMARY KEY, event_id INTEGER NOT NULL, recipient TEXT NOT NULL, digest TEXT NOT NULL)")
+                receipt = inbox._conn.execute("SELECT event_id,recipient,digest FROM task_adoption_receipts WHERE token=?", (token,)).fetchone()
+                if receipt is not None:
+                    if tuple(receipt) != (event_id, recipient, digest):
+                        raise ValueError("adoption receipt mismatch")
+                    return
+                current = inbox._conn.execute("SELECT task_id,envelope_json,status FROM task_inbox WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()
+                if current is None or current["status"] not in ("READY", "QUARANTINE"):
+                    raise _IneligibleAdoption("adoption requires an existing unclaimed READY or QUARANTINE inbox task")
+                inbox._conn.execute("UPDATE task_inbox SET envelope_json=?,status='READY',available_ms=0,owner=NULL,lease_until_ms=NULL,fence=fence+1,consecutive_crashes=0,consecutive_unknown=0 WHERE task_id=?", (body, current["task_id"]))
+                inbox._audit(current["task_id"], int(time.time()*1000), actor, "adopt", {"reason": reason, "token": token, "previous_digest": hashlib.sha256(current["envelope_json"].encode("utf-8")).hexdigest(), "digest": digest})
+                inbox._conn.execute("INSERT INTO task_adoption_receipts VALUES (?,?,?,?)", (token,event_id,recipient,digest))
+            inbox._write(replace)
+        except _IneligibleAdoption:
+            connection.execute(
+                "DELETE FROM inbox_outbox_adoption WHERE event_id=? AND recipient=? AND token=? AND state='ADOPTING'",
+                (event_id, recipient, token),
+            )
             connection.commit()
-            return True
-        except BaseException:
-            connection.rollback()
             raise
+        cursor = connection.execute("UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? WHERE event_id=? AND recipient=? AND state IN ('QUARANTINE','QUARANTINED_DETACHED')", (body,digest,event_id,recipient))
+        if cursor.rowcount != 1:
+            raise ValueError("adoption source state changed")
+        connection.execute("UPDATE inbox_outbox_adoption SET state='ADOPTED' WHERE event_id=? AND recipient=? AND token=?", (event_id,recipient,token))
+        connection.execute("INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) VALUES(?,?,?,'adopt',?)", (event_id,recipient,actor,reason))
+        connection.commit()
+        return True
+    except BaseException:
+        connection.rollback()
+        raise

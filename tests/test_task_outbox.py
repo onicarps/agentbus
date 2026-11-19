@@ -1,4 +1,5 @@
 import json
+import hashlib
 import sqlite3
 from contextlib import closing
 from datetime import UTC
@@ -880,15 +881,276 @@ def test_adoption_recovers_after_inbox_commit(tmp_path: Path) -> None:
         store._conn.commit()
         with pytest.raises(sqlite3.IntegrityError, match="injected"):
             adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path, inbox_path=path, actor="operator", reason="recover")
+        with TaskInbox(path) as inbox:
+            task = inbox.task_details(task_id)
+            assert task["envelope"]["payload"]["summary"] == "recover adoption"
+            assert task["fence"] == 1
+            receipt = tuple(inbox._conn.execute("SELECT * FROM task_adoption_receipts").fetchone())
         assert not discard_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="discard")
         store._conn.execute("DROP TRIGGER inject_adoption_failure")
         store._conn.commit()
         assert adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path, inbox_path=path, actor="operator", reason="recover")
         with TaskInbox(path) as inbox:
             assert inbox.task_details(task_id)["fence"] == 1
-            assert inbox._conn.execute("SELECT count(*) FROM task_adoption_receipts").fetchone()[0] == 1
+            assert [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_adoption_receipts")] == [receipt]
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("invalid", ["missing", "corrupt", "wrong_schema"])
+def test_invalid_adoption_destination_does_not_reserve_decision(tmp_path, invalid):
+    path = tmp_path / "inbox.db"
+    bad = tmp_path / "invalid.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "corrected destination")
+        with TaskInbox(path) as inbox:
+            inbox.enqueue(event.event_id, "codex", {"wrong": True})
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, workspace=tmp_path, inbox_path=path)
+        if invalid != "missing":
+            bad.touch(mode=0o600)
+            if invalid == "corrupt":
+                bad.write_bytes(b"not a database")
+            else:
+                with closing(sqlite3.connect(bad)) as connection:
+                    connection.execute("CREATE TABLE unrelated(value)")
+                    connection.commit()
+        with pytest.raises((OSError, ValueError, sqlite3.DatabaseError)):
+            adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path,
+                              inbox_path=bad, actor="operator", reason="wrong path")
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox_adoption").fetchone()[0] == 0
+        assert adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path,
+                                 inbox_path=path, actor="operator", reason="correct path")
+
+
+@pytest.mark.parametrize("operation", ["route", "adopt"])
+def test_outbox_rejects_source_from_another_workspace_before_changes(tmp_path, operation):
+    foreign = tmp_path / "foreign"
+    destination = foreign / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "workspace bound")
+        if operation == "adopt":
+            with TaskInbox(tmp_path / "inbox.db") as inbox:
+                inbox.enqueue(event.event_id, "codex", {"wrong": True})
+            with pytest.raises(InboxConflict):
+                route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db")
+        before = store._conn.total_changes
+        with pytest.raises(ValueError, match="source connection.*workspace"):
+            if operation == "route":
+                route_pending(store._conn, workspace=foreign, inbox_path=destination)
+            else:
+                adopt_quarantined(store._conn, event.event_id, "codex", workspace=foreign,
+                                  inbox_path=destination, actor="operator", reason="mismatch")
+        assert store._conn.total_changes == before
+        assert not store._conn.in_transaction
+        assert not foreign.exists()
+
+
+@pytest.mark.parametrize("damage", ["content", "missing", "extra", "duplicate", "name", "type", "blob", "empty_set"])
+def test_router_quarantines_artifact_set_mismatches_without_delivery(tmp_path, damage):
+    artifact = {"type": "file_content", "name": "café.txt", "content": "original é"}
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event, _ = store.publish(
+            topic="okf/handoff", producer_id="agy", schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": "check artifacts",
+                     "artifacts": [] if damage == "empty_set" else [artifact]},
+            skip_rbac=True, skip_intercept=True,
+        )
+        if damage in ("content", "name", "type", "blob"):
+            column, value = {
+                "content": ("content_blob", "tampered"),
+                "name": ("name", "renamed.txt"),
+                "type": ("type", "git_diff"),
+                "blob": ("content_blob", b"\xff"),
+            }[damage]
+            store._conn.execute(f"UPDATE artifacts SET {column}=? WHERE event_id=?", (value, event.event_id))
+        elif damage == "missing":
+            store._conn.execute("DELETE FROM artifacts WHERE event_id=?", (event.event_id,))
+        else:
+            store._conn.execute(
+                "INSERT INTO artifacts(event_id,type,name,content_blob) VALUES(?,?,?,?)",
+                (event.event_id, "file_content", artifact["name"] if damage == "duplicate" else "extra.txt", artifact["content"]),
+            )
+        store._conn.commit()
+        # Unrelated valid work must still make progress.
+        healthy = publish(store, "healthy next task")
+        path = tmp_path / "inbox.db"
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 1
+        assert dict(store._conn.execute("SELECT event_id,state FROM inbox_outbox")) == {
+            event.event_id: "QUARANTINED_DETACHED", healthy.event_id: "DELIVERED",
+        }
+        audit = store._conn.execute("SELECT actor,operation,reason FROM inbox_outbox_audit").fetchall()
+        assert [tuple(row) for row in audit] == [("router", "quarantine", "artifact_digest_mismatch")]
+        with TaskInbox(path) as inbox:
+            assert [row[0] for row in inbox._conn.execute("SELECT event_id FROM task_inbox")] == [healthy.event_id]
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 0
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox_audit").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("boundary", ["before_receipt", "after_receipt"])
+def test_adoption_retains_reservation_on_uncertain_write_and_retries_safely(tmp_path, monkeypatch, boundary):
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "receipt recovery")
+        with TaskInbox(path) as inbox:
+            task_id = inbox.enqueue(event.event_id, "codex", {"wrong": True})
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, workspace=tmp_path, inbox_path=path)
+        write = TaskInbox._write
+
+        def interrupted(inbox, operation):
+            if operation.__name__ != "replace":
+                return write(inbox, operation)
+            if boundary == "after_receipt":
+                write(inbox, operation)
+            raise OSError("uncertain inbox write")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(TaskInbox, "_write", interrupted)
+            with pytest.raises(OSError, match="uncertain inbox write"):
+                adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path,
+                                  inbox_path=path, actor="operator", reason="recover")
+        reservation = tuple(store._conn.execute("SELECT token,state FROM inbox_outbox_adoption").fetchone())
+        assert reservation[1] == "ADOPTING"
+        with TaskInbox(path) as inbox:
+            task = inbox.task_details(task_id)
+            assert task["fence"] == int(boundary == "after_receipt")
+            if boundary == "after_receipt":
+                assert task["envelope"]["payload"]["summary"] == "receipt recovery"
+                assert inbox._conn.execute("SELECT token FROM task_adoption_receipts").fetchone()[0] == reservation[0]
+                # Receipt replay must also work after the adopted task is claimed.
+                claim = inbox.claim("codex", "worker", now_ms=1)
+                fence = claim.fence
+            else:
+                assert task["envelope"] == {"wrong": True}
+        assert not redrive_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="retry")
+        assert not discard_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="discard")
+        with pytest.raises(ValueError, match="different decision"):
+            adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path,
+                              inbox_path=path, actor="other", reason="recover")
+        assert adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path,
+                                 inbox_path=path, actor="operator", reason="recover")
+        with TaskInbox(path) as inbox:
+            task = inbox.task_details(task_id)
+            assert task["fence"] == (fence if boundary == "after_receipt" else 1)
+            assert task["status"] == ("CLAIMED" if boundary == "after_receipt" else "READY")
+            assert inbox._conn.execute("SELECT count(*) FROM task_adoption_receipts").fetchone()[0] == 1
+        assert tuple(store._conn.execute("SELECT token,state FROM inbox_outbox_adoption").fetchone()) == (reservation[0], "ADOPTED")
+
+
+def test_concurrent_adoption_decisions_commit_only_one_receipt(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from agentbus import task_outbox
+
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "concurrent adoption")
+        with TaskInbox(path) as inbox:
+            task_id = inbox.enqueue(event.event_id, "codex", {"wrong": True})
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, workspace=tmp_path, inbox_path=path)
+        opened = threading.Barrier(2)
+        adopt = task_outbox._adopt_open_inbox
+
+        def synchronized(*args, **kwargs):
+            opened.wait(timeout=10)
+            return adopt(*args, **kwargs)
+
+        def attempt(actor):
+            with EventStore(tmp_path, auto_prune=False) as other:
+                try:
+                    return adopt_quarantined(other._conn, event.event_id, "codex", workspace=tmp_path,
+                                             inbox_path=path, actor=actor, reason="accept")
+                except ValueError as exc:
+                    assert "different decision" in str(exc)
+                    return False
+
+        monkeypatch.setattr(task_outbox, "_adopt_open_inbox", synchronized)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(attempt, ("operator-a", "operator-b")))
+        assert sorted(results) == [False, True]
+        with TaskInbox(path) as inbox:
+            assert inbox.task_details(task_id)["fence"] == 1
+            assert inbox._conn.execute("SELECT count(*) FROM task_adoption_receipts").fetchone()[0] == 1
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox_audit WHERE operation='adopt'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("retained_damage", [False, True])
+def test_router_checks_signed_retained_artifacts_after_source_pruning(tmp_path, retained_damage):
+    artifact = {"type": "file_content", "name": "café.txt", "content": "retained é"}
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event, _ = store.publish(
+            topic="okf/handoff", producer_id="agy", schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": "retained artifact", "artifacts": [artifact]},
+            skip_rbac=True, skip_intercept=True,
+        )
+        with TaskInbox(path) as inbox:
+            inbox.enqueue(event.event_id, "codex", {"wrong": True})
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, workspace=tmp_path, inbox_path=path)
+        body = store._conn.execute("SELECT envelope_json FROM inbox_outbox_quarantine").fetchone()[0]
+        envelope = json.loads(body)
+        assert envelope["identity_envelope"]["signed"]["artifact_digests"] == [{
+            "name": artifact["name"], "type": artifact["type"],
+            "size": str(len(artifact["content"].encode("utf-8"))),
+            "sha256": hashlib.sha256(artifact["content"].encode("utf-8")).hexdigest(),
+        }]
+        if retained_damage:
+            envelope["payload"]["artifacts"][0]["content"] = "damaged retained copy"
+            body = json.dumps(envelope)
+            store._conn.execute("UPDATE inbox_outbox_quarantine SET envelope_json=?,envelope_digest=?",
+                                (body, hashlib.sha256(body.encode()).hexdigest()))
+        store._conn.execute("DELETE FROM artifacts WHERE event_id=?", (event.event_id,))
+        store._conn.execute("DELETE FROM events WHERE event_id=?", (event.event_id,))
+        store._conn.commit()
+        assert redrive_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="new inbox")
+        new_path = tmp_path / "new-inbox.db"
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=new_path) == int(not retained_damage)
+        with TaskInbox(new_path) as inbox:
+            claim = inbox.claim("codex", "worker", now_ms=1)
+            if retained_damage:
+                assert claim is None
+            else:
+                assert json.loads(claim.envelope_json)["payload"]["artifacts"] == [artifact]
+        if retained_damage:
+            with pytest.raises(ValueError, match="artifact_digest_mismatch"):
+                adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path,
+                                  inbox_path=path, actor="operator", reason="accept")
+            assert store._conn.execute("SELECT count(*) FROM inbox_outbox_adoption").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("representation", ["legacy", "unsigned_only", "missing_digests", "decoy_unsigned"])
+def test_router_distinguishes_signed_artifacts_from_legacy_and_unsigned_metadata(tmp_path, representation):
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "digest representation")
+        original = store._conn.execute("SELECT envelope_json FROM inbox_outbox").fetchone()[0]
+        envelope = json.loads(original)
+        if representation == "legacy":
+            envelope.pop("identity_envelope")
+            envelope.pop("verification_status")
+        elif representation == "unsigned_only":
+            identity = envelope["identity_envelope"]
+            identity["unsigned"] = identity.pop("signed")
+        elif representation == "missing_digests":
+            envelope["identity_envelope"]["signed"].pop("artifact_digests")
+        else:
+            envelope["identity_envelope"]["unsigned"] = {"artifact_digests": []}
+            envelope["identity_envelope"]["signed"]["artifact_digests"] = [{"sha256": "wrong"}]
+        store._conn.execute("UPDATE inbox_outbox SET envelope_json=?", (json.dumps(envelope),))
+        store._conn.commit()
+        path = tmp_path / "inbox.db"
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == int(representation == "legacy")
+        assert store._conn.execute("SELECT state FROM inbox_outbox WHERE event_id=?", (event.event_id,)).fetchone()[0] == (
+            "DELIVERED" if representation == "legacy" else "QUARANTINED_DETACHED")
 
 
 def test_adoption_does_not_replace_claimed_task(tmp_path: Path) -> None:

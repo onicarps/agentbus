@@ -100,6 +100,8 @@ class TaskInbox:
         resolved_path = path.resolve()
         if workspace is not None:
             self.workspace = Path(workspace).resolve()
+            if not resolved_path.is_relative_to(self.workspace):
+                raise ValueError("inbox path is outside the selected workspace")
         elif resolved_path.parent.name == ".agentbus":
             self.workspace = resolved_path.parent.parent
         else:

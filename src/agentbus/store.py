@@ -7,10 +7,12 @@ import json
 import logging
 import os
 import sqlite3
+import weakref
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 from agentbus.artifacts import extract_artifacts
 from agentbus.canonical import GENESIS_HASH, event_digest
@@ -144,27 +146,28 @@ class EventStore:
         from agentbus.restore_lock import acquire_startup_restore_lock
 
         self._restore_lock_fd = acquire_startup_restore_lock(self.workspace)
+        resources = ExitStack()
+        resources.callback(os.close, self._restore_lock_fd)
+        # Neither the stack nor its callbacks retain this EventStore. finalize
+        # invokes the stack at most once, even when close calls overlap.
+        self._resource_finalizer = weakref.finalize(self, resources.close)
         try:
             from agentbus.workspace_identity import ensure_workspace_id
 
             ensure_workspace_id(self.workspace)
             self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-            try:
-                self._conn.row_factory = sqlite3.Row
-                self._configure_pragmas(allow_unsafe_sqlite=allow_unsafe_sqlite)
-                self._init_schema()
-                # Monitor/TUI hot paths avoid competing for a write lock.
-                if auto_prune:
-                    try:
-                        self.prune_expired()
-                    except (sqlite3.IntegrityError, sqlite3.OperationalError) as exc:
-                        logging.getLogger(__name__).warning("Startup retention pruning skipped: %s", exc)
-            except BaseException:
-                self._conn.close()
-                raise
+            resources.callback(self._conn.close)
+            self._conn.row_factory = sqlite3.Row
+            self._configure_pragmas(allow_unsafe_sqlite=allow_unsafe_sqlite)
+            self._init_schema()
+            # Monitor/TUI hot paths avoid competing for a write lock.
+            if auto_prune:
+                try:
+                    self.prune_expired()
+                except (sqlite3.IntegrityError, sqlite3.OperationalError) as exc:
+                    logging.getLogger(__name__).warning("Startup retention pruning skipped: %s", exc)
         except BaseException:
-            os.close(self._restore_lock_fd)
-            self._restore_lock_fd = None
+            self.close()
             raise
 
     def set_mcpsafe(self, enforcer: PolicyEnforcer | None) -> None:
@@ -553,11 +556,15 @@ class EventStore:
 
     def close(self) -> None:
         try:
-            self._conn.close()
+            self._resource_finalizer()
         finally:
-            if self._restore_lock_fd is not None:
-                os.close(self._restore_lock_fd)
-                self._restore_lock_fd = None
+            self._restore_lock_fd = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
 
     def prune_expired(self) -> int:
         """Delete a contiguous expired chain prefix, preserving pinned inbox work."""

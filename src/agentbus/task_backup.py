@@ -469,6 +469,9 @@ def _cleanup_restore_artifacts(
     state_dir = Path(state_dir)
     if journal.get("state") != "CLEANUP" or type(journal.get("keep_previous")) is not bool:
         raise ValueError("invalid terminal restore journal")
+    # A prior journal replacement may be visible despite its directory sync
+    # failing. Make CLEANUP durable before removing anything needed by rollback.
+    _fsync_directory(state_dir)
     for path in staged_files:
         _remove_database_artifacts(path)
         _fsync_directory(Path(path).parent)
@@ -671,7 +674,8 @@ def recover_interrupted_restore(
             return False
         try:
             journal = json.loads(path.read_text(encoding="utf-8"))
-            if (not isinstance(journal, dict) or journal.get("state") not in _RESTORE_TRANSITIONS
+            if (not isinstance(journal, dict) or not isinstance(journal.get("state"), str)
+                    or journal["state"] not in _RESTORE_TRANSITIONS
                     or type(journal.get("keep_previous")) is not bool
                     or not isinstance(journal.get("inbox_path"), str)
                     or not Path(journal["inbox_path"]).is_absolute()):
