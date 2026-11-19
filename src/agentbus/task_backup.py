@@ -32,7 +32,28 @@ def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     return sqlite3.connect(f"{path.as_uri()}?mode={'ro' if readonly else 'rw'}", uri=True, timeout=30)
 
 
+def _remove_database_artifacts(path: Path) -> None:
+    """Remove only a caller-owned, closed staging database and its sidecars."""
+    for suffix in ("-wal", "-shm", "-journal", ""):
+        Path(str(path) + suffix).unlink(missing_ok=True)
+
+
 def _prepare_restored_inbox(
+    staged_path: Path, *, actor: str, reason: str, snapshot_timestamp: str,
+    quarantine_active: bool = False,
+) -> None:
+    """Prepare a private copy, discarding all its artifacts on failure."""
+    try:
+        _prepare_restored_inbox_transaction(
+            staged_path, actor=actor, reason=reason,
+            snapshot_timestamp=snapshot_timestamp, quarantine_active=quarantine_active,
+        )
+    except BaseException:
+        _remove_database_artifacts(staged_path)
+        raise
+
+
+def _prepare_restored_inbox_transaction(
     staged_path: Path, *, actor: str, reason: str, snapshot_timestamp: str,
     quarantine_active: bool = False,
 ) -> None:
@@ -146,6 +167,34 @@ def validate_paired_backup(backup_dir: Path) -> dict:
     return manifest
 
 
+def _validate_snapshot_chain(path: Path) -> None:
+    """Verify hash links, not consecutive IDs, without opening a live store."""
+    from agentbus.canonical import GENESIS_HASH, event_digest
+    from agentbus.store import EventStore
+
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        meta = dict(conn.execute("SELECT key,value FROM meta"))
+        checkpoint = int(meta.get("checkpoint_event_id", "0"))
+        previous = meta.get("checkpoint_hash", GENESIS_HASH)
+        if checkpoint < 0 or (checkpoint == 0 and previous != GENESIS_HASH):
+            raise ValueError("invalid snapshot event chain checkpoint")
+        # Validate even an entirely pruned chain's hash anchor.
+        event_digest(previous, {})
+        if meta.get("checkpoint_legacy") == "1":
+            anchor = conn.execute("SELECT * FROM events WHERE event_id=?", (checkpoint,)).fetchone()
+            if anchor is not None and event_digest(
+                GENESIS_HASH, EventStore._chain_body_from_row(anchor, prev_hash=GENESIS_HASH)
+            ) != previous:
+                raise ValueError("snapshot event chain checkpoint mismatch")
+        for row in conn.execute("SELECT * FROM events WHERE event_id>? ORDER BY event_id", (checkpoint,)):
+            if row["prev_hash"] != previous or event_digest(
+                previous, EventStore._chain_body_from_row(row)
+            ) != row["hash"]:
+                raise ValueError(f"snapshot event chain discontinuity at event {row['event_id']}")
+            previous = row["hash"]
+
+
 def _validate_restore_preflight(
     workspace: Path, inbox_path: Path, snapshot_path: Path, *,
     actor: str, reason: str, allow_cross_workspace_restore: bool = False,
@@ -173,6 +222,7 @@ def _validate_restore_preflight(
     if not events.is_file() or not inbox.is_file() or os.path.samefile(events, inbox):
         raise ValueError("events and inbox must be distinct existing files")
     manifest = validate_paired_backup(snapshot_path)
+    _validate_snapshot_chain(Path(snapshot_path).resolve(strict=True) / "events.db.bak")
     source_id = manifest.get("workspace_id")
     try:
         destination_id = (state / "workspace_id").read_text(encoding="utf-8").strip()
@@ -262,10 +312,16 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
                 inbox_reader.rollback()
                 event_reader.rollback()
         # mkdir is an exclusive reservation, avoiding overwrite of another backup.
+        for name in ("events.db.bak", "inbox.db.bak", "manifest.json"):
+            with (staging / name).open("rb") as stream:
+                os.fsync(stream.fileno())
+        _fsync_directory(staging)
         backup_dir.mkdir(mode=0o700)
         try:
             for name in ("events.db.bak", "inbox.db.bak", "manifest.json"):
                 os.replace(staging / name, backup_dir / name)
+            _fsync_directory(backup_dir)
+            _fsync_directory(parent)
         except BaseException:
             shutil.rmtree(backup_dir)
             raise
@@ -329,7 +385,7 @@ def _restore_rollback_pair(events: Path, inbox: Path, rollback_events: Path, rol
             os.replace(temporary, target)
             _fsync_directory(target.parent)
         finally:
-            temporary.unlink(missing_ok=True)
+            _remove_database_artifacts(temporary)
     for target, _ in targets:
         _check_standalone_database(target)
 
@@ -411,7 +467,7 @@ def _cleanup_restore_artifacts(
     if journal.get("state") != "CLEANUP" or type(journal.get("keep_previous")) is not bool:
         raise ValueError("invalid terminal restore journal")
     for path in staged_files:
-        Path(path).unlink(missing_ok=True)
+        _remove_database_artifacts(path)
         _fsync_directory(Path(path).parent)
     staging = state_dir / ".rollback.staging"
     rollback = state_dir / ".rollback"
@@ -518,6 +574,7 @@ def restore_paired_databases(
 
     workspace = Path(workspace).resolve(strict=True)
     fd = acquire_exclusive_restore_lock(workspace)
+    owned_staging: tuple[Path, ...] = ()
     try:
         events, inbox, manifest = _validate_restore_preflight(
             workspace, inbox_path, snapshot_path, actor=actor, reason=reason,
@@ -525,8 +582,10 @@ def restore_paired_databases(
         )
         staged = _restore_paths(events, inbox)
         for path in staged:
-            if path.exists() or path.is_symlink():
+            if any(Path(str(path) + suffix).exists() or Path(str(path) + suffix).is_symlink()
+                   for suffix in ("", "-wal", "-shm", "-journal")):
                 raise ValueError(f"restore staging file already exists: {path}")
+        owned_staging = staged
         for path in (events, inbox):
             _check_standalone_database(path)
         state = workspace / ".agentbus"
@@ -561,7 +620,11 @@ def restore_paired_databases(
         _cleanup_restore_artifacts(state, journal, staged)
         return manifest["snapshot_generation_id"]
     finally:
-        release_restore_lock(fd)
+        try:
+            for path in owned_staging:
+                _remove_database_artifacts(path)
+        finally:
+            release_restore_lock(fd)
 
 
 def _mark_restore_corrupt(state: Path, reason: str, journal: object, errors: list[str]) -> None:

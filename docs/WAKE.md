@@ -240,6 +240,28 @@ Decision: `initiatives/agentbus/decisions/agy-resilient-messaging-go-2026-07-22.
 inbox write under SQLite lock contention. It must be a positive finite number;
 the default is 10 seconds on all platforms.
 
+Production claims and renewals sample wall time after acquiring the write
+transaction. Lock waits therefore neither consume a new lease nor allow an
+expired lease to be renewed using a stale pre-lock timestamp. Explicit
+`now_ms` arguments remain trusted, deterministic test hooks.
+
+### Experimental inbox backup and restore
+
+Paired backups sync both snapshot files, the manifest, and the publication
+directories before returning success. Restore preflight checks the retained
+event hash links from the recorded checkpoint, not consecutive numeric event
+IDs. `verify-chain` still reports numeric `gaps` for diagnostics, but a gap
+alone does not invalidate an otherwise linked chain. Missing predecessors
+and altered event bodies are rejected.
+
+Restore remains snapshot-bounded: post-snapshot tasks and events are rolled
+back, while issued ID high-water marks are retained to prevent reuse.
+Operators and external consumers must reconcile post-snapshot effects.
+Aborted staging removes private database copies and their SQLite sidecars;
+the restore journal and durable rollback copies remain for startup recovery.
+Shadow inboxes are initialized and marked privately before a no-replace
+publication, so an existing destination is never overwritten.
+
 ### Experimental inbox clock recovery
 
 If an inbox reports an unhealthy clock, stop its workers and investigate the
@@ -264,3 +286,8 @@ approval of interest, or omit it to check all retained history.
 ### SQLite runtime and journal mode
 
 EventStore WAL mode requires SQLite 3.44.6–3.44.x, 3.50.7–3.50.x, or 3.51.3 and later. On an older or otherwise unpatched runtime, set `AGENTBUS_SQLITE_JOURNAL=DELETE` to switch an existing WAL database and operate without WAL. `AGENTBUS_ALLOW_UNSAFE_SQLITE=1` overrides the WAL safety check for non-authoritative use; it does not patch SQLite. Durable TaskInbox uses WAL and has its own runtime safety requirements.
+
+Python and Go EventStore writers use `synchronous=FULL`, as does TaskInbox.
+Capture installation and reopening a capture-enabled store select `DELETE`
+instead of non-durable `MEMORY` or `OFF` journaling. Stop publishers before
+installing capture so every writer reopens with this configuration.

@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from contextlib import closing
 from datetime import UTC
 from pathlib import Path
 
@@ -31,6 +32,53 @@ def publish(store: EventStore, summary: str, **options):
         skip_intercept=True,
         **options,
     )[0]
+
+
+@pytest.mark.parametrize("journal", ["WAL", "DELETE", "MEMORY", "OFF"])
+def test_source_capture_is_durable_on_install_and_reopen(tmp_path, monkeypatch, journal):
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", journal)
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+        assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] in {"wal", "delete"}
+        first = publish(store, "durable before ack")
+        assert not store._conn.in_transaction
+        with sqlite3.connect(store.db_path) as reader:
+            assert reader.execute("SELECT state FROM inbox_outbox WHERE event_id=?",
+                                  (first.event_id,)).fetchone() == ("PENDING",)
+    with closing(EventStore(tmp_path, auto_prune=False)) as reopened:
+        assert reopened._conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+        assert reopened._conn.execute("PRAGMA journal_mode").fetchone()[0] in {"wal", "delete"}
+        second = publish(reopened, "durable after reopen")
+        with sqlite3.connect(reopened.db_path) as reader:
+            assert reader.execute("SELECT count(*) FROM inbox_outbox WHERE event_id IN (?,?)",
+                                  (first.event_id, second.event_id)).fetchone()[0] == 2
+
+
+def test_router_does_not_ack_when_inbox_commit_errors(tmp_path, monkeypatch):
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "commit must precede ack")
+        initialize = TaskInbox.__init__
+        class BrokenCommit:
+            def __init__(self, connection):
+                self.connection = connection
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+            def commit(self):
+                raise OSError("commit interrupted")
+        def broken_inbox(self, *args, **kwargs):
+            initialize(self, *args, **kwargs)
+            self._conn = BrokenCommit(self._conn)
+        monkeypatch.setattr(TaskInbox, "__init__", broken_inbox)
+        with pytest.raises(OSError, match="commit interrupted"):
+            route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db")
+        assert store._conn.execute("SELECT state FROM inbox_outbox WHERE event_id=?",
+                                   (event.event_id,)).fetchone()[0] == "PENDING"
+        with sqlite3.connect(tmp_path / "inbox.db") as reader:
+            assert reader.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
+        monkeypatch.setattr(TaskInbox, "__init__", initialize)
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db") == 1
 
 
 def test_event_commit_and_approval_capture(tmp_path: Path) -> None:

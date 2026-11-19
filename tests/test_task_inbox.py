@@ -12,6 +12,70 @@ import pytest
 from agentbus.task_inbox import InboxConflict, TaskInbox
 
 
+def test_enqueue_is_full_synchronous_and_survives_process_exit(tmp_path):
+    path = tmp_path / "inbox.db"
+    program = """
+import os, sys
+from pathlib import Path
+from agentbus.task_inbox import TaskInbox
+inbox = TaskInbox(Path(sys.argv[1]))
+assert inbox._conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+assert inbox.enqueue(7, "codex", {"body": "durable"}) is not None
+assert not inbox._conn.in_transaction
+os._exit(0)
+"""
+    result = subprocess.run([sys.executable, "-c", program, str(path)],
+                            capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr.decode()
+    with TaskInbox(path) as inbox:
+        assert inbox.claim("codex", "worker").event_id == 7
+
+
+def test_enqueue_commit_error_rolls_back_before_returning_success(tmp_path):
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        connection = inbox._conn
+        class BrokenCommit:
+            def __getattr__(self, name):
+                return getattr(connection, name)
+            def commit(self):
+                raise OSError("commit interrupted")
+        inbox._conn = BrokenCommit()
+        with pytest.raises(OSError, match="commit interrupted"):
+            inbox.enqueue(7, "codex", {})
+        assert not connection.in_transaction
+        with sqlite3.connect(path) as reader:
+            assert reader.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
+            assert reader.execute("SELECT count(*) FROM task_audit").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_renew_samples_after_sqlite_lock_wait(tmp_path, expired):
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "codex", {})
+        claim = inbox.claim("codex", "worker", lease_ms=100 if expired else 3000)
+        lock = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        lock.execute("BEGIN IMMEDIATE")
+        released = []
+        def release():
+            time.sleep(0.25)
+            released.append(int(time.time() * 1000))
+            lock.rollback()
+        thread = threading.Thread(target=release)
+        thread.start()
+        try:
+            assert inbox.renew(claim, lease_ms=5000) is not expired
+            details = inbox.task_details(claim.task_id)
+            if expired:
+                assert details["lease_until_ms"] == claim.lease_until_ms
+            else:
+                assert details["lease_until_ms"] >= released[0] + 5000
+        finally:
+            thread.join()
+            lock.close()
+
+
 def _claim(path: str, barrier, results, worker: int) -> None:
     try:
         with TaskInbox(Path(path)) as inbox:

@@ -39,6 +39,11 @@ def install_capture(
         raise ValueError("broadcast recipients are not supported")
     if connection.in_transaction:
         raise ValueError("capture installation requires no active transaction")
+    # A trigger is atomic with its source write, but NORMAL WAL commits need
+    # not survive power loss. Configure durability before installing capture.
+    if connection.execute("PRAGMA journal_mode").fetchone()[0].lower() in {"memory", "off"}:
+        connection.execute("PRAGMA journal_mode=DELETE")
+    connection.execute("PRAGMA synchronous=FULL")
     connection.execute("BEGIN IMMEDIATE")
     try:
         has_outbox = connection.execute(

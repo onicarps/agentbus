@@ -18,6 +18,140 @@ from agentbus.task_inbox import TaskInbox
 from agentbus.task_outbox import install_capture
 
 
+def test_backup_fsyncs_files_before_publication_and_directories_after(tmp_path, monkeypatch):
+    from agentbus import task_backup
+
+    inbox_path = tmp_path / "inbox.db"
+    backup = tmp_path / "backup"
+    synced = []
+    fsync, replace = os.fsync, os.replace
+    expected = {"events.db.bak", "inbox.db.bak", "manifest.json"}
+
+    def sync(fd):
+        info = os.fstat(fd)
+        synced.append((info.st_dev, info.st_ino))
+        fsync(fd)
+
+    def publish(source, target):
+        assert {((source.parent / name).stat().st_dev,
+                 (source.parent / name).stat().st_ino)
+                for name in expected if (source.parent / name).exists()} <= set(synced)
+        replace(source, target)
+
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        with TaskInbox(inbox_path):
+            pass
+        monkeypatch.setattr(task_backup.os, "fsync", sync)
+        monkeypatch.setattr(task_backup.os, "replace", publish)
+        backup_paired_databases(store.db_path, inbox_path, backup)
+    for path in [backup / name for name in expected] + ([backup, tmp_path] if os.name != "nt" else []):
+        assert (path.stat().st_dev, path.stat().st_ino) in synced
+
+
+def test_backup_fsync_error_does_not_publish_manifest(tmp_path, monkeypatch):
+    from agentbus import task_backup
+
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        with TaskInbox(inbox_path):
+            pass
+        def fail_sync(fd):
+            raise OSError("sync interrupted")
+        monkeypatch.setattr(task_backup.os, "fsync", fail_sync)
+        with pytest.raises(OSError, match="sync interrupted"):
+            backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+    assert not (tmp_path / "backup").exists()
+    assert not list(tmp_path.glob(".agentbus-backup-*"))
+
+
+@pytest.mark.parametrize("checkpoint", ["genesis", "pruned", "legacy"])
+@pytest.mark.parametrize("damage", ["missing_predecessor", "tampered_payload"])
+def test_restore_preflight_rejects_broken_hash_chain(tmp_path, checkpoint, damage):
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        events = [store.publish(topic="test", producer_id="codex", schema_version="1.0",
+                                payload={"n": n}, skip_rbac=True)[0] for n in range(4)]
+        if checkpoint != "genesis":
+            digest = store._conn.execute("SELECT hash FROM events WHERE event_id=1").fetchone()[0]
+            store._set_meta("checkpoint_event_id", "1")
+            store._set_meta("checkpoint_hash", digest)
+            store._set_meta("checkpoint_legacy", "1" if checkpoint == "legacy" else "0")
+            if checkpoint == "pruned":
+                store._conn.execute("DELETE FROM events WHERE event_id=1")
+            store._conn.commit()
+        with TaskInbox(inbox_path):
+            pass
+        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+    _validate_restore_preflight(tmp_path, inbox_path, backup, actor="op", reason="valid chain")
+    target = backup / "events.db.bak"
+    with closing(sqlite3.connect(target)) as conn:
+        if damage == "missing_predecessor":
+            conn.execute("DELETE FROM events WHERE event_id=?", (events[2].event_id,))
+        else:
+            conn.execute("UPDATE events SET payload='{}' WHERE event_id=?", (events[2].event_id,))
+        conn.commit()
+    # Recomputed file checksums alone cannot detect a causally incomplete copy.
+    manifest_path = backup / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["checksums"]["events.db"] = hashlib.sha256(target.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+    validate_paired_backup(backup)
+    before = (tmp_path / ".agentbus" / "events.db").read_bytes()
+    with pytest.raises(ValueError, match="event chain"):
+        _validate_restore_preflight(tmp_path, inbox_path, backup, actor="op", reason="test")
+    assert (tmp_path / ".agentbus" / "events.db").read_bytes() == before
+    assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()
+
+
+def test_restore_accepts_hash_linked_numeric_gaps_and_preserves_future_ids(tmp_path):
+    from agentbus.task_backup import restore_paired_databases
+
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        first = store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)[0]
+        store._conn.execute("UPDATE sqlite_sequence SET seq=10 WHERE name='events'")
+        store._conn.commit()
+        second = store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={"n": 2}, skip_rbac=True)[0]
+        assert (first.event_id, second.event_id) == (1, 11)
+        with TaskInbox(inbox_path):
+            pass
+        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        later = store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={"n": 3}, skip_rbac=True)[0]
+    restore_paired_databases(tmp_path, inbox_path, backup, actor="op", reason="test")
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        current = store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={"n": 4}, skip_rbac=True)[0]
+        assert current.event_id > later.event_id
+        report = store.verify_chain()
+        assert report["ok"] and report["divergence"] is None
+        assert report["gaps"]
+
+
+@pytest.mark.parametrize("point", ["copy", "prepare"])
+def test_aborted_restore_removes_owned_staging_sidecars_and_recovers(tmp_path, monkeypatch, point):
+    from agentbus import task_backup
+
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        with TaskInbox(inbox_path):
+            pass
+        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+    name = "_copy_restore_file" if point == "copy" else "_prepare_restored_inbox"
+    original = getattr(task_backup, name)
+    def interrupt(*args, **kwargs):
+        staged = args[1] if point == "copy" else args[0]
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            staged.with_name(staged.name + suffix).write_bytes(b"partial")
+        raise OSError("staging interrupted")
+    monkeypatch.setattr(task_backup, name, interrupt)
+    with pytest.raises(OSError, match="staging interrupted"):
+        task_backup.restore_paired_databases(tmp_path, inbox_path, backup, actor="op", reason="test")
+    assert not list(tmp_path.rglob("*.staged_rst*"))
+    assert (tmp_path / ".agentbus" / "restore_journal.json").exists()
+    monkeypatch.setattr(task_backup, name, original)
+    assert task_backup.recover_interrupted_restore(tmp_path, inbox_path)
+    assert not list(tmp_path.rglob("*.staged_rst*"))
+
+
 def test_workspace_identity_rejects_invalid_preferred_id(tmp_path):
     from agentbus.workspace_identity import ensure_workspace_id
 
@@ -164,16 +298,16 @@ def test_restore_staging_invalidates_claims_and_audits(tmp_path, quarantine):
             conn.execute("DELETE FROM task_audit WHERE operation='restore'")
 
 
-def test_restore_staging_rolls_back_when_audit_insert_fails(tmp_path):
+def test_restore_staging_discards_copy_when_audit_insert_fails(tmp_path):
     path = tmp_path / "staged.db"
     with TaskInbox(path) as inbox:
         inbox.enqueue(1, "codex", {})
-        claim = inbox.claim("codex", "worker", now_ms=100)
+        inbox.claim("codex", "worker", now_ms=100)
         inbox._conn.execute("CREATE TRIGGER deny_restore BEFORE INSERT ON task_audit WHEN NEW.operation='restore' BEGIN SELECT RAISE(ABORT,'denied'); END")
     with pytest.raises(sqlite3.IntegrityError, match="denied"):
         _prepare_restored_inbox(path, actor="operator", reason="recovery", snapshot_timestamp="now")
-    with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("SELECT status,owner,fence FROM task_inbox").fetchone() == ("CLAIMED", "worker", claim.fence)
+    assert not any(path.with_name(path.name + suffix).exists()
+                   for suffix in ("", "-wal", "-shm", "-journal"))
 
 
 def test_snapshot_manifest_and_existing_destination(tmp_path):
@@ -697,8 +831,7 @@ def test_restore_preserves_live_sequence_and_replay_state(tmp_path):
 
     store = EventStore(tmp_path, auto_prune=False)
     inbox_path = tmp_path / "inbox.db"
-    store._conn.execute("INSERT INTO events(topic, producer_id, timestamp, schema_version, payload) VALUES ('t', 'p', '2026', '1', '{}')")
-    store._conn.commit()
+    store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
     with TaskInbox(inbox_path) as inbox:
         inbox.enqueue(1, "codex", {"snapshot": True})
     (tmp_path / ".agentbus" / "workspace_id").write_text("12345678-1234-4234-8234-123456789abc\n")

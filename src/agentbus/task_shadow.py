@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,23 +34,27 @@ def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
     """Permanently mark a new, empty inbox as non-executable."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError as exc:
-        raise ValueError("shadow inbox path must not exist prior to initialization") from exc
-    os.close(fd)
-    try:
-        with TaskInbox(path, workspace=workspace) as inbox:
+    if path.exists() or path.is_symlink():
+        raise ValueError("shadow inbox path must not exist prior to initialization")
+    # Keep SQLite sidecars and the initialization lock private too. Closing
+    # before linking checkpoints the WAL and avoids exposing a hard-linked DB
+    # to TaskInbox's regular-file checks.
+    with tempfile.TemporaryDirectory(prefix=f".{path.name}.init-", dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        with TaskInbox(staged, workspace=workspace) as inbox:
             def mark() -> None:
                 if inbox._conn.execute("SELECT 1 FROM task_inbox LIMIT 1").fetchone():
                     raise ValueError("shadow initialization requires an empty inbox")
                 inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_shadow_mode (singleton INTEGER PRIMARY KEY CHECK(singleton=1))")
                 inbox._conn.execute("INSERT OR IGNORE INTO task_shadow_mode VALUES (1)")
             inbox._write(mark)
-    except BaseException:
-        for suffix in ("-wal", "-shm", "-journal", ""):
-            Path(str(path) + suffix).unlink(missing_ok=True)
-        raise
+            inbox._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            inbox._conn.execute("PRAGMA journal_mode=DELETE")
+        try:
+            os.link(staged, path)
+        except FileExistsError as exc:
+            raise ValueError("shadow inbox path must not exist prior to initialization") from exc
+        staged.unlink()
 
 
 def verify_inbox_shadow_parity(

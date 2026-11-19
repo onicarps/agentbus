@@ -179,8 +179,17 @@ func (s *EventStore) configurePRAGMAs() error {
 	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA busy_timeout = %d`, busy)); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(`PRAGMA synchronous = NORMAL`); err != nil {
+	if _, err := s.db.Exec(`PRAGMA synchronous = FULL`); err != nil {
 		return err
+	}
+	if journal == "MEMORY" || journal == "OFF" {
+		var capture int
+		if err := s.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'`).Scan(&capture); err != nil {
+			return err
+		}
+		if capture != 0 {
+			journal = "DELETE"
+		}
 	}
 	var actual string
 	if err := s.db.QueryRow(fmt.Sprintf(`PRAGMA journal_mode = %s`, journal)).Scan(&actual); err != nil {

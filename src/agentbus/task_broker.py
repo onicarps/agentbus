@@ -65,7 +65,7 @@ class TaskBroker:
 
     def renew(self, session: str, capability: BrokerClaim, *, lease_ms: int) -> bool:
         claim = self._authorize(session, capability)
-        result = self._inbox.renew(claim, now_ms=int(time.time() * 1000), lease_ms=lease_ms)
+        result = self._inbox.renew(claim, lease_ms=lease_ms)
         if not result:
             self._claims.pop(capability.claim_token, None)
         return result

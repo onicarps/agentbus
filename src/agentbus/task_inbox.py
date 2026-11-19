@@ -694,18 +694,22 @@ class TaskInbox:
         result["envelope"] = json.loads(result.pop("envelope_json"))
         return result
 
-    def renew(self, claim: Claim, *, now_ms: int, lease_ms: int) -> bool:
-        if lease_ms <= 0:
+    def renew(self, claim: Claim, *, now_ms: int | None = None, lease_ms: int) -> bool:
+        if (isinstance(lease_ms, bool) or not isinstance(lease_ms, int) or lease_ms <= 0
+                or (now_ms is not None and (isinstance(now_ms, bool) or not isinstance(now_ms, int)))):
             raise ValueError("lease must be positive")
+        # Explicit times remain a trusted deterministic hook, as in claim().
+        # Production callers omit them so lock waits cannot stale the sample.
         def operation() -> bool:
-            self._check_clock(now_ms)
+            now = int(time.time() * 1000) if now_ms is None else now_ms
+            self._check_clock(now)
             changed = self._conn.execute(
                 "UPDATE task_inbox SET lease_until_ms=MAX(lease_until_ms,?) WHERE task_id=? AND status='CLAIMED' "
                 "AND owner=? AND fence=? AND lease_until_ms>?",
-                (now_ms + lease_ms, claim.task_id, claim.owner, claim.fence, now_ms),
+                (now + lease_ms, claim.task_id, claim.owner, claim.fence, now),
             ).rowcount == 1
             if changed:
-                self._audit(claim.task_id, now_ms, claim.owner, "renew", {"fence": claim.fence})
+                self._audit(claim.task_id, now, claim.owner, "renew", {"fence": claim.fence})
             return changed
 
         return self._write(operation)

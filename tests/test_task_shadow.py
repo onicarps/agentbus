@@ -13,6 +13,69 @@ from agentbus.task_outbox import install_capture, route_pending
 from agentbus.task_shadow import initialize_shadow, verify_inbox_shadow_parity
 
 
+def test_shadow_is_absent_until_marked_database_is_linked(tmp_path, monkeypatch):
+    from agentbus import task_shadow
+
+    path = tmp_path / "shadow.db"
+    original = TaskInbox._write
+    observed = []
+    def observe(self, operation):
+        if operation.__name__ == "mark":
+            assert not path.exists()
+            observed.append(True)
+        result = original(self, operation)
+        if operation.__name__ == "mark":
+            assert not path.exists()
+        return result
+    monkeypatch.setattr(task_shadow.TaskInbox, "_write", observe)
+    initialize_shadow(path)
+    assert observed == [True]
+    assert not list(tmp_path.glob(".shadow.db.init-*"))
+    assert path.stat().st_nlink == 1
+    with TaskInbox(path) as inbox:
+        with pytest.raises(ValueError, match="claims are disabled"):
+            inbox.claim("codex", "worker")
+
+
+def test_shadow_publication_loses_race_without_overwriting_winner(tmp_path, monkeypatch):
+    from agentbus import task_shadow
+
+    path = tmp_path / "shadow.db"
+    link = task_shadow.os.link
+    def racing_link(source, target):
+        initialize_shadow(path)
+        return link(source, target)
+    # The winner runs with the original primitive, not the injected race.
+    def publish(source, target):
+        monkeypatch.setattr(task_shadow.os, "link", link)
+        return racing_link(source, target)
+    monkeypatch.setattr(task_shadow.os, "link", publish)
+    with pytest.raises(ValueError, match="must not exist"):
+        initialize_shadow(path)
+    with TaskInbox(path) as inbox:
+        assert inbox._conn.execute("SELECT * FROM task_shadow_mode").fetchone()
+    assert path.stat().st_nlink == 1
+    assert not list(tmp_path.glob(".shadow.db.init-*"))
+
+
+def test_shadow_failure_removes_private_database_and_sidecars(tmp_path, monkeypatch):
+    from agentbus import task_shadow
+
+    def fail_mark(self, operation):
+        staged = Path(self._conn.execute("PRAGMA database_list").fetchone()[2])
+        for suffix in ("-journal",):
+            Path(str(staged) + suffix).write_bytes(b"partial")
+        raise RuntimeError("initialization interrupted")
+    # Fail after TaskInbox construction so a real initialized WAL database exists.
+    original = TaskInbox._write
+    def write(self, operation):
+        return fail_mark(self, operation) if operation.__name__ == "mark" else original(self, operation)
+    monkeypatch.setattr(task_shadow.TaskInbox, "_write", write)
+    with pytest.raises(RuntimeError, match="initialization interrupted"):
+        initialize_shadow(tmp_path / "shadow.db")
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_shadow_routes_and_detects_damage(tmp_path: Path) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     path = tmp_path / "shadow.db"

@@ -11,6 +11,40 @@ import (
 	"time"
 )
 
+func TestSourceDurabilityOnReopen(t *testing.T) {
+	for _, journal := range []string{"WAL", "DELETE", "MEMORY", "OFF"} {
+		t.Run(journal, func(t *testing.T) {
+			t.Setenv("AGENTBUS_SQLITE_JOURNAL", journal)
+			dir := t.TempDir()
+			s, err := Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.db.Exec(`CREATE TABLE inbox_capture_meta(singleton INTEGER PRIMARY KEY, version INTEGER)`); err != nil {
+				s.Close()
+				t.Fatal(err)
+			}
+			s.Close()
+			s, err = Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			var synchronous int
+			var actual string
+			if err := s.db.QueryRow(`PRAGMA synchronous`).Scan(&synchronous); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&actual); err != nil {
+				t.Fatal(err)
+			}
+			if synchronous != 2 || (actual != "wal" && actual != "delete") {
+				t.Fatalf("non-durable source configuration: synchronous=%d journal=%s", synchronous, actual)
+			}
+		})
+	}
+}
+
 func TestPublishPollRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Open(dir)

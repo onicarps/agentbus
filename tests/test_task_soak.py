@@ -201,17 +201,26 @@ def test_concurrent_capture_and_shadow_routing_multiple_cycles(tmp_path: Path, m
 @pytest.mark.skipif(os.name != "posix", reason="requires SIGKILL")
 @pytest.mark.parametrize("phase", ["ROLLBACK_STAGING", "RESTORE_STAGED", "SWAPPING", "recovering_rollback"])
 def test_killed_restore_recovers_pair_at_startup(tmp_path: Path, phase: str) -> None:
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
     from agentbus.task_backup import backup_paired_databases
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, "agy", capabilities=("message",), topics=("okf/handoff",))
+    def publish(store, number):
+        store.publish(
+            topic="okf/handoff", producer_id="agy", schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": f"task {number}"},
+            skip_rbac=True, skip_intercept=True,
+        )
 
     inbox_path = tmp_path / "external" / "inbox.db"
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
-        (tmp_path / ".agentbus" / "workspace_id").write_text("12345678-1234-4234-8234-123456789abc\n")
         install_capture(store._conn, [("codex", "agy")])
-        _insert(store, 1)
+        publish(store, 1)
         with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
             inbox.enqueue(1, "codex", json.loads(store._conn.execute("SELECT envelope_json FROM inbox_outbox WHERE event_id=1 AND recipient='codex'").fetchone()[0]))
         backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
-        _insert(store, 2)
+        publish(store, 2)
         live_envelope = json.loads(store._conn.execute("SELECT envelope_json FROM inbox_outbox WHERE event_id=2 AND recipient='codex'").fetchone()[0])
     with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
         inbox.enqueue(2, "codex", live_envelope)

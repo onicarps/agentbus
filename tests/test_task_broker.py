@@ -6,6 +6,41 @@ from agentbus.task_broker import BrokerClaim, TaskBroker
 from agentbus.task_inbox import TaskInbox
 
 
+@pytest.mark.parametrize("expired", [False, True])
+def test_broker_renew_uses_transaction_acquisition_time(tmp_path, expired):
+    import sqlite3
+    import threading
+    import time
+
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "alice", {})
+        broker = TaskBroker(inbox)
+        session = broker.open_session("alice")
+        cap = broker.claim(session, "alice", "worker", lease_ms=100 if expired else 3000)
+        lock = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        lock.execute("BEGIN IMMEDIATE")
+        released = []
+        def release():
+            time.sleep(0.25)
+            released.append(int(time.time() * 1000))
+            lock.rollback()
+        thread = threading.Thread(target=release)
+        thread.start()
+        try:
+            assert broker.renew(session, cap, lease_ms=5000) is not expired
+            details = inbox.task_details(cap.claim.task_id)
+            if expired:
+                assert details["lease_until_ms"] == cap.claim.lease_until_ms
+                with pytest.raises(PermissionError):
+                    broker.renew(session, cap, lease_ms=5000)
+            else:
+                assert details["lease_until_ms"] >= released[0] + 5000
+        finally:
+            thread.join()
+            lock.close()
+
+
 def test_session_capabilities_and_audit(tmp_path):
     with TaskInbox(tmp_path / "inbox.db") as inbox:
         inbox.enqueue(1, "alice", {})

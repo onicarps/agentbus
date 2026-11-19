@@ -210,7 +210,13 @@ class EventStore:
         if busy <= 0:
             busy = 10000 if os.name == "nt" else 5000
         self._conn.execute(f"PRAGMA busy_timeout = {busy}")
-        self._conn.execute("PRAGMA synchronous = NORMAL")
+        self._conn.execute("PRAGMA synchronous = FULL")
+        # Capture is persistent, but synchronous is connection-local. Every
+        # reopened writer must durably commit the source event and its outbox.
+        if journal in {"MEMORY", "OFF"} and self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='inbox_capture_meta' AND type='table'"
+        ).fetchone():
+            journal = "DELETE"
         self._conn.execute("PRAGMA foreign_keys = ON")
         if journal == "WAL":
             require_safe_sqlite(allow_unsafe_sqlite=allow_unsafe_sqlite, journal_mode=journal)
@@ -1580,7 +1586,8 @@ class EventStore:
 
         AgentBus v0.26 and earlier rows remain untouched. The immutable envelope
         of the last such row is the cutover anchor while it is retained; rows
-        after it must be consecutive and fully chained.
+        after it must be fully chained. Numeric ID gaps are diagnostic only:
+        SQLite reservations and restore high-water marks can legitimately skip IDs.
         """
         checkpoint_id = int(self._meta("checkpoint_event_id") or 0)
         checkpoint_hash = self._meta("checkpoint_hash") or GENESIS_HASH
@@ -1649,7 +1656,7 @@ class EventStore:
             checked += 1
 
         return {
-            "ok": divergence is None and not gaps,
+            "ok": divergence is None,
             "events_checked": checked,
             "first_event_id": int(rows[0]["event_id"]) if rows else None,
             "last_event_id": int(rows[-1]["event_id"]) if rows else None,
