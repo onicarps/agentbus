@@ -7,11 +7,13 @@ protocol; a snapshot alone does not make replacement of two files atomic.
 from __future__ import annotations
 
 import hashlib
+import errno
 import json
 import os
 import shutil
 import sqlite3
 import stat
+import sys
 import tempfile
 import uuid
 from contextlib import closing
@@ -455,6 +457,16 @@ def _checkpoint_live_database(path: Path) -> None:
             raise ValueError(f"unsafe live database or sidecar: {candidate}")
         sidecars |= candidate != path
     if not sidecars:
+        # A clean WAL header can remain after SQLite removes its sidecars.
+        # Probe real locks without converting that header to DELETE: preflight
+        # and aborted staging must leave an already-standalone pair unchanged.
+        with closing(_connect(path)) as conn:
+            conn.execute("BEGIN EXCLUSIVE")
+            try:
+                if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    raise ValueError(f"database integrity check failed: {path}")
+            finally:
+                conn.rollback()
         _check_standalone_database(path)
         return
     with closing(_connect(path)) as conn:
@@ -656,6 +668,7 @@ def restore_paired_databases(
     quarantine_active: bool = False,
 ) -> str:
     """Install a snapshot under exclusive workspace exclusion with a recovery journal."""
+    _require_restore_durability()
     from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
 
     workspace = Path(workspace).resolve(strict=True)
@@ -736,14 +749,33 @@ def _mark_restore_corrupt(state: Path, reason: str, journal: object, errors: lis
     )
 
 
+def _require_restore_durability() -> None:
+    if sys.platform == "win32":
+        raise OSError(
+            errno.ENOTSUP,
+            "Windows paired restore is disabled: durable swap/journal/rollback ordering "
+            "is not established. Preserve any restore journal and rollback copies "
+            "for manual recovery; directory flush success is not power-loss proof.",
+        )
+
+
 def recover_interrupted_restore(
     workspace: Path, inbox_path: Path | None = None, *, lock_fd: int | None = None,
 ) -> bool:
     """Recover an interrupted installation; return whether a journal was found."""
-    from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
+    _require_restore_durability()
+    from agentbus.restore_lock import (
+        UnsafeRestoreLockError, acquire_exclusive_restore_lock, release_restore_lock,
+    )
 
     workspace = Path(workspace).resolve(strict=True)
-    fd = acquire_exclusive_restore_lock(workspace) if lock_fd is None else lock_fd
+    try:
+        fd = acquire_exclusive_restore_lock(workspace) if lock_fd is None else lock_fd
+    except UnsafeRestoreLockError as exc:
+        # An aliased mutex cannot provide exclusion. Record only an atomic
+        # diagnostic marker; never open/replace either database or consume the
+        # recovery journal or rollback copies without a trustworthy lock.
+        _mark_restore_corrupt(workspace / ".agentbus", "unsafe restore lock", None, [str(exc)])
     try:
         state = workspace / ".agentbus"
         if (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists():

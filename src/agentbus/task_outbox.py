@@ -21,6 +21,7 @@ from heapq import merge
 from pathlib import Path
 
 from agentbus.task_inbox import InboxConflict, TaskInbox
+from agentbus.sqlite_safety import require_safe_sqlite
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _CONTROL_ENVELOPE = (
@@ -62,7 +63,9 @@ def install_capture(
         raise ValueError("capture installation requires no active transaction")
     # A trigger is atomic with its source write, but NORMAL WAL commits need
     # not survive power loss. EXTRA also syncs DELETE-mode journal removal.
-    if connection.execute("PRAGMA journal_mode").fetchone()[0].lower() in {"memory", "off"}:
+    mode = connection.execute("PRAGMA journal_mode").fetchone()[0].lower()
+    require_safe_sqlite(journal_mode=mode)
+    if mode in {"memory", "off"}:
         mode = connection.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
         if mode.lower() != "delete":
             raise ValueError("capture installation requires durable journaling")
@@ -449,7 +452,9 @@ def _route_pending_locked(
         raise ValueError("high_water_mark must be a positive integer")
     if connection.in_transaction:
         raise ValueError("router requires no active source transaction")
-    if connection.execute("PRAGMA journal_mode").fetchone()[0].lower() in {"memory", "off"}:
+    mode = connection.execute("PRAGMA journal_mode").fetchone()[0].lower()
+    require_safe_sqlite(journal_mode=mode)
+    if mode in {"memory", "off"}:
         raise ValueError("routing requires durable source journaling; reopen the source")
     # The destination reservation must survive any power loss that preserves
     # the subsequent FULL inbox commit, including for raw SQLite callers.
@@ -646,7 +651,9 @@ def adopt_quarantined(
         raise ValueError("actor and a bounded reason are required")
     workspace = _validate_source_workspace(connection, workspace)
     inbox_path = Path(inbox_path).resolve(strict=True)
-    if connection.execute("PRAGMA journal_mode").fetchone()[0].lower() in {"memory", "off"}:
+    mode = connection.execute("PRAGMA journal_mode").fetchone()[0].lower()
+    require_safe_sqlite(journal_mode=mode)
+    if mode in {"memory", "off"}:
         raise ValueError("adoption requires durable source journaling; reopen the source")
     # The ADOPTING token must survive any crash that preserves its inbox
     # receipt. Raw SQLite callers need the same durability as the router.

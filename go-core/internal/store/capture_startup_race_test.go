@@ -1,0 +1,130 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"modernc.org/sqlite"
+)
+
+var captureDriverID atomic.Uint64
+
+// Instrument only the read boundary, not SQLite's real locking or writes.
+type captureReadDriver struct {
+	driver.Driver
+	afterRead func()
+}
+
+func (d *captureReadDriver) Open(name string) (driver.Conn, error) {
+	conn, err := d.Driver.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &captureReadConn{Conn: conn, owner: d}, nil
+}
+
+type captureReadConn struct {
+	driver.Conn
+	owner *captureReadDriver
+}
+
+func (c *captureReadConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+}
+
+func (c *captureReadConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	rows, err := c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+	if err == nil && c.owner.afterRead != nil && strings.Contains(query, "SELECT count(*) FROM sqlite_master") {
+		return &captureReadRows{Rows: rows, afterRead: c.owner.afterRead}, nil
+	}
+	return rows, err
+}
+
+type captureReadRows struct {
+	driver.Rows
+	afterRead func()
+}
+
+func (r *captureReadRows) Close() error {
+	err := r.Rows.Close()
+	if r.afterRead != nil {
+		callback := r.afterRead
+		r.afterRead = nil
+		callback()
+	}
+	return err
+}
+
+func TestStartupCaptureCheckHoldsWriterReservation(t *testing.T) {
+	for _, mode := range []string{"MEMORY", "OFF"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+			workspace := t.TempDir()
+			initial, err := Open(workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := initial.Close(); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(workspace, ".agentbus", "events.db")
+			instrumented := &captureReadDriver{Driver: &sqlite.Driver{}}
+			name := fmt.Sprintf("capture-read-%d", captureDriverID.Add(1))
+			sql.Register(name, instrumented)
+			db, err := sql.Open(name, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			stale := &EventStore{db: db}
+			t.Setenv("AGENTBUS_SQLITE_JOURNAL", mode)
+			if err := stale.configurePRAGMAs(); err != nil {
+				t.Fatal(err)
+			}
+			installer, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer installer.Close()
+			installer.SetMaxOpenConns(1)
+			if _, err := installer.Exec(`PRAGMA busy_timeout=0; PRAGMA journal_mode=DELETE`); err != nil {
+				t.Fatal(err)
+			}
+			observed := false
+			instrumented.afterRead = func() {
+				observed = true
+				result := make(chan error, 1)
+				go func() {
+					_, err := installer.Exec(`BEGIN EXCLUSIVE`)
+					if err == nil {
+						_, _ = installer.Exec(`ROLLBACK`)
+					}
+					result <- err
+				}()
+				err := <-result
+				if err == nil || !strings.Contains(strings.ToLower(err.Error()), "locked") {
+					t.Errorf("installer could race the startup capture read: %v", err)
+				}
+			}
+			if err := stale.initSchema(); err != nil {
+				t.Fatal(err)
+			}
+			if !observed {
+				t.Fatal("startup did not check capture under a writer reservation")
+			}
+			// The reservation must end on return, not block future migration.
+			if _, err := installer.Exec(`BEGIN EXCLUSIVE;
+CREATE TABLE inbox_capture_meta(singleton INTEGER PRIMARY KEY, version INTEGER);
+INSERT INTO inbox_capture_meta VALUES(1,2); COMMIT;`); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

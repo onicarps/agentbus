@@ -5,8 +5,13 @@ from __future__ import annotations
 import errno
 import os
 import sqlite3
+import stat
 import sys
 from pathlib import Path, PosixPath, WindowsPath
+
+
+class UnsafeRestoreLockError(ValueError):
+    """The mutex descriptor is not a trustworthy workspace-local lock."""
 
 
 def _lock(fd: int, *, exclusive: bool) -> None:
@@ -42,6 +47,9 @@ def _acquire(workspace: Path, *, exclusive: bool) -> int:
     directory.mkdir(parents=True, exist_ok=True)
     fd = os.open(directory / "restore.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise UnsafeRestoreLockError("restore lock must be a regular file without hard links")
         _lock(fd, exclusive=exclusive)
         if not exclusive and any((directory / name).exists() for name in (
             "restore_journal.json", "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION"
@@ -65,8 +73,10 @@ def acquire_exclusive_restore_lock(workspace: Path) -> int:
 
 def release_restore_lock(fd: int) -> None:
     """Release the lock and its descriptor, including on Windows."""
-    # Closing the descriptor closes its OS handle, which releases its locks.
-    os.close(fd)
+    try:
+        _unlock(fd)
+    finally:
+        os.close(fd)
 
 
 class DatabaseLockedError(OSError):
@@ -86,8 +96,8 @@ def _is_lock_contention(exc: OSError) -> bool:
     return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
 
 
-def downgrade_exclusive_restore_lock(fd: int) -> None:
-    """Convert an exclusive restore lock to a nonblocking shared lock."""
+def _unlock(fd: int) -> None:
+    """Release explicitly: Windows handle-close lock release can be delayed."""
     if sys.platform == "win32":
         import ctypes
         import msvcrt
@@ -105,10 +115,16 @@ def downgrade_exclusive_restore_lock(fd: int) -> None:
         overlap = Overlapped()
         if not unlock(msvcrt.get_osfhandle(fd), 0, 1, 0, ctypes.byref(overlap)):
             raise ctypes.WinError(ctypes.get_last_error())
-        _lock(fd, exclusive=False)
     else:
         import fcntl
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def downgrade_exclusive_restore_lock(fd: int) -> None:
+    """Convert an exclusive restore lock to a nonblocking shared lock."""
+    if sys.platform == "win32":
+        _unlock(fd)
+    _lock(fd, exclusive=False)
 
 
 def acquire_startup_restore_lock(workspace: Path, inbox_path: Path | None = None) -> int:
@@ -118,6 +134,10 @@ def acquire_startup_restore_lock(workspace: Path, inbox_path: Path | None = None
     journal = state / "restore_journal.json"
     marker = state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION"
     if journal.exists():
+        from agentbus.task_backup import _require_restore_durability, recover_interrupted_restore
+
+        # Unsupported recovery must refuse before even creating restore.lock.
+        _require_restore_durability()
         try:
             fd = acquire_exclusive_restore_lock(workspace)
         except OSError as exc:
@@ -125,8 +145,6 @@ def acquire_startup_restore_lock(workspace: Path, inbox_path: Path | None = None
                 raise
             raise DatabaseLockedError("workspace restore in progress") from exc
         try:
-            from agentbus.task_backup import recover_interrupted_restore
-
             recover_interrupted_restore(workspace, inbox_path, lock_fd=fd)
             try:
                 downgrade_exclusive_restore_lock(fd)

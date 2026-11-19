@@ -211,7 +211,23 @@ func (s *EventStore) configurePRAGMAs() error {
 }
 
 func (s *EventStore) initSchema() error {
-	_, err := s.db.Exec(`
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	defer conn.ExecContext(ctx, `ROLLBACK`)
+	// Installation can commit after configurePRAGMAs inspected capture. The
+	// writer reservation keeps this check and every startup write indivisible
+	// with respect to that migration, just as it does for publication.
+	if err := requireDurableCapture(ctx, conn); err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS events (
   event_id INTEGER PRIMARY KEY AUTOINCREMENT,
   topic TEXT NOT NULL,
@@ -275,11 +291,11 @@ CREATE TABLE IF NOT EXISTS counters (
 		"prev_hash":              "ALTER TABLE events ADD COLUMN prev_hash TEXT",
 		"hash":                   "ALTER TABLE events ADD COLUMN hash TEXT",
 	} {
-		if err := s.ensureEventColumn(name, ddl); err != nil {
+		if err := s.ensureEventColumn(ctx, conn, name, ddl); err != nil {
 			return err
 		}
 	}
-	_, err = s.db.Exec(`
+	_, err = conn.ExecContext(ctx, `
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_producer_idempotency
   ON events(producer_id, scoped_idempotency_key)
   WHERE scoped_idempotency_key IS NOT NULL;
@@ -289,13 +305,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_events_hash
 	if err != nil {
 		return err
 	}
-	if err := s.initFastLedger(); err != nil {
+	if err := s.initFastLedger(ctx, conn); err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`
+	_, err = conn.ExecContext(ctx, `
 INSERT INTO schema_version(component, version) VALUES('event_store', 21)
   ON CONFLICT(component) DO UPDATE SET version=MAX(version, 21);
 `)
+	if err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, `COMMIT`)
 	return err
 }
 
@@ -428,25 +448,9 @@ FROM events WHERE event_id = ?`, eventID).Scan(
 	), nil
 }
 
-func (s *EventStore) initFastLedger() error {
-	ctx := context.Background()
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
-		return err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = conn.ExecContext(ctx, `ROLLBACK`)
-		}
-	}()
-
+func (s *EventStore) initFastLedger(ctx context.Context, conn *sql.Conn) error {
 	var checkpoint string
-	err = conn.QueryRowContext(
+	err := conn.QueryRowContext(
 		ctx, `SELECT value FROM meta WHERE key = 'checkpoint_event_id'`,
 	).Scan(&checkpoint)
 	if err == sql.ErrNoRows {
@@ -508,15 +512,11 @@ INSERT INTO meta(key, value) VALUES('counter_projection_version', '1');
 	} else if err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-		return err
-	}
-	committed = true
 	return nil
 }
 
-func (s *EventStore) ensureEventColumn(name, ddl string) error {
-	rows, err := s.db.Query(`PRAGMA table_info(events)`)
+func (s *EventStore) ensureEventColumn(ctx context.Context, conn *sql.Conn, name, ddl string) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(events)`)
 	if err != nil {
 		return err
 	}
@@ -538,8 +538,26 @@ func (s *EventStore) ensureEventColumn(name, ddl string) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	_, err = s.db.Exec(ddl)
+	_, err = conn.ExecContext(ctx, ddl)
 	return err
+}
+
+// The caller must hold BEGIN IMMEDIATE until all guarded writes complete.
+func requireDurableCapture(ctx context.Context, conn *sql.Conn) error {
+	var journal string
+	if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journal); err != nil {
+		return err
+	}
+	if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") {
+		var capture int
+		if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'`).Scan(&capture); err != nil {
+			return err
+		}
+		if capture != 0 {
+			return fmt.Errorf("inbox capture requires durable journaling; reopen this store before writing")
+		}
+	}
+	return nil
 }
 
 func (s *EventStore) identityRestricted(topic string) bool {
@@ -640,21 +658,9 @@ func (s *EventStore) handlePublish(req PublishRequest) {
 	// Capture may have been installed after this connection was configured.
 	// Check under the writer reservation so installation cannot race this guard.
 	// An unsafe connection must reopen; no database write has occurred yet.
-	var journal string
-	if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journal); err != nil {
+	if err := requireDurableCapture(ctx, conn); err != nil {
 		res.Err = err
 		return
-	}
-	if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") {
-		var capture int
-		if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'`).Scan(&capture); err != nil {
-			res.Err = err
-			return
-		}
-		if capture != 0 {
-			res.Err = fmt.Errorf("inbox capture requires durable journaling; reopen this store before publishing")
-			return
-		}
 	}
 
 	var checkpointID int64

@@ -17,6 +17,25 @@ def _runner():
     return CliRunner(**options)
 
 
+@pytest.mark.parametrize("recover", [False, True])
+def test_windows_restore_cli_reports_refusal_without_mutation(tmp_path, monkeypatch, recover):
+    from types import SimpleNamespace
+    from agentbus import task_backup
+
+    state = tmp_path / ".agentbus"
+    state.mkdir()
+    (state / "restore_journal.json").write_text('{"state":"CLEANUP"}')
+    before = {path.name: path.read_bytes() for path in state.iterdir()}
+    monkeypatch.setattr(task_backup, "sys", SimpleNamespace(platform="win32"))
+    args = ["task", "restore", "--workspace", str(tmp_path)]
+    args += ["--recover"] if recover else [str(tmp_path / "missing-snapshot"), "--reason", "test"]
+    result = _runner().invoke(main, args)
+    assert result.exit_code != 0
+    assert "Windows paired restore is disabled" in result.output
+    assert "Traceback" not in result.output
+    assert {path.name: path.read_bytes() for path in state.iterdir()} == before
+
+
 @pytest.mark.parametrize("command", ["backup", "restore", "clock-recover"])
 @pytest.mark.parametrize("selection", ["child_workspace", "child_inbox", "group_inbox", "default"])
 def test_child_workspace_resolution_ignores_unsupported_default(tmp_path, monkeypatch, command, selection):

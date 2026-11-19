@@ -34,6 +34,8 @@ class DiscrepancyReport:
 def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
     """Permanently mark a new, empty inbox as non-executable."""
     path = Path(path)
+    if workspace is not None and not path.resolve().is_relative_to(Path(workspace).resolve()):
+        raise ValueError("shadow inbox path is outside the selected workspace")
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() or path.is_symlink():
         raise ValueError("shadow inbox path must not exist prior to initialization")
@@ -96,7 +98,8 @@ def verify_inbox_shadow_parity(
         if not all(isinstance(x, str) for x in (sender, to, summary)) or sender != producer:
             continue
         summary = summary.strip(" \t\n\r\v\f")
-        if not summary or summary.translate(str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")).startswith(prefixes):
+        # SQLite length(TEXT) ends at the first NUL, including after trim().
+        if not summary.split("\0", 1)[0] or summary.translate(str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")).startswith(prefixes):
             continue
         recipients = routes.get(sender, set())
         if to in recipients:

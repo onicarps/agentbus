@@ -28,6 +28,38 @@ def _symlink_or_skip(link, target):
         raise
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore is disabled")
+def test_restore_refuses_sidecar_free_database_with_raw_reader(tmp_path, monkeypatch):
+    from agentbus import task_backup
+
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+    inbox_path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        events = store.db_path
+        with TaskInbox(inbox_path):
+            pass
+        snapshot = backup_paired_databases(events, inbox_path, tmp_path / "backup")
+    original_connect = task_backup._connect
+    def no_wait(*a, **kw):
+        conn = original_connect(*a, **kw)
+        conn.execute("PRAGMA busy_timeout=0")
+        return conn
+    monkeypatch.setattr(task_backup, "_connect", no_wait)
+    with closing(sqlite3.connect(events, isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM events").fetchall()
+        assert not any(Path(str(events) + suffix).exists()
+                       for suffix in ("-wal", "-shm", "-journal"))
+        before = events.read_bytes(), inbox_path.read_bytes()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            task_backup.restore_paired_databases(
+                tmp_path, inbox_path, snapshot, actor="op", reason="raw reader")
+        assert before == (events.read_bytes(), inbox_path.read_bytes())
+        assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()
+        reader.rollback()
+    task_backup.restore_paired_databases(
+        tmp_path, inbox_path, snapshot, actor="op", reason="reader stopped")
+
 def test_backup_rejects_causally_inconsistent_pair_before_publication(tmp_path):
     inbox_path = tmp_path / "inbox.db"
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
@@ -291,8 +323,10 @@ def test_backup_fsyncs_files_before_publication_and_directories_after(tmp_path, 
         backup_paired_databases(store.db_path, inbox_path, backup)
     for path in [backup / name for name in expected] + ([backup, tmp_path] if os.name != "nt" else []):
         assert (path.stat().st_dev, path.stat().st_ino) in synced
+    manifest_index = trace.index(("replace", backup / "manifest.json"))
+    for name in ("events.db.bak", "inbox.db.bak"):
+        assert trace.index(("replace", backup / name)) < manifest_index
     if os.name != "nt":
-        manifest_index = trace.index(("replace", backup / "manifest.json"))
         for path in (backup, tmp_path):
             inode = (path.stat().st_dev, path.stat().st_ino)
             assert ("sync", inode) in trace[manifest_index + 1:]

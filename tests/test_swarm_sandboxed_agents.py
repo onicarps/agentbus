@@ -458,6 +458,7 @@ def _run_worker_once(binary: Path, sandbox: Sandbox, config: Path) -> dict[str, 
         "HOME": str(sandbox.home),
         "TMPDIR": str(sandbox.tmp_dir),
         "AGENTBUS_WORKSPACE": str(sandbox.workspace),
+        "AGENTBUS_ALLOW_UNSAFE_SQLITE": sandbox.environ["AGENTBUS_ALLOW_UNSAFE_SQLITE"],
     }
     completed = subprocess.run(
         [

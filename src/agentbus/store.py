@@ -143,11 +143,11 @@ class EventStore:
         db_dir = self.workspace / ".agentbus"
         db_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = db_dir / "events.db"
-        from agentbus.restore_lock import acquire_startup_restore_lock
+        from agentbus.restore_lock import acquire_startup_restore_lock, release_restore_lock
 
         self._restore_lock_fd = acquire_startup_restore_lock(self.workspace)
         resources = ExitStack()
-        resources.callback(os.close, self._restore_lock_fd)
+        resources.callback(release_restore_lock, self._restore_lock_fd)
         # Neither the stack nor its callbacks retain this EventStore. finalize
         # invokes the stack at most once, even when close calls overlap.
         self._resource_finalizer = weakref.finalize(self, resources.close)

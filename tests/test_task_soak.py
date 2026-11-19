@@ -197,8 +197,14 @@ def test_concurrent_capture_and_routing_parity_multiple_cycles(tmp_path: Path, m
                     route_pending(store._conn, workspace=tmp_path, inbox_path=inbox_path, limit=20, high_water_mark=1000)
                 for writer in writers:
                     writer.result()
-                while route_pending(store._conn, workspace=tmp_path, inbox_path=inbox_path, limit=100, high_water_mark=1000):
-                    pass
+                for _ in range((cycle + 1) * 100 + 1):
+                    if not route_pending(store._conn, workspace=tmp_path, inbox_path=inbox_path, limit=100, high_water_mark=1000):
+                        break
+                else:
+                    remaining = store._conn.execute(
+                        "SELECT state,count(*) FROM inbox_outbox GROUP BY state"
+                    ).fetchall()
+                    pytest.fail(f"routing drain did not converge: {remaining!r}")
                 with closing(sqlite3.connect(inbox_path)) as inbox:
                     assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox)).values())
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 400

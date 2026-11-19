@@ -13,6 +13,25 @@ from agentbus.task_outbox import install_capture, route_pending
 from agentbus.task_shadow import initialize_shadow, verify_inbox_shadow_parity
 
 
+@pytest.mark.parametrize("symlink", [False, True])
+def test_shadow_containment_is_checked_before_creating_parents(tmp_path, symlink):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    path = outside / "new" / "shadow.db"
+    if symlink:
+        outside.mkdir()
+        alias = workspace / "alias"
+        try:
+            alias.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        path = alias / "new" / "shadow.db"
+    with pytest.raises(ValueError, match="outside.*workspace"):
+        initialize_shadow(path, workspace=workspace)
+    assert not path.parent.exists()
+
+
 def test_shadow_is_absent_until_marked_database_is_linked(tmp_path, monkeypatch):
     from agentbus import task_shadow
 
@@ -247,6 +266,9 @@ def test_shadow_matches_sqlite_json_and_whitespace(tmp_path: Path) -> None:
             '{"from":"agy","to":"codex","summary":"\\t"}',
             '{"from":"agy","to":"codex","summary":"\\tRUNNER_ACK work"}',
             '{"from":"agy","to":"codex","summary":"\\tordinary work"}',
+            '{"from":"agy","to":"codex","summary":"\\u0000work"}',
+            '{"from":"agy","to":"codex","summary":"\\t\\u0000work"}',
+            '{"from":"agy","to":"codex","summary":"work\\u0000tail"}',
         ):
             store._conn.execute(
                 "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
@@ -258,7 +280,7 @@ def test_shadow_matches_sqlite_json_and_whitespace(tmp_path: Path) -> None:
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox._conn)).values())
             # ASCII-whitespace-prefixed controls and blank summaries are not
             # runnable; ordinary handoffs retain their original event keys.
-            expected = [(4, "codex"), (7, "codex")]
+            expected = [(4, "codex"), (7, "codex"), (10, "codex")]
             assert [tuple(row) for row in store._conn.execute(
                 "SELECT event_id,recipient FROM inbox_outbox ORDER BY event_id,recipient"
             )] == expected

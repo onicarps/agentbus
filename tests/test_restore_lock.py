@@ -13,6 +13,36 @@ from agentbus.store import EventStore
 from agentbus.restore_lock import acquire_exclusive_restore_lock, acquire_shared_restore_lock, release_restore_lock
 
 
+@pytest.mark.parametrize("exclusive", [False, True])
+def test_restore_mutex_rejects_hard_links_before_locking(tmp_path, monkeypatch, exclusive):
+    from agentbus import restore_lock
+
+    state = tmp_path / ".agentbus"
+    state.mkdir()
+    target = tmp_path / "unrelated"
+    target.write_bytes(b"unchanged")
+    os.link(target, state / "restore.lock")
+    monkeypatch.setattr(restore_lock, "_lock",
+                        lambda *a, **kw: pytest.fail("unsafe descriptor reached locking"))
+    with pytest.raises(ValueError, match="regular file without hard links"):
+        restore_lock._acquire(tmp_path, exclusive=exclusive)
+    assert target.read_bytes() == b"unchanged"
+
+
+def test_release_closes_descriptor_even_if_explicit_unlock_errors(tmp_path, monkeypatch):
+    from agentbus import restore_lock
+
+    fd = acquire_shared_restore_lock(tmp_path)
+    def interrupted(unlocking):
+        assert unlocking == fd
+        raise OSError("unlock interrupted")
+    monkeypatch.setattr(restore_lock, "_unlock", interrupted, raising=False)
+    with pytest.raises(OSError, match="unlock interrupted"):
+        release_restore_lock(fd)
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
 @pytest.mark.parametrize("journal", [False, True])
 @pytest.mark.parametrize("failure", ["open", "lock"])
 def test_startup_preserves_filesystem_permission_error(tmp_path, monkeypatch, journal, failure):
@@ -148,6 +178,102 @@ def test_event_store_collection_releases_connection_and_restore_lock(tmp_path):
     release_restore_lock(fd)
     with pytest.raises(__import__("sqlite3").ProgrammingError, match="closed"):
         connection.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("cycle", [False, True])
+def test_inbox_resource_owner_closes_sqlite_before_unlock(tmp_path, monkeypatch, explicit, cycle):
+    import gc
+    import sqlite3
+    import weakref
+
+    real_connect = sqlite3.connect
+    closed = []
+
+    class TrackedConnection(sqlite3.Connection):
+        def close(self):
+            with pytest.raises(OSError):
+                acquire_exclusive_restore_lock(tmp_path)
+            super().close()
+            closed.append(True)
+
+    monkeypatch.setattr(sqlite3, "connect",
+                        lambda *a, **kw: real_connect(*a, **kw, factory=TrackedConnection))
+    inbox = TaskInbox(tmp_path / ".agentbus" / "task_inbox.db")
+    connection = inbox._conn
+    reference = weakref.ref(inbox)
+    if cycle:
+        inbox.cycle = inbox
+    gc.collect()
+    assert reference() is inbox and closed == []
+    with pytest.raises(OSError):
+        acquire_exclusive_restore_lock(tmp_path)
+    if explicit:
+        inbox.close()
+        inbox.close()
+    del inbox
+    gc.collect()
+    assert reference() is None and closed == [True]
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connection.execute("SELECT 1")
+    fd = acquire_exclusive_restore_lock(tmp_path)
+    release_restore_lock(fd)
+
+
+def test_inbox_close_error_is_reported_once_and_still_releases_lock(tmp_path, monkeypatch):
+    import gc
+    import sqlite3
+
+    real_connect = sqlite3.connect
+    calls = []
+    class InterruptedClose(sqlite3.Connection):
+        def close(self):
+            super().close()
+            calls.append(True)
+            raise OSError("close interrupted")
+    monkeypatch.setattr(sqlite3, "connect",
+                        lambda *a, **kw: real_connect(*a, **kw, factory=InterruptedClose))
+    inbox = TaskInbox(tmp_path / ".agentbus" / "task_inbox.db")
+    with pytest.raises(OSError, match="close interrupted"):
+        inbox.close()
+    inbox.close()
+    del inbox
+    gc.collect()
+    assert calls == [True]
+    fd = acquire_exclusive_restore_lock(tmp_path)
+    release_restore_lock(fd)
+
+
+def test_inbox_cycle_collection_on_another_thread_closes_sqlite(tmp_path, monkeypatch):
+    import gc
+    import sqlite3
+    import sys
+    import threading
+    import weakref
+
+    errors = []
+    monkeypatch.setattr(sys, "unraisablehook", errors.append)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        inbox = TaskInbox(tmp_path / ".agentbus" / "task_inbox.db")
+        inbox.cycle = inbox
+        connection = inbox._conn
+        reference = weakref.ref(inbox)
+        del inbox
+        thread = threading.Thread(target=gc.collect)
+        thread.start()
+        thread.join(10)
+        assert not thread.is_alive()
+        assert reference() is None
+        assert errors == []
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
+        fd = acquire_exclusive_restore_lock(tmp_path)
+        release_restore_lock(fd)
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @pytest.mark.parametrize("exception", [False, True])

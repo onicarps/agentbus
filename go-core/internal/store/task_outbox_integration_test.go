@@ -10,6 +10,75 @@ import (
 	"testing"
 )
 
+// Pause Open at its configure/schema boundary, then run the actual capture
+// installer on another live connection. The stale connection must not perform
+// even its schema_version upsert under MEMORY/OFF.
+func TestCaptureInstalledDuringOpenCannotWriteUnsafeSchema(t *testing.T) {
+	python := os.Getenv("AGENTBUS_INBOX_TEST_PYTHON")
+	if python == "" {
+		t.Skip("set AGENTBUS_INBOX_TEST_PYTHON to run cross-runtime integration")
+	}
+	for _, mode := range []string{"MEMORY", "OFF"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+			workspace := t.TempDir()
+			initial, err := Open(workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := initial.dbPath
+			if _, err := initial.db.Exec(`UPDATE schema_version SET version=20`); err != nil {
+				t.Fatal(err)
+			}
+			initial.Close()
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			stale := &EventStore{db: db}
+			t.Setenv("AGENTBUS_SQLITE_JOURNAL", mode)
+			if err := stale.configurePRAGMAs(); err != nil {
+				t.Fatal(err)
+			}
+			source, err := filepath.Abs("../../../src")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(python, "-c", `import sqlite3, sys
+from agentbus.task_outbox import install_capture
+with sqlite3.connect(sys.argv[1]) as connection:
+    install_capture(connection, [("codex", "agy")])
+`, path)
+			cmd.Env = append(os.Environ(), "PYTHONPATH="+source)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("concurrent capture installation: %v: %s", err, output)
+			}
+			if err := stale.initSchema(); err == nil || !strings.Contains(err.Error(), "reopen") {
+				t.Fatalf("unsafe startup schema write not refused: %v", err)
+			}
+			var version int
+			if err := db.QueryRow(`SELECT version FROM schema_version WHERE component='event_store'`).Scan(&version); err != nil {
+				t.Fatal(err)
+			}
+			if version != 20 {
+				t.Fatalf("unsafe schema write changed version to %d", version)
+			}
+			var integrity string
+			if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
+				t.Fatalf("integrity=%s err=%v", integrity, err)
+			}
+			db.Close()
+			reopened, err := Open(workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reopened.Close()
+		})
+	}
+}
+
 func TestPreexistingUnjournaledWriterRejectsInstalledCapture(t *testing.T) {
 	for _, mode := range []string{"MEMORY", "OFF"} {
 		t.Run(mode, func(t *testing.T) {

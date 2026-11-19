@@ -305,6 +305,7 @@ def test_restore_process_death_preserves_pair_ids_and_signed_replay_guard(tmp_pa
         with TaskInbox(path) as inbox:
             inbox.enqueue(1, "codex", {"snapshot": True})
         backup_paired_databases(events, path, tmp_path / "backup")
+        live_only = _publish(store, "codex", "retained live-only event")
         payload = {"from": "agy", "to": "codex", "summary": "post-snapshot signed"}
         envelope = sign_event_envelope(
             tmp_path, topic="okf/handoff", producer_id="agy",
@@ -356,6 +357,9 @@ def test_restore_process_death_preserves_pair_ids_and_signed_replay_guard(tmp_pa
         assert inbox._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert inbox.enqueue(event_high + 1, "codex", {"after": True}) > task_high
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        assert bool(store._conn.execute(
+            "SELECT 1 FROM events WHERE event_id=?", (live_only,)
+        ).fetchone()) is not forward
         assert [tuple(row) for row in store._conn.execute(
             "SELECT key_id,nonce,timestamp,event_id FROM identity_nonces ORDER BY key_id,nonce"
         )] == nonces

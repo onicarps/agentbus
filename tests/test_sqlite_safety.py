@@ -1,8 +1,60 @@
 import os
+import sqlite3
+from contextlib import closing
 
 import pytest
 
 from agentbus.sqlite_safety import UnsafeSQLiteRuntimeError, require_safe_sqlite, sqlite_runtime_safe
+
+
+@pytest.mark.parametrize("operation", ["install", "route", "adopt"])
+@pytest.mark.parametrize("mode", ["WAL", "DELETE", "TRUNCATE", "PERSIST"])
+@pytest.mark.parametrize("override", [False, True])
+def test_outbox_checks_source_runtime_before_writes(tmp_path, monkeypatch, operation, mode, override):
+    from agentbus.store import EventStore
+    from agentbus.task_inbox import TaskInbox
+    from agentbus.task_outbox import adopt_quarantined, install_capture, route_pending
+
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+    with EventStore(tmp_path, auto_prune=False) as store:
+        if operation != "install":
+            install_capture(store._conn, [("codex", "agy")])
+        source = store.db_path
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path):
+        pass
+    with closing(sqlite3.connect(source)) as connection:
+        assert connection.execute(f"PRAGMA journal_mode={mode}").fetchone()[0].upper() == mode
+        connection.execute("PRAGMA synchronous=NORMAL")
+        before = list(connection.iterdump())
+        monkeypatch.setattr("agentbus.sqlite_safety.sqlite3.sqlite_version_info", (3, 50, 6))
+        if override:
+            monkeypatch.setenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", "1")
+        else:
+            monkeypatch.delenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", raising=False)
+        # A destination's independent WAL guard must not hide missing source
+        # validation, even when the source has no deliveries to enqueue.
+        monkeypatch.setattr("agentbus.task_outbox.TaskInbox",
+                            lambda *a, **kw: TaskInbox(*a, **kw, allow_unsafe_sqlite=True))
+        statements = []
+        connection.set_trace_callback(statements.append)
+        def invoke():
+            if operation == "install":
+                return install_capture(connection, [("codex", "agy")])
+            if operation == "route":
+                return route_pending(connection, path, workspace=tmp_path)
+            return adopt_quarantined(connection, 1, "codex", workspace=tmp_path,
+                                     inbox_path=path, actor="op", reason="runtime test")
+        if mode == "WAL" and not override:
+            with pytest.raises(UnsafeSQLiteRuntimeError):
+                invoke()
+            assert not any(sql.startswith(("BEGIN", "CREATE", "INSERT", "UPDATE", "DELETE",
+                                           "PRAGMA synchronous=")) for sql in statements)
+            assert list(connection.iterdump()) == before
+            assert connection.execute("PRAGMA synchronous").fetchone()[0] == 1
+        else:
+            invoke()
+            assert connection.execute("PRAGMA synchronous").fetchone()[0] == 3
 
 
 @pytest.mark.parametrize(("version", "safe"), [

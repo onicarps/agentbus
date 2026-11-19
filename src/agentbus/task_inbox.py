@@ -16,7 +16,9 @@ import sqlite3
 import stat
 import sys
 import time
+import weakref
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -108,10 +110,15 @@ class TaskInbox:
             self.workspace = next((parent for parent in resolved_path.parents
                                    if (parent / ".agentbus").is_dir()), None)
         self._restore_lock_fd: int | None = None
+        self._resources = ExitStack()
+        # No callback retains the inbox. SQLite closes before the lifetime lock,
+        # and explicit close and collection share the same one-shot owner.
+        self._resource_finalizer = weakref.finalize(self, self._resources.close)
         if self.workspace is not None:
-            from agentbus.restore_lock import acquire_startup_restore_lock
+            from agentbus.restore_lock import acquire_startup_restore_lock, release_restore_lock
 
             self._restore_lock_fd = acquire_startup_restore_lock(self.workspace, resolved_path)
+            self._resources.callback(release_restore_lock, self._restore_lock_fd)
         try:
             self._clock_wall = time.time()
             self._clock_mono = _continuity_time()
@@ -145,9 +152,7 @@ class TaskInbox:
             finally:
                 os.close(fd)
         except BaseException:
-            if self._restore_lock_fd is not None:
-                os.close(self._restore_lock_fd)
-                self._restore_lock_fd = None
+            self.close()
             raise
 
     def _initialize(self, path: Path) -> None:
@@ -171,33 +176,32 @@ class TaskInbox:
         if os.name != "nt" and info.st_mode & 0o077:
             raise ValueError("inbox file permissions must be private")
         self._secure_sidecars(path)
-        self._conn = sqlite3.connect(path, isolation_level=None, timeout=5.0)
-        try:
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA busy_timeout = 5000")
-            # An outbox delivery is acknowledged only after this commit; FULL
-            # makes that acknowledgement safe across an OS crash or power loss.
-            self._conn.execute("PRAGMA synchronous = FULL")
-            self._conn.execute("PRAGMA foreign_keys = ON")
-            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4):
-                raise ValueError("unsupported inbox schema version")
-            if (
-                version == 0
-                and self._conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
-                ).fetchone()
-            ):
-                raise ValueError(
-                    "unversioned inbox database; explicit migration is required"
-                )
-            mode = self._conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
-            if mode.lower() != "wal":
-                raise RuntimeError(f"SQLite journal mode {mode!r} does not match requested WAL")
-            self._secure_sidecars(path)
-        except BaseException:
-            self._conn.close()
-            raise
+        # Operations remain caller-thread-confined, but cyclic GC can invoke the
+        # resource owner from another thread. It must still close SQLite first.
+        self._conn = sqlite3.connect(path, isolation_level=None, timeout=5.0, check_same_thread=False)
+        self._resources.callback(self._conn.close)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 5000")
+        # An outbox delivery is acknowledged only after this commit; FULL
+        # makes that acknowledgement safe across an OS crash or power loss.
+        self._conn.execute("PRAGMA synchronous = FULL")
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, 1, 2, 3, 4):
+            raise ValueError("unsupported inbox schema version")
+        if (
+            version == 0
+            and self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+            ).fetchone()
+        ):
+            raise ValueError(
+                "unversioned inbox database; explicit migration is required"
+            )
+        mode = self._conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+        if mode.lower() != "wal":
+            raise RuntimeError(f"SQLite journal mode {mode!r} does not match requested WAL")
+        self._secure_sidecars(path)
 
         def initialize() -> None:
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
@@ -333,22 +337,18 @@ class TaskInbox:
             self._protect_audit()
             self._conn.execute("PRAGMA user_version = 4")
 
-        try:
-            if version == 4:
-                initialize()
-            else:
-                self._write(initialize)
-            triggers = {row[0] for row in self._conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN "
-                "('task_clock_audit_no_update', 'task_clock_audit_no_delete', "
-                "'task_restore_audit_no_update', 'task_restore_audit_no_delete')"
-            )}
-            if len(triggers) != 4:
-                self._write(self._protect_audit)
-            self._secure_sidecars(path)
-        except BaseException:
-            self._conn.close()
-            raise
+        if version == 4:
+            initialize()
+        else:
+            self._write(initialize)
+        triggers = {row[0] for row in self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN "
+            "('task_clock_audit_no_update', 'task_clock_audit_no_delete', "
+            "'task_restore_audit_no_update', 'task_restore_audit_no_delete')"
+        )}
+        if len(triggers) != 4:
+            self._write(self._protect_audit)
+        self._secure_sidecars(path)
 
     def _protect_audit(self) -> None:
         for kind, audit_operation, message in (
@@ -430,11 +430,9 @@ class TaskInbox:
 
     def close(self) -> None:
         try:
-            self._conn.close()
+            self._resource_finalizer()
         finally:
-            if self._restore_lock_fd is not None:
-                os.close(self._restore_lock_fd)
-                self._restore_lock_fd = None
+            self._restore_lock_fd = None
 
     def __enter__(self) -> Self:
         return self

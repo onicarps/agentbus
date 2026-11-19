@@ -248,8 +248,9 @@ sample under the write lock, avoiding stale-clock rejection after contention.
 
 ### Experimental inbox backup and restore
 
-Paired backups sync both snapshot files, the manifest, and the publication
-directories before returning success. The staged pair must pass the same
+Paired backups sync both snapshot files and the manifest before returning success;
+on supported POSIX filesystems they also sync the publication directories.
+The staged pair must pass the same
 generation, checksum and causal-watermark validation used by restore before
 publication. Restore preflight checks the retained
 event hash links from the recorded checkpoint, not consecutive numeric event
@@ -264,12 +265,18 @@ including when the inbox commit already completed. Restore refuses a different
 inbox path rather than clearing bindings or receipts. Complete/reconcile those
 intents at their original destination before moving a restored pair.
 
-Windows restore power-loss durability remains unverified: directory syncing is
-currently unavailable in this implementation, so journal/rollback rename order
-alone is not a durability guarantee. Do not rely on Windows paired restore for
-power-loss recovery pending a durable rename implementation and native validation.
+Windows paired restore and interrupted-restore recovery are disabled with an
+explicit unsupported-operation error before acquiring locks, creating staging,
+checkpointing databases or deleting rollback data. The current implementation
+does not establish durable swap/journal/rollback ordering. A successful native
+directory flush alone is not power-loss proof. Preserve existing restore journals
+and rollback copies for manual recovery; startup refuses unresolved Windows
+restore state rather than modifying it. Ordinary stores without restore state
+and backup creation are not disabled by this gate. Backup creation on Windows
+does not provide a directory-publication power-loss guarantee.
 
-Stop all publishers, routers and inbox users before restore. After a crash,
+Stop all publishers, routers, inbox users and non-cooperating raw SQLite clients
+before restore, including idle readers. After a crash on a supported platform,
 `agentbus task restore SNAPSHOT --workspace WORKSPACE --inbox PATH --reason TEXT`
 recovers hot rollback journals and checkpoints committed WAL frames while holding
 the exclusive workspace restore lock. SQLite, not manual sidecar deletion, makes
@@ -325,6 +332,12 @@ instead of non-durable `MEMORY` or `OFF` journaling. Stop publishers before
 installing capture so every writer reopens with this configuration. A Go writer
 opened earlier in MEMORY/OFF mode rejects publication after capture installation;
 reopen it to obtain durable journaling.
+Go startup also checks capture under its schema writer reservation before any
+schema or ledger writes. If installation raced journal selection, startup refuses
+with a reopen error rather than writing under the stale unsafe mode.
+Capture installation, routing and adoption check the source connection's actual
+journal mode against the WAL runtime guard before source writes. Rollback modes
+remain usable, and the explicit development environment override remains available.
 
 Experimental outbox capture supports exact, single direct recipients only.
 Wildcard, broadcast, comma-separated, and whitespace-padded destinations are

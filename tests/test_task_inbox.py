@@ -11,6 +11,27 @@ import pytest
 from agentbus.task_inbox import InboxConflict, TaskInbox
 
 
+def _assert_record_lock_conflict(path, *, length=0, offset=0):
+    program = """
+import errno, fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, int(sys.argv[2]), int(sys.argv[3]))
+except OSError as exc:
+    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+        raise
+else:
+    raise AssertionError("record lock was acquired unexpectedly")
+finally:
+    os.close(fd)
+"""
+    probe = subprocess.run(
+        [sys.executable, "-c", program, str(path), str(length), str(offset)],
+        capture_output=True, timeout=10,
+    )
+    assert probe.returncode == 0, probe.stderr.decode()
+
+
 def test_initial_clock_error_releases_restore_descriptor(tmp_path, monkeypatch):
     from agentbus import task_inbox
     from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
@@ -211,18 +232,17 @@ def test_unlinked_regular_sidecar_is_ignored(tmp_path, monkeypatch):
 
     def unlinked_stat(target):
         if target == sidecar:
-            return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_nlink=0)
+            return SimpleNamespace(st_mode=stat.S_IFREG | 0o666, st_nlink=0)
         return real_lstat(target)
 
     monkeypatch.setattr(os, "lstat", unlinked_stat)
+    monkeypatch.setattr(os, "chmod", lambda *a, **kw: pytest.fail("chmod of unlinked sidecar"))
     TaskInbox._secure_sidecars(path)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX record locks")
 def test_sidecar_check_preserves_record_locks(tmp_path):
     import fcntl
-    import subprocess
-    import sys
 
     path = tmp_path / "inbox.db"
     sidecar = Path(str(path) + "-shm")
@@ -230,12 +250,7 @@ def test_sidecar_check_preserves_record_locks(tmp_path):
     with sidecar.open("r+") as locked:
         fcntl.lockf(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
         TaskInbox._secure_sidecars(path)
-        probe = subprocess.run(
-            [sys.executable, "-c", "import fcntl, sys; f = open(sys.argv[1], 'r+'); fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)", str(sidecar)],
-            capture_output=True,
-            check=False,
-        )
-        assert probe.returncode != 0 and b"BlockingIOError" in probe.stderr
+        _assert_record_lock_conflict(sidecar)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX sidecar security")
@@ -262,11 +277,7 @@ def test_initialized_open_does_not_take_write_lock(tmp_path: Path) -> None:
                 with TaskInbox(path):
                     if os.name == "posix":
                         # Verify the original writer retains its process lock after the inner open.
-                        probe = subprocess.run(
-                            [sys.executable, "-c", "import fcntl,os,sys; f=os.open(sys.argv[1],os.O_RDWR); fcntl.lockf(f,fcntl.LOCK_EX|fcntl.LOCK_NB,1,0x40000002)", str(path)],
-                            capture_output=True, check=False,
-                        )
-                        assert probe.returncode != 0 and b"BlockingIOError" in probe.stderr
+                        _assert_record_lock_conflict(path, length=1, offset=0x40000002)
             finally:
                 writer.rollback()
 
