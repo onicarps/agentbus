@@ -127,6 +127,10 @@ class Event:
         return data
 
 
+def _sqlite_windows_defaults() -> bool:
+    return os.name == "nt"
+
+
 class EventStore:
     def __init__(
         self,
@@ -204,10 +208,11 @@ class EventStore:
         )
         from agentbus.sqlite_safety import require_safe_sqlite, sqlite_runtime_safe
 
+        windows = _sqlite_windows_defaults()
         override = (os.environ.get("AGENTBUS_SQLITE_JOURNAL") or "").strip().upper()
         if override in _JOURNAL_MODES:
             journal = override
-        elif os.name == "nt":
+        elif windows:
             journal = "MEMORY"
         elif sqlite_runtime_safe():
             journal = "WAL"
@@ -221,7 +226,7 @@ class EventStore:
         except ValueError:
             busy = 0
         if busy <= 0:
-            busy = 10000 if os.name == "nt" else 5000
+            busy = 10000 if windows else 5000
         self._conn.execute(f"PRAGMA busy_timeout = {busy}")
         # EXTRA also syncs the journal directory after DELETE-mode commits;
         # in WAL mode it retains FULL's commit durability.

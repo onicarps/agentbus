@@ -11,6 +11,7 @@ from contextlib import closing
 import pytest
 
 from agentbus.store import EventStore
+from agentbus.identity import bootstrap_workspace_identity, enroll_identity
 from agentbus.task_backup import backup_paired_databases
 from agentbus.task_inbox import TaskInbox
 from agentbus.task_outbox import install_capture, route_pending
@@ -191,14 +192,16 @@ def test_raw_capture_install_finalizes_explicit_transaction(tmp_path, monkeypatc
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="native autocommit added in 3.12")
 def test_raw_autocommit_router_finalizes_all_reservations(tmp_path):
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, "agy", capabilities=("message",), topics=("okf/handoff",))
     with EventStore(tmp_path, auto_prune=False) as store:
         install_capture(store._conn, [("codex", "agy")])
-        store._conn.execute(
-            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
-            "VALUES('okf/handoff','agy','2026-01-01','1.0',"
-            """'{"from":"agy","to":"codex","summary":"work"}','PUBLISHED','verified')"""
+        event, _ = store.publish(
+            topic="okf/handoff", producer_id="agy", schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": "work"},
+            skip_rbac=True, skip_intercept=True,
         )
-        store._conn.commit()
+        assert event.verification_status == "verified"
         path = store.db_path
     with closing(sqlite3.connect(path, autocommit=True)) as conn:
         assert route_pending(conn, tmp_path / "inbox.db", workspace=tmp_path) == 1

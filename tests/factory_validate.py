@@ -183,8 +183,15 @@ def run_validation(workspace: Path | None = None) -> TestResult:
         )
         results.record("Droid A short-TTL acquire", r4a.get("acquired") is True, "ttl=2s")
         if r4a.get("acquired"):
-            time.sleep(2.5)
-            st = client.call_tool("agentbus_lock_status", {"resource": resource})
+            # Bound the wait with a monotonic clock while testing real server expiry.
+            # A wall-clock rollback can still prevent expiry and must remain visible.
+            deadline = time.monotonic() + 10
+            while True:
+                st = client.call_tool("agentbus_lock_status", {"resource": resource})
+                remaining = deadline - time.monotonic()
+                if st.get("locked") is False or remaining <= 0:
+                    break
+                time.sleep(min(0.1, remaining))
             results.record("TTL expired (no heartbeat)", st.get("locked") is False, json.dumps(st))
             r4b = client.call_tool(
                 "agentbus_lock_acquire",

@@ -9,7 +9,7 @@ from agentbus.store import EventStore
 
 
 def test_windows_pragma_memory_and_busy_timeout(tmp_path):
-    with mock.patch("os.name", "nt"):
+    with mock.patch("agentbus.store._sqlite_windows_defaults", return_value=True):
         store = EventStore(tmp_path)
         try:
             mode = store._conn.execute("PRAGMA journal_mode").fetchone()[0]
@@ -21,7 +21,7 @@ def test_windows_pragma_memory_and_busy_timeout(tmp_path):
 
 
 def test_posix_pragma_wal(tmp_path):
-    with mock.patch("os.name", "posix"):
+    with mock.patch("agentbus.store._sqlite_windows_defaults", return_value=False):
         store = EventStore(tmp_path)
         try:
             mode = store._conn.execute("PRAGMA journal_mode").fetchone()[0]
@@ -50,7 +50,7 @@ def test_journal_override_env(tmp_path, monkeypatch):
 
 def test_windows_busy_timeout_allows_concurrent_writers(tmp_path):
     """Two connections should not raise unexpected lock errors under busy_timeout."""
-    with mock.patch("os.name", "nt"):
+    with mock.patch("agentbus.store._sqlite_windows_defaults", return_value=True):
         a = EventStore(tmp_path)
         b = EventStore(tmp_path)
         errors: list[BaseException] = []
