@@ -644,10 +644,22 @@ def _preserve_live_event_state(live: Path, staged: Path) -> None:
 
 
 def _preserve_live_inbox_sequence(live: Path, staged: Path) -> None:
-    """Prevent reuse of task IDs issued after the snapshot."""
+    """Preserve issued IDs, fences and the live clock's rollback guard."""
     with closing(sqlite3.connect(staged)) as conn:
         conn.execute("ATTACH DATABASE ? AS live", (str(live),))
         with conn:
+            if conn.execute(
+                "SELECT 1 FROM live.sqlite_master WHERE type='table' AND name='task_clock'"
+            ).fetchone():
+                # Older/unused snapshots need not have a clock table or row.
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS main.task_clock "
+                    "(id INTEGER PRIMARY KEY CHECK(id=1), high_water_ms INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "INSERT INTO main.task_clock SELECT id,high_water_ms FROM live.task_clock WHERE id=1 "
+                    "ON CONFLICT(id) DO UPDATE SET high_water_ms=MAX(high_water_ms,excluded.high_water_ms)"
+                )
             conn.execute(
                 "UPDATE main.task_inbox SET fence=MAX(fence, COALESCE("
                 "(SELECT fence FROM live.task_inbox WHERE task_id=main.task_inbox.task_id), fence))"

@@ -28,8 +28,48 @@ def _symlink_or_skip(link, target):
         raise
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
+@pytest.mark.parametrize("snapshot_clock", [None, 1000, 40000])
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_review_restore_preserves_inbox_clock_high_water(tmp_path, monkeypatch, snapshot_clock, interrupt):
+    from agentbus import task_backup
+
+    inbox_path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+            if snapshot_clock is not None:
+                assert inbox.claim("codex", "worker", now_ms=snapshot_clock) is None
+        snapshot = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+            inbox._clock_tables()
+            inbox._conn.execute("INSERT INTO task_clock VALUES(1,20000) ON CONFLICT(id) DO UPDATE SET high_water_ms=20000")
+    if interrupt:
+        advance = task_backup._advance_restore_journal
+        def stop_after_swap(state, journal, phase):
+            if phase == "SWAPPED":
+                raise OSError("interrupted after both swaps")
+            return advance(state, journal, phase)
+        with monkeypatch.context() as patch:
+            patch.setattr(task_backup, "_advance_restore_journal", stop_after_swap)
+            with pytest.raises(OSError, match="interrupted"):
+                task_backup.restore_paired_databases(tmp_path, inbox_path, snapshot, actor="op", reason="clock test")
+        assert task_backup.recover_interrupted_restore(tmp_path, inbox_path)
+    else:
+        task_backup.restore_paired_databases(tmp_path, inbox_path, snapshot, actor="op", reason="clock test")
+    high = max(snapshot_clock or 0, 20000)
+    with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+        assert inbox._conn.execute("SELECT high_water_ms FROM task_clock WHERE id=1").fetchone()[0] == high
+        with pytest.raises(ValueError, match="moved backwards"):
+            inbox.claim("codex", "worker", now_ms=high - 5001)
+        assert inbox.claim("codex", "worker", now_ms=high) is None
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows restore is disabled")
 def test_restore_refuses_sidecar_free_database_with_raw_reader(tmp_path, monkeypatch):
+    import select
+    import subprocess
+    import sys
+
     from agentbus import task_backup
 
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
@@ -45,18 +85,49 @@ def test_restore_refuses_sidecar_free_database_with_raw_reader(tmp_path, monkeyp
         conn.execute("PRAGMA busy_timeout=0")
         return conn
     monkeypatch.setattr(task_backup, "_connect", no_wait)
-    with closing(sqlite3.connect(events, isolation_level=None)) as reader:
-        reader.execute("BEGIN")
-        reader.execute("SELECT * FROM events").fetchall()
+    before = events.read_bytes(), inbox_path.read_bytes()
+    code = """
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+conn.execute("BEGIN")
+conn.execute("SELECT * FROM events").fetchall()
+print("LOCKED", flush=True)
+assert sys.stdin.readline() == "release\\n"
+conn.rollback()
+conn.close()
+"""
+    reader = subprocess.Popen(
+        [sys.executable, "-c", code, str(events)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert select.select([reader.stdout], [], [], 10)[0], "reader did not acquire its lock"
+        assert reader.stdout.readline() == "LOCKED\n"
+        # Independent evidence of an OS-held lock, not just SQLite's in-memory
+        # transaction flag. This process may read baseline bytes safely now.
+        with closing(sqlite3.connect(events, isolation_level=None, timeout=0)) as probe:
+            with pytest.raises(sqlite3.OperationalError) as caught:
+                probe.execute("BEGIN EXCLUSIVE")
+            assert caught.value.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
         assert not any(Path(str(events) + suffix).exists()
                        for suffix in ("-wal", "-shm", "-journal"))
-        before = events.read_bytes(), inbox_path.read_bytes()
         with pytest.raises(sqlite3.OperationalError, match="locked"):
             task_backup.restore_paired_databases(
                 tmp_path, inbox_path, snapshot, actor="op", reason="raw reader")
         assert before == (events.read_bytes(), inbox_path.read_bytes())
         assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()
-        reader.rollback()
+    finally:
+        if reader.poll() is None:
+            try:
+                _, stderr = reader.communicate("release\n", timeout=10)
+            except subprocess.TimeoutExpired:
+                reader.kill()
+                reader.communicate()
+                raise
+            assert reader.returncode == 0, stderr
+        else:
+            _, stderr = reader.communicate()
+            assert reader.returncode == 0, stderr
     task_backup.restore_paired_databases(
         tmp_path, inbox_path, snapshot, actor="op", reason="reader stopped")
 

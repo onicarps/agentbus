@@ -828,6 +828,7 @@ class EventStore:
         signing_key_path: Path | None = None,
     ) -> tuple[Event, bool]:
         """Return (event, duplicate)."""
+        self._require_durable_capture()
         stored_payload, artifacts = extract_artifacts(payload)
         if action is not None:
             action = validate_typed_action(action)
@@ -1002,6 +1003,9 @@ class EventStore:
             try:
                 # Serialize writers before selecting the current hash head.
                 self._conn.execute("BEGIN IMMEDIATE")
+                # Capture may have been installed since this connection opened
+                # or even since the precheck. Installation needs the same lock.
+                self._require_durable_capture()
                 ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 checkpoint_id = int(self._meta("checkpoint_event_id") or 0)
                 checkpoint_hash = self._meta("checkpoint_hash") or GENESIS_HASH
@@ -1424,6 +1428,14 @@ class EventStore:
             event.verification_reason = result.reason
         return event, result
 
+    def _require_durable_capture(self) -> None:
+        if self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
+        ).fetchone() and self._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() in {"memory", "off"}:
+            raise RuntimeError(
+                "captured publish requires durable SQLite journaling; reopen EventStore"
+            )
+
     def approve_event(
         self,
         event_id: int,
@@ -1431,6 +1443,7 @@ class EventStore:
         *,
         auth_token: str | None = None,
     ) -> dict:
+        self._require_durable_capture()
         check_approve_rbac(
             self.workspace,
             reviewer_id=reviewer_id,
@@ -1457,27 +1470,32 @@ class EventStore:
             updates["sla_deadline"] = self._sla_deadline_from_now(
                 event.sla_timeout_minutes
             )
-        cur = self._conn.execute(
-            """
-            UPDATE events
-            SET status = ?, pending_until = NULL, rejection_reason = NULL,
-                sla_deadline = COALESCE(?, sla_deadline)
-            WHERE event_id = ? AND status = ?
-            """,
-            (
-                STATUS_PUBLISHED,
-                updates.get("sla_deadline"),
-                event_id,
-                STATUS_PENDING,
-            ),
-        )
-        if cur.rowcount != 1:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._require_durable_capture()
+            cur = self._conn.execute(
+                """
+                UPDATE events
+                SET status = ?, pending_until = NULL, rejection_reason = NULL,
+                    sla_deadline = COALESCE(?, sla_deadline)
+                WHERE event_id = ? AND status = ?
+                """,
+                (
+                    STATUS_PUBLISHED,
+                    updates.get("sla_deadline"),
+                    event_id,
+                    STATUS_PENDING,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise ValueError(f"event_not_pending: {event_id}")
+            self._counter("pending_approval", -1)
+            if updates.get("sla_deadline") is not None:
+                self._counter("sla_active", 1)
             self._conn.commit()
-            raise ValueError(f"event_not_pending: {event_id}")
-        self._counter("pending_approval", -1)
-        if updates.get("sla_deadline") is not None:
-            self._counter("sla_active", 1)
-        self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
         updated = self.get_event(event_id)
         assert updated is not None
         return {

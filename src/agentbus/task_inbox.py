@@ -144,7 +144,11 @@ class TaskInbox:
                     try:
                         _lock(fd, exclusive=True)
                         break
-                    except OSError:
+                    except OSError as exc:
+                        from agentbus.restore_lock import _is_lock_contention
+
+                        if not _is_lock_contention(exc):
+                            raise
                         if time.monotonic() >= deadline:
                             raise TimeoutError("inbox initialization lock deadline exceeded") from None
                         time.sleep(0.02)
@@ -442,7 +446,7 @@ class TaskInbox:
 
     def enqueue(
         self, event_id: int, recipient: str, envelope: dict, *, available_ms: int = 0,
-        max_depth: int | None = None,
+        max_depth: int | None = None, expired: bool = False,
     ) -> int | None:
         if isinstance(event_id, bool) or not isinstance(event_id, int) or event_id <= 0:
             raise ValueError("event_id must be a positive integer")
@@ -450,6 +454,8 @@ class TaskInbox:
             raise ValueError("invalid recipient")
         if not isinstance(envelope, dict):
             raise TypeError("envelope must be an object")
+        if not isinstance(expired, bool):
+            raise ValueError("expired must be a boolean")
         if (
             isinstance(available_ms, bool)
             or not isinstance(available_ms, int)
@@ -467,25 +473,45 @@ class TaskInbox:
             ensure_ascii=False,
             allow_nan=False,
         )
+        original = data
+        if expired:
+            envelope = {**envelope, "status": "TIMEOUT_FAILED", "sla_status": "TIMEOUT_FAILED"}
+            data = json.dumps(envelope, sort_keys=True, separators=(",", ":"),
+                              ensure_ascii=False, allow_nan=False)
+        terminal = envelope.get("status") == "TIMEOUT_FAILED"
 
         def operation() -> int | None:
             existing = self._conn.execute(
-                "SELECT task_id,envelope_json FROM task_inbox WHERE event_id=? AND recipient=?",
+                "SELECT task_id,envelope_json,status FROM task_inbox WHERE event_id=? AND recipient=?",
                 (event_id, recipient),
             ).fetchone()
             if existing is not None:
-                if existing["envelope_json"] != data:
+                if existing["envelope_json"] != data and not (
+                    expired and existing["envelope_json"] == original
+                ):
                     raise InboxConflict("delivery key already has different content")
+                if terminal and (existing["envelope_json"] != data or existing["status"] in ("READY", "CLAIMED")):
+                    # A previous inbox commit may have outlived its source ACK.
+                    # Cancel it, invalidate any issued fence, and retain the
+                    # immutable signed payload rather than quarantining READY work.
+                    self._conn.execute(
+                        "UPDATE task_inbox SET envelope_json=?, "
+                        "status=CASE WHEN status IN ('READY','CLAIMED') THEN 'CANCELLED' ELSE status END, "
+                        "owner=NULL,lease_until_ms=NULL,fence=fence+1 WHERE task_id=?",
+                        (data, existing["task_id"]),
+                    )
+                    self._audit(existing["task_id"], int(time.time() * 1000),
+                                "router", "timeout_expired", {"sla_status": "TIMEOUT_FAILED"})
                 return int(existing["task_id"])
-            if max_depth is not None and self._conn.execute(
+            if not terminal and max_depth is not None and self._conn.execute(
                 "SELECT count(*) FROM task_inbox WHERE recipient=? AND status IN ('READY','CLAIMED')",
                 (recipient,),
             ).fetchone()[0] >= max_depth:
                 return None
             cursor = self._conn.execute(
                 "INSERT INTO task_inbox(event_id, recipient, envelope_json, status, available_ms) "
-                "VALUES(?,?,?,'READY',?) ON CONFLICT(event_id,recipient) DO NOTHING",
-                (event_id, recipient, data, available_ms),
+                "VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipient) DO NOTHING",
+                (event_id, recipient, data, "CANCELLED" if terminal else "READY", available_ms),
             )
             row = self._conn.execute(
                 "SELECT task_id,envelope_json FROM task_inbox WHERE event_id=? AND recipient=?",
@@ -498,8 +524,8 @@ class TaskInbox:
                     int(row["task_id"]),
                     int(time.time() * 1000),
                     "router",
-                    "enqueue",
-                    {},
+                    "timeout_expired" if terminal else "enqueue",
+                    {"sla_status": "TIMEOUT_FAILED"} if terminal else {},
                 )
             return int(row["task_id"])
 
@@ -640,6 +666,7 @@ class TaskInbox:
                     fence=fence+1, attempts=attempts+1
                 WHERE task_id=(SELECT task_id FROM task_inbox
                     WHERE recipient=? AND status='READY' AND available_ms<=?
+                    AND COALESCE(json_extract(envelope_json,'$.status'),'') <> 'TIMEOUT_FAILED'
                     ORDER BY available_ms, task_id LIMIT 1) AND status='READY'
                 RETURNING task_id,event_id,recipient,envelope_json,owner,fence,lease_until_ms,attempts
             """,

@@ -26,7 +26,7 @@ from agentbus.sqlite_safety import require_safe_sqlite
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _CONTROL_ENVELOPE = (
     "(substr(json_extract(envelope_json,'$.topic'),1,4)='sys/' "
-    "OR json_extract(envelope_json,'$.topic')='okf/approval' "
+    "OR json_extract(envelope_json,'$.topic') IN ('okf/approval','okf/dead-letter') "
     "OR json_extract(envelope_json,'$.status')='TIMEOUT_FAILED')"
 )
 
@@ -35,7 +35,7 @@ def _routing_indexes(connection: sqlite3.Connection) -> None:
     # Additive, also used when routing a capture installed by an older version.
     connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_recipient_pending "
                        "ON inbox_outbox(recipient,event_id) WHERE state='PENDING'")
-    connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_control_pending "
+    connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_control_pending_v2 "
                        "ON inbox_outbox(recipient,event_id) WHERE state='PENDING' AND "
                        + _CONTROL_ENVELOPE)
     connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_paused_recipient "
@@ -374,7 +374,7 @@ def _recipient_candidates(
             # timeouts. Merge only their bounded heads, never rank the backlog.
             controls = query(
                 "SELECT " + columns
-                + "FROM inbox_outbox o INDEXED BY inbox_outbox_control_pending "
+                + "FROM inbox_outbox o INDEXED BY inbox_outbox_control_pending_v2 "
                 "LEFT JOIN events e ON e.event_id=o.event_id "
                 "WHERE o.state='PENDING' AND o.recipient=? AND o.event_id>=? AND "
                 + _CONTROL_ENVELOPE + " ORDER BY o.event_id LIMIT ?",
@@ -505,7 +505,10 @@ def _route_pending_locked(
         for event_id, recipient, envelope_json, envelope, event_status, paused, valid_artifacts in prepared:
             last_recipient = recipient
             topic = envelope.get("topic", "")
-            exempt = (isinstance(topic, str) and (topic.startswith("sys/") or topic == "okf/approval")) or event_status == "TIMEOUT_FAILED" or envelope.get("status") == "TIMEOUT_FAILED"
+            control = (isinstance(topic, str) and (
+                topic.startswith("sys/") or topic in ("okf/approval", "okf/dead-letter")
+            )) or envelope.get("status") == "TIMEOUT_FAILED"
+            exempt = control or event_status == "TIMEOUT_FAILED"
             if recipient in blocked_recipients and not exempt:
                 continue
             canonical = json.dumps(
@@ -522,7 +525,19 @@ def _route_pending_locked(
                 continue
             try:
                 _bind_delivery_destination(connection, event_id, recipient, destination)
-                task_id = inbox.enqueue(event_id, recipient, envelope, max_depth=None if exempt else high_water_mark)
+                # The snapshot's SLA status may already be stale. Hold the
+                # source writer reservation through inbox commit and ACK, so a
+                # committed timeout cannot race this last eligibility decision.
+                connection.execute("BEGIN IMMEDIATE")
+                live = connection.execute(
+                    "SELECT status FROM events WHERE event_id=?", (event_id,)
+                ).fetchone()
+                expired = live is not None and live[0] == "TIMEOUT_FAILED" and not control
+                exempt = control or expired
+                task_id = inbox.enqueue(
+                    event_id, recipient, envelope, max_depth=None if exempt else high_water_mark,
+                    expired=expired,
+                )
                 if task_id is None:
                     blocked_recipients.add(recipient)
                     try:
@@ -536,14 +551,22 @@ def _route_pending_locked(
                         raise
                     continue
             except InboxConflict:
+                connection.rollback()
                 if _quarantine_delivery(connection, event_id, recipient, envelope_json,
                                         canonical, digest, "conflicting immutable content"):
                     conflicts.append((event_id, recipient))
                 continue
+            except BaseException:
+                connection.rollback()
+                raise
             # If this fails, retry inserts the same stable key; no source row is
             # acknowledged until the inbox transaction has committed.
-            connection.execute("BEGIN IMMEDIATE")
             try:
+                if expired:
+                    envelope = {**envelope, "status": "TIMEOUT_FAILED", "sla_status": "TIMEOUT_FAILED"}
+                    canonical = json.dumps(envelope, sort_keys=True, separators=(",", ":"),
+                                           ensure_ascii=False, allow_nan=False)
+                    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
                 cursor = connection.execute(
                     "UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? "
                     "WHERE event_id=? AND recipient=? "
@@ -552,6 +575,12 @@ def _route_pending_locked(
                 )
                 if cursor.rowcount:
                     connection.execute("DELETE FROM inbox_outbox_backpressure WHERE event_id=? AND recipient=?", (event_id, recipient))
+                    if expired:
+                        connection.execute(
+                            "INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) "
+                            "VALUES(?,?,'router','timeout_expired','source SLA expired before delivery')",
+                            (event_id, recipient),
+                        )
                 connection.commit()
                 delivered += cursor.rowcount
             except BaseException:
@@ -683,6 +712,15 @@ def _adopt_open_inbox(
         if row is None:
             connection.commit()
             return False
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_destinations'"
+        ).fetchone():
+            bound = connection.execute(
+                "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                (event_id, recipient),
+            ).fetchone()
+            if bound is not None and bound[0] != str(inbox_path):
+                raise ValueError("adoption inbox path does not match bound delivery destination")
         body, digest, token, prior_actor, prior_reason, prior_path = row
         if hashlib.sha256(body.encode("utf-8")).hexdigest() != digest:
             raise ValueError("quarantine digest mismatch")
@@ -714,19 +752,46 @@ def _adopt_open_inbox(
         ).fetchone()
         if reservation is None or reservation[0] != token:
             raise ValueError("adoption reservation changed")
+        live = connection.execute("SELECT status FROM events WHERE event_id=?", (event_id,)).fetchone()
+        topic = envelope.get("topic", "")
+        control = (isinstance(topic, str) and (
+            topic.startswith("sys/") or topic in ("okf/approval", "okf/dead-letter")
+        )) or envelope.get("status") == "TIMEOUT_FAILED"
+        expired = live is not None and live[0] == "TIMEOUT_FAILED" and not control
+        delivered_body, delivered_digest = body, digest
+        if expired:
+            terminal_envelope = {**envelope, "status": "TIMEOUT_FAILED", "sla_status": "TIMEOUT_FAILED"}
+            delivered_body = json.dumps(terminal_envelope, sort_keys=True, separators=(",", ":"),
+                                        ensure_ascii=False, allow_nan=False)
+            delivered_digest = hashlib.sha256(delivered_body.encode("utf-8")).hexdigest()
+        terminal = expired or envelope.get("status") == "TIMEOUT_FAILED"
         try:
             def replace() -> None:
                 inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_adoption_receipts (token TEXT PRIMARY KEY, event_id INTEGER NOT NULL, recipient TEXT NOT NULL, digest TEXT NOT NULL)")
                 receipt = inbox._conn.execute("SELECT event_id,recipient,digest FROM task_adoption_receipts WHERE token=?", (token,)).fetchone()
+                current = inbox._conn.execute("SELECT task_id,envelope_json,status FROM task_inbox WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()
                 if receipt is not None:
                     if tuple(receipt) != (event_id, recipient, digest):
                         raise ValueError("adoption receipt mismatch")
+                    # An adopted inbox receipt can survive a lost source ACK,
+                    # then expire before replay. Keep its original reservation
+                    # digest, but atomically retire the now-obsolete task.
+                    if terminal:
+                        if current is None or current["envelope_json"] not in (body, delivered_body):
+                            raise ValueError("adoption receipt content changed")
+                        if current["envelope_json"] != delivered_body or current["status"] in ("READY", "CLAIMED"):
+                            inbox._conn.execute(
+                                "UPDATE task_inbox SET envelope_json=?,owner=NULL,lease_until_ms=NULL,fence=fence+1,"
+                                "status=CASE WHEN status IN ('READY','CLAIMED') THEN 'CANCELLED' ELSE status END "
+                                "WHERE task_id=?", (delivered_body, current["task_id"]),
+                            )
+                            inbox._audit(current["task_id"], int(time.time()*1000), "router",
+                                         "timeout_expired", {"sla_status": "TIMEOUT_FAILED"})
                     return
-                current = inbox._conn.execute("SELECT task_id,envelope_json,status FROM task_inbox WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()
                 if current is None or current["status"] not in ("READY", "QUARANTINE"):
                     raise _IneligibleAdoption("adoption requires an existing unclaimed READY or QUARANTINE inbox task")
-                inbox._conn.execute("UPDATE task_inbox SET envelope_json=?,status='READY',available_ms=0,owner=NULL,lease_until_ms=NULL,fence=fence+1,consecutive_crashes=0,consecutive_unknown=0 WHERE task_id=?", (body, current["task_id"]))
-                inbox._audit(current["task_id"], int(time.time()*1000), actor, "adopt", {"reason": reason, "token": token, "previous_digest": hashlib.sha256(current["envelope_json"].encode("utf-8")).hexdigest(), "digest": digest})
+                inbox._conn.execute("UPDATE task_inbox SET envelope_json=?,status=?,available_ms=0,owner=NULL,lease_until_ms=NULL,fence=fence+1,consecutive_crashes=0,consecutive_unknown=0 WHERE task_id=?", (delivered_body, "CANCELLED" if terminal else "READY", current["task_id"]))
+                inbox._audit(current["task_id"], int(time.time()*1000), actor, "adopt", {"reason": reason, "token": token, "previous_digest": hashlib.sha256(current["envelope_json"].encode("utf-8")).hexdigest(), "digest": delivered_digest})
                 inbox._conn.execute("INSERT INTO task_adoption_receipts VALUES (?,?,?,?)", (token,event_id,recipient,digest))
             inbox._write(replace)
         except _IneligibleAdoption:
@@ -736,7 +801,7 @@ def _adopt_open_inbox(
             )
             connection.commit()
             raise
-        cursor = connection.execute("UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? WHERE event_id=? AND recipient=? AND state IN ('QUARANTINE','QUARANTINED_DETACHED')", (body,digest,event_id,recipient))
+        cursor = connection.execute("UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? WHERE event_id=? AND recipient=? AND state IN ('QUARANTINE','QUARANTINED_DETACHED')", (delivered_body,delivered_digest,event_id,recipient))
         if cursor.rowcount != 1:
             raise ValueError("adoption source state changed")
         connection.execute("UPDATE inbox_outbox_adoption SET state='ADOPTED' WHERE event_id=? AND recipient=? AND token=?", (event_id,recipient,token))

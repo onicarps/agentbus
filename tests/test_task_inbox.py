@@ -11,6 +11,35 @@ import pytest
 from agentbus.task_inbox import InboxConflict, TaskInbox
 
 
+@pytest.mark.parametrize("code", [13, 95])
+def test_review_initialization_lock_preserves_non_contention_errors(tmp_path, monkeypatch, code):
+    from agentbus import restore_lock
+
+    error = OSError(code, "initialization filesystem error")
+    calls = []
+    def broken_lock(*args, **kwargs):
+        calls.append(args)
+        raise error
+    monkeypatch.setattr(restore_lock, "_lock", broken_lock)
+    # No workspace restore mutex: exercise the initialization retry itself.
+    with pytest.raises(OSError) as caught:
+        TaskInbox(tmp_path / "inbox.db")
+    assert caught.value is error
+    assert len(calls) == 1
+
+
+def test_review_terminal_envelopes_and_legacy_ready_rows_are_not_claimable(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        terminal = inbox.enqueue(1, "codex", {"status": "TIMEOUT_FAILED"})
+        assert inbox.task_details(terminal)["status"] == "CANCELLED"
+        inbox._conn.execute("UPDATE task_inbox SET status='READY' WHERE task_id=?", (terminal,))
+        ordinary = inbox.enqueue(2, "codex", {})
+        claim = inbox.claim("codex", "worker")
+        assert claim.task_id == ordinary
+        assert inbox.complete(claim)
+        assert inbox.claim("codex", "worker") is None
+
+
 def _assert_record_lock_conflict(path, *, length=0, offset=0):
     program = """
 import errno, fcntl, os, sys

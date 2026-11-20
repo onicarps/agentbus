@@ -287,6 +287,10 @@ Never delete `-wal`, `-shm` or `-journal` files to force restore. Use
 
 Restore remains snapshot-bounded: post-snapshot tasks and events are rolled
 back, while issued ID high-water marks are retained to prevent reuse.
+The inbox clock high-water mark is also retained as the maximum of the live
+and snapshot values, including when the snapshot has no clock table or row.
+Restore is not an implicit operator clock reset; backward-clock rejection
+continues to apply after restore and interrupted-swap recovery.
 Operators and external consumers must reconcile post-snapshot effects.
 Aborted staging removes private database copies and their SQLite sidecars;
 the restore journal and durable rollback copies remain for startup recovery.
@@ -329,9 +333,10 @@ DELETE-mode commit and is equivalent to FULL in WAL mode
 TaskInbox uses WAL with `synchronous=FULL`.
 Capture installation and reopening a capture-enabled store select `DELETE`
 instead of non-durable `MEMORY` or `OFF` journaling. Stop publishers before
-installing capture so every writer reopens with this configuration. A Go writer
-opened earlier in MEMORY/OFF mode rejects publication after capture installation;
-reopen it to obtain durable journaling.
+installing capture so every writer reopens with this configuration. Python and
+Go writers opened earlier in MEMORY/OFF mode reject publication after capture
+installation; reopen them to obtain durable journaling. Python rechecks capture
+under the publication/approval writer reservation, closing the installation race.
 Go startup also checks capture under its schema writer reservation before any
 schema or ledger writes. If installation raced journal selection, startup refuses
 with a reopen error rather than writing under the stale unsafe mode.
@@ -358,6 +363,24 @@ switching destinations. Routing and adoption reject shadow-marked inboxes withou
 acknowledging delivery or reserving an adoption decision. Use isolated operational
 copies for routing parity checks.
 
+Routing distinguishes a source work handoff that subsequently expired from an
+explicit control notification (`sys/*`, `okf/approval`, `okf/dead-letter`, or an
+envelope published with `status=TIMEOUT_FAILED`). Controls retain their
+backpressure bypass. A pending work handoff whose source is now
+`TIMEOUT_FAILED` bypasses backpressure only as a terminal delivery: its inbox
+envelope receives `status` and `sla_status` set to `TIMEOUT_FAILED`, and its task
+is `CANCELLED`, never ordinary READY work. Payload and signed identity fields
+are unchanged. The final source status check holds a writer reservation through
+inbox commit and source ACK. This governs pending delivery, not retroactive
+revocation of work already acknowledged as delivered before its SLA expired.
+Inbox claims also exclude legacy READY rows whose envelope says `TIMEOUT_FAILED`;
+explicit timeout notifications remain visible but unclaimable.
+
+If an inbox commit survived a lost source ACK, retry cancels the matching
+receipt and invalidates any issued claim fence before acknowledging expiry.
+Both stores audit this transition. Conflicting immutable content still requires
+quarantine resolution; timeout is not permission to overwrite unrelated work.
+
 Before routing, artifact names, types, UTF-8 sizes and content hashes must match
 the complete `identity_envelope.signed.artifact_digests` set authenticated at
 publication. Missing, extra, duplicate or damaged artifacts are quarantined and
@@ -370,4 +393,23 @@ Adoption also checks the retained artifact set before reserving a decision.
 An invalid adoption destination creates no reservation. Once an inbox write may
 have committed, its reservation remains pinned to the same decision and path;
 retry resumes from the durable receipt without replacing or fencing the task
-again. An ineligible task with no receipt cancels its reservation.
+again, unless source work expired in the meantime, in which case the receipt is
+terminalized and its active claim fenced. Adoption must also match any retained
+delivery destination, not merely a matching task key in another inbox.
+An ineligible task with no receipt cancels its reservation.
+
+### Workspace identity and legacy telemetry cursors
+
+An explicit preferred workspace UUID must match configured signed trust state
+before any identity file is created. Empty or invalid preferences are rejected
+without publishing an ID. The workspace ID file must also match signed trust
+state even when a preference was supplied.
+
+Some legacy workspaces have an independent PostHog UUID and signed AgentID
+UUID. Their coexistence is not authenticated evidence that they identify the
+same workspace. Startup refuses that mismatch without rewriting signed state,
+the ID file, or the nonzero telemetry cursor. Automatic reconciliation is not
+implemented. Preserve all three and obtain an explicitly authorized, resumable
+migration plan; do not delete the cursor, reset it to zero, or relabel it to
+force startup. Telemetry event UUIDs also depend on the exporter workspace ID,
+so a naive ID replacement changes replay deduplication keys.

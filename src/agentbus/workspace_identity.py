@@ -7,16 +7,21 @@ from pathlib import Path
 
 
 def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str:
+    from agentbus.identity import configured, load_trust_state
+
+    if preferred is not None:
+        try:
+            uuid.UUID(preferred)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("workspace_id must be a valid UUID") from exc
+    trusted = load_trust_state(workspace).workspace_id if configured(workspace) else None
+    if trusted is not None and preferred is not None and preferred != trusted:
+        raise ValueError("preferred workspace_id does not match configured trust state")
     state = workspace / ".agentbus"
     state.mkdir(parents=True, exist_ok=True)
     target = state / "workspace_id"
     if not target.exists():
-        if preferred is None:
-            from agentbus.identity import configured, load_trust_state
-
-            if configured(workspace):
-                preferred = load_trust_state(workspace).workspace_id
-        value = preferred or str(uuid.uuid4())
+        value = preferred if preferred is not None else trusted or str(uuid.uuid4())
         try:
             uuid.UUID(value)
         except (ValueError, TypeError, AttributeError) as exc:
@@ -41,11 +46,13 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
         uuid.UUID(value)
     except (ValueError, TypeError, AttributeError) as exc:
         raise ValueError(f"workspace_id in {target} is not a valid UUID: {value!r}") from exc
-    if preferred is None:
-        from agentbus.identity import configured, load_trust_state
-
-        if configured(workspace) and value != load_trust_state(workspace).workspace_id:
-            raise ValueError("workspace identity mismatch between file and trust state")
+    if trusted is not None and value != trusted:
+        # A legacy telemetry UUID has no authenticated binding to the signed
+        # workspace. Preserve both it and its cursor until explicitly reconciled.
+        raise ValueError(
+            "workspace identity mismatch between file and trust state; "
+            "explicit legacy identity/cursor reconciliation is required"
+        )
     if preferred is not None and value != preferred:
         raise ValueError("workspace identity mismatch or empty workspace_id")
     return value

@@ -35,6 +35,147 @@ def publish(store: EventStore, summary: str, **options):
     )[0]
 
 
+@pytest.mark.parametrize("journal", ["MEMORY", "OFF"])
+def test_review_preexisting_unsafe_python_writer_refuses_capture(tmp_path, monkeypatch, journal):
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", journal)
+    with EventStore(tmp_path, auto_prune=False) as stale:
+        with closing(sqlite3.connect(stale.db_path)) as installer:
+            install_capture(installer, [("codex", "agy")])
+        assert stale._conn.execute("PRAGMA journal_mode").fetchone()[0].upper() == journal
+        before = stale._conn.execute("SELECT count(*) FROM events").fetchone()[0]
+        with pytest.raises(RuntimeError, match="durable SQLite journaling"):
+            publish(stale, "must not commit under unsafe journaling")
+        assert not stale._conn.in_transaction
+        assert stale._conn.execute("SELECT count(*) FROM events").fetchone()[0] == before
+        assert stale._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
+        assert stale._conn.execute("SELECT count(*) FROM identity_nonces").fetchone()[0] == 0
+    with EventStore(tmp_path, auto_prune=False) as reopened:
+        assert reopened._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+        event = publish(reopened, "durable after reopen")
+        assert reopened._conn.execute("SELECT event_id FROM inbox_outbox").fetchone()[0] == event.event_id
+
+
+def test_review_adoption_rejects_other_retained_delivery_destination(tmp_path):
+    path, other = tmp_path / "first.db", tmp_path / "second.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "bound adoption")
+        for target in (path, other):
+            with TaskInbox(target, workspace=tmp_path) as inbox:
+                inbox.enqueue(event.event_id, "codex", {"wrong": str(target)})
+        with pytest.raises(InboxConflict):
+            route_pending(store._conn, path, workspace=tmp_path)
+        with TaskInbox(other, workspace=tmp_path) as inbox:
+            before = [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_inbox")]
+        with pytest.raises(ValueError, match="bound delivery destination"):
+            adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=other,
+                              workspace=tmp_path, actor="op", reason="accept")
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox_adoption").fetchone()[0] == 0
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "QUARANTINED_DETACHED"
+        with TaskInbox(other, workspace=tmp_path) as inbox:
+            assert [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_inbox")] == before
+        assert adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path,
+                                 workspace=tmp_path, actor="op", reason="accept")
+
+
+@pytest.mark.parametrize("prior_receipt", ["none", "ready", "claimed"])
+@pytest.mark.parametrize("late_timeout", [False, True])
+def test_review_expired_work_never_becomes_claimable(tmp_path, monkeypatch, prior_receipt, late_timeout):
+    from agentbus import task_outbox
+
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "expires before delivery")
+        original = store._conn.execute("SELECT envelope_json FROM inbox_outbox").fetchone()[0]
+        old_claim = None
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            inbox.enqueue(event.event_id + 1, "codex", {"full": True})
+            if prior_receipt != "none":
+                inbox.enqueue(event.event_id, "codex", json.loads(original))
+            if prior_receipt == "claimed":
+                seed = inbox.claim("codex", "seed")
+                assert inbox.complete(seed)
+                old_claim = inbox.claim("codex", "old-worker")
+                assert old_claim.event_id == event.event_id
+        def expire():
+            store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event.event_id,))
+            store._conn.commit()
+        if late_timeout:
+            bind = task_outbox._bind_delivery_destination
+            def expire_after_snapshot(*args, **kwargs):
+                bind(*args, **kwargs)
+                expire()
+            monkeypatch.setattr(task_outbox, "_bind_delivery_destination", expire_after_snapshot)
+        else:
+            expire()
+        assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1) == 1
+        assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1) == 0
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            task = inbox._conn.execute("SELECT * FROM task_inbox WHERE event_id=?", (event.event_id,)).fetchone()
+            assert task["status"] == "CANCELLED"
+            envelope = json.loads(task["envelope_json"])
+            assert envelope["status"] == envelope["sla_status"] == "TIMEOUT_FAILED"
+            assert envelope["payload"] == json.loads(original)["payload"]
+            assert envelope["identity_envelope"] == json.loads(original)["identity_envelope"]
+            if old_claim is not None:
+                assert not inbox.complete(old_claim)
+            claim = inbox.claim("codex", "worker")
+            if claim is not None:
+                assert claim.event_id != event.event_id
+                assert inbox.complete(claim)
+            assert inbox.claim("codex", "worker") is None
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("boundary", ["route", "adopt", "adopt_receipt"])
+def test_review_timeout_retry_after_inbox_commit_preserves_terminal_receipt(tmp_path, boundary):
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "timeout receipt recovery")
+        if boundary != "route":
+            with TaskInbox(path) as inbox:
+                inbox.enqueue(event.event_id, "codex", {"wrong": True})
+            with pytest.raises(InboxConflict):
+                route_pending(store._conn, path, workspace=tmp_path)
+        def expire():
+            store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event.event_id,))
+            store._conn.commit()
+        def deliver():
+            if boundary == "route":
+                return route_pending(store._conn, path, workspace=tmp_path)
+            return adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path,
+                                     workspace=tmp_path, actor="op", reason="accept")
+        if boundary != "adopt_receipt":
+            expire()
+        store._conn.execute("CREATE TRIGGER interrupt_ack BEFORE UPDATE OF state ON inbox_outbox "
+                            "WHEN NEW.state='DELIVERED' BEGIN SELECT RAISE(ABORT,'lost ACK'); END")
+        store._conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="lost ACK"):
+            deliver()
+        with TaskInbox(path) as inbox:
+            if boundary == "adopt_receipt":
+                old_claim = inbox.claim("codex", "old-worker")
+                assert old_claim is not None
+            else:
+                assert inbox.claim("codex", "worker") is None
+        if boundary == "adopt_receipt":
+            expire()
+        store._conn.execute("DROP TRIGGER interrupt_ack")
+        store._conn.commit()
+        assert deliver()
+        assert not deliver()
+        with TaskInbox(path) as inbox:
+            task = inbox._conn.execute("SELECT envelope_json,status FROM task_inbox").fetchone()
+            assert task["status"] == "CANCELLED"
+            assert json.loads(task["envelope_json"])["sla_status"] == "TIMEOUT_FAILED"
+            assert inbox.claim("codex", "worker") is None
+            if boundary == "adopt_receipt":
+                assert not inbox.complete(old_claim)
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "DELIVERED"
+
+
 @pytest.mark.parametrize("control", ["none", "sys/health", "okf/approval", "envelope_timeout", "live_timeout"])
 @pytest.mark.parametrize("backlog", [2000, 30000])
 def test_routing_page_work_is_bounded_with_saturated_backlog(tmp_path, control, backlog):
@@ -101,9 +242,15 @@ def test_routing_page_work_is_bounded_with_saturated_backlog(tmp_path, control, 
             assert [tuple(row) for row in rows] == expected
             claim = inbox.claim("codex", "worker")
             assert claim.task_id == seed and inbox.complete(claim)
-            if control != "none":
+            if control in ("sys/health", "okf/approval"):
                 claim = inbox.claim("codex", "worker")
                 assert claim.event_id == control_id and inbox.complete(claim)
+            else:
+                assert inbox.claim("codex", "worker") is None
+            if control in ("envelope_timeout", "live_timeout"):
+                assert inbox._conn.execute(
+                    "SELECT status FROM task_inbox WHERE event_id=?", (control_id,)
+                ).fetchone()[0] == "CANCELLED"
         assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1, limit=1) == 1
         assert store._conn.execute(
             "SELECT state FROM inbox_outbox WHERE event_id=1 AND recipient='codex'"
@@ -118,7 +265,7 @@ def test_maximum_routing_page_and_first_legacy_index_migration(tmp_path, legacy_
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         install_capture(store._conn, [("codex", "agy")])
         names = (
-            "inbox_outbox_recipient_pending", "inbox_outbox_control_pending",
+            "inbox_outbox_recipient_pending", "inbox_outbox_control_pending_v2",
             "inbox_outbox_paused_recipient", "inbox_outbox_source_timeout",
         )
         if legacy_indexes:
@@ -1150,15 +1297,19 @@ def test_backpressure_pauses_without_blocking_source_and_resumes(tmp_path: Path)
             claim = inbox.claim("codex", "worker", now_ms=1)
             assert claim is not None and claim.event_id == first.event_id
             assert inbox.complete(claim, now_ms=2)
-        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 0
-        with TaskInbox(tmp_path / "inbox.db") as inbox:
-            claim = inbox.claim("codex", "worker", now_ms=3)
-            assert claim is not None and claim.event_id == third.event_id
-            assert inbox.complete(claim, now_ms=4)
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 1
         with TaskInbox(tmp_path / "inbox.db") as inbox:
-            claim = inbox.claim("codex", "worker", now_ms=5)
+            expired = inbox.task_details(inbox._conn.execute(
+                "SELECT task_id FROM task_inbox WHERE event_id=?", (third.event_id,)
+            ).fetchone()[0])
+            assert expired["status"] == "CANCELLED"
+            assert expired["envelope"]["sla_status"] == "TIMEOUT_FAILED"
+            claim = inbox.claim("codex", "worker", now_ms=3)
             assert claim is not None and claim.event_id == second.event_id
+            assert inbox.complete(claim, now_ms=4)
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", high_water_mark=1) == 0
+        with TaskInbox(tmp_path / "inbox.db") as inbox:
+            assert inbox.claim("codex", "worker", now_ms=5) is None
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 0
     finally:
         store.close()

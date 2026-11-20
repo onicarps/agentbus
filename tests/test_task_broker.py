@@ -6,6 +6,23 @@ from agentbus.task_broker import BrokerClaim, TaskBroker
 from agentbus.task_inbox import TaskInbox
 
 
+def test_review_eviction_error_cannot_orphan_new_claim(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        broker = TaskBroker(inbox)
+        session = broker.open_session("alice")
+        first = inbox.enqueue(1, "alice", {})
+        second = inbox.enqueue(2, "alice", {})
+        assert broker.claim(session, "alice", "worker").claim.task_id == first
+        def interrupted():
+            raise OSError("eviction interrupted")
+        with monkeypatch.context() as patch:
+            patch.setattr(broker, "_evict_inactive_claims", interrupted)
+            with pytest.raises(OSError, match="eviction interrupted"):
+                broker.claim(session, "alice", "worker")
+        assert inbox.task_details(second)["status"] == "READY"
+        assert broker.claim(session, "alice", "worker").claim.task_id == second
+
+
 @pytest.mark.parametrize("transition", ["quarantine", "complete", "recover"])
 def test_broker_evicts_inactive_distinct_tasks_on_next_claim(tmp_path, monkeypatch, transition):
     from agentbus import task_inbox
