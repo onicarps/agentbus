@@ -11,7 +11,7 @@ import pytest
 from agentbus.store import EventStore
 
 
-def test_prune_expired_removes_old_events(tmp_path):
+def test_prune_expired_removes_old_events(tmp_path, cutover_legacy_events):
     store = EventStore(tmp_path, retention_days=7)
     conn = store._conn
     old_ts = (datetime.now(timezone.utc) - timedelta(days=10)).strftime(
@@ -35,6 +35,7 @@ def test_prune_expired_removes_old_events(tmp_path):
         ),
     )
     conn.commit()
+    cutover_legacy_events(store)
 
     removed = store.prune_expired()
     assert removed == 1
@@ -45,7 +46,7 @@ def test_prune_expired_removes_old_events(tmp_path):
 @pytest.mark.parametrize("variable_limit,count", [
     (3, 13), (7, 13), (32766, 32764), (32766, 32765), (32766, 32766), (32766, 32767),
 ])
-def test_prune_respects_connection_variable_limit(tmp_path, variable_limit, count):
+def test_prune_respects_connection_variable_limit(tmp_path, variable_limit, count, cutover_legacy_events):
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         conn = store._conn
         conn.executemany(
@@ -56,6 +57,7 @@ def test_prune_respects_connection_variable_limit(tmp_path, variable_limit, coun
         )
         store._rebuild_counters_locked()
         conn.commit()
+        cutover_legacy_events(store)
         conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, variable_limit)
         assert conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) == variable_limit
         assert store.prune_expired() == count

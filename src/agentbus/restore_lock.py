@@ -7,11 +7,62 @@ import os
 import sqlite3
 import stat
 import sys
+import time
+from contextlib import contextmanager
 from pathlib import Path, PosixPath, WindowsPath
 
 
 class UnsafeRestoreLockError(ValueError):
     """The mutex descriptor is not a trustworthy workspace-local lock."""
+
+
+def inbox_workspace(path: Path) -> Path | None:
+    """Resolve one canonical restore lock domain for an inbox pathname."""
+    path = Path(path).resolve()
+    if path.parent.name == ".agentbus":
+        return path.parent.parent
+    return next((parent for parent in path.parents if (parent / ".agentbus").is_dir()), None)
+
+
+def require_inbox_workspace(path: Path, workspace: Path) -> None:
+    resolved, selected = Path(path).resolve(), Path(workspace).resolve()
+    if not resolved.is_relative_to(selected):
+        raise ValueError("inbox path is outside the selected workspace")
+    canonical = inbox_workspace(resolved)
+    if canonical is not None and canonical != selected:
+        raise ValueError("inbox canonical workspace conflicts with selected restore lock domain")
+
+
+@contextmanager
+def event_store_initialization_lock(workspace: Path):
+    """Serialize cold PRAGMA transitions and migrations, never warm readers."""
+    path = Path(workspace) / ".agentbus" / "events_init.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("event initialization lock must be a regular file without hard links")
+        try:
+            budget_ms = int(os.environ.get("AGENTBUS_SQLITE_BUSY_TIMEOUT") or "0")
+        except ValueError:
+            budget_ms = 0
+        if budget_ms <= 0:
+            budget_ms = 10000 if os.name == "nt" else 5000
+        deadline = time.monotonic() + budget_ms / 1000
+        while True:
+            try:
+                _lock(fd, exclusive=True)
+                break
+            except OSError as exc:
+                if not _is_lock_contention(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("event store initialization lock deadline exceeded") from exc
+                time.sleep(min(0.01, remaining))
+        yield
+    finally:
+        os.close(fd)
 
 
 def _lock(fd: int, *, exclusive: bool) -> None:
@@ -55,6 +106,13 @@ def _acquire(workspace: Path, *, exclusive: bool) -> int:
             "restore_journal.json", "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION"
         )):
             raise RuntimeError("Unresolved restore state requires recovery before opening the database")
+        if not exclusive:
+            from agentbus.task_backup import _fsync_directory
+
+            # A failed final restore sync can leave journal absence visible but
+            # not durable. Persist that absence under the shared lock before
+            # any opener is permitted to create normal SQLite sidecars.
+            _fsync_directory(directory)
         return fd
     except BaseException:
         os.close(fd)

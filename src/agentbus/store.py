@@ -8,7 +8,8 @@ import logging
 import os
 import sqlite3
 import weakref
-from contextlib import ExitStack
+from collections.abc import Callable
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -158,8 +159,17 @@ class EventStore:
             self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
             resources.callback(self._conn.close)
             self._conn.row_factory = sqlite3.Row
-            self._configure_pragmas(allow_unsafe_sqlite=allow_unsafe_sqlite)
-            self._init_schema()
+            if self._schema_current():
+                self._configure_pragmas(allow_unsafe_sqlite=allow_unsafe_sqlite)
+            else:
+                from agentbus.restore_lock import event_store_initialization_lock
+
+                # Journal-mode changes cannot run in a SQLite transaction.
+                # Serialize only cold startup, then reserve the SQLite writer
+                # before inspecting or modifying any migration state.
+                with event_store_initialization_lock(self.workspace):
+                    self._configure_pragmas(allow_unsafe_sqlite=allow_unsafe_sqlite)
+                    self._init_schema()
             # Monitor/TUI hot paths avoid competing for a write lock.
             if auto_prune:
                 try:
@@ -245,7 +255,39 @@ class EventStore:
         self._busy_timeout_ms = busy
 
     def _init_schema(self) -> None:
-        self._conn.executescript(
+        # The version is written last in the migration transaction. Warm
+        # monitor opens need no writer lock, even with a busy source publisher.
+        if self._schema_current():
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._require_durable_capture()
+            if not self._schema_current():
+                self._migrate_schema_locked()
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def _schema_current(self) -> bool:
+        if not self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_version'"
+        ).fetchone():
+            return False
+        row = self._conn.execute(
+            "SELECT version FROM schema_version WHERE component='event_store'"
+        ).fetchone()
+        return row is not None and row[0] >= 21
+
+    def _schema_statements(self, script: str) -> None:
+        # These fixed schema fragments contain no triggers or quoted semicolons.
+        # executescript would implicitly commit the migration's reservation.
+        for statement in script.split(";"):
+            if statement.strip():
+                self._conn.execute(statement)
+
+    def _migrate_schema_locked(self) -> None:
+        self._schema_statements(
             """
             CREATE TABLE IF NOT EXISTS schema_version (
                 component TEXT PRIMARY KEY,
@@ -275,7 +317,6 @@ class EventStore:
             CREATE INDEX IF NOT EXISTS idx_events_topic_id ON events(topic, event_id);
             """
         )
-        self._conn.commit()
         self._migrate_hitl_columns()
         self._migrate_sla_columns()
         self._migrate_trace_columns()
@@ -287,7 +328,6 @@ class EventStore:
             "INSERT INTO schema_version(component, version) VALUES('event_store', 21) "
             "ON CONFLICT(component) DO UPDATE SET version=MAX(version, 21)"
         )
-        self._conn.commit()
 
     def _migrate_fast_ledger(self) -> None:
         """Add the forward hash chain and materialized status projections.
@@ -296,7 +336,7 @@ class EventStore:
         retained as a legacy checkpoint; the first new row chains from its
         deterministic immutable-envelope digest.
         """
-        self._conn.executescript(
+        self._schema_statements(
             """
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
@@ -308,7 +348,6 @@ class EventStore:
             );
             """
         )
-        self._conn.commit()
         self._add_column_if_missing(
             "prev_hash", "ALTER TABLE events ADD COLUMN prev_hash TEXT"
         )
@@ -317,37 +356,29 @@ class EventStore:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_events_hash "
             "ON events(hash) WHERE hash IS NOT NULL"
         )
-        self._conn.commit()
+        checkpoint = self._meta("checkpoint_event_id")
+        if checkpoint is None:
+            row = self._conn.execute(
+                "SELECT * FROM events ORDER BY event_id DESC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                checkpoint_id = 0
+                checkpoint_hash = GENESIS_HASH
+                legacy_checkpoint = "0"
+            else:
+                checkpoint_id = int(row["event_id"])
+                checkpoint_hash = event_digest(
+                    GENESIS_HASH,
+                    self._chain_body_from_row(row, prev_hash=GENESIS_HASH),
+                )
+                legacy_checkpoint = "1"
+            self._set_meta("checkpoint_event_id", str(checkpoint_id))
+            self._set_meta("checkpoint_hash", checkpoint_hash)
+            self._set_meta("checkpoint_legacy", legacy_checkpoint)
 
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            checkpoint = self._meta("checkpoint_event_id")
-            if checkpoint is None:
-                row = self._conn.execute(
-                    "SELECT * FROM events ORDER BY event_id DESC LIMIT 1"
-                ).fetchone()
-                if row is None:
-                    checkpoint_id = 0
-                    checkpoint_hash = GENESIS_HASH
-                    legacy_checkpoint = "0"
-                else:
-                    checkpoint_id = int(row["event_id"])
-                    checkpoint_hash = event_digest(
-                        GENESIS_HASH,
-                        self._chain_body_from_row(row, prev_hash=GENESIS_HASH),
-                    )
-                    legacy_checkpoint = "1"
-                self._set_meta("checkpoint_event_id", str(checkpoint_id))
-                self._set_meta("checkpoint_hash", checkpoint_hash)
-                self._set_meta("checkpoint_legacy", legacy_checkpoint)
-
-            if self._meta("counter_projection_version") != "1":
-                self._rebuild_counters_locked()
-                self._set_meta("counter_projection_version", "1")
-            self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
-            raise
+        if self._meta("counter_projection_version") != "1":
+            self._rebuild_counters_locked()
+            self._set_meta("counter_projection_version", "1")
 
     def _meta(self, key: str) -> str | None:
         row = self._conn.execute(
@@ -437,7 +468,7 @@ class EventStore:
         }
 
     def _migrate_artifacts_table(self) -> None:
-        self._conn.executescript(
+        self._schema_statements(
             """
             CREATE TABLE IF NOT EXISTS artifacts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -458,7 +489,6 @@ class EventStore:
             self._conn.execute("ALTER TABLE artifacts ADD COLUMN sha256 TEXT")
         if "size_bytes" not in artifact_cols:
             self._conn.execute("ALTER TABLE artifacts ADD COLUMN size_bytes INTEGER")
-        self._conn.commit()
 
     def _migrate_identity_columns(self) -> None:
         self._add_column_if_missing(
@@ -473,7 +503,6 @@ class EventStore:
             "verification_reason",
             "ALTER TABLE events ADD COLUMN verification_reason TEXT",
         )
-        self._conn.commit()
 
     def _migrate_scoped_idempotency(self) -> None:
         self._add_column_if_missing(
@@ -485,7 +514,6 @@ class EventStore:
             "ON events(producer_id, scoped_idempotency_key) "
             "WHERE scoped_idempotency_key IS NOT NULL"
         )
-        self._conn.commit()
 
     def _add_column_if_missing(self, column: str, ddl: str) -> bool:
         """Idempotent ADD COLUMN; tolerate concurrent migrators (duplicate column)."""
@@ -516,7 +544,6 @@ class EventStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_events_trace_id ON events(trace_id)"
         )
-        self._conn.commit()
 
     def _migrate_sla_columns(self) -> None:
         self._add_column_if_missing(
@@ -530,7 +557,6 @@ class EventStore:
             "sla_cleared",
             "ALTER TABLE events ADD COLUMN sla_cleared INTEGER NOT NULL DEFAULT 0",
         )
-        self._conn.commit()
 
     def _migrate_hitl_columns(self) -> None:
         self._add_column_if_missing(
@@ -552,7 +578,6 @@ class EventStore:
         self._conn.execute(
             f"UPDATE events SET status = '{STATUS_PUBLISHED}' WHERE status IS NULL OR status = ''"
         )
-        self._conn.commit()
 
     def close(self) -> None:
         try:
@@ -585,11 +610,9 @@ class EventStore:
             return 0
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            expired_rows = self._conn.execute(
-                "SELECT event_id, hash FROM events WHERE timestamp < ? ORDER BY event_id ASC",
-                (cutoff_str,),
-            ).fetchall()
-            if expired_rows and self._conn.execute(
+            self._require_durable_capture()
+            pinned = None
+            if self._conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
             ).fetchone():
                 capture_version = self._conn.execute(
@@ -597,32 +620,31 @@ class EventStore:
                 ).fetchone()
                 if capture_version is None or capture_version[0] != 2:
                     raise sqlite3.IntegrityError("unsupported inbox capture version")
+                from agentbus.task_outbox import _ensure_terminal_capture
+
+                _ensure_terminal_capture(self._conn)
                 pinned = self._conn.execute(
                     "SELECT MIN(event_id) FROM inbox_outbox WHERE state='PENDING'"
                 ).fetchone()[0]
-                if pinned is not None:
-                    expired_rows = [row for row in expired_rows if row["event_id"] < pinned]
-            if not expired_rows:
-                self._conn.commit()
-                return 0
             checkpoint_id = int(self._meta("checkpoint_event_id") or 0)
-            next_id = checkpoint_id + 1
+            checkpoint_hash = self._meta("checkpoint_hash") or GENESIS_HASH
             checkpoint_row = None
-            for row in expired_rows:
-                event_id = int(row["event_id"])
-                if event_id < next_id:
-                    continue
-                if event_id != next_id or row["hash"] is None:
-                    break
-                checkpoint_row = row
-                next_id += 1
-            if checkpoint_row is not None:
-                max_prunable_id = int(checkpoint_row["event_id"])
-            elif all(row["hash"] is None for row in expired_rows):
-                max_prunable_id = int(expired_rows[-1]["event_id"])
-            else:
-                max_prunable_id = checkpoint_id
-            expired_ids = [int(row["event_id"]) for row in expired_rows if int(row["event_id"]) <= max_prunable_id]
+            expired_ids = []
+            with closing(self._conn.execute("SELECT * FROM events ORDER BY event_id ASC")) as rows:
+                for row in rows:
+                    event_id = int(row["event_id"])
+                    if row["timestamp"] >= cutoff_str or (pinned is not None and event_id >= pinned):
+                        break
+                    if event_id == checkpoint_id and self._meta("checkpoint_legacy") == "1":
+                        if event_digest(GENESIS_HASH, self._chain_body_from_row(row, prev_hash=GENESIS_HASH)) != checkpoint_hash:
+                            break
+                    if event_id > checkpoint_id:
+                        if (row["prev_hash"] != checkpoint_hash or row["hash"] is None
+                                or event_digest(checkpoint_hash, self._chain_body_from_row(row)) != row["hash"]):
+                            break
+                        checkpoint_row = row
+                        checkpoint_hash = row["hash"]
+                    expired_ids.append(event_id)
             if not expired_ids:
                 self._conn.commit()
                 return 0
@@ -660,8 +682,6 @@ class EventStore:
                 self._set_meta("checkpoint_event_id", str(checkpoint_row["event_id"]))
                 self._set_meta("checkpoint_hash", str(checkpoint_row["hash"]))
                 self._set_meta("checkpoint_legacy", "0")
-            elif all(row["hash"] is None for row in expired_rows) and max_prunable_id > checkpoint_id:
-                self._set_meta("checkpoint_event_id", str(max_prunable_id))
             for row in removed:
                 self._counter("total_events", -row["total"])
                 self._counter(f"topic.{row['topic']}", -row["total"])
@@ -719,19 +739,19 @@ class EventStore:
             event = self._authoritative_event_from_row(row)
             if event is None:
                 continue
-            cur = self._conn.execute(
-                """
-                UPDATE events SET status = ?
-                WHERE event_id = ? AND status = ? AND sla_cleared = 0
-                  AND sla_deadline IS NOT NULL AND sla_deadline < ?
-                """,
-                (STATUS_TIMEOUT_FAILED, event.event_id, STATUS_PUBLISHED, now),
-            )
-            if cur.rowcount != 1:
-                self._conn.commit()
-                continue
-            self._counter("sla_active", -1)
-            self._conn.commit()
+            class _NoLongerExpired(Exception):
+                pass
+
+            def transition() -> None:
+                cur = self._conn.execute(
+                    "UPDATE events SET status = ? "
+                    "WHERE event_id = ? AND status = ? AND sla_cleared = 0 "
+                    "AND sla_deadline IS NOT NULL AND sla_deadline < ?",
+                    (STATUS_TIMEOUT_FAILED, event.event_id, STATUS_PUBLISHED, now),
+                )
+                if cur.rowcount != 1:
+                    raise _NoLongerExpired
+                self._counter("sla_active", -1)
             dead_letter_payload = validate_payload(
                 DEAD_LETTER_TOPIC,
                 {
@@ -744,15 +764,19 @@ class EventStore:
                     ),
                 },
             )
-            self.publish(
-                topic=DEAD_LETTER_TOPIC,
-                producer_id="agentbus",
-                schema_version=event.schema_version,
-                payload=dead_letter_payload,
-                causation_id=event.event_id,
-                skip_intercept=True,
-                skip_rbac=True,
-            )
+            try:
+                self.publish(
+                    topic=DEAD_LETTER_TOPIC,
+                    producer_id="agentbus",
+                    schema_version=event.schema_version,
+                    payload=dead_letter_payload,
+                    causation_id=event.event_id,
+                    skip_intercept=True,
+                    skip_rbac=True,
+                    _before_insert=transition,
+                )
+            except _NoLongerExpired:
+                continue
             timed_out.append(event.event_id)
         return timed_out
 
@@ -774,7 +798,6 @@ class EventStore:
             """,
             (event_id,),
         )
-        self._conn.commit()
 
     def _sla_deadline_from_now(self, minutes: int) -> str:
         return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime(
@@ -826,6 +849,7 @@ class EventStore:
         action: dict | None = None,
         auto_sign: bool = True,
         signing_key_path: Path | None = None,
+        _before_insert: Callable[[], None] | None = None,
     ) -> tuple[Event, bool]:
         """Return (event, duplicate)."""
         self._require_durable_capture()
@@ -937,7 +961,7 @@ class EventStore:
                 """,
                 (producer_id, idempotency_key, idempotency_key),
             ).fetchone()
-        elif verification_status != "verified":
+        elif verification_status != "verified" and _before_insert is None:
             # Advisory content deduplication predates AgentID and cannot consume
             # or authorize a signed nonce.  Sending an identical signed envelope
             # is a replay, not a successful duplicate; let the transactional
@@ -964,9 +988,6 @@ class EventStore:
             if duplicate is None:
                 raise _identity_error()("403 Forbidden: unverified_duplicate_record")
             return duplicate, True
-
-        if causation_id is not None:
-            self._clear_sla(causation_id)
 
         event_status = status or STATUS_PUBLISHED
         event_pending_until = pending_until
@@ -1006,6 +1027,12 @@ class EventStore:
                 # Capture may have been installed since this connection opened
                 # or even since the precheck. Installation needs the same lock.
                 self._require_durable_capture()
+                if _before_insert is not None:
+                    # Internal workflow transitions and their notices share
+                    # this writer reservation, commit and rollback.
+                    _before_insert()
+                if causation_id is not None:
+                    self._clear_sla(causation_id)
                 ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 checkpoint_id = int(self._meta("checkpoint_event_id") or 0)
                 checkpoint_hash = self._meta("checkpoint_hash") or GENESIS_HASH
@@ -1529,19 +1556,15 @@ class EventStore:
         if event.status not in (STATUS_PENDING,):
             raise ValueError(f"event_not_pending: {event_id} status={event.status}")
 
-        cur = self._conn.execute(
-            """
-            UPDATE events
-            SET status = ?, pending_until = NULL, rejection_reason = ?
-            WHERE event_id = ? AND status = ?
-            """,
-            (STATUS_REJECTED, reason, event_id, STATUS_PENDING),
-        )
-        if cur.rowcount != 1:
-            self._conn.commit()
-            raise ValueError(f"event_not_pending: {event_id}")
-        self._counter("pending_approval", -1)
-        self._conn.commit()
+        def transition() -> None:
+            cur = self._conn.execute(
+                "UPDATE events SET status = ?, pending_until = NULL, rejection_reason = ? "
+                "WHERE event_id = ? AND status = ?",
+                (STATUS_REJECTED, reason, event_id, STATUS_PENDING),
+            )
+            if cur.rowcount != 1:
+                raise ValueError(f"event_not_pending: {event_id}")
+            self._counter("pending_approval", -1)
 
         notice_payload = {
             "from": "hitl",
@@ -1560,6 +1583,7 @@ class EventStore:
             causation_id=event_id,
             skip_intercept=True,
             skip_rbac=True,
+            _before_insert=transition,
         )
         return {
             "event_id": event_id,

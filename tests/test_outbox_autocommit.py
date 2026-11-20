@@ -8,6 +8,7 @@ from contextlib import closing
 import pytest
 
 from agentbus.store import EventStore
+from agentbus.identity import bootstrap_workspace_identity, enroll_identity
 from agentbus.task_inbox import InboxConflict, TaskInbox
 from agentbus.task_outbox import (
     adopt_quarantined,
@@ -23,14 +24,14 @@ pytestmark = pytest.mark.skipif(sys.version_info < (3, 12), reason="native autoc
 @pytest.mark.parametrize("decision", ["redrive", "discard", "adopt", "interrupted_adopt"])
 def test_raw_autocommit_conflict_recovery_is_committed_and_unlocked(tmp_path, decision):
     inbox_path = tmp_path / "inbox.db"
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, "agy", capabilities=("message",), topics=("okf/handoff",))
     with EventStore(tmp_path, auto_prune=False) as store:
         install_capture(store._conn, [("codex", "agy")])
-        event_id = store._conn.execute(
-            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
-            "VALUES('okf/handoff','agy','2026-01-01','1.0',?,'PUBLISHED','verified')",
-            (json.dumps({"from": "agy", "to": "codex", "summary": "work"}),),
-        ).lastrowid
-        store._conn.commit()
+        event_id = store.publish(
+            topic="okf/handoff", producer_id="agy", schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": "work"}, skip_rbac=True,
+        )[0].event_id
         source = store.db_path
     with TaskInbox(inbox_path) as inbox:
         inbox.enqueue(event_id, "codex", {"wrong": True})

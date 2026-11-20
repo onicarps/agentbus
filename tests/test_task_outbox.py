@@ -23,12 +23,12 @@ def verified_sender(tmp_path: Path, request) -> None:
     enroll_identity(tmp_path, "agy", capabilities=("message",), topics=("okf/handoff",))
 
 
-def publish(store: EventStore, summary: str, **options):
+def publish(store: EventStore, summary: str, *, recipient: str = "codex", **options):
     return store.publish(
         topic="okf/handoff",
         producer_id="agy",
         schema_version="1.0",
-        payload={"from": "agy", "to": "codex", "summary": summary},
+        payload={"from": "agy", "to": recipient, "summary": summary},
         skip_rbac=True,
         skip_intercept=True,
         **options,
@@ -186,7 +186,8 @@ def test_routing_page_work_is_bounded_with_saturated_backlog(tmp_path, control, 
         install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
         with TaskInbox(path) as inbox:
             seed = inbox.enqueue(backlog + 3, "codex", {})
-        envelope = json.dumps({"topic": "okf/handoff", "payload": {}})
+        # Synthetic scheduling records, not unsigned executable handoffs.
+        envelope = json.dumps({"topic": "test/queue", "payload": {}})
         store._conn.execute("BEGIN")
         store._conn.executemany(
             "INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,'codex',?)",
@@ -195,7 +196,7 @@ def test_routing_page_work_is_bounded_with_saturated_backlog(tmp_path, control, 
         store._conn.execute("INSERT INTO inbox_outbox_backpressure VALUES(1,'codex','BACKPRESSURE_PAUSED')")
         control_id = backlog + 1
         if control != "none":
-            body = {"topic": control if "/" in control else "okf/handoff", "payload": {}}
+            body = {"topic": control if "/" in control else "test/queue", "payload": {}}
             if control == "envelope_timeout":
                 body["status"] = "TIMEOUT_FAILED"
             if control == "live_timeout":
@@ -273,7 +274,7 @@ def test_maximum_routing_page_and_first_legacy_index_migration(tmp_path, legacy_
                 store._conn.execute(f"DROP INDEX {name}")
         with TaskInbox(path) as inbox:
             inbox.enqueue(30001, "codex", {})
-        body = json.dumps({"topic": "okf/handoff", "payload": {"body": "x" * 1024}})
+        body = json.dumps({"topic": "test/queue", "payload": {"body": "x" * 1024}})
         store._conn.execute("BEGIN")
         store._conn.executemany(
             "INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,'codex',?)",
@@ -329,7 +330,7 @@ def test_bounded_routing_preserves_reference_round_robin_and_control_order(tmp_p
         store._conn.execute("BEGIN")
         for event_id in range(1, 1061):
             recipient = f"worker-{rng.randrange(30):02}"
-            topic = rng.choice(["okf/handoff"] * 4 + ["sys/health", "okf/approval"])
+            topic = rng.choice(["test/queue"] * 4 + ["sys/health", "okf/approval"])
             body = {"topic": topic, "payload": {}}
             if event_id % 17 == 0:
                 body["status"] = "TIMEOUT_FAILED"
@@ -1727,9 +1728,11 @@ def test_router_distinguishes_signed_artifacts_from_legacy_and_unsigned_metadata
         store._conn.execute("UPDATE inbox_outbox SET envelope_json=?", (json.dumps(envelope),))
         store._conn.commit()
         path = tmp_path / "inbox.db"
-        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == int(representation == "legacy")
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 0
         assert store._conn.execute("SELECT state FROM inbox_outbox WHERE event_id=?", (event.event_id,)).fetchone()[0] == (
-            "DELIVERED" if representation == "legacy" else "QUARANTINED_DETACHED")
+            "QUARANTINED_DETACHED")
+        with TaskInbox(path) as inbox:
+            assert inbox.claim("codex", "worker") is None
 
 
 def test_adoption_does_not_replace_claimed_task(tmp_path: Path) -> None:
@@ -1759,7 +1762,7 @@ def test_adoption_does_not_replace_claimed_task(tmp_path: Path) -> None:
         store.close()
 
 
-def test_prune_waits_for_every_legacy_fanout_recipient(tmp_path: Path) -> None:
+def test_prune_waits_for_every_legacy_fanout_recipient(tmp_path: Path, cutover_legacy_events) -> None:
     store = EventStore(tmp_path, retention_days=1, auto_prune=False)
     try:
         install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
@@ -1779,12 +1782,14 @@ def test_prune_waits_for_every_legacy_fanout_recipient(tmp_path: Path) -> None:
             [(event_id, recipient, envelope) for recipient in ("codex", "factory")],
         )
         store._conn.commit()
-        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", limit=1) == 1
+        cutover_legacy_events(store)
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", limit=1) == 0
         assert store.prune_expired() == 0
         assert store.get_event(event_id) is not None
-        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", limit=1) == 1
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db", limit=1) == 0
         assert store.prune_expired() == 1
         assert store.get_event(event_id) is None
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox_quarantine").fetchone()[0] == 2
     finally:
         store.close()
 
@@ -1797,13 +1802,7 @@ def test_paused_recipient_does_not_starve_other_recipient(tmp_path: Path) -> Non
         path = tmp_path / "inbox.db"
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=path, high_water_mark=1) == 1
         publish(store, "newer")
-        payload = json.dumps({"from": "agy", "to": "factory", "summary": "other"})
-        cursor = store._conn.execute(
-            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
-            ("okf/handoff", "agy", "2026-01-01T00:00:00Z", "1.0", payload, "PUBLISHED", "verified"),
-        )
-        other_id = cursor.lastrowid
-        store._conn.commit()
+        other_id = publish(store, "other", recipient="factory").event_id
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=path, limit=1, high_water_mark=1) == 1
         with TaskInbox(path) as inbox:
             claim = inbox.claim("factory", "worker", now_ms=1)
@@ -1834,12 +1833,7 @@ def test_paused_recipients_rotate_with_single_row_page(tmp_path: Path) -> None:
         install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
         for text in ("first", "second"):
             for recipient in ("codex", "factory"):
-                payload = json.dumps({"from": "agy", "to": recipient, "summary": text})
-                store._conn.execute(
-                    "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
-                    ("okf/handoff", "agy", "2026-01-01T00:00:00Z", "1.0", payload, "PUBLISHED", "verified"),
-                )
-        store._conn.commit()
+                publish(store, text, recipient=recipient)
         path = tmp_path / "inbox.db"
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=path, high_water_mark=1) == 2
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 2

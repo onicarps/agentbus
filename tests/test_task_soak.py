@@ -16,18 +16,15 @@ from agentbus.task_outbox import install_capture, route_pending
 
 
 def _insert(store: EventStore, number: int) -> None:
-    store._conn.execute(
-        "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
-        "VALUES(?,?,?,?,?,?,?)",
-        ("okf/handoff", "agy", "2026-01-01T00:00:00Z", "1.0",
-         json.dumps({"from": "agy", "to": "codex", "summary": f"task {number}"}),
-         "PUBLISHED", "verified"),
+    store.publish(
+        topic="okf/handoff", producer_id="agy", schema_version="1.0",
+        payload={"from": "agy", "to": "codex", "summary": f"task {number}"},
+        skip_rbac=True, skip_intercept=True,
     )
-    store._conn.commit()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires SIGKILL")
-def test_kill_after_inbox_commit_before_source_ack(tmp_path: Path) -> None:
+def test_kill_after_inbox_commit_before_source_ack(tmp_path: Path, signed_handoff) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     try:
         install_capture(store._conn, [("codex", "agy")])
@@ -99,7 +96,7 @@ def test_failed_audit_rolls_back_transition(tmp_path: Path, operation: str) -> N
         assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation=?", (operation,)).fetchone()[0] == 0
 
 
-def test_burst_drains_without_losing_keys(tmp_path: Path) -> None:
+def test_burst_drains_without_losing_keys(tmp_path: Path, signed_handoff) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     inbox_path = tmp_path / "inbox.db"
     try:
@@ -131,7 +128,7 @@ def test_burst_drains_without_losing_keys(tmp_path: Path) -> None:
         store.close()
 
 
-def test_concurrent_capture_and_routing_parity_multiple_cycles(tmp_path: Path, monkeypatch) -> None:
+def test_concurrent_capture_and_routing_parity_multiple_cycles(tmp_path: Path, monkeypatch, signed_handoff) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -176,12 +173,12 @@ def test_concurrent_capture_and_routing_parity_multiple_cycles(tmp_path: Path, m
             with closing(sqlite3.connect(store.db_path, timeout=30)) as conn:
                 for number in range(start, start + 25):
                     for recipient in ("codex", "pi"):
+                        payload = {"from": "agy", "to": recipient, "summary": f"task {number}"}
                         conn.execute(
-                            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
-                            "VALUES(?,?,?,?,?,?,?)",
+                            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status,identity_envelope) "
+                            "VALUES(?,?,?,?,?,?,?,?)",
                             ("okf/handoff", "agy", "2026-01-01", "1.0",
-                             json.dumps({"from": "agy", "to": recipient, "summary": f"task {number}"}),
-                             "PUBLISHED", "verified"),
+                             json.dumps(payload), "PUBLISHED", "verified", json.dumps(signed_handoff(payload))),
                         )
                     conn.commit()
                     if number == start:

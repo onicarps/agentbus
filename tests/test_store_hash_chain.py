@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from click.testing import CliRunner
 
@@ -149,17 +149,22 @@ def test_status_uses_transactional_counters_and_tracks_workflow_changes(tmp_path
     store.close()
 
 
-def test_prune_advances_checkpoint_and_rebuilds_counters(tmp_path):
-    store = EventStore(tmp_path, retention_days=7, auto_prune=False)
-    first = _publish(store, "old")
+def test_prune_advances_checkpoint_and_rebuilds_counters(tmp_path, monkeypatch):
+    from agentbus import store as store_module
+
+    class OldDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) - timedelta(days=10)
+
+    store = EventStore(tmp_path, retention_days=0, auto_prune=False)
+    # Timestamp participates in the hash. Publish an actually old envelope;
+    # rewriting its timestamp is tampering, not a valid retention fixture.
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "datetime", OldDatetime)
+        first = _publish(store, "old")
     second = _publish(store, "new")
-    old_ts = (datetime.now(timezone.utc) - timedelta(days=10)).strftime(
-        "%Y-%m-%dT%H:%M:%SZ"
-    )
-    store._conn.execute(
-        "UPDATE events SET timestamp = ? WHERE event_id = ?", (old_ts, first.event_id)
-    )
-    store._conn.commit()
+    store.retention_days = 7
 
     assert store.prune_expired() == 1
     status = store.status()

@@ -8,6 +8,31 @@ import pytest
 
 
 @pytest.fixture
+def signed_handoff(tmp_path):
+    """Real signatures for raw-SQL capture/chaos fixtures."""
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity, sign_event_envelope
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, "agy", capabilities=("message",), topics=("okf/handoff",))
+    def sign(payload):
+        return sign_event_envelope(tmp_path, topic="okf/handoff", producer_id="agy",
+                                   schema_version="1.0", payload=payload)
+    return sign
+
+
+@pytest.fixture
+def cutover_legacy_events():
+    """Run the real cutover on explicitly unhashed, pre-chain test fixtures."""
+    def migrate(store):
+        store._conn.execute("DELETE FROM schema_version WHERE component='event_store'")
+        store._conn.execute("DELETE FROM meta WHERE key IN "
+                            "('checkpoint_event_id','checkpoint_hash','checkpoint_legacy')")
+        store._conn.commit()
+        store._init_schema()
+    return migrate
+
+
+@pytest.fixture
 def sqlite_contention(monkeypatch):
     """Release a real writer only after the operation observes SQLITE_BUSY."""
     @contextmanager

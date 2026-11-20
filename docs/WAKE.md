@@ -259,8 +259,13 @@ IDs. `verify-chain` still reports numeric `gaps` for diagnostics, but a gap
 alone does not invalidate an otherwise linked chain. Missing predecessors
 and altered event bodies are rejected.
 Both resolved restore targets, events and inbox, must remain inside the locked
-workspace and must not alias `.agentbus/restore.lock`. Recovery rejects unsafe
+workspace and must not alias `.agentbus/restore.lock`. A nested inbox must use
+its nearest canonical workspace lock, not an explicit parent workspace's lock;
+backup, restore and inbox construction enforce the same domain. Recovery rejects unsafe
 targets and records manual intervention before touching either database.
+Restore also checks the destination UUID against configured signed trust state
+without rewriting either identity. A cross-workspace override does not authorize
+repairing a legacy/signed identity mismatch.
 An unresolved snapshot delivery or adoption retains its destination binding,
 including when the inbox commit already completed. Restore refuses a different
 inbox path rather than clearing bindings or receipts. Complete/reconcile those
@@ -289,12 +294,19 @@ Never delete `-wal`, `-shm` or `-journal` files to force restore. Use
 Restore remains snapshot-bounded: post-snapshot tasks and events are rolled
 back, while issued ID high-water marks are retained to prevent reuse.
 The inbox clock high-water mark is also retained as the maximum of the live
-and snapshot values, including when the snapshot has no clock table or row.
+and snapshot values within one recovery generation, including when the snapshot
+has no clock table or row. A newer explicitly accepted live recovery generation
+keeps its own watermark, wall/continuous sample and boot identity together,
+including an operator-accepted backward correction.
 Restore is not an implicit operator clock reset; backward-clock rejection
 continues to apply after restore and interrupted-swap recovery.
 Operators and external consumers must reconcile post-snapshot effects.
 Aborted staging removes private database copies and their SQLite sidecars;
 the restore journal and durable rollback copies remain for startup recovery.
+On POSIX, cooperating Python and Go openers sync journal absence under the shared
+restore lock before admitting database writers. A failed completion-directory
+sync blocks startup until that sync can succeed. This ordering is not a claim
+of physical power-loss testing or unsupported filesystem guarantees.
 Shadow inboxes are initialized and marked privately before a no-replace
 publication, so an existing destination is never overwritten. Native atomic
 no-replace moves on Linux, macOS and Windows avoid a two-hard-link interruption
@@ -320,6 +332,8 @@ an actor with database schema or file access remains trusted. On platforms
 without a readable boot identity, reset detection fails closed and may require
 operator recovery. Explicit `now_ms` inputs are a trusted internal test hook;
 production callers must use system time.
+macOS boot detection uses the kernel's `kern.bootsessionuuid` when available;
+native macOS verification remains pending.
 
 For shadow parity, `since_event_id` is an exclusive event creation baseline
 applied to events, outbox, and inbox alike. An approval published later for an
@@ -344,6 +358,12 @@ under the publication/approval writer reservation, closing the installation race
 Go startup also checks capture under its schema writer reservation before any
 schema or ledger writes. If installation raced journal selection, startup refuses
 with a reopen error rather than writing under the stale unsafe mode.
+Python warm opens use the committed schema version without migration writes.
+Cold opens serialize PRAGMA setup using a bounded initialization mutex and
+commit real schema migrations atomically, recording the version last.
+Rejection/SLA timeout status, counters and notice publication share a writer
+transaction; a failed notice leaves the source transition retryable. Parent SLA
+clearance likewise commits only with the response insert.
 Capture installation, routing and adoption check the source connection's actual
 journal mode against the WAL runtime guard before source writes. Rollback modes
 remain usable, and the explicit development environment override remains available.
@@ -357,7 +377,8 @@ this does not backfill events or delete previously captured rows.
 Routing and quarantine adoption require the source connection's main database
 to resolve to that workspace's `.agentbus/events.db`. An explicit
 `TaskInbox(path, workspace=workspace)` requires the resolved inbox path to stay
-inside the workspace, before taking its restore lock.
+inside the workspace and agree with its nearest canonical lock domain, before
+taking its restore lock.
 Routing holds a shared restore lock across the source snapshot, inbox commit and
 source acknowledgment, even for raw SQLite callers. Each attempted delivery is
 durably bound to its resolved inbox path before enqueue; interrupted delivery
@@ -384,14 +405,21 @@ If an inbox commit survived a lost source ACK, retry cancels the matching
 receipt and invalidates any issued claim fence before acknowledging expiry.
 Both stores audit this transition. Conflicting immutable content still requires
 quarantine resolution; timeout is not permission to overwrite unrelated work.
+The source retains terminal status per delivery before pruning, including for
+quarantined handoffs. Redrive/adoption after pruning cannot make timed-out work
+executable. A terminal inbox envelope also cannot redrive to READY. Existing
+captures gain this metadata on install, routing, adoption or retention; terminal
+state already lost before this upgrade requires historical reconciliation.
 
 Before routing, artifact names, types, UTF-8 sizes and content hashes must match
 the complete `identity_envelope.signed.artifact_digests` set authenticated at
 publication. Missing, extra, duplicate or damaged artifacts are quarantined and
 audited as `artifact_digest_mismatch`, without delivery. Detached events use
 their retained artifact copy after source pruning. This is not fresh signature
-or authorization verification; legacy captures without an identity envelope
-remain legacy, and unsigned digest metadata is not an authenticated declaration.
+or authorization verification. Legacy handoff captures without a persisted
+verified identity envelope are quarantined, not implicitly authorized; neither
+redrive nor adoption bypasses that rule. Unsigned digest metadata is not an
+authenticated declaration.
 Adoption also checks the retained artifact set before reserving a decision.
 
 An invalid adoption destination creates no reservation. Once an inbox write may
@@ -401,6 +429,9 @@ again, unless source work expired in the meantime, in which case the receipt is
 terminalized and its active claim fenced. Adoption must also match any retained
 delivery destination, not merely a matching task key in another inbox.
 An ineligible task with no receipt cancels its reservation.
+
+The [assignment 63952 implementation ledger](plans/2026-11-20-restore-routing-integrity-63952.md)
+records claim dispositions, inherited review backlog and deferred platform gates.
 
 ### Workspace identity and legacy telemetry cursors
 

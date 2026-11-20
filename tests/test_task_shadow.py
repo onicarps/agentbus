@@ -111,7 +111,7 @@ def test_shadow_refuses_unsupported_atomic_publication_without_fallback(tmp_path
     assert not target.exists()
 
 
-def test_parity_oracle_routes_and_detects_damage(tmp_path: Path) -> None:
+def test_parity_oracle_routes_and_detects_damage(tmp_path: Path, signed_handoff) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     path = tmp_path / "shadow.db"
     try:
@@ -124,8 +124,9 @@ def test_parity_oracle_routes_and_detects_damage(tmp_path: Path) -> None:
                 if number == 1:
                     payload["resume"] = {"event_id": 1}
                 store._conn.execute(
-                    "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
-                    ("okf/handoff", "agy", "2026-01-01", "1.0", json.dumps(payload), "PUBLISHED", "verified"),
+                    "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status,identity_envelope) VALUES(?,?,?,?,?,?,?,?)",
+                    ("okf/handoff", "agy", "2026-01-01", "1.0", json.dumps(payload), "PUBLISHED", "verified",
+                     json.dumps(signed_handoff(payload))),
                 )
         store._conn.commit()
         for _ in range(6):
@@ -198,14 +199,15 @@ def test_shadow_detects_unexpected_capture(tmp_path: Path) -> None:
         store.close()
 
 
-def test_watermark_and_route_archetypes(tmp_path: Path) -> None:
+def test_watermark_and_route_archetypes(tmp_path: Path, signed_handoff) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     path = tmp_path / "shadow.db"
     try:
         def insert(payload: dict, status: str = "PUBLISHED", verification: str = "verified") -> int:
             cursor = store._conn.execute(
-                "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
-                ("okf/handoff", "agy", "2026-01-01", "1.0", json.dumps(payload), status, verification),
+                "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status,identity_envelope) VALUES(?,?,?,?,?,?,?,?)",
+                ("okf/handoff", "agy", "2026-01-01", "1.0", json.dumps(payload), status, verification,
+                 json.dumps(signed_handoff(payload)) if verification == "verified" else None),
             )
             return cursor.lastrowid
 
@@ -267,7 +269,7 @@ def test_shadow_initialization_cleans_up_on_failure(tmp_path, monkeypatch):
     initialize_shadow(path)
 
 
-def test_shadow_matches_sqlite_json_and_whitespace(tmp_path: Path) -> None:
+def test_shadow_matches_sqlite_json_and_whitespace(tmp_path: Path, signed_handoff) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     path = tmp_path / "shadow.db"
     try:
@@ -287,8 +289,9 @@ def test_shadow_matches_sqlite_json_and_whitespace(tmp_path: Path) -> None:
             '{"from":"agy","to":"codex","summary":"work\\u0000tail"}',
         ):
             store._conn.execute(
-                "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
-                ("okf/handoff", "agy", "2026-01-01", "1.0", payload, "PUBLISHED", "verified"),
+                "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status,identity_envelope) VALUES(?,?,?,?,?,?,?,?)",
+                ("okf/handoff", "agy", "2026-01-01", "1.0", payload, "PUBLISHED", "verified",
+                 json.dumps(signed_handoff(json.loads(payload))) if "NaN" not in payload else None),
             )
         store._conn.commit()
         route_pending(store._conn, workspace=tmp_path, inbox_path=path, limit=100, high_water_mark=1000)

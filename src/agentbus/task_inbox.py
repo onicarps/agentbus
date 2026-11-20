@@ -60,6 +60,8 @@ def _darwin_continuous_time() -> float:
 
 def _boot_id() -> str | None:
     """Return a stable boot identity, or None when it cannot be established."""
+    if sys.platform == "darwin":
+        return _darwin_boot_id()
     try:
         value = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         if value:
@@ -73,6 +75,26 @@ def _boot_id() -> str | None:
     except OSError:
         pass
     return None
+
+
+def _darwin_boot_id() -> str | None:
+    """Read the kernel's per-boot UUID, never infer identity from uptime."""
+    import ctypes
+    import uuid
+
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        query = lib.sysctlbyname
+        query.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                          ctypes.c_void_p, ctypes.c_size_t]
+        query.restype = ctypes.c_int
+        buffer = ctypes.create_string_buffer(128)
+        size = ctypes.c_size_t(len(buffer))
+        if query(b"kern.bootsessionuuid", buffer, ctypes.byref(size), None, 0) != 0:
+            return None
+        return "boot-session:" + str(uuid.UUID(buffer.value.decode("ascii")))
+    except (OSError, AttributeError, UnicodeError, ValueError):
+        return None
 
 
 class InboxConflict(ValueError):
@@ -100,15 +122,13 @@ class TaskInbox:
         require_safe_sqlite(allow_unsafe_sqlite=allow_unsafe_sqlite)
         path = Path(path)
         resolved_path = path.resolve()
+        from agentbus.restore_lock import inbox_workspace, require_inbox_workspace
+
         if workspace is not None:
             self.workspace = Path(workspace).resolve()
-            if not resolved_path.is_relative_to(self.workspace):
-                raise ValueError("inbox path is outside the selected workspace")
-        elif resolved_path.parent.name == ".agentbus":
-            self.workspace = resolved_path.parent.parent
+            require_inbox_workspace(resolved_path, self.workspace)
         else:
-            self.workspace = next((parent for parent in resolved_path.parents
-                                   if (parent / ".agentbus").is_dir()), None)
+            self.workspace = inbox_workspace(resolved_path)
         self._restore_lock_fd: int | None = None
         self._resources = ExitStack()
         # No callback retains the inbox. SQLite closes before the lifetime lock,
@@ -874,7 +894,8 @@ class TaskInbox:
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status='READY',available_ms=?,consecutive_crashes=0,consecutive_unknown=0 "
-                    "WHERE task_id=? AND status IN ('QUARANTINE','POISON_QUARANTINE')",
+                    "WHERE task_id=? AND status IN ('QUARANTINE','POISON_QUARANTINE') "
+                    "AND COALESCE(json_extract(envelope_json,'$.status'),'') <> 'TIMEOUT_FAILED'",
                     (now, task_id),
                 ).rowcount
                 == 1

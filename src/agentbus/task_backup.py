@@ -253,6 +253,9 @@ def _validate_restore_preflight(
         raise ValueError("events path must be inside the locked workspace")
     if not inbox.is_relative_to(workspace):
         raise ValueError("inbox path must be inside the locked workspace")
+    from agentbus.restore_lock import require_inbox_workspace
+
+    require_inbox_workspace(inbox, workspace)
     _reject_restore_lock_target(workspace, events, inbox)
     if not events.is_file() or not inbox.is_file() or os.path.samefile(events, inbox):
         raise ValueError("events and inbox must be distinct existing files")
@@ -264,6 +267,12 @@ def _validate_restore_preflight(
         destination_id = (state / "workspace_id").read_text(encoding="utf-8").strip()
     except OSError:
         destination_id = ""
+    from agentbus.identity import configured, load_trust_state
+
+    if configured(workspace):
+        trusted_id = load_trust_state(workspace, update_high_water=False).workspace_id
+        if destination_id != trusted_id:
+            raise ValueError("workspace identity mismatch; explicit legacy identity/cursor reconciliation is required")
     if not allow_cross_workspace_restore and (
         not isinstance(source_id, str) or not source_id.strip()
         or not destination_id or source_id != destination_id
@@ -292,6 +301,9 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
 
     if events_path.parent.name != ".agentbus" or not inbox_path.is_relative_to(events_path.parent.parent):
         raise ValueError("backup databases must belong to the same workspace")
+    from agentbus.restore_lock import require_inbox_workspace
+
+    require_inbox_workspace(inbox_path, events_path.parent.parent)
     lock_fd = acquire_shared_restore_lock(events_path.parent.parent)
     staging = None
     try:
@@ -649,6 +661,35 @@ def _preserve_live_inbox_sequence(live: Path, staged: Path) -> None:
     with closing(sqlite3.connect(staged)) as conn:
         conn.execute("ATTACH DATABASE ? AS live", (str(live),))
         with conn:
+            live_tables = {row[0] for row in conn.execute("SELECT name FROM live.sqlite_master WHERE type='table'")}
+            live_sample = None
+            staged_sample = None
+            if "task_clock_sample" in live_tables:
+                conn.row_factory = sqlite3.Row
+                live_sample = conn.execute("SELECT * FROM live.task_clock_sample WHERE id=1").fetchone()
+                if conn.execute("SELECT 1 FROM main.sqlite_master WHERE name='task_clock_sample'").fetchone():
+                    staged_sample = conn.execute("SELECT * FROM main.task_clock_sample WHERE id=1").fetchone()
+            def generation(sample):
+                return sample["recovery_generation"] if sample is not None and "recovery_generation" in sample.keys() else 0
+            live_generation, staged_generation = generation(live_sample), generation(staged_sample)
+            # A deliberate operator recovery can lower the watermark. Keep its
+            # accepted clock and generation together; MAX applies only within
+            # the same generation, not across an accepted clock correction.
+            use_live = live_sample is not None and live_generation >= staged_generation
+            if use_live:
+                conn.execute("CREATE TABLE IF NOT EXISTS main.task_clock_sample "
+                             "(id INTEGER PRIMARY KEY CHECK(id=1), wall REAL NOT NULL, mono REAL NOT NULL)")
+                columns = {row[1] for row in conn.execute("PRAGMA main.table_info(task_clock_sample)")}
+                for name, ddl in (("boot_id", "TEXT"), ("recovery_generation", "INTEGER NOT NULL DEFAULT 0")):
+                    if name not in columns:
+                        conn.execute(f"ALTER TABLE main.task_clock_sample ADD COLUMN {name} {ddl}")
+                conn.execute(
+                    "INSERT INTO main.task_clock_sample(id,wall,mono,boot_id,recovery_generation) VALUES(1,?,?,?,?) "
+                    "ON CONFLICT(id) DO UPDATE SET wall=excluded.wall,mono=excluded.mono,"
+                    "boot_id=excluded.boot_id,recovery_generation=excluded.recovery_generation",
+                    (live_sample["wall"], live_sample["mono"],
+                     live_sample["boot_id"] if "boot_id" in live_sample.keys() else None, live_generation),
+                )
             if conn.execute(
                 "SELECT 1 FROM live.sqlite_master WHERE type='table' AND name='task_clock'"
             ).fetchone():
@@ -657,9 +698,12 @@ def _preserve_live_inbox_sequence(live: Path, staged: Path) -> None:
                     "CREATE TABLE IF NOT EXISTS main.task_clock "
                     "(id INTEGER PRIMARY KEY CHECK(id=1), high_water_ms INTEGER NOT NULL)"
                 )
+                merge = ("excluded.high_water_ms" if live_generation > staged_generation
+                         else "high_water_ms" if live_generation < staged_generation
+                         else "MAX(high_water_ms,excluded.high_water_ms)")
                 conn.execute(
                     "INSERT INTO main.task_clock SELECT id,high_water_ms FROM live.task_clock WHERE id=1 "
-                    "ON CONFLICT(id) DO UPDATE SET high_water_ms=MAX(high_water_ms,excluded.high_water_ms)"
+                    f"ON CONFLICT(id) DO UPDATE SET high_water_ms={merge}"
                 )
             conn.execute(
                 "UPDATE main.task_inbox SET fence=MAX(fence, COALESCE("
@@ -813,7 +857,10 @@ def recover_interrupted_restore(
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events path is outside locked workspace"])
         if not inbox.is_relative_to(workspace):
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["inbox path is outside locked workspace"])
+        from agentbus.restore_lock import require_inbox_workspace
+
         try:
+            require_inbox_workspace(inbox, workspace)
             _reject_restore_lock_target(workspace, events, inbox)
         except ValueError as exc:
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, [str(exc)])

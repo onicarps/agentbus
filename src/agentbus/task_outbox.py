@@ -54,6 +54,38 @@ def _routing_indexes(connection: sqlite3.Connection) -> None:
                        "ON inbox_outbox_backpressure(recipient,event_id)")
     connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_source_timeout "
                        "ON events(event_id) WHERE status='TIMEOUT_FAILED'")
+    _ensure_terminal_capture(connection)
+
+
+def _ensure_terminal_capture(connection: sqlite3.Connection) -> None:
+    """Add terminal retention to existing captures without resetting them."""
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_terminal'"
+    ).fetchone():
+        return
+    connection.execute("SAVEPOINT terminal_capture")
+    try:
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_terminal (
+            event_id INTEGER NOT NULL, recipient TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status='TIMEOUT_FAILED'), PRIMARY KEY(recipient,event_id))""")
+        connection.execute(
+            "INSERT OR IGNORE INTO inbox_outbox_terminal "
+            "SELECT e.event_id,o.recipient,'TIMEOUT_FAILED' FROM events e "
+            "JOIN inbox_outbox o ON o.event_id=e.event_id WHERE e.status='TIMEOUT_FAILED'"
+        )
+        for operation, predicate in (("UPDATE OF status", "NEW"), ("DELETE", "OLD")):
+            name = "inbox_capture_timeout_" + predicate.lower()
+            connection.execute(f"""CREATE TRIGGER IF NOT EXISTS {name}
+                BEFORE {operation} ON events WHEN {predicate}.status='TIMEOUT_FAILED'
+                AND EXISTS(SELECT 1 FROM inbox_outbox WHERE event_id={predicate}.event_id)
+                BEGIN INSERT OR IGNORE INTO inbox_outbox_terminal
+                    SELECT {predicate}.event_id,recipient,'TIMEOUT_FAILED' FROM inbox_outbox
+                    WHERE event_id={predicate}.event_id; END""")
+        connection.execute("RELEASE terminal_capture")
+    except BaseException:
+        connection.execute("ROLLBACK TO terminal_capture")
+        connection.execute("RELEASE terminal_capture")
+        raise
 
 
 def install_capture(
@@ -273,6 +305,26 @@ def _artifact_set_matches(envelope: dict, artifacts: list[dict]) -> bool:
     return isinstance(signed, dict) and signed.get("artifact_digests") == actual
 
 
+def _handoff_identity_missing(envelope: dict) -> bool:
+    if envelope.get("topic") != "okf/handoff":
+        return False
+    identity = envelope.get("identity_envelope")
+    return (
+        envelope.get("verification_status") != "verified"
+        or not isinstance(identity, dict)
+        or not isinstance(identity.get("signed"), dict)
+        or not isinstance(identity.get("signature"), str)
+    )
+
+
+def _source_timed_out(connection: sqlite3.Connection, event_id: int, recipient: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM events WHERE event_id=? AND status='TIMEOUT_FAILED' "
+        "UNION ALL SELECT 1 FROM inbox_outbox_terminal WHERE event_id=? AND recipient=? LIMIT 1",
+        (event_id, event_id, recipient),
+    ).fetchone() is not None
+
+
 def _quarantine_delivery(
     connection: sqlite3.Connection, event_id: int, recipient: str,
     original: str, canonical: str, digest: str, reason: str,
@@ -401,7 +453,16 @@ def _recipient_candidates(
                 "ORDER BY e.event_id LIMIT ?",
                 (cutoff, recipient, limit),
             )
-            for row in merge(controls, timeouts, key=lambda row: row[0]):
+            retained_timeouts = query(
+                "SELECT " + columns
+                + "FROM inbox_outbox_terminal t CROSS JOIN inbox_outbox o "
+                "LEFT JOIN events e ON e.event_id=o.event_id "
+                "WHERE t.recipient=? AND t.event_id>=? AND o.event_id=t.event_id "
+                "AND o.recipient=t.recipient AND o.state='PENDING' "
+                "ORDER BY t.event_id LIMIT ?",
+                (recipient, cutoff, limit),
+            )
+            for row in merge(controls, timeouts, retained_timeouts, key=lambda row: row[0]):
                 if row[0] not in priority_ids:
                     priority_ids.add(row[0])
                     yield (*row, True)
@@ -531,6 +592,10 @@ def _route_pending_locked(
                 allow_nan=False,
             )
             digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if _handoff_identity_missing(envelope):
+                _quarantine_delivery(connection, event_id, recipient, envelope_json,
+                                     canonical, digest, "missing_verified_identity_envelope")
+                continue
             if not valid_artifacts:
                 _quarantine_delivery(connection, event_id, recipient, envelope_json,
                                      canonical, digest, "artifact_digest_mismatch")
@@ -541,10 +606,7 @@ def _route_pending_locked(
                 # source writer reservation through inbox commit and ACK, so a
                 # committed timeout cannot race this last eligibility decision.
                 connection.execute("BEGIN IMMEDIATE")
-                live = connection.execute(
-                    "SELECT status FROM events WHERE event_id=?", (event_id,)
-                ).fetchone()
-                expired = live is not None and live[0] == "TIMEOUT_FAILED" and not control
+                expired = _source_timed_out(connection, event_id, recipient) and not control
                 exempt = control or expired
                 task_id = inbox.enqueue(
                     event_id, recipient, envelope, max_depth=None if exempt else high_water_mark,
@@ -713,6 +775,7 @@ def _adopt_open_inbox(
 ) -> bool:
     connection.execute("BEGIN IMMEDIATE")
     try:
+        _ensure_terminal_capture(connection)
         row = connection.execute(
             "SELECT q.envelope_json,q.envelope_digest,a.token,a.actor,a.reason,a.inbox_path "
             "FROM inbox_outbox_quarantine q JOIN inbox_outbox o USING(event_id,recipient) "
@@ -737,6 +800,8 @@ def _adopt_open_inbox(
         if hashlib.sha256(body.encode("utf-8")).hexdigest() != digest:
             raise ValueError("quarantine digest mismatch")
         envelope = json.loads(body)
+        if _handoff_identity_missing(envelope):
+            raise ValueError("missing verified identity envelope; explicit legacy reconciliation is required")
         if not _artifact_set_matches(envelope, envelope["payload"].get("artifacts", [])):
             raise ValueError("artifact_digest_mismatch")
         if token is None:
@@ -764,12 +829,11 @@ def _adopt_open_inbox(
         ).fetchone()
         if reservation is None or reservation[0] != token:
             raise ValueError("adoption reservation changed")
-        live = connection.execute("SELECT status FROM events WHERE event_id=?", (event_id,)).fetchone()
         topic = envelope.get("topic", "")
         control = (isinstance(topic, str) and (
             topic.startswith("sys/") or topic in ("okf/approval", "okf/dead-letter")
         )) or envelope.get("status") == "TIMEOUT_FAILED"
-        expired = live is not None and live[0] == "TIMEOUT_FAILED" and not control
+        expired = _source_timed_out(connection, event_id, recipient) and not control
         delivered_body, delivered_digest = body, digest
         if expired:
             terminal_envelope = {**envelope, "status": "TIMEOUT_FAILED", "sla_status": "TIMEOUT_FAILED"}
