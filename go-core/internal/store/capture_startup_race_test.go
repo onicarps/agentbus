@@ -15,11 +15,14 @@ import (
 
 var captureDriverID atomic.Uint64
 
-// Instrument only the read boundary, not SQLite's real locking or writes.
+// Observe migration boundaries and inject query errors without replacing
+// SQLite's real locking or writes.
 type captureReadDriver struct {
 	driver.Driver
 	afterRead  func()
 	beforeRead func(context.Context, driver.Conn)
+	beforeExec func(context.Context, driver.Conn, string)
+	queryError func(string) error
 }
 
 func (d *captureReadDriver) Open(name string) (driver.Conn, error) {
@@ -36,10 +39,18 @@ type captureReadConn struct {
 }
 
 func (c *captureReadConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if c.owner.beforeExec != nil {
+		c.owner.beforeExec(ctx, c.Conn, query)
+	}
 	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
 }
 
 func (c *captureReadConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if c.owner.queryError != nil {
+		if err := c.owner.queryError(query); err != nil {
+			return nil, err
+		}
+	}
 	if c.owner.beforeRead != nil && strings.Contains(query, "SELECT count(*) FROM sqlite_master") {
 		c.owner.beforeRead(ctx, c.Conn)
 	}

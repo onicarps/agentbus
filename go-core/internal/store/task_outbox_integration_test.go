@@ -3,35 +3,278 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"modernc.org/sqlite"
 )
 
 // Pause Open at its configure/schema boundary, then run the actual capture
-// installer on another live connection. The stale connection must not perform
-// even its schema_version upsert under MEMORY/OFF.
+// installer on another live connection. Startup may upgrade the stale connection
+// rather than refuse it, but every migration write must be durable and atomic.
 func TestCaptureInstalledDuringOpenCannotWriteUnsafeSchema(t *testing.T) {
-	python := os.Getenv("AGENTBUS_INBOX_TEST_PYTHON")
-	if python == "" {
+	if os.Getenv("AGENTBUS_INBOX_TEST_PYTHON") == "" {
+		t.Skip("set AGENTBUS_INBOX_TEST_PYTHON to run cross-runtime integration")
+	}
+	for _, mode := range []string{"MEMORY", "OFF"} {
+		for _, failure := range []string{"none", "write", "commit"} {
+			t.Run(mode+"/"+failure, func(t *testing.T) {
+				t.Setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+				workspace := t.TempDir()
+				initial, err := Open(workspace)
+				if err != nil {
+					t.Fatal(err)
+				}
+				path := initial.dbPath
+				if _, _, err := initial.Publish(context.Background(), PublishRequest{
+					Topic: "test", ProducerID: "codex", Payload: map[string]any{"kept": true},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := initial.db.Exec(`UPDATE schema_version SET version=20;
+DROP INDEX idx_events_hash;
+INSERT INTO identity_nonces VALUES('key','nonce','2026-11-21',1);
+INSERT INTO identity_key_high_water VALUES('key','2026-11-21');`); err != nil {
+					t.Fatal(err)
+				}
+				if err := initial.Close(); err != nil {
+					t.Fatal(err)
+				}
+				probe := &captureReadDriver{Driver: &sqlite.Driver{}}
+				name := fmt.Sprintf("capture-migration-%d", captureDriverID.Add(1))
+				sql.Register(name, probe)
+				db, err := sql.Open(name, path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				db.SetMaxOpenConns(1)
+				stale := &EventStore{db: db}
+				t.Setenv("AGENTBUS_SQLITE_JOURNAL", mode)
+				if err := stale.configurePRAGMAs(); err != nil {
+					t.Fatal(err)
+				}
+				var actual string
+				if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&actual); err != nil || !strings.EqualFold(actual, mode) {
+					t.Fatalf("fixture did not retain %s: %s %v", mode, actual, err)
+				}
+				runPythonCapture(t, path, false)
+				if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&actual); err != nil || !strings.EqualFold(actual, mode) {
+					t.Fatalf("installer changed stale connection's mode: %s %v", actual, err)
+				}
+				if _, err := db.Exec(`PRAGMA busy_timeout=0`); err != nil {
+					t.Fatal(err)
+				}
+				fixture, err := sql.Open("sqlite", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer fixture.Close()
+				if _, err := fixture.Exec(`PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA;
+INSERT INTO inbox_outbox VALUES(1,'codex','{"kept":true}','retained-digest','DELIVERED');`); err != nil {
+					t.Fatal(err)
+				}
+				beforeSchema := schemaSnapshot(t, db)
+				preserved := func() []string {
+					return queryStrings(t, db, `SELECT json_array(event_id,payload,hash) FROM events
+UNION ALL SELECT json_array(key_id,nonce,timestamp,event_id) FROM identity_nonces
+UNION ALL SELECT json_array(key_id,max_timestamp) FROM identity_key_high_water
+UNION ALL SELECT json_array(event_id,recipient,envelope_json,envelope_digest,state) FROM inbox_outbox
+UNION ALL SELECT json_array(recipient,sender) FROM inbox_capture_routes
+UNION ALL SELECT json_array(singleton,version) FROM inbox_capture_meta
+UNION ALL SELECT json_array(key,value) FROM meta
+UNION ALL SELECT json_array(name,value) FROM counters ORDER BY 1`)
+				}
+				beforeState := preserved()
+				if failure == "write" {
+					if _, err := db.Exec(`CREATE TEMP TRIGGER stop_version BEFORE UPDATE ON schema_version
+BEGIN SELECT RAISE(ABORT,'injected migration abort'); END`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				reservations, writes, captureChecks := 0, 0, 0
+				probe.beforeExec = func(ctx context.Context, conn driver.Conn, query string) {
+					if strings.TrimSpace(query) == "ROLLBACK" {
+						return
+					}
+					if strings.TrimSpace(query) == "BEGIN IMMEDIATE" {
+						reservations++
+					} else {
+						writes++
+					}
+					assertDurableMigrationConnection(t, ctx, conn)
+				}
+				reader, err := sql.Open("sqlite", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reader.Close()
+				reader.SetMaxOpenConns(1)
+				probe.afterRead = func() {
+					captureChecks++
+					runPythonCapture(t, path, true)
+					if failure == "commit" {
+						if _, err := reader.Exec(`BEGIN; SELECT version FROM schema_version`); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				err = stale.initSchema()
+				probe.beforeExec, probe.afterRead = nil, nil
+				if failure == "none" && err != nil {
+					t.Fatal(err)
+				}
+				if failure == "write" && (err == nil || !strings.Contains(err.Error(), "injected migration abort")) {
+					t.Fatalf("migration did not report write error: %v", err)
+				}
+				if failure == "commit" && (err == nil || !strings.Contains(err.Error(), "SQLITE_BUSY")) {
+					t.Fatalf("migration did not report blocked commit: %v", err)
+				}
+				if failure == "commit" {
+					if _, err := reader.Exec(`ROLLBACK`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if reservations != 1 || writes == 0 || captureChecks != 1 {
+					t.Fatalf("unobserved migration: reservations=%d writes=%d captureChecks=%d",
+						reservations, writes, captureChecks)
+				}
+				if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&actual); err != nil || actual != "delete" {
+					t.Fatalf("migration did not retain DELETE: %s %v", actual, err)
+				}
+				if after := preserved(); !reflect.DeepEqual(beforeState, after) {
+					t.Fatalf("migration changed retained state:\nbefore %v\nafter %v", beforeState, after)
+				}
+				wantVersion := 21
+				if failure != "none" {
+					wantVersion = 20
+					if after := schemaSnapshot(t, db); !reflect.DeepEqual(beforeSchema, after) {
+						t.Fatalf("aborted migration changed schema:\nbefore %v\nafter %v", beforeSchema, after)
+					}
+				} else {
+					after := queryStrings(t, db, `SELECT json_array(type,name,sql) FROM sqlite_master
+WHERE name!='idx_events_hash' ORDER BY type,name`)
+					if !reflect.DeepEqual(beforeSchema, after) {
+						t.Fatalf("migration changed existing capture schema:\nbefore %v\nafter %v", beforeSchema, after)
+					}
+					if err := stale.configurePRAGMAs(); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&actual); err != nil || actual != "delete" {
+						t.Fatalf("post-migration configuration lost durable mode: %s %v", actual, err)
+					}
+				}
+				var version int
+				if err := db.QueryRow(`SELECT version FROM schema_version WHERE component='event_store'`).Scan(&version); err != nil {
+					t.Fatal(err)
+				}
+				if version != wantVersion {
+					t.Fatalf("schema version=%d, want %d", version, wantVersion)
+				}
+				var indexes int
+				if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name='idx_events_hash'`).Scan(&indexes); err != nil {
+					t.Fatal(err)
+				}
+				if (indexes == 1) != (failure == "none") {
+					t.Fatalf("schema/index migration was not atomic: %d", indexes)
+				}
+				var integrity string
+				if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
+					t.Fatalf("integrity=%s err=%v", integrity, err)
+				}
+				// Even an aborted startup must release its reservation for the real
+				// installer. Successful startup must retain capture on reopen.
+				runPythonCapture(t, path, false)
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reopened, err := Open(workspace)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reopened.Close()
+				if err := reopened.db.QueryRow(`PRAGMA journal_mode`).Scan(&actual); err != nil || actual != "delete" {
+					t.Fatalf("reopen lost durable mode: %s %v", actual, err)
+				}
+				if _, _, err := reopened.Publish(context.Background(), PublishRequest{
+					Topic: "okf/handoff", ProducerID: "agy",
+					Payload: map[string]any{"from": "agy", "to": "codex", "summary": "unsigned"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				var count int
+				if err := reopened.db.QueryRow(`SELECT count(*) FROM inbox_outbox`).Scan(&count); err != nil || count != 1 {
+					t.Fatalf("unsigned publication bypassed capture gate: count=%d err=%v", count, err)
+				}
+				t.Logf("requested=%s failure=%s durable=DELETE reservations=%d writes=%d captureChecks=%d",
+					mode, failure, reservations, writes, captureChecks)
+			})
+		}
+	}
+}
+
+func runPythonCapture(t *testing.T, path string, expectLocked bool) {
+	t.Helper()
+	runPythonStore(t, path, `import sqlite3, sys
+from agentbus.task_outbox import install_capture
+connection = sqlite3.connect(sys.argv[1], timeout=0)
+try:
+    install_capture(connection, [("codex", "agy")])
+except sqlite3.OperationalError as error:
+    assert sys.argv[2] == "true", error
+    assert error.sqlite_errorcode & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED), error
+else:
+    assert sys.argv[2] == "false", "installer acquired startup's writer reservation"
+finally:
+    connection.close()
+`, fmt.Sprint(expectLocked))
+}
+
+func runPythonStore(t *testing.T, path, script string, args ...string) {
+	t.Helper()
+	source, err := filepath.Abs("../../../src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Getenv("AGENTBUS_INBOX_TEST_PYTHON"),
+		append([]string{"-c", script, path}, args...)...)
+	cmd.Env = append(os.Environ(), "PYTHONPATH="+source)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Python capture: %v: %s", err, output)
+	}
+}
+
+func TestPythonCaptureInstallFailureKeepsStartupAtomic(t *testing.T) {
+	if os.Getenv("AGENTBUS_INBOX_TEST_PYTHON") == "" {
 		t.Skip("set AGENTBUS_INBOX_TEST_PYTHON to run cross-runtime integration")
 	}
 	for _, mode := range []string{"MEMORY", "OFF"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
-			workspace := t.TempDir()
-			initial, err := Open(workspace)
+			initial, err := Open(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}
 			path := initial.dbPath
-			if _, err := initial.db.Exec(`UPDATE schema_version SET version=20`); err != nil {
+			if _, err := initial.db.Exec(`UPDATE schema_version SET version=20; DROP INDEX idx_events_hash`); err != nil {
 				t.Fatal(err)
 			}
-			initial.Close()
-			db, err := sql.Open("sqlite", path)
+			if err := initial.Close(); err != nil {
+				t.Fatal(err)
+			}
+			probe := &captureReadDriver{Driver: &sqlite.Driver{}}
+			name := fmt.Sprintf("failed-capture-%d", captureDriverID.Add(1))
+			sql.Register(name, probe)
+			db, err := sql.Open(name, path)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -42,41 +285,104 @@ func TestCaptureInstalledDuringOpenCannotWriteUnsafeSchema(t *testing.T) {
 			if err := stale.configurePRAGMAs(); err != nil {
 				t.Fatal(err)
 			}
-			source, err := filepath.Abs("../../../src")
-			if err != nil {
-				t.Fatal(err)
-			}
-			cmd := exec.Command(python, "-c", `import sqlite3, sys
+			before := schemaSnapshot(t, db)
+			runPythonStore(t, path, `import sqlite3, sys
 from agentbus.task_outbox import install_capture
-with sqlite3.connect(sys.argv[1]) as connection:
+connection = sqlite3.connect(sys.argv[1], timeout=0)
+denied = []
+def authorize(action, *args):
+    if action == sqlite3.SQLITE_CREATE_TRIGGER:
+        denied.append(action)
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+connection.set_authorizer(authorize)
+try:
     install_capture(connection, [("codex", "agy")])
-`, path)
-			cmd.Env = append(os.Environ(), "PYTHONPATH="+source)
-			if output, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("concurrent capture installation: %v: %s", err, output)
+except sqlite3.DatabaseError as error:
+    assert error.sqlite_errorcode == sqlite3.SQLITE_AUTH, error
+else:
+    raise AssertionError("capture installation did not hit denied DDL")
+finally:
+    connection.set_authorizer(None)
+assert denied
+assert not connection.in_transaction
+assert connection.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE 'inbox_%'").fetchone()[0] == 0
+connection.close()
+`)
+			if after := schemaSnapshot(t, db); !reflect.DeepEqual(before, after) {
+				t.Fatalf("failed Python installation changed schema: %v %v", before, after)
 			}
-			if err := stale.initSchema(); err == nil || !strings.Contains(err.Error(), "reopen") {
-				t.Fatalf("unsafe startup schema write not refused: %v", err)
+			writes := 0
+			probe.beforeExec = func(ctx context.Context, conn driver.Conn, query string) {
+				if query != "ROLLBACK" {
+					writes++
+					assertDurableMigrationConnection(t, ctx, conn)
+				}
 			}
-			var version int
-			if err := db.QueryRow(`SELECT version FROM schema_version WHERE component='event_store'`).Scan(&version); err != nil {
+			if err := stale.initSchema(); err != nil {
 				t.Fatal(err)
 			}
-			if version != 20 {
-				t.Fatalf("unsafe schema write changed version to %d", version)
+			probe.beforeExec = nil
+			var version, indexes int
+			if err := db.QueryRow(`SELECT version FROM schema_version`).Scan(&version); err != nil || version != 21 {
+				t.Fatalf("migration version=%d err=%v", version, err)
 			}
-			var integrity string
-			if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
-				t.Fatalf("integrity=%s err=%v", integrity, err)
+			if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name='idx_events_hash'`).Scan(&indexes); err != nil || indexes != 1 || writes == 0 {
+				t.Fatalf("migration did not finish: indexes=%d writes=%d err=%v", indexes, writes, err)
 			}
-			db.Close()
-			reopened, err := Open(workspace)
-			if err != nil {
+			// Rolled-back capture does not permanently disable the user's
+			// capture-free mode; retrying the real installer remains possible.
+			if err := stale.configurePRAGMAs(); err != nil {
 				t.Fatal(err)
 			}
-			reopened.Close()
+			var actual string
+			if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&actual); err != nil || !strings.EqualFold(actual, mode) {
+				t.Fatalf("capture-free configuration=%s err=%v", actual, err)
+			}
+			runPythonCapture(t, path, false)
 		})
 	}
+}
+
+func assertDurableMigrationConnection(t *testing.T, ctx context.Context, conn driver.Conn) {
+	t.Helper()
+	for query, want := range map[string]driver.Value{"PRAGMA journal_mode": "delete", "PRAGMA synchronous": int64(3)} {
+		rows, err := conn.(driver.QueryerContext).QueryContext(ctx, query, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value := make([]driver.Value, 1)
+		err = rows.Next(value)
+		closeErr := rows.Close()
+		if err != nil || closeErr != nil || value[0] != want {
+			t.Fatalf("%s=%v, want %v: read=%v close=%v", query, value[0], want, err, closeErr)
+		}
+	}
+}
+
+func queryStrings(t *testing.T, db *sql.DB, query string) []string {
+	t.Helper()
+	rows, err := db.Query(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var result []string
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			t.Fatal(err)
+		}
+		result = append(result, value)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func schemaSnapshot(t *testing.T, db *sql.DB) []string {
+	return queryStrings(t, db, `SELECT json_array(type,name,sql) FROM sqlite_master ORDER BY type,name`)
 }
 
 func TestPreexistingUnjournaledWriterRejectsInstalledCapture(t *testing.T) {

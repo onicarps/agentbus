@@ -373,6 +373,13 @@ class TaskInbox:
             initialize()
         else:
             self._write(initialize)
+        if not self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='task_active'"
+        ).fetchone():
+            self._write(lambda: self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS task_active ON task_inbox(recipient) "
+                "WHERE status IN ('READY','CLAIMED')"
+            ))
         triggers = {row[0] for row in self._conn.execute(
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN "
             "('task_clock_audit_no_update', 'task_clock_audit_no_delete', "
@@ -532,8 +539,9 @@ class TaskInbox:
                                 "router", "timeout_expired", {"sla_status": "TIMEOUT_FAILED"})
                 return int(existing["task_id"])
             if not terminal and max_depth is not None and self._conn.execute(
-                "SELECT count(*) FROM task_inbox WHERE recipient=? AND status IN ('READY','CLAIMED')",
-                (recipient,),
+                "SELECT count(*) FROM (SELECT 1 FROM task_inbox "
+                "WHERE recipient=? AND status IN ('READY','CLAIMED') LIMIT ?)",
+                (recipient, min(max_depth, (1 << 63) - 1)),
             ).fetchone()[0] >= max_depth:
                 return None
             cursor = self._conn.execute(
