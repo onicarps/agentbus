@@ -80,10 +80,20 @@ class TaskBroker:
         }
 
     def _authorize(self, session: str, capability: BrokerClaim) -> Claim:
-        self._evict_inactive_claims()
         if session not in self._sessions or self._claims.get(capability.claim_token) != (session, capability.claim):
             raise PermissionError("invalid session or claim capability")
-        return capability.claim
+        claim = capability.claim
+        # Heartbeats authorize one capability, not every active task. Bulk
+        # eviction remains on claim acquisition; the inbox still checks the
+        # lease and fence transactionally after acquiring its writer lock.
+        row = self._inbox._conn.execute(
+            "SELECT owner,fence FROM task_inbox WHERE task_id=? AND status='CLAIMED'",
+            (claim.task_id,),
+        ).fetchone()
+        if row is None or tuple(row) != (claim.owner, claim.fence):
+            self._claims.pop(capability.claim_token, None)
+            raise PermissionError("invalid session or claim capability")
+        return claim
 
     def renew(self, session: str, capability: BrokerClaim, *, lease_ms: int) -> bool:
         claim = self._authorize(session, capability)

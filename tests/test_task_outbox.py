@@ -1115,13 +1115,17 @@ def test_detached_artifacts_survive_redrive_within_retention(
             inbox.enqueue(event.event_id, "codex", {"different": True})
         with pytest.raises(InboxConflict):
             route_pending(store._conn, workspace=tmp_path, inbox_path=tmp_path / "inbox.db")
+        assert store.prune_expired() == 1
+        assert store._conn.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
+        assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
         assert redrive_quarantined(
             store._conn, event.event_id, "codex", actor="operator", reason="new inbox"
         )
         path = tmp_path / "inbox.db"
-        retained = store._conn.execute("SELECT envelope_json FROM inbox_outbox").fetchone()[0]
         with TaskInbox(path) as inbox:
-            inbox._conn.execute("UPDATE task_inbox SET envelope_json=?", (retained,))
+            inbox._conn.execute("DELETE FROM task_audit WHERE task_id IN (SELECT task_id FROM task_inbox)")
+            inbox._conn.execute("DELETE FROM task_inbox")
+            assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 1
         with TaskInbox(path) as inbox:
             claim = inbox.claim("codex", "worker", now_ms=0)

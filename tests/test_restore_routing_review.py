@@ -466,6 +466,11 @@ def test_existing_capture_gains_terminal_retention_without_reinstall(tmp_path, m
             inbox.enqueue(event.event_id, "codex", {"wrong": True})
         with pytest.raises(InboxConflict):
             route_pending(store._conn, path, workspace=tmp_path)
+        # Simulate the complete older capture schema, not a corrupted current
+        # schema whose pending-timeout triggers still reference the ledger.
+        for name in ("capture", "insert", "update", "delete"):
+            store._conn.execute("DROP TRIGGER inbox_timeout_pending_" + name)
+        store._conn.execute("DROP TABLE inbox_outbox_timeout_pending")
         for predicate in ("new", "old"):
             store._conn.execute("DROP TRIGGER inbox_capture_timeout_" + predicate)
         store._conn.execute("DROP TABLE inbox_outbox_terminal")

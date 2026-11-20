@@ -1,5 +1,6 @@
 """Development regressions for stale writers and interrupted terminal delivery."""
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -184,7 +185,12 @@ raise AssertionError("crash boundary was not reached")
         else:
             assert adopt_quarantined(store._conn, event.event_id, "codex", inbox_path=path,
                                      workspace=tmp_path, actor="op", reason="accept")
-        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "DELIVERED"
+        source = store._conn.execute(
+            "SELECT state,envelope_json,envelope_digest FROM inbox_outbox"
+        ).fetchone()
+        assert source[0] == "DELIVERED"
+        assert source[1] == rows[0][1]
+        assert source[2] == hashlib.sha256(source[1].encode("utf-8")).hexdigest()
     with TaskInbox(path) as inbox:
         assert [tuple(row) for row in inbox._conn.execute("SELECT task_id,envelope_json,status,fence FROM task_inbox")] == rows
         assert inbox.claim("codex", "worker") is None

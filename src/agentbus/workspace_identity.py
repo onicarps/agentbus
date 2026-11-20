@@ -34,9 +34,6 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
                 os.fsync(stream.fileno())
             try:
                 os.link(name, target)
-                from agentbus.task_backup import _fsync_directory
-
-                _fsync_directory(state)
             except FileExistsError:
                 pass
         finally:
@@ -55,4 +52,10 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
         )
     if preferred is not None and value != preferred:
         raise ValueError("workspace identity mismatch or empty workspace_id")
+    # A winning link may be visible before its creator syncs the directory,
+    # including after a previous sync error. Every successful observer must
+    # establish durability; never replace or regenerate the winning UUID.
+    from agentbus.task_backup import _fsync_directory
+
+    _fsync_directory(state)
     return value

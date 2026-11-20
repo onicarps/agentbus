@@ -109,6 +109,7 @@ def verify_inbox_shadow_parity(
     for recipient, sender in events_conn.execute("SELECT recipient,sender FROM inbox_capture_routes"):
         routes.setdefault(sender, set()).add(recipient)
     expected = set()
+    eligible_timeouts = set()
     prefixes = ("RUNNER_ACK", "RUNNER_ERROR", "RUNNER_SUSPEND", "NO-OP", "TERMINAL_IDLE", "CHAIN_BREAK", "SUPPRESS ACK")
     for event_id, producer, payload_text, status, verification in events_conn.execute(
         "SELECT event_id,producer_id,payload,status,verification_status FROM events "
@@ -118,7 +119,7 @@ def verify_inbox_shadow_parity(
             payload = json.loads(payload_text, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
         except (TypeError, ValueError):
             continue
-        if not isinstance(payload, dict) or status != "PUBLISHED" or verification != "verified":
+        if not isinstance(payload, dict) or status not in ("PUBLISHED", "TIMEOUT_FAILED") or verification != "verified":
             continue
         sender, to, summary = (payload.get(k) for k in ("from", "to", "summary"))
         if not all(isinstance(x, str) for x in (sender, to, summary)) or sender != producer:
@@ -129,7 +130,11 @@ def verify_inbox_shadow_parity(
             continue
         recipients = routes.get(sender, set())
         if to in recipients:
-            expected.add((event_id, to))
+            # Current timeout status cannot distinguish a formerly published
+            # capture from an approval that expired without publication. Do
+            # not require a capture, or reject an otherwise eligible one.
+            target = expected if status == "PUBLISHED" else eligible_timeouts
+            target.add((event_id, to))
     outbox = {(event_id, recipient): (body, digest, state) for event_id, recipient, body, digest, state in events_conn.execute(
         "SELECT event_id,recipient,envelope_json,envelope_digest,state FROM inbox_outbox WHERE event_id > ?",
         (baseline,),
@@ -140,7 +145,7 @@ def verify_inbox_shadow_parity(
     )}
     missing_capture = expected - outbox.keys()
     retained = {row[0] for row in events_conn.execute("SELECT event_id FROM events WHERE event_id > ?", (baseline,))}
-    unexpected_capture = {key for key in outbox.keys() - expected if key[0] in retained}
+    unexpected_capture = {key for key in outbox.keys() - expected - eligible_timeouts if key[0] in retained}
     missing_inbox = {key for key, (_, _, state) in outbox.items() if state in ("PENDING", "DELIVERED") and key not in inbox}
     orphan = inbox.keys() - outbox.keys()
     mismatch = set()
@@ -148,7 +153,12 @@ def verify_inbox_shadow_parity(
     for key in inbox.keys() & outbox.keys():
         body, digest, state = outbox[key]
         inbox_body, inbox_status = inbox[key]
-        if inbox_status != "READY" or state != "DELIVERED":
+        try:
+            delivered = json.loads(body if body is not None else inbox_body)
+        except (TypeError, ValueError):
+            delivered = None
+        terminal = isinstance(delivered, dict) and delivered.get("status") == "TIMEOUT_FAILED"
+        if inbox_status != ("CANCELLED" if terminal else "READY") or state != "DELIVERED":
             divergence.add(key)
         if state == "DELIVERED":
             actual = hashlib.sha256(inbox_body.encode("utf-8")).hexdigest()

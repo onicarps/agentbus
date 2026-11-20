@@ -62,6 +62,7 @@ def _ensure_terminal_capture(connection: sqlite3.Connection) -> None:
     if connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_terminal'"
     ).fetchone():
+        _ensure_pending_timeouts(connection)
         return
     connection.execute("SAVEPOINT terminal_capture")
     try:
@@ -81,10 +82,67 @@ def _ensure_terminal_capture(connection: sqlite3.Connection) -> None:
                 BEGIN INSERT OR IGNORE INTO inbox_outbox_terminal
                     SELECT {predicate}.event_id,recipient,'TIMEOUT_FAILED' FROM inbox_outbox
                     WHERE event_id={predicate}.event_id; END""")
+        _ensure_pending_timeouts(connection)
         connection.execute("RELEASE terminal_capture")
     except BaseException:
         connection.execute("ROLLBACK TO terminal_capture")
         connection.execute("RELEASE terminal_capture")
+        raise
+
+
+def _ensure_pending_timeouts(connection: sqlite3.Connection) -> None:
+    """Materialize only pending timeouts, keyed by recipient, atomically.
+
+    The permanent terminal ledger also contains delivered/quarantined history.
+    Filtering that history, or global live timeouts, on every paused page is
+    unbounded work even when a LIMIT returns no rows.
+    """
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='inbox_timeout_pending_capture'"
+    ).fetchone():
+        return
+    connection.execute("SAVEPOINT pending_timeouts")
+    try:
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_timeout_pending (
+            recipient TEXT NOT NULL, event_id INTEGER NOT NULL,
+            PRIMARY KEY(recipient,event_id))""")
+        # Install/backfill once for older captures, never once per routing page.
+        connection.execute(
+            "INSERT OR IGNORE INTO inbox_outbox_timeout_pending "
+            "SELECT o.recipient,o.event_id FROM inbox_outbox o "
+            "LEFT JOIN inbox_outbox_terminal t ON t.recipient=o.recipient AND t.event_id=o.event_id "
+            "LEFT JOIN events e ON e.event_id=o.event_id "
+            "WHERE o.state='PENDING' AND (t.event_id IS NOT NULL OR e.status='TIMEOUT_FAILED')"
+        )
+        connection.execute("""CREATE TRIGGER inbox_timeout_pending_capture
+            AFTER INSERT ON inbox_outbox_terminal BEGIN
+                INSERT OR IGNORE INTO inbox_outbox_timeout_pending
+                SELECT NEW.recipient,NEW.event_id FROM inbox_outbox
+                WHERE recipient=NEW.recipient AND event_id=NEW.event_id AND state='PENDING';
+            END""")
+        for operation in ("INSERT", "UPDATE OF state"):
+            name = "inbox_timeout_pending_" + operation.split()[0].lower()
+            connection.execute(f"""CREATE TRIGGER IF NOT EXISTS {name}
+                AFTER {operation} ON inbox_outbox BEGIN
+                    INSERT OR IGNORE INTO inbox_outbox_terminal
+                    SELECT NEW.event_id,NEW.recipient,'TIMEOUT_FAILED'
+                    WHERE EXISTS(SELECT 1 FROM events WHERE event_id=NEW.event_id AND status='TIMEOUT_FAILED');
+                    INSERT OR IGNORE INTO inbox_outbox_timeout_pending
+                    SELECT NEW.recipient,NEW.event_id WHERE NEW.state='PENDING'
+                    AND EXISTS(SELECT 1 FROM inbox_outbox_terminal
+                        WHERE recipient=NEW.recipient AND event_id=NEW.event_id);
+                    DELETE FROM inbox_outbox_timeout_pending
+                    WHERE recipient=NEW.recipient AND event_id=NEW.event_id AND NEW.state<>'PENDING';
+                END""")
+        connection.execute("""CREATE TRIGGER IF NOT EXISTS inbox_timeout_pending_delete
+            AFTER DELETE ON inbox_outbox BEGIN
+                DELETE FROM inbox_outbox_timeout_pending
+                WHERE recipient=OLD.recipient AND event_id=OLD.event_id;
+            END""")
+        connection.execute("RELEASE pending_timeouts")
+    except BaseException:
+        connection.execute("ROLLBACK TO pending_timeouts")
+        connection.execute("RELEASE pending_timeouts")
         raise
 
 
@@ -434,8 +492,8 @@ def _recipient_candidates(
 
         priority_ids = set()
         if cutoff is not None:
-            # Two indexed streams cover envelope controls and live source
-            # timeouts. Merge only their bounded heads, never rank the backlog.
+            # Recipient-keyed pending streams exclude unrelated timeouts and
+            # delivered terminal history. Merge only their bounded heads.
             controls = query(
                 "SELECT " + columns
                 + "FROM inbox_outbox o INDEXED BY inbox_outbox_control_pending_v2 "
@@ -444,25 +502,16 @@ def _recipient_candidates(
                 + _CONTROL_ENVELOPE + " ORDER BY o.event_id LIMIT ?",
                 (recipient, cutoff, limit),
             )
-            timeouts = query(
-                "SELECT " + columns
-                + "FROM events e INDEXED BY inbox_outbox_source_timeout "
-                "CROSS JOIN inbox_outbox o "
-                "WHERE e.status='TIMEOUT_FAILED' AND e.event_id>=? "
-                "AND o.event_id=e.event_id AND o.recipient=? AND o.state='PENDING' "
-                "ORDER BY e.event_id LIMIT ?",
-                (cutoff, recipient, limit),
-            )
             retained_timeouts = query(
                 "SELECT " + columns
-                + "FROM inbox_outbox_terminal t CROSS JOIN inbox_outbox o "
+                + "FROM inbox_outbox_timeout_pending t CROSS JOIN inbox_outbox o "
                 "LEFT JOIN events e ON e.event_id=o.event_id "
                 "WHERE t.recipient=? AND t.event_id>=? AND o.event_id=t.event_id "
                 "AND o.recipient=t.recipient AND o.state='PENDING' "
                 "ORDER BY t.event_id LIMIT ?",
                 (recipient, cutoff, limit),
             )
-            for row in merge(controls, timeouts, retained_timeouts, key=lambda row: row[0]):
+            for row in merge(controls, retained_timeouts, key=lambda row: row[0]):
                 if row[0] not in priority_ids:
                     priority_ids.add(row[0])
                     yield (*row, True)
