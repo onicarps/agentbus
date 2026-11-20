@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -186,10 +187,14 @@ def run_validation(workspace: Path | None = None) -> TestResult:
             # Bound the wait with a monotonic clock while testing real server expiry.
             # A wall-clock rollback can still prevent expiry and must remain visible.
             deadline = time.monotonic() + 10
+            expires_at = datetime.fromisoformat(r4a["expires_at"].replace("Z", "+00:00"))
             while True:
+                requested_at = datetime.now(timezone.utc)
                 st = client.call_tool("agentbus_lock_status", {"resource": resource})
                 remaining = deadline - time.monotonic()
-                if st.get("locked") is False or remaining <= 0:
+                # A response sampled after the advertised expiry must be
+                # unlocked: the overall deadline must not hide a late expiry.
+                if st.get("locked") is False or requested_at >= expires_at or remaining <= 0:
                     break
                 time.sleep(min(0.1, remaining))
             results.record("TTL expired (no heartbeat)", st.get("locked") is False, json.dumps(st))
