@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
+import shutil
 import sqlite3
 import stat
 import tempfile
@@ -35,6 +37,8 @@ _DRVFS_RE = re.compile(r"^/mnt/[A-Za-z](/|$)")
 _CYGWIN_RE = re.compile(r"^/cygdrive/")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_OWNED_ROOTS: dict[Path, tuple[int, int, str]] = {}
+_OWNER_FILE = ".fixture-owner"
 
 SOURCE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -163,7 +167,50 @@ def create_private_root(*, base: Path | None = None, prefix: str = "agentbus-inb
     _assert_native_path(root)
     os.chmod(root, 0o700)
     assert_private_dir(root)
+    token = secrets.token_hex(32)
+    write_manifest(root / _OWNER_FILE, {"token": token})
+    info = root.stat()
+    _OWNED_ROOTS[root] = (info.st_dev, info.st_ino, token)
     return root
+
+
+def cleanup_owned_root(root: Path) -> None:
+    """Delete only the same run root this process created, not a lookalike."""
+    root = Path(root)
+    if root.is_symlink():
+        raise FixtureSafetyError("refusing to clean a symlinked fixture root")
+    root = root.resolve()
+    identity = _OWNED_ROOTS.get(root)
+    if identity is None:
+        raise FixtureSafetyError("fixture root is not owned by this run")
+    assert_private_dir(root)
+    info = root.stat()
+    if (info.st_dev, info.st_ino) != identity[:2]:
+        raise FixtureSafetyError("fixture root identity changed")
+    if read_manifest(root / _OWNER_FILE) != {"token": identity[2]}:
+        raise FixtureSafetyError("fixture root identity changed")
+    if os.name == "posix" and shutil.rmtree.avoids_symlink_attacks:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != identity[:2]:
+                raise FixtureSafetyError("fixture root identity changed")
+            # Anchor recursion to the verified directory even if its name moves.
+            for name in os.listdir(fd):
+                child = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISDIR(child.st_mode):
+                    shutil.rmtree(name, dir_fd=fd)
+                else:
+                    os.unlink(name, dir_fd=fd)
+        finally:
+            os.close(fd)
+        current = root.lstat()
+        if (current.st_dev, current.st_ino) != identity[:2]:
+            raise FixtureSafetyError("fixture root identity changed")
+        root.rmdir()
+    else:
+        shutil.rmtree(root)
+    del _OWNED_ROOTS[root]
 
 
 def make_private_subdir(root: Path, name: str) -> Path:
@@ -196,6 +243,8 @@ def assert_private_dir(path: Path) -> None:
             "fixture directory is not private",
             detail=f"mode={oct(stat.S_IMODE(info.st_mode))}",
         )
+    if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+        raise FixtureSafetyError("fixture directory has a different owner")
 
 
 def assert_regular_exclusive_file(path: Path) -> None:
@@ -274,17 +323,28 @@ def create_exclusive_db(path: Path, schema: str) -> sqlite3.Connection:
         conn.execute("PRAGMA synchronous = FULL")
         conn.executescript(schema)
         conn.commit()
-    except Exception:
+        harden_file_permissions(path)
+    except BaseException:
         conn.close()
         raise
-    harden_file_permissions(path)
     return conn
 
 
 def close_and_harden(conn: sqlite3.Connection, path: Path) -> None:
-    conn.commit()
-    conn.close()
+    try:
+        conn.commit()
+    finally:
+        conn.close()
     harden_file_permissions(path)
+
+
+def _seed_and_close(conn: sqlite3.Connection, path: Path, events: Iterable[SyntheticEvent]) -> None:
+    try:
+        insert_events(conn, events)
+    except BaseException:
+        conn.close()  # Roll back partial seed data, never commit it on failure.
+        raise
+    close_and_harden(conn, path)
 
 
 def insert_events(conn: sqlite3.Connection, events: Iterable[SyntheticEvent]) -> None:
@@ -568,8 +628,7 @@ def create_observer_fixture(root: Path, *, run_token: str) -> ObserverFixture:
     fixture_dir = root
     source_db = fixture_dir / "source.db"
     conn = create_exclusive_db(source_db, SOURCE_SCHEMA)
-    insert_events(conn, events)
-    close_and_harden(conn, source_db)
+    _seed_and_close(conn, source_db, events)
     assert_regular_exclusive_file(source_db)
 
     manifest_path = fixture_dir / "manifest.json"
@@ -647,6 +706,7 @@ def create_same_store_fixture(root: Path, *, run_token: str) -> SimulationFixtur
     manifest = {
         "schema_version": "inbox-shadow-manifest/v1",
         "kind": "same_store",
+        "fixture_identity": _simulation_identity(root, (source_db,)),
         "recipient": recipient,
         "boundaries": [
             {"name": name, "event_id": event_id, "expected": "rolled_back" if name == "pre_commit" else "committed"}
@@ -694,6 +754,7 @@ def create_split_store_fixture(root: Path, *, run_token: str) -> SimulationFixtu
     manifest = {
         "schema_version": "inbox-shadow-manifest/v1",
         "kind": "split_store",
+        "fixture_identity": _simulation_identity(root, (source_db, shadow_db)),
         "recipient": recipient,
         "boundaries": [
             {"name": name, "event_id": event_id, "expected": "committed"}
@@ -785,8 +846,7 @@ def create_legacy_fixture(root: Path, *, run_token: str) -> tuple[Path, Path, tu
         ),
     ]
     conn = create_exclusive_db(source_db, SOURCE_SCHEMA)
-    insert_events(conn, events)
-    close_and_harden(conn, source_db)
+    _seed_and_close(conn, source_db, events)
 
     manifest_path = root / "manifest.json"
     write_manifest(
@@ -806,10 +866,40 @@ def create_legacy_fixture(root: Path, *, run_token: str) -> tuple[Path, Path, tu
 
 
 def read_manifest(path: Path) -> dict[str, Any]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    # The crash child receives paths from argv. A metadata FIFO must not hang
+    # before validation, and symlinks must not turn diagnostics into file reads.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "r", encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or path.is_symlink():
+            raise FixtureSafetyError("fixture metadata is not an exclusive regular file")
+        raw = stream.read(131073)
+    if len(raw) > 131072:
+        raise FixtureSafetyError("fixture metadata exceeds its size limit")
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise FixtureSafetyError("fixture manifest is not valid JSON") from exc
     if not isinstance(data, dict):
         raise FixtureSafetyError("fixture manifest is not a JSON object")
     return data
+
+
+def _simulation_identity(root: Path, stores: tuple[Path, ...]) -> dict:
+    """Capture fixture inodes for the independently launched crash child.
+
+    This prevents accidental writes to compatible non-fixture databases, not
+    malicious edits by the owner who can also rewrite the manifest.
+    """
+    run_root = next((p for p in (root, *root.parents) if p in _OWNED_ROOTS), None)
+    if run_root is None:
+        raise FixtureSafetyError("simulation requires a run-owned root")
+    dev, ino, token = _OWNED_ROOTS[run_root]
+    return {
+        "run_root": str(run_root), "run_inode": [dev, ino], "token": token,
+        "root_inode": [root.stat().st_dev, root.stat().st_ino],
+        "stores": {p.name: [p.stat().st_dev, p.stat().st_ino] for p in stores},
+    }
 
 
 __all__ = [

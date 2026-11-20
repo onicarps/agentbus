@@ -60,15 +60,15 @@ def test_shadow_publication_loses_race_without_overwriting_winner(tmp_path, monk
     from agentbus import task_shadow
 
     path = tmp_path / "shadow.db"
-    link = task_shadow.os.link
+    link = task_shadow._publish_noreplace
     def racing_link(source, target):
         initialize_shadow(path)
         return link(source, target)
     # The winner runs with the original primitive, not the injected race.
     def publish(source, target):
-        monkeypatch.setattr(task_shadow.os, "link", link)
+        monkeypatch.setattr(task_shadow, "_publish_noreplace", link)
         return racing_link(source, target)
-    monkeypatch.setattr(task_shadow.os, "link", publish)
+    monkeypatch.setattr(task_shadow, "_publish_noreplace", publish)
     with pytest.raises(ValueError, match="must not exist"):
         initialize_shadow(path)
     with TaskInbox(path) as inbox:
@@ -93,6 +93,22 @@ def test_shadow_failure_removes_private_database_and_sidecars(tmp_path, monkeypa
     with pytest.raises(RuntimeError, match="initialization interrupted"):
         initialize_shadow(tmp_path / "shadow.db")
     assert list(tmp_path.iterdir()) == []
+
+
+def test_shadow_refuses_unsupported_atomic_publication_without_fallback(tmp_path, monkeypatch):
+    import errno
+
+    from agentbus import task_shadow
+
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"complete staged file")
+    monkeypatch.setattr(task_shadow.sys, "platform", "unsupported")
+    with pytest.raises(OSError) as caught:
+        task_shadow._publish_noreplace(source, target)
+    assert caught.value.errno == errno.ENOTSUP
+    assert source.read_bytes() == b"complete staged file"
+    assert source.stat().st_nlink == 1
+    assert not target.exists()
 
 
 def test_parity_oracle_routes_and_detects_damage(tmp_path: Path) -> None:

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from pathlib import Path
 
 DEFAULT_TTL_SECONDS = 300
@@ -59,12 +61,22 @@ def _parse(ts: str) -> datetime:
     return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
+def _serialized(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        # The MCP server shares one connection across tool invocations.
+        with self._mutex:
+            return method(self, *args, **kwargs)
+    return call
+
+
 class LeaseStore:
     """Lease locks stored in the workspace events.db `leases` table."""
 
     def __init__(self, workspace: Path, default_ttl: int = DEFAULT_TTL_SECONDS) -> None:
         self.workspace = workspace.resolve()
         self.default_ttl = default_ttl
+        self._mutex = threading.RLock()
         db_dir = self.workspace / ".agentbus"
         db_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = db_dir / "events.db"
@@ -136,27 +148,45 @@ class LeaseStore:
         except Exception:
             return
 
+    @_serialized
     def close(self) -> None:
         self._conn.close()
 
-    def _purge_expired(self) -> None:
-        cutoff = _fmt(_utc_now())
+    def _delete_expired(self, now: datetime) -> None:
         # `julianday` handles both legacy second-precision rows and new
         # microsecond-precision rows. Raw string comparison would order the
         # two ISO variants incorrectly at the same second.
         self._conn.execute(
             "DELETE FROM leases WHERE julianday(expires_at) <= julianday(?)",
-            (cutoff,),
+            (_fmt(now),),
         )
+
+    def _purge_expired(self) -> None:
+        self._delete_expired(_utc_now())
         self._conn.commit()
+
+    def _usable_expiry(self, path: str, lease_id: str, owner_id: str) -> str | None:
+        # Commit and synchronous best-effort telemetry can each outlast a short
+        # TTL. Re-read the fenced row and clock after both, never advertise an
+        # expired or replaced capability as a successful acquire/renew.
+        row = self._conn.execute(
+            "SELECT expires_at FROM leases WHERE resource=? AND lease_id=? AND owner_id=?",
+            (path, lease_id, owner_id),
+        ).fetchone()
+        if row is not None and _parse(row["expires_at"]) > _utc_now():
+            return row["expires_at"]
+        return None
 
     def _active_row(self, resource: str) -> sqlite3.Row | None:
         self._purge_expired()
-        return self._conn.execute(
+        row = self._conn.execute(
             "SELECT * FROM leases WHERE resource = ?",
             (resource,),
         ).fetchone()
+        # The purge commit or this read may itself have consumed the TTL.
+        return row if row is not None and _parse(row["expires_at"]) > _utc_now() else None
 
+    @_serialized
     def lock_acquire(
         self,
         resource: str,
@@ -166,49 +196,50 @@ class LeaseStore:
         validate_owner_id(owner_id)
         path = normalize_resource(self.workspace, resource)
         ttl = clamp_ttl(ttl_seconds, self.default_ttl)
-        now = _utc_now()
-        expires = now + timedelta(seconds=ttl)
-
-        existing = self._active_row(path)
-        if existing:
-            if existing["owner_id"] == owner_id:
+        # Serialize purge/check/insert and sample the clock only after waiting
+        # for the writer. Otherwise concurrent acquirers can both see no row,
+        # or a blocked acquirer can insert a lease that expired while waiting.
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            now = _utc_now()
+            self._delete_expired(now)
+            existing = self._conn.execute("SELECT * FROM leases WHERE resource=?", (path,)).fetchone()
+            if existing and existing["owner_id"] != owner_id:
+                self._conn.commit()
                 return {
-                    "acquired": True,
-                    "lease_id": existing["lease_id"],
-                    "expires_at": existing["expires_at"],
-                    "resource": path,
+                    "acquired": False, "current_owner": existing["owner_id"],
+                    "expires_at": existing["expires_at"], "resource": path,
                 }
-            return {
-                "acquired": False,
-                "current_owner": existing["owner_id"],
-                "expires_at": existing["expires_at"],
-                "resource": path,
-            }
-
-        lease_id = str(uuid.uuid4())
-        self._conn.execute(
-            """
-            INSERT INTO leases (lease_id, resource, owner_id, acquired_at, expires_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (lease_id, path, owner_id, _fmt(now), _fmt(expires)),
-        )
-        self._conn.commit()
-        self._emit_lock_event(
-            path=path,
-            owner_id=owner_id,
-            action="acquire",
-            lease_id=lease_id,
-            duration_held_s=0,
-            renew_count=0,
-        )
+            if existing:
+                lease_id, expires_at = existing["lease_id"], existing["expires_at"]
+            else:
+                lease_id = str(uuid.uuid4())
+                expires_at = _fmt(now + timedelta(seconds=ttl))
+                self._conn.execute(
+                    "INSERT INTO leases (lease_id, resource, owner_id, acquired_at, expires_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (lease_id, path, owner_id, _fmt(now), expires_at),
+                )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+        if not existing:
+            self._emit_lock_event(
+                path=path, owner_id=owner_id, action="acquire", lease_id=lease_id,
+                duration_held_s=0, renew_count=0,
+            )
+        expires_at = self._usable_expiry(path, lease_id, owner_id)
+        if expires_at is None:
+            return {"acquired": False, "reason": "lease_expired", "resource": path}
         return {
             "acquired": True,
             "lease_id": lease_id,
-            "expires_at": _fmt(expires),
+            "expires_at": expires_at,
             "resource": path,
         }
 
+    @_serialized
     def lock_release(self, resource: str, lease_id: str, owner_id: str) -> dict:
         validate_owner_id(owner_id)
         path = normalize_resource(self.workspace, resource)
@@ -238,6 +269,7 @@ class LeaseStore:
         )
         return {"released": True, "resource": path}
 
+    @_serialized
     def lock_renew(
         self,
         resource: str,
@@ -248,21 +280,27 @@ class LeaseStore:
         validate_owner_id(owner_id)
         path = normalize_resource(self.workspace, resource)
         ttl = clamp_ttl(ttl_seconds, self.default_ttl)
-        self._purge_expired()
-        row = self._conn.execute(
-            "SELECT * FROM leases WHERE resource = ? AND lease_id = ?",
-            (path, lease_id),
-        ).fetchone()
-        if not row or row["owner_id"] != owner_id:
-            return {"renewed": False, "resource": path}
-        now = _utc_now()
-        expires = now + timedelta(seconds=ttl)
-        renew_count = int(row["renew_count"] or 0) + 1
-        self._conn.execute(
-            "UPDATE leases SET expires_at = ?, renew_count = ? WHERE lease_id = ?",
-            (_fmt(expires), renew_count, lease_id),
-        )
-        self._conn.commit()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            now = _utc_now()
+            self._delete_expired(now)
+            row = self._conn.execute(
+                "SELECT * FROM leases WHERE resource = ? AND lease_id = ?",
+                (path, lease_id),
+            ).fetchone()
+            if not row or row["owner_id"] != owner_id:
+                self._conn.commit()
+                return {"renewed": False, "resource": path}
+            expires = now + timedelta(seconds=ttl)
+            renew_count = int(row["renew_count"] or 0) + 1
+            self._conn.execute(
+                "UPDATE leases SET expires_at = ?, renew_count = ? WHERE lease_id = ?",
+                (_fmt(expires), renew_count, lease_id),
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
         duration = max(0.0, (now - _parse(row["acquired_at"])).total_seconds())
         self._emit_lock_event(
             path=path,
@@ -272,8 +310,12 @@ class LeaseStore:
             duration_held_s=duration,
             renew_count=renew_count,
         )
-        return {"renewed": True, "expires_at": _fmt(expires), "resource": path}
+        expires_at = self._usable_expiry(path, lease_id, owner_id)
+        if expires_at is None:
+            return {"renewed": False, "reason": "lease_expired", "resource": path}
+        return {"renewed": True, "expires_at": expires_at, "resource": path}
 
+    @_serialized
     def lock_status(self, resource: str) -> dict:
         path = normalize_resource(self.workspace, resource)
         row = self._active_row(path)

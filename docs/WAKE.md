@@ -252,7 +252,8 @@ Paired backups sync both snapshot files and the manifest before returning succes
 on supported POSIX filesystems they also sync the publication directories.
 The staged pair must pass the same
 generation, checksum and causal-watermark validation used by restore before
-publication. Restore preflight checks the retained
+publication. Backup also validates the retained event chain on the private copy
+before publishing any destination files. Restore preflight checks the retained
 event hash links from the recorded checkpoint, not consecutive numeric event
 IDs. `verify-chain` still reports numeric `gaps` for diagnostics, but a gap
 alone does not invalidate an otherwise linked chain. Missing predecessors
@@ -295,7 +296,10 @@ Operators and external consumers must reconcile post-snapshot effects.
 Aborted staging removes private database copies and their SQLite sidecars;
 the restore journal and durable rollback copies remain for startup recovery.
 Shadow inboxes are initialized and marked privately before a no-replace
-publication, so an existing destination is never overwritten.
+publication, so an existing destination is never overwritten. Native atomic
+no-replace moves on Linux, macOS and Windows avoid a two-hard-link interruption
+window. Unsupported platforms/filesystems refuse publication rather than
+falling back to an unsafe overwrite or link/unlink sequence.
 
 ### Experimental inbox clock recovery
 

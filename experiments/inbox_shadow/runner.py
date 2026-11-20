@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import secrets
-import shutil
 import sqlite3
 import sys
 from datetime import UTC, datetime
@@ -14,7 +13,7 @@ from typing import Any
 from . import SCHEMA_VERSION
 from .errors import PrototypeError
 from .fixture import (
-    assert_private_dir,
+    cleanup_owned_root,
     create_observer_fixture,
     create_private_root,
     create_same_store_fixture,
@@ -195,8 +194,7 @@ def cleanup_fixture(root: Path) -> None:
     resolved = root.resolve()
     if not resolved.name.startswith("agentbus-inbox-shadow-"):
         raise PrototypeError("refusing to clean a non-prototype directory")
-    assert_private_dir(resolved)
-    shutil.rmtree(resolved)
+    cleanup_owned_root(resolved)
 
 
 def emit(report: dict[str, Any]) -> None:

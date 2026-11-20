@@ -83,3 +83,25 @@ def test_cli_lock_acquire_release_status(tmp_path):
         ["lock", "status", "--workspace", ws, "--resource", resource],
     )
     assert json.loads(final.output)["locked"] is False
+
+
+def test_cli_does_not_advertise_lease_expired_during_notification(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from agentbus import leases
+
+    now = [datetime(2026, 11, 20, tzinfo=timezone.utc)]
+    monkeypatch.setattr(leases, "_utc_now", lambda: now[0])
+    def delayed_notification(*args, **kwargs):
+        now[0] += timedelta(seconds=2)
+    monkeypatch.setattr(leases.LeaseStore, "_emit_lock_event", delayed_notification)
+    runner = CliRunner()
+    assert runner.invoke(main, ["token", "ensure", "--workspace", str(tmp_path), "--quiet"]).exit_code == 0
+    result = runner.invoke(main, [
+        "lock", "acquire", "--workspace", str(tmp_path),
+        "--resource", str(tmp_path / "resource"), "--owner-id", "codex", "--ttl-seconds", "1",
+    ])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {
+        "acquired": False, "reason": "lease_expired", "resource": str(tmp_path / "resource"),
+    }

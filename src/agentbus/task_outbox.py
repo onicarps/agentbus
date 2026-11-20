@@ -31,6 +31,18 @@ _CONTROL_ENVELOPE = (
 )
 
 
+def _commit(connection: sqlite3.Connection) -> None:
+    # Connection.commit/rollback are no-ops with Python 3.12 autocommit=True,
+    # even after explicit BEGIN. SQL finalizes both native and legacy modes.
+    if connection.in_transaction:
+        connection.execute("COMMIT")
+
+
+def _rollback(connection: sqlite3.Connection) -> None:
+    if connection.in_transaction:
+        connection.execute("ROLLBACK")
+
+
 def _routing_indexes(connection: sqlite3.Connection) -> None:
     # Additive, also used when routing a capture installed by an older version.
     connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_recipient_pending "
@@ -226,9 +238,9 @@ def install_capture(
                 SELECT 1 FROM inbox_outbox WHERE event_id=OLD.event_id AND state='PENDING')
             BEGIN SELECT RAISE(ABORT,'inbox_outbox_pending'); END""")
         _routing_indexes(connection)
-        connection.commit()
+        _commit(connection)
     except BaseException:
-        connection.rollback()
+        _rollback(connection)
         raise
 
 
@@ -284,10 +296,10 @@ def _quarantine_delivery(
                 "INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) "
                 "VALUES(?,?,'router','quarantine',?)", (event_id, recipient, reason),
             )
-        connection.commit()
+        _commit(connection)
         return cursor.rowcount == 1
     except BaseException:
-        connection.rollback()
+        _rollback(connection)
         raise
 
 
@@ -347,9 +359,9 @@ def _bind_delivery_destination(
             (event_id, recipient),
         ).fetchone()[0] != str(inbox_path):
             raise ValueError("delivery is already bound to a different inbox")
-        connection.commit()
+        _commit(connection)
     except BaseException:
-        connection.rollback()
+        _rollback(connection)
         raise
 
 
@@ -464,7 +476,7 @@ def _route_pending_locked(
     connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_router_cursor "
                        "(singleton INTEGER PRIMARY KEY CHECK(singleton=1), recipient TEXT NOT NULL)")
     _routing_indexes(connection)
-    connection.commit()
+    _commit(connection)
     # Snapshot rows and artifacts together before touching inbox.db.
     connection.execute("BEGIN")
     try:
@@ -491,9 +503,9 @@ def _route_pending_locked(
             elif valid_artifacts:
                 envelope["payload"].pop("artifacts", None)
             prepared.append((event_id, recipient, envelope_json, envelope, event_status, paused, valid_artifacts))
-        connection.commit()
+        _commit(connection)
     except BaseException:
-        connection.rollback()
+        _rollback(connection)
         raise
     delivered = 0
     conflicts: list[tuple[int, str]] = []
@@ -545,19 +557,19 @@ def _route_pending_locked(
                             "INSERT OR IGNORE INTO inbox_outbox_backpressure VALUES (?,?,'BACKPRESSURE_PAUSED')",
                             (event_id, recipient),
                         )
-                        connection.commit()
+                        _commit(connection)
                     except BaseException:
-                        connection.rollback()
+                        _rollback(connection)
                         raise
                     continue
             except InboxConflict:
-                connection.rollback()
+                _rollback(connection)
                 if _quarantine_delivery(connection, event_id, recipient, envelope_json,
                                         canonical, digest, "conflicting immutable content"):
                     conflicts.append((event_id, recipient))
                 continue
             except BaseException:
-                connection.rollback()
+                _rollback(connection)
                 raise
             # If this fails, retry inserts the same stable key; no source row is
             # acknowledged until the inbox transaction has committed.
@@ -581,19 +593,19 @@ def _route_pending_locked(
                             "VALUES(?,?,'router','timeout_expired','source SLA expired before delivery')",
                             (event_id, recipient),
                         )
-                connection.commit()
+                _commit(connection)
                 delivered += cursor.rowcount
             except BaseException:
-                connection.rollback()
+                _rollback(connection)
                 raise
     if last_recipient is not None:
         try:
             connection.execute("INSERT INTO inbox_outbox_router_cursor VALUES (1,?) "
                                "ON CONFLICT(singleton) DO UPDATE SET recipient=excluded.recipient",
                                (last_recipient,))
-            connection.commit()
+            _commit(connection)
         except BaseException:
-            connection.rollback()
+            _rollback(connection)
             raise
     if conflicts:
         raise InboxConflict(
@@ -626,10 +638,10 @@ def redrive_quarantined(
                 "INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) VALUES(?,?,?,'redrive',?)",
                 (event_id, recipient, actor, reason),
             )
-        connection.commit()
+        _commit(connection)
         return cursor.rowcount == 1
     except BaseException:
-        connection.rollback()
+        _rollback(connection)
         raise
 
 
@@ -658,10 +670,10 @@ def discard_quarantined(
                 "INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) "
                 "VALUES(?,?,?,'discard',?)", (event_id, recipient, actor, reason),
             )
-        connection.commit()
+        _commit(connection)
         return cursor.rowcount == 1
     except BaseException:
-        connection.rollback()
+        _rollback(connection)
         raise
 
 
@@ -710,7 +722,7 @@ def _adopt_open_inbox(
             (event_id, recipient),
         ).fetchone()
         if row is None:
-            connection.commit()
+            _commit(connection)
             return False
         if connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_destinations'"
@@ -735,9 +747,9 @@ def _adopt_open_inbox(
             )
         elif (actor, reason, str(inbox_path)) != (prior_actor, prior_reason, prior_path):
             raise ValueError("adoption is already reserved by a different decision")
-        connection.commit()
+        _commit(connection)
     except BaseException:
-        connection.rollback()
+        _rollback(connection)
         raise
     class _IneligibleAdoption(ValueError):
         pass
@@ -799,15 +811,15 @@ def _adopt_open_inbox(
                 "DELETE FROM inbox_outbox_adoption WHERE event_id=? AND recipient=? AND token=? AND state='ADOPTING'",
                 (event_id, recipient, token),
             )
-            connection.commit()
+            _commit(connection)
             raise
         cursor = connection.execute("UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? WHERE event_id=? AND recipient=? AND state IN ('QUARANTINE','QUARANTINED_DETACHED')", (delivered_body,delivered_digest,event_id,recipient))
         if cursor.rowcount != 1:
             raise ValueError("adoption source state changed")
         connection.execute("UPDATE inbox_outbox_adoption SET state='ADOPTED' WHERE event_id=? AND recipient=? AND token=?", (event_id,recipient,token))
         connection.execute("INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) VALUES(?,?,?,'adopt',?)", (event_id,recipient,actor,reason))
-        connection.commit()
+        _commit(connection)
         return True
     except BaseException:
-        connection.rollback()
+        _rollback(connection)
         raise

@@ -423,15 +423,15 @@ def test_destination_binding_commit_precedes_enqueue_and_uses_durable_sync(tmp_p
         class InterruptedCommit:
             def __getattr__(self, name):
                 return getattr(source, name)
-            def commit(self):
-                binding = source.execute("SELECT inbox_path FROM inbox_outbox_destinations").fetchone()
-                if not source.in_transaction or binding is None:
-                    source.commit()
-                    return
-                assert binding[0] == str(path)
-                with closing(sqlite3.connect(path)) as reader:
-                    assert reader.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
-                raise OSError("binding commit interrupted")
+            def execute(self, sql, *args):
+                if sql == "COMMIT":
+                    binding = source.execute("SELECT inbox_path FROM inbox_outbox_destinations").fetchone()
+                    if binding is not None:
+                        assert binding[0] == str(path)
+                        with closing(sqlite3.connect(path)) as reader:
+                            assert reader.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
+                        raise OSError("binding commit interrupted")
+                return source.execute(sql, *args)
         with pytest.raises(OSError, match="binding commit interrupted"):
             route_pending(InterruptedCommit(), path, workspace=tmp_path)
         assert not store._conn.in_transaction

@@ -23,7 +23,17 @@ from .constants import (
     SHADOW_STATUS_ROUTED,
     STATUS_PUBLISHED,
 )
-from .fixture import SyntheticEvent, insert_events, observer_payload
+from .errors import FixtureSafetyError
+from .fixture import (
+    SyntheticEvent,
+    assert_distinct_stores,
+    assert_no_symlink_components,
+    assert_private_dir,
+    assert_regular_exclusive_file,
+    insert_events,
+    observer_payload,
+    read_manifest,
+)
 
 
 def _now() -> str:
@@ -31,11 +41,72 @@ def _now() -> str:
 
 
 def _connect(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(path, timeout=5.0)
+    # Missing fixture files are errors, never permission to create a database.
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.isolation_level = None
     conn.execute("PRAGMA busy_timeout = 5000")
     return conn
+
+
+def _validate_paths(
+    *, mode: str, source_db: Path, shadow_db: Path | None, ready: Path,
+    boundary: str, event_id: int, recipient: str,
+) -> tuple[Path, Path | None, Path]:
+    """Bind all child writes to the fixture identity captured by its factory."""
+    source_db = Path(os.path.abspath(source_db))
+    root = source_db.parent
+    assert_private_dir(root)
+    manifest_path = root / "manifest.json"
+    assert_regular_exclusive_file(manifest_path)
+    manifest = read_manifest(manifest_path)
+    identity = manifest.get("fixture_identity")
+    if not isinstance(identity, dict):
+        raise FixtureSafetyError("missing simulation fixture identity")
+    run_root = Path(identity["run_root"])
+    assert_private_dir(run_root)
+    assert_no_symlink_components(run_root, source_db)
+    for directory in (root, *root.parents):
+        assert_private_dir(directory)
+        if directory == run_root:
+            break
+    owner = run_root / ".fixture-owner"
+    assert_regular_exclusive_file(owner)
+    if (read_manifest(owner) != {"token": identity["token"]}
+            or [run_root.stat().st_dev, run_root.stat().st_ino] != identity["run_inode"]
+            or [root.stat().st_dev, root.stat().st_ino] != identity["root_inode"]
+            or manifest.get("schema_version") != "inbox-shadow-manifest/v1"
+            or manifest.get("kind") != mode or manifest.get("recipient") != recipient
+            or not any(b.get("name") == boundary and b.get("event_id") == event_id
+                       for b in manifest.get("boundaries", []))):
+        raise FixtureSafetyError("simulation fixture identity mismatch")
+    expected_source = root / ("store.db" if mode == "same_store" else "source.db")
+    if source_db != expected_source:
+        raise FixtureSafetyError("unexpected simulation source path")
+    stores = [source_db]
+    if mode == "split_store":
+        if shadow_db is None or Path(os.path.abspath(shadow_db)) != root / "shadow.db":
+            raise FixtureSafetyError("unexpected simulation shadow path")
+        shadow_db = root / "shadow.db"
+        stores.append(shadow_db)
+    for path in stores:
+        assert_no_symlink_components(run_root, path)
+        assert_regular_exclusive_file(path)
+        if [path.stat().st_dev, path.stat().st_ino] != identity["stores"].get(path.name):
+            raise FixtureSafetyError("simulation store identity changed")
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(path) + suffix)
+            if sidecar.exists() or sidecar.is_symlink():
+                assert_regular_exclusive_file(sidecar)
+    if shadow_db is not None:
+        assert_distinct_stores(source_db, shadow_db)
+    ready = Path(os.path.abspath(ready))
+    if ready != root / f"ready-{boundary}.json":
+        raise FixtureSafetyError("ready path is outside the expected fixture location")
+    for path in (ready, ready.with_name(ready.name + ".tmp")):
+        if path.exists() or path.is_symlink():
+            raise FixtureSafetyError("ready marker already exists")
+    return source_db, shadow_db, ready
 
 
 def _marker_path(path: Path) -> None:
@@ -101,6 +172,10 @@ def _insert_event(conn: sqlite3.Connection, *, event_id: int, recipient: str, ma
 
 
 def run_same_store(*, source_db: Path, boundary: str, event_id: int, recipient: str, marker: str, ready: Path) -> None:
+    source_db, _, ready = _validate_paths(
+        mode="same_store", source_db=source_db, shadow_db=None, ready=ready,
+        boundary=boundary, event_id=event_id, recipient=recipient,
+    )
     conn = _connect(source_db)
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -129,6 +204,10 @@ def run_split_store(
     marker: str,
     ready: Path,
 ) -> None:
+    source_db, shadow_db, ready = _validate_paths(
+        mode="split_store", source_db=source_db, shadow_db=shadow_db, ready=ready,
+        boundary=boundary, event_id=event_id, recipient=recipient,
+    )
     source = _connect(source_db)
     shadow = _connect(shadow_db)
     try:
@@ -187,27 +266,19 @@ def main(argv: list[str] | None = None) -> int:
     if os.name != "posix":
         print("sim_child_error: sigkill boundary requires POSIX", file=sys.stderr)
         return 2
-    source_db = Path(args.source_db)
-    ready = Path(args.ready_file)
-    if args.mode == "same_store":
-        run_same_store(
-            source_db=source_db,
-            boundary=args.boundary,
-            event_id=args.event_id,
-            recipient=args.recipient,
-            marker=args.marker,
-            ready=ready,
+    try:
+        options = dict(
+            source_db=Path(args.source_db), boundary=args.boundary,
+            event_id=args.event_id, recipient=args.recipient,
+            marker=args.marker, ready=Path(args.ready_file),
         )
-    else:
-        run_split_store(
-            source_db=source_db,
-            shadow_db=Path(args.shadow_db),
-            boundary=args.boundary,
-            event_id=args.event_id,
-            recipient=args.recipient,
-            marker=args.marker,
-            ready=ready,
-        )
+        if args.mode == "same_store":
+            run_same_store(**options)
+        else:
+            run_split_store(**options, shadow_db=Path(args.shadow_db))
+    except (FixtureSafetyError, OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
+        print("sim_child_error: invalid or unavailable simulation fixture", file=sys.stderr)
+        return 2
     return 0
 
 

@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sys
+from pathlib import Path
 
 import pytest
 from mcp import ClientSession, StdioServerParameters
@@ -19,11 +20,13 @@ from agentbus.rbac import ensure_default_roles
 def server_params(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
+    ensure_default_roles(ws)
     params = StdioServerParameters(
         command=sys.executable,
         args=["-c", "from agentbus.fast_cli import main; main()", "serve", "--workspace", str(ws)],
         env={
-            "AGENTBUS_PRODUCER_ID": "pytest",
+            "AGENTBUS_PRODUCER_ID": "grok",
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
             **({"LD_LIBRARY_PATH": os.environ["LD_LIBRARY_PATH"]} if "LD_LIBRARY_PATH" in os.environ else {}),
             **({"AGENTBUS_ALLOW_UNSAFE_SQLITE": "1"} if os.environ.get("AGENTBUS_ALLOW_UNSAFE_SQLITE") == "1" else {}),
         },

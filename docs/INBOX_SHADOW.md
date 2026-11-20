@@ -107,6 +107,15 @@ report is emitted so the result is recorded; an incomplete fixture is retained. 
 records `fixture.retained`, the private root path, and any `fixture.cleanup_error` (which
 also makes the run incomplete).
 
+Recursive cleanup is bound to the root inode and ownership marker captured by
+the creating process, not a directory-name prefix or `0700` permissions alone.
+Retained fixtures are not eligible for automatic cleanup by a later process.
+Crash children validate the factory-recorded run, directory and database
+identities, fixed database names, and readiness-path containment before opening
+either store. SQLite opens use read-write, no-create mode. These checks prevent
+accidental writes to compatible non-fixture databases; the manifests are not
+authenticated protection against their own filesystem owner.
+
 Exit codes:
 
 | Code | Meaning |

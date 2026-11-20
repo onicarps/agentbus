@@ -11,9 +11,11 @@ Use since_event_id to exclude all keys at or below a known capture baseline.
 from __future__ import annotations
 
 import hashlib
+import errno
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +33,31 @@ class DiscrepancyReport:
     state_divergence: tuple[tuple[int, str], ...]
 
 
+def _publish_noreplace(source: Path, target: Path) -> None:
+    """Move one complete inode atomically, without a link/unlink crash window."""
+    if sys.platform == "win32":
+        # Unlike POSIX rename, Windows rename refuses an existing destination.
+        os.rename(source, target)
+        return
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        rename = libc.renameat2
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        args = (-100, os.fsencode(source), -100, os.fsencode(target), 1)  # RENAME_NOREPLACE
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rename = libc.renamex_np
+        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        args = (os.fsencode(source), os.fsencode(target), 4)  # RENAME_EXCL
+    else:
+        raise OSError(errno.ENOTSUP, "atomic no-replace shadow publication is unsupported")
+    rename.restype = ctypes.c_int
+    if rename(*args) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(target))
+
+
 def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
     """Permanently mark a new, empty inbox as non-executable."""
     path = Path(path)
@@ -40,8 +67,8 @@ def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
     if path.exists() or path.is_symlink():
         raise ValueError("shadow inbox path must not exist prior to initialization")
     # Keep SQLite sidecars and the initialization lock private too. Closing
-    # before linking checkpoints the WAL and avoids exposing a hard-linked DB
-    # to TaskInbox's regular-file checks.
+    # before publication checkpoints the WAL. An atomic no-replace move leaves
+    # a usable single-link DB even if the process dies immediately afterward.
     with tempfile.TemporaryDirectory(prefix=f".{path.name}.init-", dir=path.parent) as directory:
         staged = Path(directory) / path.name
         with TaskInbox(staged, workspace=workspace) as inbox:
@@ -54,10 +81,9 @@ def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
             inbox._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             inbox._conn.execute("PRAGMA journal_mode=DELETE")
         try:
-            os.link(staged, path)
+            _publish_noreplace(staged, path)
         except FileExistsError as exc:
             raise ValueError("shadow inbox path must not exist prior to initialization") from exc
-        staged.unlink()
 
 
 def verify_inbox_shadow_parity(

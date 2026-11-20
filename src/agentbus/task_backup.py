@@ -348,6 +348,7 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
                 inbox_reader.rollback()
                 event_reader.rollback()
         validate_paired_backup(staging)
+        _validate_snapshot_chain(staging / "events.db.bak")
         # mkdir is an exclusive reservation, avoiding overwrite of another backup.
         for name in ("events.db.bak", "inbox.db.bak", "manifest.json"):
             # Windows FlushFileBuffers requires write access, without truncation.

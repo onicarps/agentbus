@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -75,12 +75,16 @@ def test_release_idempotent_when_missing(ws, leases):
     assert result["released"] is True
 
 
-def test_ttl_expiry(ws, leases):
+def test_ttl_expiry(ws, leases, monkeypatch):
+    from agentbus import leases as module
+
+    now = [datetime(2026, 11, 20, tzinfo=timezone.utc)]
+    monkeypatch.setattr(module, "_utc_now", lambda: now[0])
     resource = str(ws / "e.txt")
     (ws / "e.txt").write_text("x")
     leases.lock_acquire(resource, "hermes", ttl_seconds=1)
     assert leases.lock_status(resource)["locked"] is True
-    time.sleep(1.1)
+    now[0] += timedelta(seconds=1.1)
     assert leases.lock_status(resource)["locked"] is False
 
 

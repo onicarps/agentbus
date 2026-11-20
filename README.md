@@ -146,6 +146,12 @@ agentbus lock release --resource "$PWD/src/models.py" --owner-id agent-1
 
 > **Advisory Scope Note:** File leases are **advisory**. Cooperating tools and agents check status and honor active leases before writing. AgentBus coordinates permissions across agents but does not intercept low-level operating system file calls or block external text editors.
 
+Acquire and renew sample time after obtaining the SQLite writer reservation.
+If commit or best-effort lock-event publication consumes the remaining TTL,
+the result is `acquired: false` or `renewed: false` with `reason: "lease_expired"`,
+not a newly usable capability. Retry acquisition and honor its returned expiry;
+a successful response does not pause the clock.
+
 ### 3. Human Approval Gates
 
 Hold high-risk actions (such as database migrations, deletions, or external deployments) until a human gives permission:
