@@ -399,8 +399,11 @@ def test_delivery_retry_rejects_other_inbox_after_committed_enqueue(tmp_path):
         assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
         store._conn.execute("DROP TRIGGER interrupt_ack")
         store._conn.commit()
-        with pytest.raises(ValueError, match="different inbox"):
-            route_pending(store._conn, other, workspace=tmp_path)
+        assert route_pending(store._conn, other, workspace=tmp_path) == 0
+        assert [tuple(row) for row in store._conn.execute(
+            "SELECT actor,operation,reason FROM inbox_outbox_audit"
+        )] == [("router", "destination_conflict", "delivery is bound to a different inbox")]
+        assert store._conn.execute("SELECT inbox_path FROM inbox_outbox_destinations").fetchone()[0] == str(path)
         if other.exists():
             with closing(sqlite3.connect(other)) as reader:
                 assert reader.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
@@ -416,9 +419,7 @@ def test_destination_binding_commit_precedes_enqueue_and_uses_durable_sync(tmp_p
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         install_capture(store._conn, [("codex", "agy")])
         publish(store, "binding durability")
-        store._conn.execute("CREATE TABLE inbox_outbox_destinations (event_id INTEGER, recipient TEXT, "
-                            "inbox_path TEXT, PRIMARY KEY(event_id,recipient))")
-        store._conn.commit()
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox_destinations").fetchone()[0] == 0
         store._conn.execute("PRAGMA synchronous=NORMAL")
         source = store._conn
         class InterruptedCommit:

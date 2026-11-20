@@ -216,12 +216,11 @@ def _validate_snapshot_destinations(snapshot_events: Path, inbox: Path) -> None:
     with closing(sqlite3.connect(f"{snapshot_events.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "inbox_outbox_destinations" in tables and conn.execute(
-            "SELECT 1 FROM inbox_outbox_destinations d JOIN inbox_outbox o USING(event_id,recipient) "
-            "WHERE o.state<>'DELIVERED' AND d.inbox_path<>? LIMIT 1", (str(inbox),)
+            "SELECT 1 FROM inbox_outbox_destinations WHERE inbox_path<>? LIMIT 1", (str(inbox),)
         ).fetchone():
             raise ValueError("snapshot delivery is already bound to a different inbox")
         if "inbox_outbox_adoption" in tables and conn.execute(
-            "SELECT 1 FROM inbox_outbox_adoption WHERE state='ADOPTING' AND inbox_path<>? LIMIT 1",
+            "SELECT 1 FROM inbox_outbox_adoption WHERE inbox_path<>? LIMIT 1",
             (str(inbox),),
         ).fetchone():
             raise ValueError("snapshot adoption is already bound to a different inbox")
@@ -256,6 +255,7 @@ def _validate_restore_preflight(
     from agentbus.restore_lock import require_inbox_workspace
 
     require_inbox_workspace(inbox, workspace)
+    require_inbox_workspace(events, workspace)
     _reject_restore_lock_target(workspace, events, inbox)
     if not events.is_file() or not inbox.is_file() or os.path.samefile(events, inbox):
         raise ValueError("events and inbox must be distinct existing files")
@@ -412,7 +412,10 @@ def _stage_rollback_pair(state_dir: Path, events: Path, inbox: Path) -> Path:
     return rollback
 
 
-def _restore_rollback_pair(events: Path, inbox: Path, rollback_events: Path, rollback_inbox: Path) -> None:
+def _restore_rollback_pair(
+    events: Path, inbox: Path, rollback_events: Path, rollback_inbox: Path, *,
+    digests: dict[str, str],
+) -> None:
     """Reinstall a verified rollback pair without consuming either source.
 
     Caller holds the exclusive workspace restore lock and retains the journal
@@ -420,8 +423,10 @@ def _restore_rollback_pair(events: Path, inbox: Path, rollback_events: Path, rol
     A second crash during recovery can therefore retry the entire operation.
     """
     targets = ((Path(events), Path(rollback_events)), (Path(inbox), Path(rollback_inbox)))
-    for _, source in targets:
+    for role, (_, source) in zip(("events.db", "inbox.db"), targets, strict=True):
         _check_standalone_database(source)
+        if _digest(source) != digests[role]:
+            raise ValueError(f"rollback digest mismatch for {role}")
     for target, source in targets:
         fd, name = tempfile.mkstemp(prefix=f".{target.name}.recovery-", dir=target.parent)
         temporary = Path(name)
@@ -431,6 +436,8 @@ def _restore_rollback_pair(events: Path, inbox: Path, rollback_events: Path, rol
                 output.flush()
                 os.fsync(output.fileno())
             _check_standalone_database(temporary)
+            if _digest(temporary) != digests["events.db" if target == events else "inbox.db"]:
+                raise ValueError("rollback source changed during recovery")
             for suffix in ("-wal", "-shm", "-journal"):
                 Path(str(target) + suffix).unlink(missing_ok=True)
             os.replace(temporary, target)
@@ -729,6 +736,7 @@ def restore_paired_databases(
     from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
 
     workspace = Path(workspace).resolve(strict=True)
+    _require_unambiguous_restore_domain(workspace)
     fd = acquire_exclusive_restore_lock(workspace)
     owned_staging: tuple[Path, ...] = ()
     try:
@@ -749,7 +757,10 @@ def restore_paired_databases(
                    "keep_previous": keep_previous, "generation": manifest["snapshot_generation_id"]}
         _write_restore_journal(state, journal)
         journal = _advance_restore_journal(state, journal, "ROLLBACK_STAGING")
-        _stage_rollback_pair(state, events, inbox)
+        rollback = _stage_rollback_pair(state, events, inbox)
+        journal = {**journal, "rollback_digests": {
+            name: _digest(rollback / name) for name in ("events.db", "inbox.db")
+        }}
         journal = _advance_restore_journal(state, journal, "ROLLBACK_DURABLE")
         snapshot = Path(snapshot_path).resolve(strict=True)
         for name, target in zip(("events.db", "inbox.db"), staged, strict=True):
@@ -816,6 +827,14 @@ def _require_restore_durability() -> None:
         )
 
 
+def _require_unambiguous_restore_domain(workspace: Path) -> None:
+    # A parent inbox may have opened under an ancestor's lifetime lock before
+    # this nested workspace existed. Without an explicit domain-migration
+    # protocol, the new child's mutex cannot exclude that existing handle.
+    if any((parent / ".agentbus").is_dir() for parent in workspace.parents):
+        raise ValueError("nested workspace restore requires explicit restore lock domain reconciliation")
+
+
 def recover_interrupted_restore(
     workspace: Path, inbox_path: Path | None = None, *, lock_fd: int | None = None,
 ) -> bool:
@@ -826,6 +845,7 @@ def recover_interrupted_restore(
     )
 
     workspace = Path(workspace).resolve(strict=True)
+    _require_unambiguous_restore_domain(workspace)
     try:
         fd = acquire_exclusive_restore_lock(workspace) if lock_fd is None else lock_fd
     except UnsafeRestoreLockError as exc:
@@ -861,6 +881,7 @@ def recover_interrupted_restore(
 
         try:
             require_inbox_workspace(inbox, workspace)
+            require_inbox_workspace(events, workspace)
             _reject_restore_lock_target(workspace, events, inbox)
         except ValueError as exc:
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, [str(exc)])
@@ -900,12 +921,23 @@ def recover_interrupted_restore(
                 journal = {**journal, "recovering_rollback": True}
                 _write_restore_journal(state, journal)
                 rollback = state / ".rollback"
-                for source in (rollback / "events.db", rollback / "inbox.db"):
-                    try:
+                try:
+                    digests = journal.get("rollback_digests")
+                    if (not isinstance(digests, dict) or set(digests) != {"events.db", "inbox.db"}
+                            or any(not isinstance(value, str) or len(value) != 64
+                                   for value in digests.values())):
+                        raise ValueError("missing or invalid role-bound rollback digests")
+                    for name in ("events.db", "inbox.db"):
+                        source = rollback / name
+                        if source.is_symlink():
+                            raise ValueError("rollback database must not be a symlink")
                         _check_standalone_database(source)
-                    except (FileNotFoundError, ValueError, sqlite3.DatabaseError) as exc:
-                        _mark_restore_corrupt(state, "invalid rollback database", journal, [str(exc)])
-                _restore_rollback_pair(events, inbox, rollback / "events.db", rollback / "inbox.db")
+                        if _digest(source) != digests[name]:
+                            raise ValueError(f"rollback digest mismatch for {name}")
+                except (FileNotFoundError, ValueError, sqlite3.DatabaseError) as exc:
+                    _mark_restore_corrupt(state, "invalid rollback database", journal, [str(exc)])
+                _restore_rollback_pair(events, inbox, rollback / "events.db", rollback / "inbox.db",
+                                       digests=digests)
                 journal = _advance_restore_journal(state, journal, "CLEANUP")
         for live in (events, inbox):
             try:

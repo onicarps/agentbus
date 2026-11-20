@@ -18,7 +18,7 @@ import sys
 import time
 import weakref
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -121,7 +121,13 @@ class TaskInbox:
 
         require_safe_sqlite(allow_unsafe_sqlite=allow_unsafe_sqlite)
         path = Path(path)
-        resolved_path = path.resolve()
+        # Canonicalize parents, never the database filename: a final symlink
+        # must still be rejected by _initialize, not silently followed.
+        resolved_path = path.parent.resolve() / path.name
+        if path.is_symlink():
+            raise ValueError("inbox must be a regular file without hard links")
+        path = resolved_path
+        self.path = path
         from agentbus.restore_lock import inbox_workspace, require_inbox_workspace
 
         if workspace is not None:
@@ -140,6 +146,8 @@ class TaskInbox:
             self._restore_lock_fd = acquire_startup_restore_lock(self.workspace, resolved_path)
             self._resources.callback(release_restore_lock, self._restore_lock_fd)
         try:
+            if path.parent.resolve() != path.parent:
+                raise ValueError("inbox canonical parent changed during startup")
             self._clock_wall = time.time()
             self._clock_mono = _continuity_time()
             self._clock_unhealthy = False
@@ -680,6 +688,30 @@ class TaskInbox:
             # cannot consume the lease before the claim commits.
             now = int(time.time() * 1000) if now_ms is None else now_ms
             now = self._check_clock(now)
+            # Inspect candidates under the inbox writer reservation. A source
+            # timeout observed here precedes this claim; a concurrent timeout
+            # after this read sees already-active work and must not preempt it.
+            while True:
+                candidate = self._conn.execute(
+                    "SELECT task_id,event_id,envelope_json FROM task_inbox "
+                    "WHERE recipient=? AND status='READY' AND available_ms<=? "
+                    "ORDER BY available_ms,task_id LIMIT 1", (recipient, now),
+                ).fetchone()
+                if candidate is None:
+                    return None
+                envelope = json.loads(candidate["envelope_json"])
+                expired = envelope.get("status") == "TIMEOUT_FAILED" or any(
+                    isinstance(envelope.get(key), (int, float))
+                    and not isinstance(envelope[key], bool) and envelope[key] <= now
+                    for key in ("sla_deadline_ms", "expires_at_ms")
+                )
+                if not expired:
+                    expired = self._source_expired(candidate["event_id"], recipient, now)
+                if not expired:
+                    break
+                self._conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE task_id=?",
+                                   (candidate["task_id"],))
+                self._audit(candidate["task_id"], now, owner, "claim_timeout_cancelled", {})
             row = self._conn.execute(
                 """
                 UPDATE task_inbox SET status='CLAIMED', owner=?, lease_until_ms=?,
@@ -699,6 +731,48 @@ class TaskInbox:
             return Claim(**dict(row)) if row is not None else None
 
         return self._write(operation)
+
+    def _source_expired(self, event_id: int, recipient: str, now: int) -> bool:
+        """Consult only this inbox's bound source, never an arbitrary event ID.
+
+        Nonblocking reads avoid lock inversion with source-first routing. Busy
+        or damaged source state aborts the claim rather than executing blindly.
+        """
+        if self.workspace is None:
+            return False
+        path = self.workspace / ".agentbus" / "events.db"
+        if not path.exists():
+            return False
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as source:
+            tables = {row[0] for row in source.execute(
+                "SELECT name FROM sqlite_master WHERE name IN "
+                "('inbox_outbox_destinations','inbox_outbox_terminal')"
+            )}
+            if "inbox_outbox_destinations" not in tables:
+                return False
+            terminal = ("EXISTS(SELECT 1 FROM inbox_outbox_terminal t "
+                        "WHERE t.event_id=d.event_id AND t.recipient=d.recipient)"
+                        if "inbox_outbox_terminal" in tables else "0")
+            row = source.execute(
+                f"SELECT {terminal} OR e.status='TIMEOUT_FAILED' OR "
+                "(e.sla_cleared=0 AND julianday(e.sla_deadline)<=julianday(?,'unixepoch')) "
+                "FROM inbox_outbox_destinations d LEFT JOIN events e ON e.event_id=d.event_id "
+                "WHERE d.event_id=? AND d.recipient=? AND d.inbox_path=?",
+                (now / 1000, event_id, recipient, str(self.path)),
+            ).fetchone()
+            return row is not None and bool(row[0])
+
+    def cancel_source_timeout(self, event_id: int, recipient: str) -> None:
+        """Reconcile a terminal source without touching a worker's lease."""
+        def operation() -> None:
+            row = self._conn.execute(
+                "UPDATE task_inbox SET status='CANCELLED' "
+                "WHERE event_id=? AND recipient=? AND status='READY' RETURNING task_id",
+                (event_id, recipient),
+            ).fetchone()
+            if row is not None:
+                self._audit(row[0], int(time.time() * 1000), "router", "timeout_cancelled", {})
+        self._write(operation)
 
     def _audit(
         self, task_id: int | None, now_ms: int, actor: str, operation: str, detail: dict

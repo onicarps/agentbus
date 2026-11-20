@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,8 @@ class MCPClient:
         self._workspace = workspace
         self._token = token
         self._label = label
+        self._responses = queue.Queue()
+        self._reader = None
 
     def start(self) -> None:
         env = os.environ.copy()
@@ -65,14 +68,42 @@ class MCPClient:
         self._proc.stdin.write((json.dumps(msg) + "\n").encode())
         self._proc.stdin.flush()
 
-    def _read_response(self) -> dict | None:
+    def _read_response(self, timeout_seconds: float = 30) -> dict | None:
         assert self._proc and self._proc.stdout
-        line = self._proc.stdout.readline()
-        if not line:
-            return None
-        return json.loads(line.decode())
+        if self._reader is None:
+            def read():
+                try:
+                    while True:
+                        line = self._proc.stdout.readline()
+                        if not line:
+                            self._responses.put(None)
+                            return
+                        self._responses.put(json.loads(line.decode()))
+                except Exception as exc:
+                    self._responses.put(exc)
+            self._reader = threading.Thread(target=read, daemon=True)
+            self._reader.start()
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("MCP response deadline exceeded")
+            try:
+                response = self._responses.get(timeout=remaining)
+            except queue.Empty as exc:
+                raise TimeoutError("MCP response deadline exceeded") from exc
+            if response is None:
+                return None
+            if isinstance(response, Exception):
+                raise RuntimeError("MCP response reader stopped") from response
+            if "id" not in response:  # Server notifications are not replies.
+                continue
+            if response["id"] != self._next_id - 1:
+                raise RuntimeError(f"unexpected MCP response id: {response['id']}")
+            return response
 
-    def call_tool(self, name: str, arguments: dict) -> dict:
+    def call_tool(self, name: str, arguments: dict, *, timeout_seconds: float = 30) -> dict:
+        deadline = time.monotonic() + timeout_seconds
         msg = {
             "jsonrpc": "2.0",
             "id": self._next_id,
@@ -81,7 +112,7 @@ class MCPClient:
         }
         self._next_id += 1
         self._send(msg)
-        resp = self._read_response()
+        resp = self._read_response(timeout_seconds=max(0, deadline - time.monotonic()))
         if resp is None:
             return {"error": "NO_RESPONSE"}
         if "error" in resp:
@@ -102,6 +133,9 @@ class MCPClient:
                 self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
+                self._proc.wait(timeout=5)
+        if self._reader is not None:
+            self._reader.join(timeout=5)
 
 
 class TestResult:
@@ -188,16 +222,29 @@ def run_validation(workspace: Path | None = None) -> TestResult:
             # A wall-clock rollback can still prevent expiry and must remain visible.
             deadline = time.monotonic() + 10
             expires_at = datetime.fromisoformat(r4a["expires_at"].replace("Z", "+00:00"))
+            observations = []
             while True:
                 requested_at = datetime.now(timezone.utc)
-                st = client.call_tool("agentbus_lock_status", {"resource": resource})
+                requested_mono = time.monotonic()
+                st = client.call_tool(
+                    "agentbus_lock_status", {"resource": resource},
+                    timeout_seconds=max(0, deadline - time.monotonic()),
+                )
+                observations.append({
+                    "requested_at": requested_at.isoformat(),
+                    "responded_at": datetime.now(timezone.utc).isoformat(),
+                    "request_monotonic": requested_mono,
+                    "response_monotonic": time.monotonic(), "locked": st.get("locked"),
+                })
                 remaining = deadline - time.monotonic()
                 # A response sampled after the advertised expiry must be
                 # unlocked: the overall deadline must not hide a late expiry.
                 if st.get("locked") is False or requested_at >= expires_at or remaining <= 0:
                     break
                 time.sleep(min(0.1, remaining))
-            results.record("TTL expired (no heartbeat)", st.get("locked") is False, json.dumps(st))
+            results.record("TTL expired (no heartbeat)", st.get("locked") is False, json.dumps({
+                "status": st, "advertised_expiry": r4a["expires_at"], "observations": observations,
+            }))
             r4b = client.call_tool(
                 "agentbus_lock_acquire",
                 {"resource": resource, "ttl_seconds": 300, "owner_id": "droid-b"},

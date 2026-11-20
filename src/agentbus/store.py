@@ -704,6 +704,7 @@ class EventStore:
 
     def expire_pending(self) -> list[int]:
         """Auto-reject pending events past pending_until. Returns rejected event ids."""
+        self._retry_expiry_notices()
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         rows = self._conn.execute(
             """
@@ -720,12 +721,96 @@ class EventStore:
                     reviewer_id="hitl",
                     reason="auto-rejected: approval TTL expired",
                 )
-            except ValueError as exc:
-                if str(exc).startswith("event_not_pending:"):
+            except Exception as exc:
+                if isinstance(exc, ValueError) and str(exc).startswith("event_not_pending:"):
                     continue
-                raise
+                # Keep explicit reject_event's atomic notice contract. Only
+                # automatic expiry may durably defer an unavailable notice.
+                try:
+                    if self._defer_expired_rejection(row["event_id"], now):
+                        rejected.append(row["event_id"])
+                except Exception as deferred:
+                    # The pending source itself retains the expiry intent if
+                    # storage or authority is unavailable. It stays invisible,
+                    # and approve_event independently rejects elapsed deadlines.
+                    logging.getLogger(__name__).warning(
+                        "Automatic approval expiry deferred for event %s (%s)",
+                        row["event_id"], type(deferred).__name__,
+                    )
+                continue
             rejected.append(result["event_id"])
         return rejected
+
+    @staticmethod
+    def _rejection_notice_payload(event: Event, reason: str) -> dict:
+        return {
+            "from": "hitl", "to": event.producer_id,
+            "summary": (
+                f"REJECTED event {event.event_id} on {event.topic}: {reason}. "
+                f"Original: {event.payload.get('summary', '')[:200]}"
+            ),
+            "links": [f"event://{event.event_id}"],
+        }
+
+    def _defer_expired_rejection(self, event_id: int, now: str) -> bool:
+        """Commit authorized expiry and its notice intent in one transaction."""
+        check_approve_rbac(self.workspace, reviewer_id="hitl")
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._require_durable_capture()
+            if self._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() in {"memory", "off"}:
+                raise RuntimeError("durable approval expiry notice requires durable journaling")
+            row = self._conn.execute("SELECT * FROM events WHERE event_id=?", (event_id,)).fetchone()
+            event = self._authoritative_event_from_row(row) if row is not None else None
+            if (event is None or event.status != STATUS_PENDING or not event.pending_until
+                    or event.pending_until >= now):
+                self._conn.rollback()
+                return False
+            reason = "auto-rejected: approval TTL expired"
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS hitl_expiry_notices ("
+                "event_id INTEGER PRIMARY KEY, schema_version TEXT NOT NULL, payload TEXT NOT NULL)"
+            )
+            self._conn.execute(
+                "INSERT INTO hitl_expiry_notices VALUES(?,?,?)",
+                (event_id, event.schema_version, json.dumps(self._rejection_notice_payload(event, reason))),
+            )
+            self._conn.execute(
+                "UPDATE events SET status=?,pending_until=NULL,rejection_reason=? WHERE event_id=?",
+                (STATUS_REJECTED, reason, event_id),
+            )
+            self._counter("pending_approval", -1)
+            self._conn.commit()
+            return True
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def _retry_expiry_notices(self) -> None:
+        """Retry a bounded durable backlog through normal identity validation."""
+        if not self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hitl_expiry_notices'"
+        ).fetchone():
+            return
+        rows = self._conn.execute(
+            "SELECT event_id,schema_version,payload FROM hitl_expiry_notices ORDER BY event_id LIMIT 100"
+        ).fetchall()
+        for row in rows:
+            try:
+                self.publish(
+                    topic="okf/handoff", producer_id="hitl", schema_version=row["schema_version"],
+                    payload=json.loads(row["payload"]), causation_id=row["event_id"],
+                    idempotency_key=f"hitl-expiry-notice:{row['event_id']}",
+                    skip_intercept=True, skip_rbac=True,
+                )
+                self._conn.execute("DELETE FROM hitl_expiry_notices WHERE event_id=?", (row["event_id"],))
+                self._conn.commit()
+            except Exception as exc:
+                self._conn.rollback()
+                logging.getLogger(__name__).warning(
+                    "Approval expiry notice remains queued for event %s (%s)",
+                    row["event_id"], type(exc).__name__,
+                )
 
     def expire_sla_breaches(self) -> list[int]:
         """Mark SLA-expired events TIMEOUT_FAILED and publish okf/dead-letter escalations."""
@@ -1490,7 +1575,10 @@ class EventStore:
         event = self._authoritative_event_from_row(row)
         if event is None:
             raise _identity_error()("403 Forbidden: unverified_event")
-        if event.status != STATUS_PENDING:
+        if (event.status != STATUS_PENDING or (
+            event.pending_until is not None
+            and event.pending_until < datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        )):
             raise ValueError(f"event_not_pending: {event_id} status={event.status}")
 
         updates = {
@@ -1511,12 +1599,14 @@ class EventStore:
                 SET status = ?, pending_until = NULL, rejection_reason = NULL,
                     sla_deadline = COALESCE(?, sla_deadline)
                 WHERE event_id = ? AND status = ?
+                  AND (pending_until IS NULL OR pending_until >= ?)
                 """,
                 (
                     STATUS_PUBLISHED,
                     updates.get("sla_deadline"),
                     event_id,
                     STATUS_PENDING,
+                    datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 ),
             )
             if cur.rowcount != 1:
@@ -1571,15 +1661,7 @@ class EventStore:
                 raise ValueError(f"event_not_pending: {event_id}")
             self._counter("pending_approval", -1)
 
-        notice_payload = {
-            "from": "hitl",
-            "to": event.producer_id,
-            "summary": (
-                f"REJECTED event {event_id} on {event.topic}: {reason}. "
-                f"Original: {event.payload.get('summary', '')[:200]}"
-            ),
-            "links": [f"event://{event_id}"],
-        }
+        notice_payload = self._rejection_notice_payload(event, reason)
         notice, _ = self.publish(
             topic="okf/handoff",
             producer_id=reviewer_id,

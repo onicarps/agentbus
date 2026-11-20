@@ -473,6 +473,9 @@ def test_existing_capture_gains_terminal_retention_without_reinstall(tmp_path, m
         store._conn.execute("DROP TABLE inbox_outbox_timeout_pending")
         for predicate in ("new", "old"):
             store._conn.execute("DROP TRIGGER inbox_capture_timeout_" + predicate)
+        for name in ("capture", "ack"):
+            store._conn.execute("DROP TRIGGER inbox_timeout_delivered_" + name)
+        store._conn.execute("DROP TABLE inbox_outbox_timeout_delivered")
         store._conn.execute("DROP TABLE inbox_outbox_terminal")
         store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED'")
         store._conn.commit()

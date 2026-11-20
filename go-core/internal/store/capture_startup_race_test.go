@@ -18,7 +18,8 @@ var captureDriverID atomic.Uint64
 // Instrument only the read boundary, not SQLite's real locking or writes.
 type captureReadDriver struct {
 	driver.Driver
-	afterRead func()
+	afterRead  func()
+	beforeRead func(context.Context, driver.Conn)
 }
 
 func (d *captureReadDriver) Open(name string) (driver.Conn, error) {
@@ -39,6 +40,9 @@ func (c *captureReadConn) ExecContext(ctx context.Context, query string, args []
 }
 
 func (c *captureReadConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if c.owner.beforeRead != nil && strings.Contains(query, "SELECT count(*) FROM sqlite_master") {
+		c.owner.beforeRead(ctx, c.Conn)
+	}
 	rows, err := c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
 	if err == nil && c.owner.afterRead != nil && strings.Contains(query, "SELECT count(*) FROM sqlite_master") {
 		return &captureReadRows{Rows: rows, afterRead: c.owner.afterRead}, nil
@@ -102,7 +106,7 @@ func TestStartupCaptureCheckHoldsWriterReservation(t *testing.T) {
 				observed = true
 				result := make(chan error, 1)
 				go func() {
-					_, err := installer.Exec(`BEGIN EXCLUSIVE`)
+					_, err := installer.Exec(`BEGIN IMMEDIATE`)
 					if err == nil {
 						_, _ = installer.Exec(`ROLLBACK`)
 					}

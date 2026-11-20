@@ -245,3 +245,63 @@ def test_concurrent_renewal_response_uses_current_live_expiry(tmp_path, monkeypa
     finally:
         store.close()
         other.close()
+
+
+def test_wall_clock_rollback_explains_elapsed_wait_without_changing_expiry(tmp_path, monkeypatch):
+    """A controlled clock scenario, not proof of the historical MCP cause."""
+    now = [datetime(2026, 11, 20, tzinfo=timezone.utc)]
+    monkeypatch.setattr(leases, "_utc_now", lambda: now[0])
+    monkeypatch.setattr(leases.LeaseStore, "_emit_lock_event", lambda *a, **k: None)
+    store = leases.LeaseStore(tmp_path)
+    resource = str(tmp_path / "resource")
+    try:
+        lease = store.lock_acquire(resource, "codex", 2)
+        assert lease["acquired"]
+        # Model 2.5s of elapsed time with a 1s UTC correction. LeaseStore's
+        # declared expiry is UTC, so neither sleep nor monotonic time alone
+        # establishes that the stored timestamp has passed.
+        now[0] += timedelta(seconds=2.5) - timedelta(seconds=1)
+        status = store.lock_status(resource)
+        assert status["locked"] is True
+        assert status["expires_at"] == lease["expires_at"]
+        now[0] = leases._parse(lease["expires_at"])
+        assert store.lock_status(resource)["locked"] is False
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("operation", ["purge", "release"])
+def test_lease_write_error_rolls_back_before_next_request(tmp_path, monkeypatch, operation):
+    monkeypatch.setattr(leases.LeaseStore, "_emit_lock_event", lambda *a, **k: None)
+    store = leases.LeaseStore(tmp_path)
+    resource = str(tmp_path / "resource")
+    lease = store.lock_acquire(resource, "codex", 60)
+    assert lease["acquired"]
+    connection = store._conn
+    class BrokenCommit:
+        broken = False
+        release = False
+        def __getattr__(self, name):
+            return getattr(connection, name)
+        def execute(self, sql, *args):
+            if sql.startswith("DELETE FROM leases WHERE lease_id"):
+                self.release = True
+            return connection.execute(sql, *args)
+        def commit(self):
+            if not self.broken and (operation == "purge" or self.release):
+                self.broken = True
+                raise sqlite3.OperationalError("injected commit contention")
+            return connection.commit()
+    store._conn = BrokenCommit()
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="commit contention"):
+            if operation == "purge":
+                store.lock_status(resource)
+            else:
+                store.lock_release(resource, lease["lease_id"], "codex")
+        assert not connection.in_transaction
+        assert store.lock_renew(resource, lease["lease_id"], "codex", 60)["renewed"]
+        assert store.lock_release(resource, lease["lease_id"], "codex")["released"]
+        assert not store.lock_status(resource)["locked"]
+    finally:
+        store.close()

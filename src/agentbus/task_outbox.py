@@ -31,6 +31,10 @@ _CONTROL_ENVELOPE = (
 )
 
 
+class DeliveryDestinationConflict(ValueError):
+    """An existing delivery receipt may belong to another inbox."""
+
+
 def _commit(connection: sqlite3.Connection) -> None:
     # Connection.commit/rollback are no-ops with Python 3.12 autocommit=True,
     # even after explicit BEGIN. SQL finalizes both native and legacy modes.
@@ -55,6 +59,72 @@ def _routing_indexes(connection: sqlite3.Connection) -> None:
     connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_source_timeout "
                        "ON events(event_id) WHERE status='TIMEOUT_FAILED'")
     _ensure_terminal_capture(connection)
+    _ensure_delivered_timeouts(connection)
+
+
+def _ensure_delivered_timeouts(connection: sqlite3.Connection) -> None:
+    """One-time backfill and bounded retry queue for post-ACK timeouts."""
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='inbox_timeout_delivered_capture'"
+    ).fetchone():
+        return
+    connection.execute("SAVEPOINT delivered_timeouts")
+    try:
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_destinations (
+            event_id INTEGER NOT NULL, recipient TEXT NOT NULL, inbox_path TEXT NOT NULL,
+            PRIMARY KEY(event_id,recipient))""")
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_timeout_delivered (
+            event_id INTEGER NOT NULL, recipient TEXT NOT NULL, inbox_path TEXT NOT NULL,
+            PRIMARY KEY(inbox_path,event_id,recipient))""")
+        connection.execute(
+            "INSERT OR IGNORE INTO inbox_outbox_timeout_delivered "
+            "SELECT t.event_id,t.recipient,d.inbox_path FROM inbox_outbox_terminal t "
+            "JOIN inbox_outbox o USING(event_id,recipient) "
+            "JOIN inbox_outbox_destinations d USING(event_id,recipient) WHERE o.state='DELIVERED'"
+        )
+        connection.execute("""CREATE TRIGGER IF NOT EXISTS inbox_timeout_delivered_capture
+            AFTER INSERT ON inbox_outbox_terminal BEGIN
+                INSERT OR IGNORE INTO inbox_outbox_timeout_delivered
+                SELECT NEW.event_id,NEW.recipient,d.inbox_path FROM inbox_outbox o
+                JOIN inbox_outbox_destinations d USING(event_id,recipient)
+                WHERE o.event_id=NEW.event_id AND o.recipient=NEW.recipient AND o.state='DELIVERED';
+            END""")
+        connection.execute("""CREATE TRIGGER IF NOT EXISTS inbox_timeout_delivered_ack
+            AFTER UPDATE OF state ON inbox_outbox WHEN NEW.state='DELIVERED' BEGIN
+                INSERT OR IGNORE INTO inbox_outbox_timeout_delivered
+                SELECT NEW.event_id,NEW.recipient,inbox_path FROM inbox_outbox_destinations
+                WHERE event_id=NEW.event_id AND recipient=NEW.recipient AND EXISTS(
+                    SELECT 1 FROM inbox_outbox_terminal
+                    WHERE event_id=NEW.event_id AND recipient=NEW.recipient);
+            END""")
+        connection.execute("RELEASE delivered_timeouts")
+    except BaseException:
+        connection.execute("ROLLBACK TO delivered_timeouts")
+        connection.execute("RELEASE delivered_timeouts")
+        raise
+
+
+def _reconcile_delivered_timeouts(
+    connection: sqlite3.Connection, inbox: TaskInbox, limit: int,
+) -> None:
+    rows = connection.execute(
+        "SELECT event_id,recipient FROM inbox_outbox_timeout_delivered "
+        "WHERE inbox_path=? ORDER BY event_id,recipient LIMIT ?",
+        (str(inbox.path), limit),
+    ).fetchall()
+    for event_id, recipient in rows:
+        # The inbox commit precedes queue ACK. Retrying after either crash is
+        # idempotent, including the audit, and never edits immutable envelopes.
+        inbox.cancel_source_timeout(event_id, recipient)
+        try:
+            connection.execute(
+                "DELETE FROM inbox_outbox_timeout_delivered WHERE inbox_path=? AND event_id=? AND recipient=?",
+                (str(inbox.path), event_id, recipient),
+            )
+            _commit(connection)
+        except BaseException:
+            _rollback(connection)
+            raise
 
 
 def _ensure_terminal_capture(connection: sqlite3.Connection) -> None:
@@ -468,7 +538,27 @@ def _bind_delivery_destination(
             "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
             (event_id, recipient),
         ).fetchone()[0] != str(inbox_path):
-            raise ValueError("delivery is already bound to a different inbox")
+            raise DeliveryDestinationConflict("delivery is already bound to a different inbox")
+        _commit(connection)
+    except BaseException:
+        _rollback(connection)
+        raise
+
+
+def _record_destination_conflict(connection: sqlite3.Connection, event_id: int, recipient: str) -> None:
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS inbox_outbox_audit_key "
+            "ON inbox_outbox_audit(event_id,recipient,operation)"
+        )
+        connection.execute(
+            "INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) "
+            "SELECT ?,?,'router','destination_conflict','delivery is bound to a different inbox' "
+            "WHERE NOT EXISTS(SELECT 1 FROM inbox_outbox_audit "
+            "WHERE event_id=? AND recipient=? AND operation='destination_conflict')",
+            (event_id, recipient, event_id, recipient),
+        )
         _commit(connection)
     except BaseException:
         _rollback(connection)
@@ -623,7 +713,8 @@ def _route_pending_locked(
     last_recipient = None
     with TaskInbox(inbox_path, workspace=workspace) as inbox:
         _require_operational_inbox(inbox)
-        destination = Path(inbox_path).resolve(strict=True)
+        destination = inbox.path
+        _reconcile_delivered_timeouts(connection, inbox, limit)
         for event_id, recipient, envelope_json, envelope, event_status, paused, valid_artifacts in prepared:
             last_recipient = recipient
             topic = envelope.get("topic", "")
@@ -678,6 +769,14 @@ def _route_pending_locked(
                 if _quarantine_delivery(connection, event_id, recipient, envelope_json,
                                         canonical, digest, "conflicting immutable content"):
                     conflicts.append((event_id, recipient))
+                continue
+            except DeliveryDestinationConflict:
+                _rollback(connection)
+                # Never erase/rebind an intent whose inbox commit may already
+                # exist. Audit it and rotate past this recipient instead of
+                # starving unrelated recipients on every page.
+                _record_destination_conflict(connection, event_id, recipient)
+                blocked_recipients.add(recipient)
                 continue
             except BaseException:
                 _rollback(connection)

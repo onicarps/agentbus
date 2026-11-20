@@ -284,13 +284,13 @@ except OSError:
     if phase != "recovering_rollback": raise
     b.os.replace = original
     original_restore = b._restore_rollback_pair
-    def rollback(events, inbox, old_events, old_inbox):
+    def rollback(events, inbox, old_events, old_inbox, *, digests):
         original_replace = b.os.replace
         def stop(source, target):
             if Path(target) == inbox: kill()
             return original_replace(source, target)
         b.os.replace = stop
-        original_restore(events, inbox, old_events, old_inbox)
+        original_restore(events, inbox, old_events, old_inbox, digests=digests)
     b._restore_rollback_pair = rollback
     b.recover_interrupted_restore(workspace, inbox)
 '''

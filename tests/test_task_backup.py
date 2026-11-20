@@ -939,7 +939,7 @@ def test_stage_rollback_pair_interrupted_copy_leaves_live_pair_untouched(tmp_pat
 def test_rollback_pair_can_retry_after_crash_between_replacements(tmp_path, monkeypatch):
     import os
 
-    from agentbus.task_backup import _restore_rollback_pair
+    from agentbus.task_backup import _digest, _restore_rollback_pair
 
     def database(path, value):
         with closing(sqlite3.connect(path)) as conn:
@@ -952,6 +952,7 @@ def test_rollback_pair_can_retry_after_crash_between_replacements(tmp_path, monk
     for path, value in ((events, "new-events"), (inbox, "new-inbox"),
                         (old_events, "old-events"), (old_inbox, "old-inbox")):
         database(path, value)
+    digests = {"events.db": _digest(old_events), "inbox.db": _digest(old_inbox)}
     replace = os.replace
     calls = 0
 
@@ -965,16 +966,16 @@ def test_rollback_pair_can_retry_after_crash_between_replacements(tmp_path, monk
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", crash_second)
         with pytest.raises(OSError, match="simulated crash"):
-            _restore_rollback_pair(events, inbox, old_events, old_inbox)
+            _restore_rollback_pair(events, inbox, old_events, old_inbox, digests=digests)
     assert old_events.exists() and old_inbox.exists()
-    _restore_rollback_pair(events, inbox, old_events, old_inbox)
+    _restore_rollback_pair(events, inbox, old_events, old_inbox, digests=digests)
     for path, expected in ((events, "old-events"), (inbox, "old-inbox")):
         with closing(sqlite3.connect(path)) as conn:
             assert conn.execute("SELECT value FROM marker").fetchone() == (expected,)
 
 
 def test_rollback_pair_checks_both_sources_before_replacement(tmp_path):
-    from agentbus.task_backup import _restore_rollback_pair
+    from agentbus.task_backup import _digest, _restore_rollback_pair
 
     events, inbox, old_events, old_inbox = (tmp_path / name for name in
                                             ("events", "inbox", "old-events", "old-inbox"))
@@ -984,7 +985,8 @@ def test_rollback_pair_checks_both_sources_before_replacement(tmp_path):
     old_inbox.write_bytes(b"corrupt")
     before = events.read_bytes()
     with pytest.raises(sqlite3.DatabaseError):
-        _restore_rollback_pair(events, inbox, old_events, old_inbox)
+        _restore_rollback_pair(events, inbox, old_events, old_inbox,
+                               digests={"events.db": _digest(old_events), "inbox.db": _digest(old_inbox)})
     assert events.read_bytes() == before
 
 

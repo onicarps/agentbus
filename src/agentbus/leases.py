@@ -6,6 +6,8 @@ import re
 import sqlite3
 import threading
 import uuid
+import weakref
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
@@ -77,12 +79,21 @@ class LeaseStore:
         self.workspace = workspace.resolve()
         self.default_ttl = default_ttl
         self._mutex = threading.RLock()
-        db_dir = self.workspace / ".agentbus"
-        db_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path = db_dir / "events.db"
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
+        from agentbus.restore_lock import acquire_startup_restore_lock, release_restore_lock
+
+        resources = ExitStack()
+        self._resource_finalizer = weakref.finalize(self, resources.close)
+        try:
+            fd = acquire_startup_restore_lock(self.workspace)
+            resources.callback(release_restore_lock, fd)
+            self.db_path = self.workspace / ".agentbus" / "events.db"
+            self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            resources.callback(self._conn.close)
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema()
+        except BaseException:
+            self.close()
+            raise
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -150,7 +161,7 @@ class LeaseStore:
 
     @_serialized
     def close(self) -> None:
-        self._conn.close()
+        self._resource_finalizer()
 
     def _delete_expired(self, now: datetime) -> None:
         # `julianday` handles both legacy second-precision rows and new
@@ -162,8 +173,12 @@ class LeaseStore:
         )
 
     def _purge_expired(self) -> None:
-        self._delete_expired(_utc_now())
-        self._conn.commit()
+        try:
+            self._delete_expired(_utc_now())
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
 
     def _usable_expiry(self, path: str, lease_id: str, owner_id: str) -> str | None:
         # Commit and synchronous best-effort telemetry can each outlast a short
@@ -254,11 +269,15 @@ class LeaseStore:
             raise ValueError("invalid_owner: owner_id does not hold this lease")
         duration = max(0.0, (_utc_now() - _parse(row["acquired_at"])).total_seconds())
         renew_count = int(row["renew_count"] or 0)
-        self._conn.execute(
-            "DELETE FROM leases WHERE lease_id = ?",
-            (lease_id,),
-        )
-        self._conn.commit()
+        try:
+            self._conn.execute(
+                "DELETE FROM leases WHERE lease_id = ?",
+                (lease_id,),
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
         self._emit_lock_event(
             path=path,
             owner_id=owner_id,

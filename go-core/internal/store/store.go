@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -103,8 +104,13 @@ func Open(workspace string) (*EventStore, error) {
 		}
 	}()
 	dbPath := filepath.Join(dir, "events.db")
-	// modernc sqlite DSN
-	db, err := sql.Open("sqlite", dbPath)
+	// A bare pathname is parsed as a DSN, truncating names containing '?'.
+	uriPath := filepath.ToSlash(dbPath)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath // Windows drive path: file:///C:/...
+	}
+	dsn := (&url.URL{Scheme: "file", Path: uriPath}).String()
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -122,11 +128,16 @@ func Open(workspace string) (*EventStore, error) {
 		writeCh:         make(chan PublishRequest, 256),
 		closed:          make(chan struct{}),
 	}
-	if err := s.configurePRAGMAs(); err != nil {
+	if err := s.configureJournal(true); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	if err := s.initSchema(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	// Unsafe capture-free modes are applied only after migration committed.
+	if err := s.configurePRAGMAs(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -159,6 +170,10 @@ func safeSQLiteVersion(version string) bool {
 }
 
 func (s *EventStore) configurePRAGMAs() error {
+	return s.configureJournal(false)
+}
+
+func (s *EventStore) configureJournal(migrating bool) error {
 	journal := "WAL"
 	busy := 5000
 	if runtime.GOOS == "windows" {
@@ -188,7 +203,7 @@ func (s *EventStore) configurePRAGMAs() error {
 		if err := s.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'`).Scan(&capture); err != nil {
 			return err
 		}
-		if capture != 0 {
+		if capture != 0 || migrating {
 			// Retain an existing durable mode, especially WAL with active
 			// readers. Forcing DELETE here would require an exclusive lock.
 			if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&journal); err != nil {
@@ -217,6 +232,18 @@ func (s *EventStore) initSchema() error {
 		return err
 	}
 	defer conn.Close()
+	var journal string
+	if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journal); err != nil {
+		return err
+	}
+	if strings.EqualFold(journal, "OFF") || strings.EqualFold(journal, "MEMORY") {
+		if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode=DELETE`).Scan(&journal); err != nil {
+			return err
+		}
+		if !strings.EqualFold(journal, "DELETE") {
+			return fmt.Errorf("startup migration requires durable rollback journaling, got %s", journal)
+		}
+	}
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return err
 	}
@@ -224,8 +251,14 @@ func (s *EventStore) initSchema() error {
 	// Installation can commit after configurePRAGMAs inspected capture. The
 	// writer reservation keeps this check and every startup write indivisible
 	// with respect to that migration, just as it does for publication.
-	if err := requireDurableCapture(ctx, conn); err != nil {
+	var capture int
+	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'`).Scan(&capture); err != nil {
 		return err
+	}
+	if capture != 0 {
+		if err := requireDurableCapture(ctx, conn); err != nil {
+			return err
+		}
 	}
 	_, err = conn.ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS events (
