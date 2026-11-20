@@ -14,6 +14,69 @@ from agentbus import task_backup
 
 
 class WindowsRestoreGateTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "native msvcrt and LockFileEx/UnlockFileEx")
+    def test_native_distill_and_event_store_ordered_cleanup(self):
+        import sqlite3
+
+        from agentbus import distill, restore_lock
+        from agentbus.scaffold import scaffold_workspace
+        from agentbus.store import EventStore
+
+        self.assertIsNone(distill.fcntl)
+        self.assertIs(distill.msvcrt, __import__("msvcrt"))
+        real_connect = sqlite3.connect
+        real_unlock = restore_lock._unlock
+        connections = []
+        cleanup = []
+        case = self
+
+        class TrackedConnection(sqlite3.Connection):
+            def close(self):
+                with case.assertRaises(OSError):
+                    restore_lock.acquire_exclusive_restore_lock(root)
+                super().close()
+                cleanup.append("sqlite")
+
+        def connect(*args, **kwargs):
+            connection = real_connect(*args, **kwargs, factory=TrackedConnection)
+            connections.append(connection)
+            return connection
+
+        def unlock(fd):
+            os.fstat(fd)
+            for connection in connections:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    connection.execute("SELECT 1")
+            real_unlock(fd)
+            cleanup.append("unlock")
+
+        # The workspace guard also rejects native drive-letter paths. Override
+        # it only for disposable native data, never the coordination workspace.
+        with tempfile.TemporaryDirectory() as name, patch.dict(os.environ, {"AGENTBUS_ALLOW_DRVFS": "1"}):
+            root = Path(name)
+            scaffold_workspace(root)
+            with patch.object(sqlite3, "connect", connect), patch.object(restore_lock, "_unlock", unlock):
+                with EventStore(root, auto_prune=False) as store:
+                    fd = store._restore_lock_fd
+                    store.publish(
+                        topic="okf/handoff", producer_id="codex", schema_version="1.0",
+                        payload={"from": "codex", "to": "factory", "summary": "native distill"},
+                    )
+                store.close()
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+                self.assertEqual(distill.distill_workspace(root)["count"], 1)
+                with patch.object(distill, "_collect", side_effect=RuntimeError("collect interrupted")):
+                    with self.assertRaisesRegex(RuntimeError, "collect interrupted"):
+                        distill.distill_workspace(root)
+                self.assertEqual(distill.distill_workspace(root)["count"], 0)
+            self.assertEqual(cleanup, ["sqlite", "unlock"] * 4)
+            exclusive = restore_lock.acquire_exclusive_restore_lock(root)
+            restore_lock.release_restore_lock(exclusive)
+            self.assertEqual(list(root.rglob("*.tmp")), [])
+            self.assertTrue((root / "okf" / "log.md").is_file())
+            self.assertTrue((root / ".agentbus" / distill.STATE_NAME).is_file())
+
     @unittest.skipUnless(sys.platform == "win32", "native LockFileEx/UnlockFileEx")
     def test_native_restore_locks_release_immediately_and_inbox_collection(self):
         from agentbus.restore_lock import (

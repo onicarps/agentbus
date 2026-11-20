@@ -182,7 +182,8 @@ def test_event_store_collection_releases_connection_and_restore_lock(tmp_path):
 
 @pytest.mark.parametrize("explicit", [False, True])
 @pytest.mark.parametrize("cycle", [False, True])
-def test_inbox_resource_owner_closes_sqlite_before_unlock(tmp_path, monkeypatch, explicit, cycle):
+@pytest.mark.parametrize("owner", ["inbox", "events"])
+def test_resource_owner_closes_sqlite_before_unlock(tmp_path, monkeypatch, explicit, cycle, owner):
     import gc
     import sqlite3
     import weakref
@@ -199,19 +200,20 @@ def test_inbox_resource_owner_closes_sqlite_before_unlock(tmp_path, monkeypatch,
 
     monkeypatch.setattr(sqlite3, "connect",
                         lambda *a, **kw: real_connect(*a, **kw, factory=TrackedConnection))
-    inbox = TaskInbox(tmp_path / ".agentbus" / "task_inbox.db")
-    connection = inbox._conn
-    reference = weakref.ref(inbox)
+    instance = (TaskInbox(tmp_path / ".agentbus" / "task_inbox.db") if owner == "inbox"
+                else EventStore(tmp_path, auto_prune=False))
+    connection = instance._conn
+    reference = weakref.ref(instance)
     if cycle:
-        inbox.cycle = inbox
+        instance.cycle = instance
     gc.collect()
-    assert reference() is inbox and closed == []
+    assert reference() is instance and closed == []
     with pytest.raises(OSError):
         acquire_exclusive_restore_lock(tmp_path)
     if explicit:
-        inbox.close()
-        inbox.close()
-    del inbox
+        instance.close()
+        instance.close()
+    del instance
     gc.collect()
     assert reference() is None and closed == [True]
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):

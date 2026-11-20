@@ -598,7 +598,8 @@ _SUBPROCESS_WINDOWS_PROBE = textwrap.dedent(
             return None
 
 
-    sys.meta_path.insert(0, _BlockFcntl())
+    block_fcntl = _BlockFcntl()
+    sys.meta_path.insert(0, block_fcntl)
 
     # Import the scaffolding layer first: ``subprocess`` probes ``msvcrt`` at import
     # time to decide its platform branch, so the stand-in must land afterwards.
@@ -613,16 +614,24 @@ _SUBPROCESS_WINDOWS_PROBE = textwrap.dedent(
         fake_msvcrt.calls.append((mode, nbytes))
 
     fake_msvcrt.locking = _locking
+    native_msvcrt = sys.modules.get("msvcrt")
     sys.modules["msvcrt"] = fake_msvcrt
 
-    import agentbus
-    from agentbus import distill, scaffold
+    try:
+        import agentbus
+        from agentbus import distill, scaffold
+    finally:
+        # Simulate only distill's optional backend selection. Keep the host's
+        # restore mutex real, for both acquisition and explicit release.
+        sys.meta_path.remove(block_fcntl)
+        if native_msvcrt is None:
+            sys.modules.pop("msvcrt", None)
+        else:
+            sys.modules["msvcrt"] = native_msvcrt
 
     assert distill.fcntl is None, "fcntl must be blocked for this probe"
-    assert distill.msvcrt is not None, "msvcrt stand-in must load"
-    # Restore locking has dedicated host-platform tests; isolate this distill probe.
+    assert distill.msvcrt is fake_msvcrt, "msvcrt stand-in must load"
     from agentbus import restore_lock
-    restore_lock._lock = lambda fd, *, exclusive: None
 
     workspace = Path(sys.argv[1])
     workspace.mkdir(parents=True, exist_ok=True)
@@ -631,6 +640,15 @@ _SUBPROCESS_WINDOWS_PROBE = textwrap.dedent(
     from agentbus.store import EventStore
 
     store = EventStore(workspace)
+    connection = store._conn
+    restore_fd = store._restore_lock_fd
+    try:
+        unexpected = restore_lock.acquire_exclusive_restore_lock(workspace)
+    except OSError:
+        pass
+    else:
+        restore_lock.release_restore_lock(unexpected)
+        raise AssertionError("EventStore must hold a real lifetime restore lock")
     store.publish(
         topic="okf/handoff",
         producer_id="codex",
@@ -639,6 +657,23 @@ _SUBPROCESS_WINDOWS_PROBE = textwrap.dedent(
         idempotency_key="win-safe-1",
     )
     store.close()
+    store.close()
+    import os
+    import sqlite3
+    try:
+        os.fstat(restore_fd)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("restore descriptor was not closed")
+    try:
+        connection.execute("SELECT 1")
+    except sqlite3.ProgrammingError:
+        pass
+    else:
+        raise AssertionError("SQLite connection was not closed")
+    exclusive = restore_lock.acquire_exclusive_restore_lock(workspace)
+    restore_lock.release_restore_lock(exclusive)
 
     result = distill.distill_workspace(workspace)
     assert result["count"] == 1, result
@@ -684,7 +719,7 @@ _SUBPROCESS_WINDOWS_PROBE = textwrap.dedent(
 
 
 def test_distill_imports_and_locks_without_fcntl(tmp_path: Path) -> None:
-    """Model Windows: no fcntl at import time, msvcrt locking, no stranded temps."""
+    """Model distill's Windows backend while retaining real host restore locks."""
     script = tmp_path / "windows_probe.py"
     script.write_text(_SUBPROCESS_WINDOWS_PROBE, encoding="utf-8")
     source_root = Path(agentbus.__file__).resolve().parents[1]
