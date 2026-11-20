@@ -66,7 +66,7 @@ def test_failed_audit_rolls_back_transition(tmp_path: Path, operation: str) -> N
     with TaskInbox(tmp_path / "inbox.db") as inbox:
         task_id = inbox.enqueue(1, "codex", {"body": "work"})
         claim = None
-        if operation == "renew":
+        if operation in ("renew", "clock_recover"):
             claim = inbox.claim("codex", "worker", now_ms=100, lease_ms=100)
             assert claim is not None
         before = tuple(inbox._conn.execute(
@@ -135,6 +135,7 @@ def test_concurrent_capture_and_routing_parity_multiple_cycles(tmp_path: Path, m
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
+    from agentbus import task_outbox
     from agentbus.task_shadow import verify_inbox_shadow_parity
 
     store = EventStore(tmp_path, auto_prune=False)
@@ -150,15 +151,26 @@ def test_concurrent_capture_and_routing_parity_multiple_cycles(tmp_path: Path, m
         route_completed = Event()
         route_started = Event()
         publish_during_route = Event()
-        original_enqueue = TaskInbox.enqueue
+        original_bind = task_outbox._bind_delivery_destination
+        overlapping_publications = []
 
-        def coordinated_enqueue(self, *args, **kwargs):
+        def coordinated_destination(connection, *args, **kwargs):
+            # Publish after the routing snapshot, before the final source
+            # reservation. Waiting inside enqueue deadlocks by design now:
+            # source status must not change until inbox commit and source ACK.
+            assert not connection.in_transaction
+            first_delivery = not route_started.is_set()
+            before = connection.execute("SELECT count(*) FROM events").fetchone()[0]
             route_started.set()
             if not publish_during_route.wait(timeout=30):
                 raise TimeoutError("publisher did not write during routing")
-            return original_enqueue(self, *args, **kwargs)
+            if first_delivery:
+                after = connection.execute("SELECT count(*) FROM events").fetchone()[0]
+                assert after > before
+                overlapping_publications.append((before, after))
+            return original_bind(connection, *args, **kwargs)
 
-        monkeypatch.setattr(TaskInbox, "enqueue", coordinated_enqueue)
+        monkeypatch.setattr(task_outbox, "_bind_delivery_destination", coordinated_destination)
 
         def publish_batch(start: int) -> None:
             with closing(sqlite3.connect(store.db_path, timeout=30)) as conn:
@@ -208,6 +220,7 @@ def test_concurrent_capture_and_routing_parity_multiple_cycles(tmp_path: Path, m
                 with closing(sqlite3.connect(inbox_path)) as inbox:
                     assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox)).values())
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 400
+        assert len(overlapping_publications) == 4
     finally:
         store.close()
 
