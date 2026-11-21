@@ -45,6 +45,10 @@ Numeric-ID collisions alone
 are not proof of work identity. Ambiguous work is quarantined by default;
 override attempts refuse and require explicit identity reconciliation. A failed
 staging attempt can leave a journal requiring `task restore --recover`.
+Generic `task unstick` / `redrive_quarantined` does not reconcile retained
+completion evidence, including ambiguous numeric-ID collisions. These tasks
+stay quarantined. Use an explicit completion policy on a validated restore;
+never delete the evidence to make generic redrive succeed.
 
 `--quarantine-active` still quarantines all restored active work, including work
 otherwise authorized for replay. It does not change preserved DONE work.
@@ -55,6 +59,29 @@ Completion evidence is not an exactly-once guarantee for external side effects,
 work completed without a durable DONE receipt, or work whose evidence has been
 lost outside the retained database pair. Application-level idempotency remains
 necessary.
+
+Cross-workspace restore keeps the destination clock sample, recovery generation
+and rollback watermark, not the snapshot's unrelated clock history. This also
+applies when the destination has only part of the clock guard, or no accepted
+clock yet. Same-workspace recovery generations retain their existing ordering.
+Importing a snapshot does not authorize an unapproved destination clock rollback.
+
+## Operator clock recovery
+
+`task clock-recover --actor ... --reason ...` accepts the corrected clock and
+atomically advances the recovery generation. Previously CLAIMED tasks become
+QUARANTINE with higher fences, cleared owners and cleared leases. Their old
+workers can no longer renew or complete them, and idle workers cannot claim
+them automatically. Independent READY work remains available. The immutable
+clock-recovery audit retains the affected task identities and new fences.
+
+This is distinct from healthy-clock source-ACK retries: clock recovery cannot
+establish whether an old worker is still performing external actions. It does
+not stop that worker or undo an external effect. Inspect the external outcome,
+stop or reconcile old workers and establish safe downstream idempotency before
+an explicit `task unstick` with the operator and reconciliation reason. A
+clock-recovery reason alone is not a redrive decision. Completion-evidence
+quarantines still require the separate completion reconciliation above.
 
 ## Adoption and leases
 
@@ -80,6 +107,28 @@ envelope remain in force, without extending the lease. READY work is retired;
 quarantined work keeps its terminal marker. A retained source timeout still
 prevents a later requeued task from being claimed. Both normal routing and
 adoption acknowledge the actual committed inbox envelope and digest.
+
+Claim acquisition checks the committed owner, fence and current deadline after
+the SQLite commit, before returning a grant; the broker repeats the same check
+after token creation, before registering or returning the capability. An already
+expired, undelivered grant returns no capability and is conditionally fenced back to READY with a
+`claim_undelivered` audit, without counting a worker crash. A concurrent renewal
+or replacement is not overwritten. Cleanup errors propagate without issuing a
+capability. A process dying before delivery can leave a CLAIMED record; inspect
+and reconcile it using the normal expired-claim controls. No finite check can
+guarantee a lease remains live after the caller is scheduled again.
+
+Quarantined source redrive validates the retained SHA-256 digest, captured
+immutable identity, signed-field bindings and artifact digests inside its writer
+transaction, sharing adoption's checks. An integrity error leaves the quarantine
+OPEN and adds no redrive audit. This preserves prior authenticated capture, not
+new authorization of a legacy unsigned envelope or a fresh replay-window check.
+
+Configured EventStore `AGENTBUS_SQLITE_JOURNAL=OFF` selects DELETE instead:
+workflow rollback must work even without inbox capture. A raw caller changing a
+live connection to OFF is refused before guarded writes. MEMORY remains
+rollback-capable but does not gain hard-crash durability; captured writes retain
+their separate durable-journal requirement.
 
 ## Paired backup consistency and startup
 

@@ -833,6 +833,42 @@ def _route_pending_locked(
     return delivered
 
 
+def _validate_quarantine_body(
+    body: str, digest: str, event_id: int, recipient: str, original: str,
+) -> dict:
+    """Check the retained receipt, not a newly hashed replacement of it."""
+    if not isinstance(body, str) or hashlib.sha256(body.encode("utf-8")).hexdigest() != digest:
+        raise ValueError("quarantine digest mismatch")
+    envelope = json.loads(body)
+    if (not isinstance(envelope, dict) or envelope.get("event_id") != event_id
+            or not isinstance(envelope.get("payload"), dict)):
+        raise ValueError("quarantine immutable identity mismatch")
+    if _handoff_identity_missing(envelope):
+        raise ValueError("missing verified identity envelope; explicit legacy reconciliation is required")
+    captured = json.loads(original) if isinstance(original, str) else None
+    if (not isinstance(captured, dict) or any(
+        envelope.get(key) != captured.get(key)
+        for key in ("event_id", "topic", "producer_id", "schema_version",
+                    "causation_id", "trace_id", "identity_envelope")
+    )):
+        raise ValueError("quarantine immutable identity mismatch")
+    payload = envelope["payload"]
+    identity = envelope.get("identity_envelope")
+    if envelope.get("topic") == "okf/handoff":
+        signed = identity["signed"]
+        if (payload.get("to") != recipient or payload.get("from") != envelope.get("producer_id")
+                or any(signed.get(key) != envelope.get(key)
+                       for key in ("topic", "producer_id", "schema_version", "trace_id"))
+                or signed.get("causation_id") != (
+                    str(envelope["causation_id"]) if envelope.get("causation_id") is not None else None
+                )
+                or signed.get("payload") != {key: value for key, value in payload.items() if key != "artifacts"}):
+            raise ValueError("quarantine immutable identity mismatch")
+    if not _artifact_set_matches(envelope, payload.get("artifacts", [])):
+        raise ValueError("artifact_digest_mismatch")
+    return envelope
+
+
 def redrive_quarantined(
     connection: sqlite3.Connection,
     event_id: int,
@@ -848,6 +884,19 @@ def redrive_quarantined(
         raise ValueError("actor and a bounded reason are required")
     connection.execute("BEGIN IMMEDIATE")
     try:
+        row = connection.execute(
+            "SELECT q.envelope_json,q.envelope_digest,o.envelope_json FROM inbox_outbox_quarantine q "
+            "JOIN inbox_outbox o USING(event_id,recipient) "
+            "WHERE q.event_id=? AND q.recipient=? AND q.resolution='OPEN' "
+            "AND o.state IN ('QUARANTINE','QUARANTINED_DETACHED') "
+            "AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption a "
+            "WHERE a.event_id=q.event_id AND a.recipient=q.recipient)",
+            (event_id, recipient),
+        ).fetchone()
+        if row is None:
+            _commit(connection)
+            return False
+        _validate_quarantine_body(row[0], row[1], event_id, recipient, row[2])
         cursor = connection.execute(
             "UPDATE inbox_outbox SET state='PENDING', envelope_json=COALESCE((SELECT envelope_json FROM inbox_outbox_quarantine q WHERE q.event_id=inbox_outbox.event_id AND q.recipient=inbox_outbox.recipient),envelope_json) WHERE event_id=? AND recipient=? AND state IN ('QUARANTINE','QUARANTINED_DETACHED') AND EXISTS (SELECT 1 FROM inbox_outbox_quarantine q WHERE q.event_id=inbox_outbox.event_id AND q.recipient=inbox_outbox.recipient AND q.resolution='OPEN') AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption a WHERE a.event_id=inbox_outbox.event_id AND a.recipient=inbox_outbox.recipient)",
             (event_id, recipient),
@@ -935,7 +984,7 @@ def _adopt_open_inbox(
         _ensure_terminal_capture(connection)
         _ensure_delivered_timeouts(connection)
         row = connection.execute(
-            "SELECT q.envelope_json,q.envelope_digest,a.token,a.actor,a.reason,a.inbox_path "
+            "SELECT q.envelope_json,q.envelope_digest,a.token,a.actor,a.reason,a.inbox_path,o.envelope_json "
             "FROM inbox_outbox_quarantine q JOIN inbox_outbox o USING(event_id,recipient) "
             "LEFT JOIN inbox_outbox_adoption a USING(event_id,recipient) "
             "WHERE q.event_id=? AND q.recipient=? AND q.resolution='OPEN' "
@@ -954,14 +1003,8 @@ def _adopt_open_inbox(
             ).fetchone()
             if bound is not None and bound[0] != str(inbox_path):
                 raise DeliveryDestinationConflict("adoption inbox path does not match bound delivery destination")
-        body, digest, token, prior_actor, prior_reason, prior_path = row
-        if hashlib.sha256(body.encode("utf-8")).hexdigest() != digest:
-            raise ValueError("quarantine digest mismatch")
-        envelope = json.loads(body)
-        if _handoff_identity_missing(envelope):
-            raise ValueError("missing verified identity envelope; explicit legacy reconciliation is required")
-        if not _artifact_set_matches(envelope, envelope["payload"].get("artifacts", [])):
-            raise ValueError("artifact_digest_mismatch")
+        body, digest, token, prior_actor, prior_reason, prior_path, original = row
+        envelope = _validate_quarantine_body(body, digest, event_id, recipient, original)
         if token is None:
             token = secrets.token_hex(16)
             connection.execute(

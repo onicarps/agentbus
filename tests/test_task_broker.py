@@ -42,6 +42,12 @@ def test_broker_evicts_inactive_distinct_tasks_on_next_claim(tmp_path, monkeypat
                 assert inbox.complete(cap.claim)
             elif transition == "recover":
                 inbox.recover_clock(actor="op", reason="verified clock correction")
+                assert inbox.task_details(cap.claim.task_id)["status"] == "QUARANTINE"
+                assert inbox.claim("alice", "external") is None
+                assert inbox.redrive_quarantined(
+                    cap.claim.task_id, now_ms=int(wall[0] * 1000), actor="op",
+                    reason="old worker stopped; external outcome reconciled",
+                )
                 replacement = inbox.claim("alice", "external")
                 assert replacement is not None
                 assert replacement.fence != cap.claim.fence
@@ -424,10 +430,14 @@ def test_clock_recovery_fences_claims_and_rolls_back_on_audit_error(tmp_path, mo
         inbox._conn.execute("DROP TRIGGER refuse_recovery")
         inbox.recover_clock(actor="op", reason="clock corrected")
         row = inbox._conn.execute("SELECT status, fence FROM task_inbox").fetchone()
-        assert tuple(row) == ("READY", claim.fence + 1)
+        assert tuple(row) == ("QUARANTINE", claim.fence + 1)
         detail = json.loads(inbox._conn.execute("SELECT detail_json FROM task_audit WHERE operation='clock_recover'").fetchone()[0])
         assert (detail["old_high_water_ms"], detail["new_high_water_ms"], detail["invalidated_claims"]) == (1_000_000, 900_000, 1)
         assert not inbox.complete(claim, now_ms=900_000)
+        assert inbox.claim("alice", "next", now_ms=900_000) is None
+        assert inbox.redrive_quarantined(
+            claim.task_id, now_ms=900_000, actor="op", reason="reconciled external outcome",
+        )
         assert inbox.claim("alice", "next", now_ms=900_000) is not None
 
 

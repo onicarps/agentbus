@@ -937,8 +937,9 @@ def test_clock_recovery_reaches_already_open_peers(tmp_path, monkeypatch, peer_d
                 peer.claim("codex", "peer")
         operator.recover_clock(actor="op", reason="verified clock correction")
         assert not peer.complete(stale)
+        assert peer.task_details(stale.task_id)["status"] == "QUARANTINE"
         claim = peer.claim("codex", "peer")
-        assert claim is not None
+        assert claim is not None and claim.task_id != stale.task_id
         assert peer.complete(claim)
         # A new jump is not licensed by the old recovery generation.
         clock[0] += 120
@@ -947,6 +948,11 @@ def test_clock_recovery_reaches_already_open_peers(tmp_path, monkeypatch, peer_d
         with pytest.raises(ValueError, match="clock is unhealthy"):
             operator.claim("codex", "operator")
         operator.recover_clock(actor="op", reason="second correction")
+        assert peer.claim("codex", "peer") is None
+        assert operator.redrive_quarantined(
+            stale.task_id, now_ms=int(clock[0] * 1000), actor="op",
+            reason="old worker stopped and external outcome reconciled",
+        )
         assert peer.claim("codex", "peer") is not None
 
 

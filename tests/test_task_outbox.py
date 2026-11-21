@@ -39,6 +39,10 @@ def publish(store: EventStore, summary: str, *, recipient: str = "codex", **opti
 def test_review_preexisting_unsafe_python_writer_refuses_capture(tmp_path, monkeypatch, journal):
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", journal)
     with EventStore(tmp_path, auto_prune=False) as stale:
+        if journal == "OFF":
+            # OFF overrides are normalized; an uncooperative raw caller can
+            # still change this connection and must be refused before writing.
+            stale._conn.execute("PRAGMA journal_mode=OFF")
         with closing(sqlite3.connect(stale.db_path)) as installer:
             install_capture(installer, [("codex", "agy")])
         assert stale._conn.execute("PRAGMA journal_mode").fetchone()[0].upper() == journal
@@ -1698,7 +1702,17 @@ def test_router_checks_signed_retained_artifacts_after_source_pruning(tmp_path, 
         store._conn.execute("DELETE FROM artifacts WHERE event_id=?", (event.event_id,))
         store._conn.execute("DELETE FROM events WHERE event_id=?", (event.event_id,))
         store._conn.commit()
-        assert redrive_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="new inbox")
+        if retained_damage:
+            with pytest.raises(ValueError, match="artifact_digest_mismatch"):
+                redrive_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="new inbox")
+            assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "QUARANTINED_DETACHED"
+            assert store._conn.execute("SELECT resolution FROM inbox_outbox_quarantine").fetchone()[0] == "OPEN"
+            # Also retain the router's original negative coverage for a pending
+            # intent written by an older redrive implementation.
+            store._conn.execute("UPDATE inbox_outbox SET state='PENDING',envelope_json=?", (body,))
+            store._conn.commit()
+        else:
+            assert redrive_quarantined(store._conn, event.event_id, "codex", actor="operator", reason="new inbox")
         new_path = path
         with TaskInbox(path) as inbox:
             if retained_damage:

@@ -19,7 +19,7 @@ import time
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Self, TypeVar
@@ -384,9 +384,10 @@ class TaskInbox:
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN "
             "('task_clock_audit_no_update', 'task_clock_audit_no_delete', "
             "'task_restore_audit_no_update', 'task_restore_audit_no_delete', "
-            "'task_restore_completion_audit_no_update', 'task_restore_completion_audit_no_delete')"
+            "'task_restore_completion_audit_no_update', 'task_restore_completion_audit_no_delete', "
+            "'task_redrive_audit_no_update', 'task_redrive_audit_no_delete')"
         )}
-        if len(triggers) != 6:
+        if len(triggers) != 8:
             self._write(self._protect_audit)
         # Restore cannot add this table during this handle's lifetime: it
         # requires the exclusive counterpart of our shared restore lock.
@@ -400,6 +401,7 @@ class TaskInbox:
             ("clock", "clock_recover", "clock recovery audit is immutable"),
             ("restore", "restore", "restore audit is immutable"),
             ("restore_completion", "restore_%", "restore completion audit is immutable"),
+            ("redrive", "redrive", "redrive audit is immutable"),
         ):
             for operation in ("UPDATE", "DELETE"):
                 self._conn.execute(
@@ -645,7 +647,7 @@ class TaskInbox:
         return effective_ms
 
     def recover_clock(self, *, actor: str, reason: str) -> None:
-        """Trust the current system clock and atomically record operator recovery."""
+        """Accept the clock, quarantine invalidated claims, and audit recovery."""
         if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
             raise ValueError("actor and a non-blank reason of at most 500 characters are required")
 
@@ -656,8 +658,9 @@ class TaskInbox:
             previous = self._conn.execute("SELECT high_water_ms FROM task_clock WHERE id=1").fetchone()
             old_high_water_ms = previous[0] if previous is not None else None
             invalidated = self._conn.execute(
-                "UPDATE task_inbox SET status='READY', owner=NULL, lease_until_ms=NULL, fence=fence+1 WHERE status='CLAIMED'"
-            ).rowcount
+                "UPDATE task_inbox SET status='QUARANTINE',owner=NULL,lease_until_ms=NULL,"
+                "fence=fence+1 WHERE status='CLAIMED' RETURNING task_id,event_id,recipient,fence"
+            ).fetchall()
             self._conn.execute(
                 "INSERT INTO task_clock_sample(id,wall,mono,boot_id,recovery_generation) VALUES(1,?,?,?,1) "
                 "ON CONFLICT(id) DO UPDATE SET wall=excluded.wall,mono=excluded.mono,"
@@ -673,7 +676,8 @@ class TaskInbox:
             )
             self._audit(None, now_ms, actor, "clock_recover", {
                 "reason": reason, "old_high_water_ms": old_high_water_ms,
-                "new_high_water_ms": now_ms, "invalidated_claims": invalidated,
+                "new_high_water_ms": now_ms, "invalidated_claims": len(invalidated),
+                "quarantined_tasks": [dict(row) for row in invalidated],
                 "recovery_generation": generation,
             })
             return wall, mono, generation
@@ -765,7 +769,43 @@ class TaskInbox:
                 )
             return Claim(**dict(row)) if row is not None else None
 
-        return self._write(operation)
+        claim = self._write(operation)
+        return self._deliver_claim(claim, now_ms=now_ms)
+
+    def _deliver_claim(self, claim: Claim | None, *, now_ms: int | None = None) -> Claim | None:
+        """Validate or retire an undelivered grant at its final handoff boundary."""
+        if claim is None:
+            return None
+        # FULL commit itself can consume a short lease. Re-read the committed
+        # generation before handing out a capability; no worker has seen it yet.
+        row = self._conn.execute(
+            "SELECT status,owner,fence,lease_until_ms,"
+            "(SELECT high_water_ms FROM task_clock WHERE id=1) "
+            "FROM task_inbox WHERE task_id=?", (claim.task_id,),
+        ).fetchone()
+        now = int(time.time() * 1000) if now_ms is None else now_ms
+        if row is None or tuple(row[:3]) != ("CLAIMED", claim.owner, claim.fence):
+            return None
+        now = max(now, row[4])
+        if row[3] > now:
+            return replace(claim, lease_until_ms=row[3])
+
+        def retire_undelivered() -> None:
+            current = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
+            changed = self._conn.execute(
+                "UPDATE task_inbox SET status='READY',owner=NULL,lease_until_ms=NULL,"
+                "available_ms=?,fence=fence+1 WHERE task_id=? AND status='CLAIMED' "
+                "AND owner=? AND fence=? AND lease_until_ms<=?",
+                (current, claim.task_id, claim.owner, claim.fence, current),
+            ).rowcount
+            if changed:
+                self._audit(claim.task_id, current, claim.owner, "claim_undelivered",
+                            {"fence": claim.fence, "reason": "lease expired before delivery"})
+
+        # Conditional cleanup cannot invalidate a concurrent replacement or a
+        # renewal. Keep the original grant and audit, without counting a crash.
+        self._write(retire_undelivered)
+        return None
 
     def _source_expired(self, event_id: int, recipient: str, now: int, *, refresh: bool = False) -> bool:
         """Consult only this inbox's bound source, never an arbitrary event ID.
@@ -1006,6 +1046,14 @@ class TaskInbox:
 
         def operation() -> bool:
             now = self._check_clock(now_ms)
+            if self._has_restore_completions and self._conn.execute(
+                "SELECT 1 FROM task_inbox t JOIN task_restore_completions p "
+                "ON p.task_id=t.task_id OR (p.event_id=t.event_id AND p.recipient=t.recipient) "
+                "WHERE t.task_id=? LIMIT 1", (task_id,),
+            ).fetchone():
+                # A generic retry is not an explicit completion/identity
+                # reconciliation, even when the numeric task ID matches.
+                return False
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status='READY',available_ms=?,consecutive_crashes=0,consecutive_unknown=0 "

@@ -1298,7 +1298,7 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str) -> N
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
     if not changed:
-        raise click.ClickException("task not found or not quarantined")
+        raise click.ClickException("task not found, not quarantined, or requires completion reconciliation")
     click.echo(json.dumps({"task_id": task_id, "status": "READY"}))
 
 

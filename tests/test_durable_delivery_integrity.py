@@ -35,6 +35,10 @@ def test_capture_installation_cannot_leave_unsafe_python_publisher(tmp_path, mon
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", journal)
     with EventStore(tmp_path, auto_prune=False) as stale:
         pending = _publish(stale, status=STATUS_PENDING) if operation == "approve" else None
+        if journal == "OFF" and not late_install:
+            # Configured OFF now selects DELETE. Simulate a raw caller changing
+            # the live connection to retain the unsafe-writer refusal coverage.
+            stale._conn.execute("PRAGMA journal_mode=OFF")
         before = [tuple(row) for row in stale._conn.execute("SELECT * FROM events")]
         def install():
             subprocess.run(
@@ -53,6 +57,8 @@ def test_capture_installation_cannot_leave_unsafe_python_publisher(tmp_path, mon
                 if len(calls) == 1:
                     assert not stale._conn.in_transaction
                     install()
+                    if journal == "OFF":
+                        stale._conn.execute("PRAGMA journal_mode=OFF")
             monkeypatch.setattr(stale, "_require_durable_capture", install_after_precheck)
         else:
             install()

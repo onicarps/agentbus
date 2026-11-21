@@ -61,6 +61,9 @@ class TaskBroker:
             if entry[1].task_id != claim.task_id
         }
         token = secrets.token_urlsafe(32)
+        claim = self._inbox._deliver_claim(claim)
+        if claim is None:
+            return None
         self._claims[token] = (session, claim)
         return BrokerClaim(claim, token)
 

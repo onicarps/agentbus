@@ -296,7 +296,13 @@ def test_migrated_unsigned_handoff_is_not_executable(tmp_path, version):
         with pytest.raises(ValueError, match="identity"):
             adopt_quarantined(store._conn, event.event_id, "codex", actor="op", reason="adopt",
                               inbox_path=path, workspace=tmp_path)
-        assert redrive_quarantined(store._conn, event.event_id, "codex", actor="op", reason="retry")
+        with pytest.raises(ValueError, match="identity"):
+            redrive_quarantined(store._conn, event.event_id, "codex", actor="op", reason="retry")
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "QUARANTINED_DETACHED"
+        assert store._conn.execute("SELECT resolution FROM inbox_outbox_quarantine").fetchone()[0] == "OPEN"
+        # Legacy pending intents must still be refused by the router itself.
+        store._conn.execute("UPDATE inbox_outbox SET state='PENDING'")
+        store._conn.commit()
         assert route_pending(store._conn, path, workspace=tmp_path) == 0
 
 

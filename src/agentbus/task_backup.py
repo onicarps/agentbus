@@ -799,10 +799,19 @@ def _preserve_live_inbox_sequence(
             def generation(sample):
                 return sample["recovery_generation"] if sample is not None and "recovery_generation" in sample.keys() else 0
             live_generation, staged_generation = generation(live_sample), generation(staged_sample)
+            if not same_workspace:
+                # Generations and monotonic samples are local clock domains.
+                # A foreign snapshot must neither lower nor replace the
+                # destination guard, including when that guard has no sample.
+                for table in ("task_clock", "task_clock_sample"):
+                    if conn.execute(
+                        "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?", (table,),
+                    ).fetchone():
+                        conn.execute(f"DELETE FROM main.{table}")
             # A deliberate operator recovery can lower the watermark. Keep its
             # accepted clock and generation together; MAX applies only within
             # the same generation, not across an accepted clock correction.
-            use_live = live_sample is not None and live_generation >= staged_generation
+            use_live = live_sample is not None and (not same_workspace or live_generation >= staged_generation)
             if use_live:
                 conn.execute("CREATE TABLE IF NOT EXISTS main.task_clock_sample "
                              "(id INTEGER PRIMARY KEY CHECK(id=1), wall REAL NOT NULL, mono REAL NOT NULL)")
@@ -825,7 +834,7 @@ def _preserve_live_inbox_sequence(
                     "CREATE TABLE IF NOT EXISTS main.task_clock "
                     "(id INTEGER PRIMARY KEY CHECK(id=1), high_water_ms INTEGER NOT NULL)"
                 )
-                merge = ("excluded.high_water_ms" if live_generation > staged_generation
+                merge = ("excluded.high_water_ms" if not same_workspace or live_generation > staged_generation
                          else "high_water_ms" if live_generation < staged_generation
                          else "MAX(high_water_ms,excluded.high_water_ms)")
                 conn.execute(

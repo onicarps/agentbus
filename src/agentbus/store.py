@@ -200,6 +200,7 @@ class EventStore:
 
         Override with ``AGENTBUS_SQLITE_JOURNAL`` (case-insensitive) to one of:
         ``WAL``, ``MEMORY``, ``DELETE``, ``TRUNCATE``, ``PERSIST``, ``OFF``.
+        ``OFF`` is upgraded to ``DELETE``: workflows require rollback support.
         Optional ``AGENTBUS_SQLITE_BUSY_TIMEOUT`` (milliseconds).
         Prefer a single MCP writer process; PRAGMAs only reduce lock storms.
         """
@@ -222,6 +223,8 @@ class EventStore:
             logging.getLogger(__name__).warning(
                 "SQLite runtime is vulnerable to the WAL-reset bug; defaulting to DELETE journal mode"
             )
+        if journal == "OFF":
+            journal = "DELETE"
         try:
             busy = int(os.environ.get("AGENTBUS_SQLITE_BUSY_TIMEOUT") or "0")
         except ValueError:
@@ -1589,6 +1592,10 @@ class EventStore:
 
         mode = self._conn.execute("PRAGMA journal_mode").fetchone()[0]
         require_safe_sqlite(allow_unsafe_sqlite=self._allow_unsafe_sqlite, journal_mode=mode)
+        if mode.lower() == "off":
+            raise RuntimeError(
+                "OFF cannot provide rollback or durable SQLite journaling; reopen EventStore"
+            )
         if self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
         ).fetchone() and mode.lower() in {"memory", "off"}:
