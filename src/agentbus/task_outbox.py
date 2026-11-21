@@ -791,11 +791,13 @@ def _route_pending_locked(
             # If this fails, retry inserts the same stable key; no source row is
             # acknowledged until the inbox transaction has committed.
             try:
-                if expired:
-                    envelope = {**envelope, "status": "TIMEOUT_FAILED", "sla_status": "TIMEOUT_FAILED"}
-                    canonical = json.dumps(envelope, sort_keys=True, separators=(",", ":"),
-                                           ensure_ascii=False, allow_nan=False)
-                    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                # Replay can encounter already active or completed work. ACK
+                # the actual immutable inbox receipt, not a fabricated timeout
+                # envelope that enqueue deliberately did not install.
+                canonical = inbox._conn.execute(
+                    "SELECT envelope_json FROM task_inbox WHERE task_id=?", (task_id,),
+                ).fetchone()[0]
+                digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
                 cursor = connection.execute(
                     "UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? "
                     "WHERE event_id=? AND recipient=? "
@@ -1000,6 +1002,7 @@ def _adopt_open_inbox(
         terminal = expired or envelope.get("status") == "TIMEOUT_FAILED"
         try:
             def replace() -> None:
+                nonlocal delivered_body, delivered_digest
                 inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_adoption_receipts (token TEXT PRIMARY KEY, event_id INTEGER NOT NULL, recipient TEXT NOT NULL, digest TEXT NOT NULL)")
                 receipt = inbox._conn.execute("SELECT event_id,recipient,digest FROM task_adoption_receipts WHERE token=?", (token,)).fetchone()
                 current = inbox._conn.execute("SELECT task_id,envelope_json,status FROM task_inbox WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()
@@ -1012,10 +1015,13 @@ def _adopt_open_inbox(
                     if terminal:
                         if current is None or current["envelope_json"] not in (body, delivered_body):
                             raise ValueError("adoption receipt content changed")
-                        if current["envelope_json"] != delivered_body or current["status"] in ("READY", "CLAIMED"):
+                        if current["status"] in ("CLAIMED", "DONE"):
+                            delivered_body = current["envelope_json"]
+                            delivered_digest = hashlib.sha256(delivered_body.encode("utf-8")).hexdigest()
+                        elif current["envelope_json"] != delivered_body or current["status"] == "READY":
                             inbox._conn.execute(
                                 "UPDATE task_inbox SET envelope_json=?,owner=NULL,lease_until_ms=NULL,fence=fence+1,"
-                                "status=CASE WHEN status IN ('READY','CLAIMED') THEN 'CANCELLED' ELSE status END "
+                                "status=CASE WHEN status='READY' THEN 'CANCELLED' ELSE status END "
                                 "WHERE task_id=?", (delivered_body, current["task_id"]),
                             )
                             inbox._audit(current["task_id"], int(time.time()*1000), "router",

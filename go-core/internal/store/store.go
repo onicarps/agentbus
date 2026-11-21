@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -24,6 +25,8 @@ const (
 	StatusPublished = "PUBLISHED"
 	genesisHash     = "0000000000000000000000000000000000000000000000000000000000000000"
 )
+
+var errCaptureRequiresDurableJournal = errors.New("inbox capture requires durable journaling; reopen this store before writing")
 
 // Event is one bus event row (parity subset with Python EventStore).
 type Event struct {
@@ -78,6 +81,9 @@ type EventStore struct {
 	closed          chan struct{}
 	closeMu         sync.Mutex
 	closedB         bool
+	// Owned only by the writer loop. A rejected, unwritten request is never
+	// replayed; repair its connection before a subsequent request instead.
+	captureRecoveryNeeded bool
 }
 
 // Open creates or opens events.db under workspace/.agentbus and starts the writer.
@@ -587,7 +593,7 @@ func requireDurableCapture(ctx context.Context, conn *sql.Conn) error {
 			return err
 		}
 		if capture != 0 {
-			return fmt.Errorf("inbox capture requires durable journaling; reopen this store before writing")
+			return errCaptureRequiresDurableJournal
 		}
 	}
 	return nil
@@ -676,6 +682,31 @@ func (s *EventStore) handlePublish(req PublishRequest) {
 		return
 	}
 	defer conn.Close()
+	if s.captureRecoveryNeeded {
+		// The previous guard rejected before any write. Configure this same
+		// pooled connection outside a transaction; do not replace the store,
+		// reset identity/cursors, or replay an ambiguously committed request.
+		var journal string
+		if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journal); err != nil {
+			res.Err = err
+			return
+		}
+		if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") {
+			if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode=DELETE`).Scan(&journal); err != nil {
+				res.Err = err
+				return
+			}
+		}
+		if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") {
+			res.Err = fmt.Errorf("capture recovery did not establish durable journaling: %s", journal)
+			return
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA synchronous=EXTRA`); err != nil {
+			res.Err = err
+			return
+		}
+		s.captureRecoveryNeeded = false
+	}
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		res.Err = err
 		return
@@ -690,8 +721,10 @@ func (s *EventStore) handlePublish(req PublishRequest) {
 
 	// Capture may have been installed after this connection was configured.
 	// Check under the writer reservation so installation cannot race this guard.
-	// An unsafe connection must reopen; no database write has occurred yet.
+	// Preserve this request's rejection. Repair before the next request; no
+	// database write has occurred and nothing is automatically republished.
 	if err := requireDurableCapture(ctx, conn); err != nil {
+		s.captureRecoveryNeeded = errors.Is(err, errCaptureRequiresDurableJournal)
 		res.Err = err
 		return
 	}

@@ -163,16 +163,52 @@ def validate_paired_backup(backup_dir: Path) -> dict:
             epochs = _epochs(events, inbox)
             has_outbox = events.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'").fetchone()
             max_pending = events.execute("SELECT max(event_id) FROM inbox_outbox WHERE state='PENDING'").fetchone()[0] if has_outbox else None
-        if epochs != manifest["store_epochs"]:
-            raise ValueError("snapshot store epochs mismatch")
-        event_epochs = epochs["events"]
-        max_known = max(event_epochs["latest_event_id"], event_epochs["checkpoint_event_id"])
-        for watermark in (epochs["inbox"]["max_event_id"], event_epochs["max_delivered_event_id"], event_epochs["oldest_pending_event_id"], max_pending):
-            if watermark is not None and watermark > max_known:
-                raise ValueError("causal generation mismatch")
+            if epochs != manifest["store_epochs"]:
+                raise ValueError("snapshot store epochs mismatch")
+            event_epochs = epochs["events"]
+            max_known = max(event_epochs["latest_event_id"], event_epochs["checkpoint_event_id"])
+            for watermark in (epochs["inbox"]["max_event_id"], event_epochs["max_delivered_event_id"], event_epochs["oldest_pending_event_id"], max_pending):
+                if watermark is not None and watermark > max_known:
+                    raise ValueError("causal generation mismatch")
+            if has_outbox:
+                _validate_delivered_receipts(events, inbox)
     except (OSError, KeyError, TypeError, AttributeError, json.JSONDecodeError, sqlite3.DatabaseError) as exc:
         raise ValueError("invalid paired backup") from exc
     return manifest
+
+
+def _validate_delivered_receipts(events: sqlite3.Connection, inbox: sqlite3.Connection) -> None:
+    """Every acknowledged source key must have its exact inbox receipt.
+
+    Stream retained history rather than materializing all envelopes. Terminal
+    reconciliation changes task state, not its immutable delivery envelope.
+    """
+    with closing(events.execute(
+        "SELECT event_id,recipient,envelope_digest,envelope_json FROM inbox_outbox WHERE state='DELIVERED'"
+    )) as rows:
+        for event_id, recipient, digest, envelope in rows:
+            receipt = inbox.execute(
+                "SELECT envelope_json FROM task_inbox WHERE event_id=? AND recipient=?",
+                (event_id, recipient),
+            ).fetchone()
+            if (receipt is None or hashlib.sha256(receipt[0].encode("utf-8")).hexdigest() != digest
+                    or (envelope is not None and receipt[0] != envelope)):
+                raise ValueError(f"snapshot delivered receipt mismatch for {event_id}/{recipient}")
+    if events.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_adoption'"
+    ).fetchone():
+        with closing(events.execute(
+            "SELECT a.token,a.event_id,a.recipient,q.envelope_digest "
+            "FROM inbox_outbox_adoption a LEFT JOIN inbox_outbox_quarantine q "
+            "USING(event_id,recipient) WHERE a.state='ADOPTED'"
+        )) as rows:
+            for token, event_id, recipient, digest in rows:
+                if not inbox.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_adoption_receipts'"
+                ).fetchone() or inbox.execute(
+                    "SELECT event_id,recipient,digest FROM task_adoption_receipts WHERE token=?", (token,)
+                ).fetchone() != (event_id, recipient, digest):
+                    raise ValueError(f"snapshot adoption receipt mismatch for {event_id}/{recipient}")
 
 
 def _validate_snapshot_chain(path: Path) -> None:

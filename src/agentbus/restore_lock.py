@@ -214,6 +214,9 @@ def acquire_startup_restore_lock(workspace: Path, inbox_path: Path | None = None
                 raise DatabaseInconsistentError("database requires manual intervention: unrecoverable restore state")
             if journal.exists():
                 raise DatabaseLockedError("workspace restore in progress")
+            from agentbus.task_backup import _fsync_directory
+
+            _fsync_directory(state)
             return fd
         except BaseException:
             release_restore_lock(fd)

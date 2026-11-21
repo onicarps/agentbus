@@ -143,6 +143,7 @@ class EventStore:
         from agentbus.workspace_guard import assert_workspace_supported
 
         self.workspace = assert_workspace_supported(workspace)
+        self._allow_unsafe_sqlite = allow_unsafe_sqlite
         self.retention_days = retention_days
         self._mcpsafe: PolicyEnforcer | None = None
         db_dir = self.workspace / ".agentbus"
@@ -617,6 +618,7 @@ class EventStore:
         try:
             self._require_durable_capture()
             pinned = None
+            capture_version = None
             if self._conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
             ).fetchone():
@@ -635,10 +637,19 @@ class EventStore:
             checkpoint_hash = self._meta("checkpoint_hash") or GENESIS_HASH
             checkpoint_row = None
             expired_ids = []
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             with closing(self._conn.execute("SELECT * FROM events ORDER BY event_id ASC")) as rows:
                 for row in rows:
                     event_id = int(row["event_id"])
                     if row["timestamp"] >= cutoff_str or (pinned is not None and event_id >= pinned):
+                        break
+                    # A captured delivery may already be acknowledged without
+                    # its elapsed SLA being materialized in the terminal ledger.
+                    # Keep the ordered source prefix until that outcome commits.
+                    if capture_version is not None and (
+                        row["status"] == STATUS_PUBLISHED and not row["sla_cleared"]
+                        and row["sla_deadline"] is not None and row["sla_deadline"] < now
+                    ):
                         break
                     if event_id == checkpoint_id and self._meta("checkpoint_legacy") == "1":
                         if event_digest(GENESIS_HASH, self._chain_body_from_row(row, prev_hash=GENESIS_HASH)) != checkpoint_hash:
@@ -792,9 +803,16 @@ class EventStore:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hitl_expiry_notices'"
         ).fetchone():
             return
+        cursor = int(self._meta("hitl_expiry_retry_cursor") or 0)
         rows = self._conn.execute(
-            "SELECT event_id,schema_version,payload FROM hitl_expiry_notices ORDER BY event_id LIMIT 100"
+            "SELECT event_id,schema_version,payload FROM hitl_expiry_notices "
+            "WHERE event_id>? ORDER BY event_id LIMIT 100", (cursor,),
         ).fetchall()
+        if len(rows) < 100:
+            rows += self._conn.execute(
+                "SELECT event_id,schema_version,payload FROM hitl_expiry_notices "
+                "WHERE event_id<=? ORDER BY event_id LIMIT ?", (cursor, 100 - len(rows)),
+            ).fetchall()
         for row in rows:
             try:
                 self.publish(
@@ -811,8 +829,17 @@ class EventStore:
                     "Approval expiry notice remains queued for event %s (%s)",
                     row["event_id"], type(exc).__name__,
                 )
+        if rows:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._require_durable_capture()
+                self._set_meta("hitl_expiry_retry_cursor", str(rows[-1]["event_id"]))
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
 
-    def expire_sla_breaches(self) -> list[int]:
+    def expire_sla_breaches(self, *, _defer_notice_errors: bool = False) -> list[int]:
         """Mark SLA-expired events TIMEOUT_FAILED and publish okf/dead-letter escalations."""
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         rows = self._conn.execute(
@@ -866,6 +893,16 @@ class EventStore:
                     _before_insert=transition,
                 )
             except _NoLongerExpired:
+                continue
+            except (sqlite3.DatabaseError, RetryExhaustedError, _identity_error()) as exc:
+                if not _defer_notice_errors:
+                    raise
+                # The rolled-back source remains the durable retry intent.
+                # Do not claim completion or prevent unrelated polling reads.
+                logging.getLogger(__name__).warning(
+                    "SLA notice remains pending for event %s (%s)",
+                    event.event_id, type(exc).__name__,
+                )
                 continue
             timed_out.append(event.event_id)
         return timed_out
@@ -1417,15 +1454,17 @@ class EventStore:
 
     def poll(self, topic: str, since_id: int = 0, limit: int = 50) -> dict:
         self.expire_pending()
-        self.expire_sla_breaches()
+        self.expire_sla_breaches(_defer_notice_errors=True)
         rows = self._conn.execute(
             """
             SELECT * FROM events
             WHERE topic = ? AND event_id > ? AND status = ?
+              AND NOT (sla_cleared=0 AND sla_deadline IS NOT NULL AND sla_deadline < ?)
             ORDER BY event_id ASC
             LIMIT ?
             """,
-            (topic, since_id, STATUS_PUBLISHED, limit + 1),
+            (topic, since_id, STATUS_PUBLISHED,
+             datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), limit + 1),
         ).fetchall()
         has_more = len(rows) > limit
         rows = rows[:limit]
@@ -1546,9 +1585,13 @@ class EventStore:
         return event, result
 
     def _require_durable_capture(self) -> None:
+        from agentbus.sqlite_safety import require_safe_sqlite
+
+        mode = self._conn.execute("PRAGMA journal_mode").fetchone()[0]
+        require_safe_sqlite(allow_unsafe_sqlite=self._allow_unsafe_sqlite, journal_mode=mode)
         if self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
-        ).fetchone() and self._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() in {"memory", "off"}:
+        ).fetchone() and mode.lower() in {"memory", "off"}:
             raise RuntimeError(
                 "captured publish requires durable SQLite journaling; reopen EventStore"
             )

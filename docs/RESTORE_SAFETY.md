@@ -73,3 +73,32 @@ An explicit `AGENTBUS_ALLOW_UNSAFE_SQLITE=1` remains a non-authoritative
 development/testing escape hatch, not a production remedy. A supported
 rollback journal does not have WAL's runtime requirement; MEMORY/OFF modes do
 not provide hard-crash durability.
+
+Source acknowledgement retries do not cancel CLAIMED work or rewrite DONE
+receipts when the source SLA elapses. The current lease, fence and immutable
+envelope remain in force, without extending the lease. READY work is retired;
+quarantined work keeps its terminal marker. A retained source timeout still
+prevents a later requeued task from being claimed. Both normal routing and
+adoption acknowledge the actual committed inbox envelope and digest.
+
+## Paired backup consistency and startup
+
+Use the inbox that contains the source's acknowledged deliveries. Backup and
+restore preflight require every DELIVERED key to have a matching inbox envelope
+and digest, including when source retention has compacted the envelope. Adopted
+deliveries also require their original adoption receipt. An empty second inbox
+is not a valid replacement simply because its watermarks are lower. Inconsistent
+pairs refuse before backup publication or live replacement. Do not clear a
+destination binding, receipt or checksum to force acceptance.
+
+Startup persists journal absence under the shared restore lock even when
+another restorer removed the journal before this opener acquired its lock.
+A directory-sync error still refuses startup before SQLite can create sidecars.
+
+An elapsed, uncleared captured SLA pins source retention until its outcome is
+durable. If its notice cannot be published, ordinary polling may continue but
+does not expose that expired source as executable work or claim its timeout has
+committed. Explicit expiry calls still report publication errors. Resolve the
+notice/storage/authority error rather than deleting the source to reclaim space.
+Approval expiry notice retries rotate through at most 100 retained intents per
+poll, with durable cursor progress; unsuccessful intents are not discarded.

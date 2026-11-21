@@ -113,13 +113,16 @@ def test_review_expired_work_never_becomes_claimable(tmp_path, monkeypatch, prio
         assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1) == 0
         with TaskInbox(path, workspace=tmp_path) as inbox:
             task = inbox._conn.execute("SELECT * FROM task_inbox WHERE event_id=?", (event.event_id,)).fetchone()
-            assert task["status"] == "CANCELLED"
+            assert task["status"] == ("CLAIMED" if old_claim is not None else "CANCELLED")
             envelope = json.loads(task["envelope_json"])
-            assert envelope["status"] == envelope["sla_status"] == "TIMEOUT_FAILED"
+            if old_claim is None:
+                assert envelope["status"] == envelope["sla_status"] == "TIMEOUT_FAILED"
+            else:
+                assert envelope == json.loads(original)
             assert envelope["payload"] == json.loads(original)["payload"]
             assert envelope["identity_envelope"] == json.loads(original)["identity_envelope"]
             if old_claim is not None:
-                assert not inbox.complete(old_claim)
+                assert inbox.complete(old_claim)
             claim = inbox.claim("codex", "worker")
             if claim is not None:
                 assert claim.event_id != event.event_id
@@ -168,11 +171,15 @@ def test_review_timeout_retry_after_inbox_commit_preserves_terminal_receipt(tmp_
         assert not deliver()
         with TaskInbox(path) as inbox:
             task = inbox._conn.execute("SELECT envelope_json,status FROM task_inbox").fetchone()
-            assert task["status"] == "CANCELLED"
-            assert json.loads(task["envelope_json"])["sla_status"] == "TIMEOUT_FAILED"
+            if boundary == "adopt_receipt":
+                assert task["status"] == "CLAIMED"
+                assert task["envelope_json"] == old_claim.envelope_json
+            else:
+                assert task["status"] == "CANCELLED"
+                assert json.loads(task["envelope_json"])["sla_status"] == "TIMEOUT_FAILED"
             assert inbox.claim("codex", "worker") is None
             if boundary == "adopt_receipt":
-                assert not inbox.complete(old_claim)
+                assert inbox.complete(old_claim)
         assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "DELIVERED"
 
 

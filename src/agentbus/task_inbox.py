@@ -533,13 +533,14 @@ class TaskInbox:
                     expired and existing["envelope_json"] == original
                 ):
                     raise InboxConflict("delivery key already has different content")
-                if terminal and (existing["envelope_json"] != data or existing["status"] in ("READY", "CLAIMED")):
+                if (terminal and existing["status"] not in ("CLAIMED", "DONE")
+                        and (existing["envelope_json"] != data or existing["status"] == "READY")):
                     # A previous inbox commit may have outlived its source ACK.
-                    # Cancel it, invalidate any issued fence, and retain the
-                    # immutable signed payload rather than quarantining READY work.
+                    # Retire unstarted work, never preempt a worker or rewrite
+                    # a completion receipt on source acknowledgement retry.
                     self._conn.execute(
                         "UPDATE task_inbox SET envelope_json=?, "
-                        "status=CASE WHEN status IN ('READY','CLAIMED') THEN 'CANCELLED' ELSE status END, "
+                        "status=CASE WHEN status='READY' THEN 'CANCELLED' ELSE status END, "
                         "owner=NULL,lease_until_ms=NULL,fence=fence+1 WHERE task_id=?",
                         (data, existing["task_id"]),
                     )
@@ -730,7 +731,17 @@ class TaskInbox:
                     for key in ("sla_deadline_ms", "expires_at_ms")
                 )
                 if not expired:
-                    expired = self._source_expired(candidate["event_id"], recipient, now)
+                    expired = self._source_expired(candidate["event_id"], recipient, now,
+                                                   refresh=now_ms is None)
+                if now_ms is None:
+                    # Source reads and cancelled-candidate scans can consume
+                    # time even after we own the inbox writer reservation.
+                    now = self._check_clock(int(time.time() * 1000))
+                    expired = expired or any(
+                        isinstance(envelope.get(key), (int, float))
+                        and not isinstance(envelope[key], bool) and envelope[key] <= now
+                        for key in ("sla_deadline_ms", "expires_at_ms")
+                    )
                 if not expired:
                     break
                 self._conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE task_id=?",
@@ -756,7 +767,7 @@ class TaskInbox:
 
         return self._write(operation)
 
-    def _source_expired(self, event_id: int, recipient: str, now: int) -> bool:
+    def _source_expired(self, event_id: int, recipient: str, now: int, *, refresh: bool = False) -> bool:
         """Consult only this inbox's bound source, never an arbitrary event ID.
 
         Nonblocking reads avoid lock inversion with source-first routing. Busy
@@ -778,13 +789,19 @@ class TaskInbox:
                         "WHERE t.event_id=d.event_id AND t.recipient=d.recipient)"
                         if "inbox_outbox_terminal" in tables else "0")
             row = source.execute(
-                f"SELECT {terminal} OR e.status='TIMEOUT_FAILED' OR "
-                "(e.sla_cleared=0 AND julianday(e.sla_deadline)<=julianday(?,'unixepoch')) "
+                f"SELECT {terminal} OR e.status='TIMEOUT_FAILED', "
+                "CASE WHEN e.sla_cleared=0 THEN julianday(e.sla_deadline) END "
                 "FROM inbox_outbox_destinations d LEFT JOIN events e ON e.event_id=d.event_id "
                 "WHERE d.event_id=? AND d.recipient=? AND d.inbox_path=?",
-                (now / 1000, event_id, recipient, str(self.path)),
+                (event_id, recipient, str(self.path)),
             ).fetchone()
-            return row is not None and bool(row[0])
+            # Sample after the read, not before a potentially expensive source
+            # schema/lookup. Preserve the serialized high water on small drift.
+            if refresh:
+                now = max(now, int(time.time() * 1000))
+            return row is not None and (
+                bool(row[0]) or (row[1] is not None and row[1] <= now / 86_400_000 + 2_440_587.5)
+            )
 
     def cancel_source_timeout(self, event_id: int, recipient: str) -> None:
         """Reconcile a terminal source without touching a worker's lease."""
