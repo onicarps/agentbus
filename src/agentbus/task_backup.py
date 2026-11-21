@@ -267,6 +267,15 @@ def _validate_snapshot_destinations(snapshot_events: Path, inbox: Path) -> None:
             raise ValueError("snapshot adoption is already bound to a different inbox")
 
 
+def _validate_restore_inbox_mode(snapshot_inbox: Path, live_inbox: Path) -> None:
+    """Compare modes only after live crash recovery and sidecar validation."""
+    with closing(sqlite3.connect(f"{snapshot_inbox.as_uri()}?mode=ro&immutable=1", uri=True)) as snapshot, \
+         closing(sqlite3.connect(f"{live_inbox.as_uri()}?mode=ro&immutable=1", uri=True)) as live:
+        query = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_shadow_mode'"
+        if bool(snapshot.execute(query).fetchone()) != bool(live.execute(query).fetchone()):
+            raise ValueError("snapshot and destination inbox shadow modes differ")
+
+
 def _validate_restore_preflight(
     workspace: Path, inbox_path: Path, snapshot_path: Path, *,
     actor: str, reason: str, allow_cross_workspace_restore: bool = False,
@@ -402,6 +411,7 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
                 event_reader.rollback()
         validate_paired_backup(staging)
         _validate_snapshot_chain(staging / "events.db.bak")
+        _validate_snapshot_destinations(staging / "events.db.bak", inbox_path)
         # mkdir is an exclusive reservation, avoiding overwrite of another backup.
         for name in ("events.db.bak", "inbox.db.bak", "manifest.json"):
             # Windows FlushFileBuffers requires write access, without truncation.
@@ -894,6 +904,7 @@ def restore_paired_databases(
         owned_staging = staged
         for path in (events, inbox):
             _checkpoint_live_database(path)
+        _validate_restore_inbox_mode(Path(snapshot_path).resolve(strict=True) / "inbox.db.bak", inbox)
         state = workspace / ".agentbus"
         journal = {"state": "INITIALIZED", "inbox_path": str(inbox),
                    "keep_previous": keep_previous, "generation": manifest["snapshot_generation_id"],

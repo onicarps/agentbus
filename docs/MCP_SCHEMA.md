@@ -152,6 +152,12 @@ God View agent thought/reasoning logs from `agentbus tail`.
 ```
 
 Semantics: at-least-once delivery; client advances cursor to `latest_id`.
+If an expired source SLA cannot yet commit its timeout notice, the topic page
+stops before that source. Its cursor does not skip the temporarily hidden event:
+a reply may still clear the SLA. `has_more=false` at this barrier means retry
+on the next scheduled poll, not that the underlying topic is permanently empty.
+Other topics remain independently pollable. Protected-mode integrity filtering
+still advances past rejected records.
 
 ### `agentbus_status`
 

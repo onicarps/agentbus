@@ -640,18 +640,17 @@ class EventStore:
             checkpoint_hash = self._meta("checkpoint_hash") or GENESIS_HASH
             checkpoint_row = None
             expired_ids = []
-            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             with closing(self._conn.execute("SELECT * FROM events ORDER BY event_id ASC")) as rows:
                 for row in rows:
                     event_id = int(row["event_id"])
                     if row["timestamp"] >= cutoff_str or (pinned is not None and event_id >= pinned):
                         break
                     # A captured delivery may already be acknowledged without
-                    # its elapsed SLA being materialized in the terminal ledger.
+                    # its unresolved SLA being materialized in the terminal ledger.
                     # Keep the ordered source prefix until that outcome commits.
                     if capture_version is not None and (
                         row["status"] == STATUS_PUBLISHED and not row["sla_cleared"]
-                        and row["sla_deadline"] is not None and row["sla_deadline"] < now
+                        and row["sla_deadline"] is not None
                     ):
                         break
                     if event_id == checkpoint_id and self._meta("checkpoint_legacy") == "1":
@@ -833,13 +832,27 @@ class EventStore:
                     row["event_id"], type(exc).__name__,
                 )
         if rows:
-            self._conn.execute("BEGIN IMMEDIATE")
+            started = False
             try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                started = True
                 self._require_durable_capture()
                 self._set_meta("hitl_expiry_retry_cursor", str(rows[-1]["event_id"]))
                 self._conn.commit()
+            except sqlite3.OperationalError as exc:
+                if started:
+                    self._conn.rollback()
+                if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in (
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                ):
+                    raise
+                logging.getLogger(__name__).warning(
+                    "Approval expiry retry cursor remains at its last commit (%s)",
+                    type(exc).__name__,
+                )
             except BaseException:
-                self._conn.rollback()
+                if started:
+                    self._conn.rollback()
                 raise
 
     def expire_sla_breaches(self, *, _defer_notice_errors: bool = False) -> list[int]:
@@ -1460,20 +1473,29 @@ class EventStore:
         self.expire_sla_breaches(_defer_notice_errors=True)
         rows = self._conn.execute(
             """
-            SELECT * FROM events
+            SELECT *, (sla_cleared=0 AND sla_deadline IS NOT NULL AND sla_deadline < ?) AS sla_expired
+            FROM events
             WHERE topic = ? AND event_id > ? AND status = ?
-              AND NOT (sla_cleared=0 AND sla_deadline IS NOT NULL AND sla_deadline < ?)
             ORDER BY event_id ASC
             LIMIT ?
             """,
-            (topic, since_id, STATUS_PUBLISHED,
-             datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), limit + 1),
+            (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             topic, since_id, STATUS_PUBLISHED, limit + 1),
         ).fetchall()
+        authoritative = self._authoritative_events_from_rows(rows)
+        visible_ids = {event.event_id for event in authoritative}
+        # A failed timeout publication leaves a reversible visibility decision:
+        # a later reply may clear this SLA. Hold the ordered page at that row,
+        # rather than advancing a consumer past work that can reappear. Do not
+        # advertise a drainable next page at the barrier; retry on the next poll.
+        for index, row in enumerate(rows):
+            if row["sla_expired"] and row["event_id"] in visible_ids:
+                rows = rows[:index]
+                break
         has_more = len(rows) > limit
         rows = rows[:limit]
-        events = [
-            event.to_dict() for event in self._authoritative_events_from_rows(rows)
-        ]
+        page_ids = {row["event_id"] for row in rows}
+        events = [event.to_dict() for event in authoritative if event.event_id in page_ids]
         # Advance past filtered tampered rows; otherwise protected consumers can
         # be pinned forever on the same invalid database record.
         latest_id = rows[-1]["event_id"] if rows else since_id
@@ -1511,25 +1533,28 @@ class EventStore:
     def review_pending(self, topic: str | None = None, limit: int = 50) -> list[dict]:
         self.expire_pending()
         self.expire_sla_breaches()
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if topic:
             rows = self._conn.execute(
                 """
                 SELECT * FROM events
                 WHERE status = ? AND topic = ?
+                  AND (pending_until IS NULL OR pending_until >= ?)
                 ORDER BY event_id ASC
                 LIMIT ?
                 """,
-                (STATUS_PENDING, topic, limit),
+                (STATUS_PENDING, topic, now, limit),
             ).fetchall()
         else:
             rows = self._conn.execute(
                 """
                 SELECT * FROM events
                 WHERE status = ?
+                  AND (pending_until IS NULL OR pending_until >= ?)
                 ORDER BY event_id ASC
                 LIMIT ?
                 """,
-                (STATUS_PENDING, limit),
+                (STATUS_PENDING, now, limit),
             ).fetchall()
         return [event.to_dict() for event in self._authoritative_events_from_rows(rows)]
 
@@ -1631,18 +1656,15 @@ class EventStore:
         )):
             raise ValueError(f"event_not_pending: {event_id} status={event.status}")
 
-        updates = {
-            "status": STATUS_PUBLISHED,
-            "pending_until": None,
-            "rejection_reason": None,
-        }
-        if event.sla_timeout_minutes and not event.sla_deadline:
-            updates["sla_deadline"] = self._sla_deadline_from_now(
-                event.sla_timeout_minutes
-            )
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             self._require_durable_capture()
+            now = datetime.now(timezone.utc)
+            sla_deadline = None
+            if event.sla_timeout_minutes and not event.sla_deadline:
+                sla_deadline = (now + timedelta(minutes=event.sla_timeout_minutes)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
             cur = self._conn.execute(
                 """
                 UPDATE events
@@ -1653,16 +1675,16 @@ class EventStore:
                 """,
                 (
                     STATUS_PUBLISHED,
-                    updates.get("sla_deadline"),
+                    sla_deadline,
                     event_id,
                     STATUS_PENDING,
-                    datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 ),
             )
             if cur.rowcount != 1:
                 raise ValueError(f"event_not_pending: {event_id}")
             self._counter("pending_approval", -1)
-            if updates.get("sla_deadline") is not None:
+            if sla_deadline is not None:
                 self._counter("sla_active", 1)
             self._conn.commit()
         except BaseException:

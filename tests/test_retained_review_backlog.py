@@ -38,8 +38,8 @@ def test_claim_refreshes_after_candidate_source_scan(tmp_path, monkeypatch, expl
         monkeypatch.setattr(task_inbox.time, "time", lambda: clock[0])
         def source_scan(*args, **kwargs):
             clock[0] = 1.2
-            return False
-        monkeypatch.setattr(inbox, "_source_expired", source_scan)
+            return False, None
+        monkeypatch.setattr(inbox, "_source_expiry", source_scan)
         claim = inbox.claim("codex", "worker", now_ms=1000 if explicit else None, lease_ms=100)
         assert inbox.task_details(first)["status"] == "CANCELLED"
         if deadline and not explicit:

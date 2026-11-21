@@ -734,9 +734,9 @@ class TaskInbox:
                     and not isinstance(envelope[key], bool) and envelope[key] <= now
                     for key in ("sla_deadline_ms", "expires_at_ms")
                 )
+                source_deadline = None
                 if not expired:
-                    expired = self._source_expired(candidate["event_id"], recipient, now,
-                                                   refresh=now_ms is None)
+                    expired, source_deadline = self._source_expiry(candidate["event_id"], recipient)
                 if now_ms is None:
                     # Source reads and cancelled-candidate scans can consume
                     # time even after we own the inbox writer reservation.
@@ -746,6 +746,10 @@ class TaskInbox:
                         and not isinstance(envelope[key], bool) and envelope[key] <= now
                         for key in ("sla_deadline_ms", "expires_at_ms")
                     )
+                expired = expired or (
+                    source_deadline is not None
+                    and source_deadline <= now / 86_400_000 + 2_440_587.5
+                )
                 if not expired:
                     break
                 self._conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE task_id=?",
@@ -807,24 +811,24 @@ class TaskInbox:
         self._write(retire_undelivered)
         return None
 
-    def _source_expired(self, event_id: int, recipient: str, now: int, *, refresh: bool = False) -> bool:
-        """Consult only this inbox's bound source, never an arbitrary event ID.
+    def _source_expiry(self, event_id: int, recipient: str) -> tuple[bool, float | None]:
+        """Return the bound source's terminal flag and uncleared Julian deadline.
 
         Nonblocking reads avoid lock inversion with source-first routing. Busy
         or damaged source state aborts the claim rather than executing blindly.
         """
         if self.workspace is None:
-            return False
+            return False, None
         path = self.workspace / ".agentbus" / "events.db"
         if not path.exists():
-            return False
+            return False, None
         with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as source:
             tables = {row[0] for row in source.execute(
                 "SELECT name FROM sqlite_master WHERE name IN "
                 "('inbox_outbox_destinations','inbox_outbox_terminal')"
             )}
             if "inbox_outbox_destinations" not in tables:
-                return False
+                return False, None
             terminal = ("EXISTS(SELECT 1 FROM inbox_outbox_terminal t "
                         "WHERE t.event_id=d.event_id AND t.recipient=d.recipient)"
                         if "inbox_outbox_terminal" in tables else "0")
@@ -835,13 +839,9 @@ class TaskInbox:
                 "WHERE d.event_id=? AND d.recipient=? AND d.inbox_path=?",
                 (event_id, recipient, str(self.path)),
             ).fetchone()
-            # Sample after the read, not before a potentially expensive source
-            # schema/lookup. Preserve the serialized high water on small drift.
-            if refresh:
-                now = max(now, int(time.time() * 1000))
-            return row is not None and (
-                bool(row[0]) or (row[1] is not None and row[1] <= now / 86_400_000 + 2_440_587.5)
-            )
+            # The caller compares the observed deadline with its final effective
+            # clock, after the source read and serialized high-water refresh.
+            return (bool(row[0]), row[1]) if row is not None else (False, None)
 
     def cancel_source_timeout(self, event_id: int, recipient: str) -> None:
         """Reconcile a terminal source without touching a worker's lease."""

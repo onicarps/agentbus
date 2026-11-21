@@ -87,7 +87,12 @@ quarantines still require the separate completion reconciliation above.
 
 Adopting an unbound quarantined source delivery durably binds its canonical
 inbox destination in the same source transaction as the ADOPTING reservation.
-The binding precedes any inbox receipt and cannot be redirected on retry.
+The binding precedes any inbox receipt and cannot be redirected on an ambiguous
+retry. Its creation provenance is stored with the reservation, so a later
+definite rejection (no replacement and no adoption receipt) can remove only a
+binding created by that adoption. Reservation removal and binding cleanup share
+one transaction. Pre-existing bindings, older reservations with unknown
+provenance, and possibly committed receipts remain protected.
 Normal delivered-timeout reconciliation and claim-time source expiry checks
 therefore apply to adopted work as well.
 
@@ -139,15 +144,29 @@ deliveries also require their original adoption receipt. An empty second inbox
 is not a valid replacement simply because its watermarks are lower. Inconsistent
 pairs refuse before backup publication or live replacement. Do not clear a
 destination binding, receipt or checksum to force acceptance.
+Pending delivery bindings and all adoption reservation destinations must also
+match the selected inbox before backup publication, not just during restore.
+A capacity-paused intent can already be bound without a DELIVERED receipt.
+Restore additionally requires matching shadow modes; it cannot convert a shadow
+inbox into an operational one, or vice versa.
 
 Startup persists journal absence under the shared restore lock even when
 another restorer removed the journal before this opener acquired its lock.
 A directory-sync error still refuses startup before SQLite can create sidecars.
 
-An elapsed, uncleared captured SLA pins source retention until its outcome is
-durable. If its notice cannot be published, ordinary polling may continue but
-does not expose that expired source as executable work or claim its timeout has
-committed. Explicit expiry calls still report publication errors. Resolve the
+An uncleared captured SLA pins source retention even before its deadline,
+until a response clears it or its timeout outcome is durable. If its notice
+cannot be published, polling other topics may continue, but the affected topic's
+ordered page stops before that source. It neither exposes expired executable
+work nor skips a source that a late reply could make visible again.
+Explicit expiry calls still report publication errors. Resolve the
 notice/storage/authority error rather than deleting the source to reclaim space.
 Approval expiry notice retries rotate through at most 100 retained intents per
-poll, with durable cursor progress; unsuccessful intents are not discarded.
+poll, with durable cursor progress; contention during cursor persistence keeps
+the last committed cursor and does not discard queued notices or abort the
+unrelated topic read. Other persistence errors still propagate.
+Expired approval requests remain stored for expiry retry but do not occupy live
+review pages. Approval starts its SLA from a fresh clock sample after writer
+reservation, also used for the approval-TTL check. Claim acquisition compares a
+bound source's observed SLA deadline with its final effective clock without
+invalidating an already active legitimate claim.

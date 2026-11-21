@@ -36,8 +36,8 @@ def test_claim_clock_error_rolls_back_scan_cancellations(tmp_path, monkeypatch):
         monkeypatch.setattr(task_inbox.time, "time", lambda: clock[0])
         def jump(*args, **kwargs):
             clock[0] += 1000
-            return False
-        monkeypatch.setattr(inbox, "_source_expired", jump)
+            return False, None
+        monkeypatch.setattr(inbox, "_source_expiry", jump)
         with pytest.raises(ValueError, match="unhealthy"):
             inbox.claim("codex", "worker")
         assert [tuple(r) for r in inbox._conn.execute("SELECT * FROM task_inbox")] == before

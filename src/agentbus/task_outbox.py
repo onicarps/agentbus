@@ -983,8 +983,18 @@ def _adopt_open_inbox(
     try:
         _ensure_terminal_capture(connection)
         _ensure_delivered_timeouts(connection)
+        if "created_binding" not in {
+            column[1] for column in connection.execute("PRAGMA table_info(inbox_outbox_adoption)")
+        }:
+            # Older reservations have unknown binding provenance. Preserve
+            # their bindings rather than guessing that they are ours to undo.
+            connection.execute(
+                "ALTER TABLE inbox_outbox_adoption ADD COLUMN created_binding "
+                "INTEGER NOT NULL DEFAULT 0 CHECK(created_binding IN (0,1))"
+            )
         row = connection.execute(
-            "SELECT q.envelope_json,q.envelope_digest,a.token,a.actor,a.reason,a.inbox_path,o.envelope_json "
+            "SELECT q.envelope_json,q.envelope_digest,a.token,a.actor,a.reason,a.inbox_path,"
+            "a.created_binding,o.envelope_json "
             "FROM inbox_outbox_quarantine q JOIN inbox_outbox o USING(event_id,recipient) "
             "LEFT JOIN inbox_outbox_adoption a USING(event_id,recipient) "
             "WHERE q.event_id=? AND q.recipient=? AND q.resolution='OPEN' "
@@ -994,6 +1004,7 @@ def _adopt_open_inbox(
         if row is None:
             _commit(connection)
             return False
+        bound = None
         if connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_destinations'"
         ).fetchone():
@@ -1003,13 +1014,16 @@ def _adopt_open_inbox(
             ).fetchone()
             if bound is not None and bound[0] != str(inbox_path):
                 raise DeliveryDestinationConflict("adoption inbox path does not match bound delivery destination")
-        body, digest, token, prior_actor, prior_reason, prior_path, original = row
+        body, digest, token, prior_actor, prior_reason, prior_path, created_binding, original = row
         envelope = _validate_quarantine_body(body, digest, event_id, recipient, original)
         if token is None:
             token = secrets.token_hex(16)
+            created_binding = bound is None
             connection.execute(
-                "INSERT INTO inbox_outbox_adoption VALUES (?,?,?,?,?,?,'ADOPTING')",
-                (event_id, recipient, token, actor, reason, str(inbox_path)),
+                "INSERT INTO inbox_outbox_adoption "
+                "(event_id,recipient,token,actor,reason,inbox_path,state,created_binding) "
+                "VALUES (?,?,?,?,?,?,'ADOPTING',?)",
+                (event_id, recipient, token, actor, reason, str(inbox_path), created_binding),
             )
         elif (actor, reason, str(inbox_path)) != (prior_actor, prior_reason, prior_path):
             raise ValueError("adoption is already reserved by a different decision")
@@ -1077,10 +1091,19 @@ def _adopt_open_inbox(
                 inbox._conn.execute("INSERT INTO task_adoption_receipts VALUES (?,?,?,?)", (token,event_id,recipient,digest))
             inbox._write(replace)
         except _IneligibleAdoption:
-            connection.execute(
+            removed = connection.execute(
                 "DELETE FROM inbox_outbox_adoption WHERE event_id=? AND recipient=? AND token=? AND state='ADOPTING'",
                 (event_id, recipient, token),
             )
+            if created_binding and removed.rowcount == 1:
+                # Only this inbox transaction's definite no-receipt rejection
+                # permits undoing a new binding. Other errors may follow a
+                # committed receipt; retain their binding and replay token.
+                connection.execute(
+                    "DELETE FROM inbox_outbox_destinations "
+                    "WHERE event_id=? AND recipient=? AND inbox_path=?",
+                    (event_id, recipient, str(inbox_path)),
+                )
             _commit(connection)
             raise
         cursor = connection.execute("UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? WHERE event_id=? AND recipient=? AND state IN ('QUARANTINE','QUARANTINED_DETACHED')", (delivered_body,delivered_digest,event_id,recipient))
