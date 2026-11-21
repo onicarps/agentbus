@@ -525,24 +525,31 @@ def _bind_delivery_destination(
     """Commit the retry destination before any possibly committed inbox write."""
     connection.execute("BEGIN IMMEDIATE")
     try:
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS inbox_outbox_destinations ("
-            "event_id INTEGER NOT NULL, recipient TEXT NOT NULL, inbox_path TEXT NOT NULL, "
-            "PRIMARY KEY(event_id,recipient))"
-        )
-        connection.execute(
-            "INSERT OR IGNORE INTO inbox_outbox_destinations VALUES(?,?,?)",
-            (event_id, recipient, str(inbox_path)),
-        )
-        if connection.execute(
-            "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
-            (event_id, recipient),
-        ).fetchone()[0] != str(inbox_path):
-            raise DeliveryDestinationConflict("delivery is already bound to a different inbox")
+        _bind_delivery_destination_transaction(connection, event_id, recipient, inbox_path)
         _commit(connection)
     except BaseException:
         _rollback(connection)
         raise
+
+
+def _bind_delivery_destination_transaction(
+    connection: sqlite3.Connection, event_id: int, recipient: str, inbox_path: Path,
+) -> None:
+    """Bind under the caller's source writer reservation, without committing."""
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS inbox_outbox_destinations ("
+        "event_id INTEGER NOT NULL, recipient TEXT NOT NULL, inbox_path TEXT NOT NULL, "
+        "PRIMARY KEY(event_id,recipient))"
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO inbox_outbox_destinations VALUES(?,?,?)",
+        (event_id, recipient, str(inbox_path)),
+    )
+    if connection.execute(
+        "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+        (event_id, recipient),
+    ).fetchone()[0] != str(inbox_path):
+        raise DeliveryDestinationConflict("delivery is already bound to a different inbox")
 
 
 def _record_destination_conflict(connection: sqlite3.Connection, event_id: int, recipient: str) -> None:
@@ -924,6 +931,7 @@ def _adopt_open_inbox(
     connection.execute("BEGIN IMMEDIATE")
     try:
         _ensure_terminal_capture(connection)
+        _ensure_delivered_timeouts(connection)
         row = connection.execute(
             "SELECT q.envelope_json,q.envelope_digest,a.token,a.actor,a.reason,a.inbox_path "
             "FROM inbox_outbox_quarantine q JOIN inbox_outbox o USING(event_id,recipient) "
@@ -943,7 +951,7 @@ def _adopt_open_inbox(
                 (event_id, recipient),
             ).fetchone()
             if bound is not None and bound[0] != str(inbox_path):
-                raise ValueError("adoption inbox path does not match bound delivery destination")
+                raise DeliveryDestinationConflict("adoption inbox path does not match bound delivery destination")
         body, digest, token, prior_actor, prior_reason, prior_path = row
         if hashlib.sha256(body.encode("utf-8")).hexdigest() != digest:
             raise ValueError("quarantine digest mismatch")
@@ -960,6 +968,7 @@ def _adopt_open_inbox(
             )
         elif (actor, reason, str(inbox_path)) != (prior_actor, prior_reason, prior_path):
             raise ValueError("adoption is already reserved by a different decision")
+        _bind_delivery_destination_transaction(connection, event_id, recipient, inbox_path)
         _commit(connection)
     except BaseException:
         _rollback(connection)

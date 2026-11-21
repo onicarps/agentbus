@@ -1197,12 +1197,15 @@ def task_backup(ctx: click.Context, inbox_path: Path | None, output_path: Path, 
 @click.option("--keep-previous", is_flag=True)
 @click.option("--allow-cross-workspace-restore", is_flag=True)
 @click.option("--quarantine-active", is_flag=True)
+@click.option("--preserve-live-done", is_flag=True, help="Keep identically matched live completions DONE instead of quarantining.")
+@click.option("--allow-completed-replay", is_flag=True, help="Explicitly authorize replay of identically matched completed work.")
 @click.option("--recover", is_flag=True)
 @click.pass_context
 def task_restore(ctx: click.Context, snapshot_dir: Path | None, workspace: str | None,
                  inbox_path: Path | None, actor: str | None, reason: str | None,
                  keep_previous: bool, allow_cross_workspace_restore: bool,
-                 quarantine_active: bool, recover: bool) -> None:
+                 quarantine_active: bool, preserve_live_done: bool,
+                 allow_completed_replay: bool, recover: bool) -> None:
     """Restore a paired snapshot or recover an interrupted restore."""
     import getpass
 
@@ -1212,7 +1215,10 @@ def task_restore(ctx: click.Context, snapshot_dir: Path | None, workspace: str |
     path = inbox_path or ctx.obj["inbox_path"] or target / ".agentbus" / "task_inbox.db"
     if recover and snapshot_dir is not None:
         raise click.UsageError("--recover cannot be combined with a snapshot")
-    if snapshot_dir is None and (keep_previous or allow_cross_workspace_restore or quarantine_active or actor or reason):
+    if preserve_live_done and allow_completed_replay:
+        raise click.UsageError("--preserve-live-done and --allow-completed-replay are mutually exclusive")
+    if snapshot_dir is None and (keep_previous or allow_cross_workspace_restore or quarantine_active
+                                 or preserve_live_done or allow_completed_replay or actor or reason):
         raise click.UsageError("restore options require a snapshot")
     if snapshot_dir is None and not recover and not (target / ".agentbus" / "restore_journal.json").exists():
         raise click.UsageError("provide a snapshot or --recover")
@@ -1227,6 +1233,7 @@ def task_restore(ctx: click.Context, snapshot_dir: Path | None, workspace: str |
                 target, path, snapshot_dir, actor=actor or getpass.getuser(), reason=reason,
                 keep_previous=keep_previous, allow_cross_workspace_restore=allow_cross_workspace_restore,
                 quarantine_active=quarantine_active,
+                preserve_live_done=preserve_live_done, allow_completed_replay=allow_completed_replay,
             )
             click.echo(json.dumps({"snapshot_generation_id": generation,
                                    "previous": str(target / ".agentbus" / ".rollback") if keep_previous else None}))

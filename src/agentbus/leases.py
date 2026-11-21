@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import os
 import sqlite3
 import threading
 import uuid
@@ -87,40 +88,72 @@ class LeaseStore:
             fd = acquire_startup_restore_lock(self.workspace)
             resources.callback(release_restore_lock, fd)
             self.db_path = self.workspace / ".agentbus" / "events.db"
+            fresh = not self.db_path.exists() or self.db_path.stat().st_size == 0
             self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
             resources.callback(self._conn.close)
             self._conn.row_factory = sqlite3.Row
+            self._configure_pragmas(fresh=fresh)
             self._init_schema()
         except BaseException:
             self.close()
             raise
 
+    def _configure_pragmas(self, *, fresh: bool) -> None:
+        from agentbus.sqlite_safety import require_safe_sqlite
+        from agentbus.store import EventStore, _sqlite_windows_defaults
+
+        try:
+            busy = int(os.environ.get("AGENTBUS_SQLITE_BUSY_TIMEOUT") or "0")
+        except ValueError:
+            busy = 0
+        if busy <= 0:
+            busy = 10000 if _sqlite_windows_defaults() else 5000
+        self._conn.execute(f"PRAGMA busy_timeout={busy}")
+        require_safe_sqlite(journal_mode=self._conn.execute("PRAGMA journal_mode").fetchone()[0])
+        if fresh:
+            # Reuse the event writer's OS/runtime/override and fallback policy.
+            EventStore._configure_pragmas(self)
+        else:
+            # Existing rollback modes remain supported; never silently switch
+            # an existing WAL database to evade the runtime gate.
+            self._conn.execute("PRAGMA synchronous=EXTRA")
+
+    def _begin_write(self) -> None:
+        from agentbus.sqlite_safety import require_safe_sqlite
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            # Check inside the reservation: another connection may have
+            # changed journal mode since startup, but cannot change it now.
+            require_safe_sqlite(journal_mode=self._conn.execute("PRAGMA journal_mode").fetchone()[0])
+        except BaseException:
+            self._conn.rollback()
+            raise
+
     def _init_schema(self) -> None:
-        self._conn.executescript(
-            """
+        self._begin_write()
+        try:
+            self._conn.execute("""
             CREATE TABLE IF NOT EXISTS leases (
                 lease_id TEXT PRIMARY KEY,
                 resource TEXT NOT NULL UNIQUE,
                 owner_id TEXT NOT NULL,
                 acquired_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_leases_resource ON leases(resource);
-            CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at);
-            """
-        )
-        columns = {
-            row[1] for row in self._conn.execute("PRAGMA table_info(leases)").fetchall()
-        }
-        if "renew_count" not in columns:
-            try:
+            )""")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_leases_resource ON leases(resource)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at)")
+            columns = {
+                row[1] for row in self._conn.execute("PRAGMA table_info(leases)").fetchall()
+            }
+            if "renew_count" not in columns:
                 self._conn.execute(
                     "ALTER TABLE leases ADD COLUMN renew_count INTEGER NOT NULL DEFAULT 0"
                 )
-            except sqlite3.OperationalError as exc:
-                if "duplicate column" not in str(exc).lower():
-                    raise
-        self._conn.commit()
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
 
     def _emit_lock_event(
         self,
@@ -173,6 +206,7 @@ class LeaseStore:
         )
 
     def _purge_expired(self) -> None:
+        self._begin_write()
         try:
             self._delete_expired(_utc_now())
             self._conn.commit()
@@ -214,7 +248,7 @@ class LeaseStore:
         # Serialize purge/check/insert and sample the clock only after waiting
         # for the writer. Otherwise concurrent acquirers can both see no row,
         # or a blocked acquirer can insert a lease that expired while waiting.
-        self._conn.execute("BEGIN IMMEDIATE")
+        self._begin_write()
         try:
             now = _utc_now()
             self._delete_expired(now)
@@ -259,17 +293,19 @@ class LeaseStore:
         validate_owner_id(owner_id)
         path = normalize_resource(self.workspace, resource)
         self._purge_expired()
-        row = self._conn.execute(
-            "SELECT * FROM leases WHERE resource = ? AND lease_id = ?",
-            (path, lease_id),
-        ).fetchone()
-        if not row:
-            return {"released": True, "resource": path}
-        if row["owner_id"] != owner_id:
-            raise ValueError("invalid_owner: owner_id does not hold this lease")
-        duration = max(0.0, (_utc_now() - _parse(row["acquired_at"])).total_seconds())
-        renew_count = int(row["renew_count"] or 0)
+        self._begin_write()
         try:
+            row = self._conn.execute(
+                "SELECT * FROM leases WHERE resource = ? AND lease_id = ?",
+                (path, lease_id),
+            ).fetchone()
+            if not row:
+                self._conn.commit()
+                return {"released": True, "resource": path}
+            if row["owner_id"] != owner_id:
+                raise ValueError("invalid_owner: owner_id does not hold this lease")
+            duration = max(0.0, (_utc_now() - _parse(row["acquired_at"])).total_seconds())
+            renew_count = int(row["renew_count"] or 0)
             self._conn.execute(
                 "DELETE FROM leases WHERE lease_id = ?",
                 (lease_id,),
@@ -299,7 +335,7 @@ class LeaseStore:
         validate_owner_id(owner_id)
         path = normalize_resource(self.workspace, resource)
         ttl = clamp_ttl(ttl_seconds, self.default_ttl)
-        self._conn.execute("BEGIN IMMEDIATE")
+        self._begin_write()
         try:
             now = _utc_now()
             self._delete_expired(now)

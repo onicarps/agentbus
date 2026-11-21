@@ -433,6 +433,9 @@ closes the SQLite connection before releasing the workspace restore lock,
 including on exceptions. Explicit `close()` is idempotent; collection also
 releases these resources, but explicit close or a context manager is preferred.
 
+Experimental paired-restore completion policies and operator overrides are
+documented in [restore safety](docs/RESTORE_SAFETY.md).
+
 ### TypeScript / Node.js SDK
 
 For Node.js projects, install [`@agentbus/agentbus-client`](https://www.npmjs.com/package/@agentbus/agentbus-client):

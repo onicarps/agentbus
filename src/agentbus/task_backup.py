@@ -87,6 +87,11 @@ def _prepare_restored_inbox_transaction(
                     f"BEFORE {operation} ON task_audit WHEN OLD.operation='restore' "
                     "BEGIN SELECT RAISE(ABORT, 'restore audit is immutable'); END"
                 )
+                conn.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS task_restore_completion_audit_no_{operation.lower()} "
+                    f"BEFORE {operation} ON task_audit WHEN OLD.operation LIKE 'restore_%' "
+                    "BEGIN SELECT RAISE(ABORT, 'restore completion audit is immutable'); END"
+                )
             conn.execute(
                 "INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(NULL,?,?,?,?)",
                 (int(datetime.now(timezone.utc).timestamp() * 1000), actor, "restore",
@@ -663,7 +668,86 @@ def _preserve_live_event_state(live: Path, staged: Path) -> None:
         os.fsync(stream.fileno())
 
 
-def _preserve_live_inbox_sequence(live: Path, staged: Path) -> None:
+def _reconcile_live_completions(
+    conn: sqlite3.Connection, *, actor: str | None, reason: str | None,
+    preserve_live_done: bool, allow_completed_replay: bool, same_workspace: bool,
+) -> None:
+    """Retain completion evidence even across repeated restores and overrides.
+
+    Numeric IDs alone do not establish work identity (notably on an explicit
+    cross-workspace restore). Ambiguous collisions may only be quarantined,
+    never silently interpreted as DONE or authorized for replay.
+    """
+    conn.row_factory = sqlite3.Row
+    conn.execute("""CREATE TABLE IF NOT EXISTS task_restore_completions (
+        evidence_digest TEXT PRIMARY KEY, task_id INTEGER NOT NULL,
+        event_id INTEGER NOT NULL, recipient TEXT NOT NULL,
+        envelope_json TEXT NOT NULL, detail_json TEXT NOT NULL)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS task_restore_completions_task ON task_restore_completions(task_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS task_restore_completions_key ON task_restore_completions(event_id,recipient)")
+    for operation in ("UPDATE", "DELETE"):
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS task_restore_completions_no_{operation.lower()} "
+            f"BEFORE {operation} ON task_restore_completions "
+            "BEGIN SELECT RAISE(ABORT, 'restore completion evidence is immutable'); END"
+        )
+    if conn.execute("SELECT 1 FROM live.sqlite_master WHERE name='task_restore_completions'").fetchone():
+        conn.execute("INSERT OR IGNORE INTO main.task_restore_completions SELECT * FROM live.task_restore_completions")
+    for row in conn.execute("SELECT * FROM live.task_inbox WHERE status='DONE'").fetchall():
+        audits = [dict(audit) for audit in conn.execute(
+            "SELECT * FROM live.task_audit WHERE task_id=? ORDER BY audit_id", (row["task_id"],)
+        )]
+        detail = json.dumps({"task": dict(row), "audit": audits}, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(detail.encode("utf-8")).hexdigest()
+        conn.execute(
+            "INSERT OR IGNORE INTO task_restore_completions VALUES(?,?,?,?,?,?)",
+            (digest, row["task_id"], row["event_id"], row["recipient"], row["envelope_json"], detail),
+        )
+    for proof in conn.execute("SELECT * FROM task_restore_completions").fetchall():
+        completed = json.loads(proof["detail_json"])["task"]
+        if (hashlib.sha256(proof["detail_json"].encode("utf-8")).hexdigest() != proof["evidence_digest"]
+                or completed["status"] != "DONE"
+                or any(completed[key] != proof[key] for key in ("task_id", "event_id", "recipient", "envelope_json"))):
+            raise ValueError("invalid retained completion evidence")
+    for task in conn.execute("SELECT * FROM main.task_inbox WHERE status IN ('READY','CLAIMED')").fetchall():
+        evidence = conn.execute(
+            "SELECT * FROM task_restore_completions WHERE task_id=? OR (event_id=? AND recipient=?)",
+            (task["task_id"], task["event_id"], task["recipient"]),
+        ).fetchall()
+        if not evidence:
+            continue
+        if not actor or not actor.strip() or not reason or not reason.strip():
+            raise ValueError("completion reconciliation requires an actor and reason")
+        exact = same_workspace and all(
+            all(proof[key] == task[key] for key in ("task_id", "event_id", "recipient", "envelope_json"))
+            for proof in evidence
+        )
+        if not exact and (preserve_live_done or allow_completed_replay):
+            raise ValueError("ambiguous completed work identity; explicit identity reconciliation is required")
+        status = "DONE" if preserve_live_done else task["status"] if allow_completed_replay else "QUARANTINE"
+        operation = ("restore_preserve_live_done" if preserve_live_done else
+                     "restore_allow_completed_replay" if allow_completed_replay else
+                     "restore_quarantine_live_completed")
+        fence = max([task["fence"]] + [json.loads(proof["detail_json"])["task"]["fence"] for proof in evidence]) + 1
+        # CLAIMED snapshots are invalidated by _prepare_restored_inbox as well.
+        # Clear them here even under the replay policy, preserving CHECKs.
+        conn.execute(
+            "UPDATE task_inbox SET status=?,owner=NULL,lease_until_ms=NULL,fence=? WHERE task_id=?",
+            ("READY" if status == "CLAIMED" else status, fence, task["task_id"]),
+        )
+        conn.execute(
+            "INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(?,?,?,?,?)",
+            (task["task_id"], int(datetime.now(timezone.utc).timestamp() * 1000), actor, operation,
+             json.dumps({"reason": reason, "exact_identity": exact,
+                         "evidence": [proof["evidence_digest"] for proof in evidence]}, sort_keys=True)),
+        )
+
+
+def _preserve_live_inbox_sequence(
+    live: Path, staged: Path, *, actor: str | None = None, reason: str | None = None,
+    preserve_live_done: bool = False, allow_completed_replay: bool = False,
+    same_workspace: bool = True,
+) -> None:
     """Preserve issued IDs, fences and the live clock's rollback guard."""
     with closing(sqlite3.connect(staged)) as conn:
         conn.execute("ATTACH DATABASE ? AS live", (str(live),))
@@ -716,12 +800,17 @@ def _preserve_live_inbox_sequence(live: Path, staged: Path) -> None:
                 "UPDATE main.task_inbox SET fence=MAX(fence, COALESCE("
                 "(SELECT fence FROM live.task_inbox WHERE task_id=main.task_inbox.task_id), fence))"
             )
-            high = conn.execute(
-                "SELECT MAX(COALESCE((SELECT seq FROM live.sqlite_sequence WHERE name='task_inbox'),0), "
-                "COALESCE((SELECT seq FROM main.sqlite_sequence WHERE name='task_inbox'),0))"
-            ).fetchone()[0]
-            if conn.execute("UPDATE sqlite_sequence SET seq=? WHERE name='task_inbox'", (high,)).rowcount == 0:
-                conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_inbox', ?)", (high,))
+            for name in ("task_inbox", "task_audit"):
+                high = conn.execute(
+                    "SELECT MAX(COALESCE((SELECT seq FROM live.sqlite_sequence WHERE name=?),0), "
+                    "COALESCE((SELECT seq FROM main.sqlite_sequence WHERE name=?),0))", (name, name),
+                ).fetchone()[0]
+                if conn.execute("UPDATE sqlite_sequence SET seq=? WHERE name=?", (high, name)).rowcount == 0:
+                    conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES(?, ?)", (name, high))
+            _reconcile_live_completions(
+                conn, actor=actor, reason=reason, preserve_live_done=preserve_live_done,
+                allow_completed_replay=allow_completed_replay, same_workspace=same_workspace,
+            )
     with staged.open("r+b") as stream:
         os.fsync(stream.fileno())
 
@@ -729,10 +818,13 @@ def _preserve_live_inbox_sequence(live: Path, staged: Path) -> None:
 def restore_paired_databases(
     workspace: Path, inbox_path: Path, snapshot_path: Path, *, actor: str, reason: str,
     keep_previous: bool = False, allow_cross_workspace_restore: bool = False,
-    quarantine_active: bool = False,
+    quarantine_active: bool = False, preserve_live_done: bool = False,
+    allow_completed_replay: bool = False,
 ) -> str:
     """Install a snapshot under exclusive workspace exclusion with a recovery journal."""
     _require_restore_durability()
+    if preserve_live_done and allow_completed_replay:
+        raise ValueError("preserve_live_done and allow_completed_replay are mutually exclusive")
     from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
 
     workspace = Path(workspace).resolve(strict=True)
@@ -744,6 +836,11 @@ def restore_paired_databases(
             workspace, inbox_path, snapshot_path, actor=actor, reason=reason,
             allow_cross_workspace_restore=allow_cross_workspace_restore,
         )
+        try:
+            live_workspace_id = (workspace / ".agentbus" / "workspace_id").read_text(encoding="utf-8").strip()
+        except OSError:
+            live_workspace_id = None
+        same_workspace = bool(live_workspace_id and manifest.get("workspace_id") == live_workspace_id)
         staged = _restore_paths(events, inbox)
         for path in staged:
             if any(Path(str(path) + suffix).exists() or Path(str(path) + suffix).is_symlink()
@@ -754,7 +851,8 @@ def restore_paired_databases(
             _checkpoint_live_database(path)
         state = workspace / ".agentbus"
         journal = {"state": "INITIALIZED", "inbox_path": str(inbox),
-                   "keep_previous": keep_previous, "generation": manifest["snapshot_generation_id"]}
+                   "keep_previous": keep_previous, "generation": manifest["snapshot_generation_id"],
+                   "preserve_live_done": preserve_live_done, "allow_completed_replay": allow_completed_replay}
         _write_restore_journal(state, journal)
         journal = _advance_restore_journal(state, journal, "ROLLBACK_STAGING")
         rollback = _stage_rollback_pair(state, events, inbox)
@@ -768,7 +866,11 @@ def restore_paired_databases(
             if _digest(target) != manifest["checksums"][name]:
                 raise ValueError("snapshot changed during restore")
         _preserve_live_event_state(events, staged[0])
-        _preserve_live_inbox_sequence(inbox, staged[1])
+        _preserve_live_inbox_sequence(
+            inbox, staged[1], actor=actor, reason=reason,
+            preserve_live_done=preserve_live_done, allow_completed_replay=allow_completed_replay,
+            same_workspace=same_workspace,
+        )
         _prepare_restored_inbox(staged[1], actor=actor, reason=reason,
                                 snapshot_timestamp=manifest["backup_timestamp"],
                                 quarantine_active=quarantine_active)

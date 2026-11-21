@@ -383,21 +383,29 @@ class TaskInbox:
         triggers = {row[0] for row in self._conn.execute(
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN "
             "('task_clock_audit_no_update', 'task_clock_audit_no_delete', "
-            "'task_restore_audit_no_update', 'task_restore_audit_no_delete')"
+            "'task_restore_audit_no_update', 'task_restore_audit_no_delete', "
+            "'task_restore_completion_audit_no_update', 'task_restore_completion_audit_no_delete')"
         )}
-        if len(triggers) != 4:
+        if len(triggers) != 6:
             self._write(self._protect_audit)
+        # Restore cannot add this table during this handle's lifetime: it
+        # requires the exclusive counterpart of our shared restore lock.
+        self._has_restore_completions = bool(self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_restore_completions'"
+        ).fetchone())
         self._secure_sidecars(path)
 
     def _protect_audit(self) -> None:
         for kind, audit_operation, message in (
             ("clock", "clock_recover", "clock recovery audit is immutable"),
             ("restore", "restore", "restore audit is immutable"),
+            ("restore_completion", "restore_%", "restore completion audit is immutable"),
         ):
             for operation in ("UPDATE", "DELETE"):
                 self._conn.execute(
                     f"CREATE TRIGGER IF NOT EXISTS task_{kind}_audit_no_{operation.lower()} "
-                    f"BEFORE {operation} ON task_audit WHEN OLD.operation='{audit_operation}' "
+                    f"BEFORE {operation} ON task_audit WHEN OLD.operation "
+                    f"{'LIKE' if kind == 'restore_completion' else '='} '{audit_operation}' "
                     f"BEGIN SELECT RAISE(ABORT, '{message}'); END"
                 )
 
@@ -538,6 +546,14 @@ class TaskInbox:
                     self._audit(existing["task_id"], int(time.time() * 1000),
                                 "router", "timeout_expired", {"sla_status": "TIMEOUT_FAILED"})
                 return int(existing["task_id"])
+            if self._has_restore_completions and self._conn.execute(
+                "SELECT 1 FROM task_restore_completions WHERE event_id=? AND recipient=? LIMIT 1",
+                (event_id, recipient),
+            ).fetchone():
+                # A snapshot can predate the inbox receipt while retaining
+                # its PENDING source intent. Do not give completed work a new
+                # task ID on redelivery; keep the source conflict quarantined.
+                raise InboxConflict("delivery has retained completion evidence; explicit reconciliation required")
             if not terminal and max_depth is not None and self._conn.execute(
                 "SELECT count(*) FROM (SELECT 1 FROM task_inbox "
                 "WHERE recipient=? AND status IN ('READY','CLAIMED') LIMIT ?)",
