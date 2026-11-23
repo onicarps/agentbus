@@ -640,6 +640,20 @@ class EventStore:
                 pinned = self._conn.execute(
                     "SELECT MIN(event_id) FROM inbox_outbox WHERE state='PENDING'"
                 ).fetchone()[0]
+            if self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hitl_expiry_notices'"
+            ).fetchone():
+                # Pre-upgrade retries may have committed a notice without its
+                # ACK. Keep that receipt until retry can authenticate and ACK it.
+                notice_pin = self._conn.execute(
+                    "SELECT MIN(e.event_id) FROM hitl_expiry_notices n JOIN events e "
+                    "ON e.producer_id='hitl' AND "
+                    "(e.scoped_idempotency_key='hitl-expiry-notice:' || n.event_id OR "
+                    "(e.scoped_idempotency_key IS NULL AND "
+                    "e.idempotency_key='hitl-expiry-notice:' || n.event_id))"
+                ).fetchone()[0]
+                if notice_pin is not None:
+                    pinned = notice_pin if pinned is None else min(pinned, notice_pin)
             checkpoint_id = int(self._meta("checkpoint_event_id") or 0)
             checkpoint_hash = self._meta("checkpoint_hash") or GENESIS_HASH
             checkpoint_row = None
@@ -819,16 +833,39 @@ class EventStore:
                 "SELECT event_id,schema_version,payload FROM hitl_expiry_notices "
                 "WHERE event_id<=? ORDER BY event_id LIMIT ?", (cursor, 100 - len(rows)),
             ).fetchall()
+        class _NoticeAlreadyAcknowledged(Exception):
+            pass
+
+        def acknowledge(event_id: int) -> None:
+            # Called under publish's writer reservation, before insertion. Both
+            # changes roll back on any insert/nonce/hash/commit failure.
+            if self._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() in {"memory", "off"}:
+                raise RuntimeError("durable approval expiry notice requires durable journaling")
+            if self._conn.execute(
+                "DELETE FROM hitl_expiry_notices WHERE event_id=?", (event_id,)
+            ).rowcount != 1:
+                # Another retry can finish after this batch's read, even if
+                # retention has already removed its published notice.
+                raise _NoticeAlreadyAcknowledged
+
         for row in rows:
             try:
-                self.publish(
+                _, duplicate = self.publish(
                     topic="okf/handoff", producer_id="hitl", schema_version=row["schema_version"],
                     payload=json.loads(row["payload"]), causation_id=row["event_id"],
                     idempotency_key=f"hitl-expiry-notice:{row['event_id']}",
                     skip_intercept=True, skip_rbac=True,
+                    _before_insert=lambda: acknowledge(row["event_id"]),
                 )
-                self._conn.execute("DELETE FROM hitl_expiry_notices WHERE event_id=?", (row["event_id"],))
-                self._conn.commit()
+                if duplicate:
+                    # Reconcile a retained pre-upgrade notice (or concurrent
+                    # idempotency winner) without inserting a second event.
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    self._require_durable_capture()
+                    acknowledge(row["event_id"])
+                    self._conn.commit()
+            except _NoticeAlreadyAcknowledged:
+                self._conn.rollback()
             except Exception as exc:
                 self._conn.rollback()
                 logging.getLogger(__name__).warning(

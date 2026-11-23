@@ -1086,6 +1086,14 @@ def _adopt_open_inbox(
                     return
                 if current is None or current["status"] not in ("READY", "QUARANTINE"):
                     raise _IneligibleAdoption("adoption requires an existing unclaimed READY or QUARANTINE inbox task")
+                if inbox._has_restore_completions and inbox._conn.execute(
+                    "SELECT 1 FROM task_restore_completions "
+                    "WHERE task_id=? OR (event_id=? AND recipient=?) LIMIT 1",
+                    (current["task_id"], event_id, recipient),
+                ).fetchone():
+                    # A new conflict decision cannot authorize completed work
+                    # for replay. Existing adoption receipts above remain valid.
+                    raise _IneligibleAdoption("delivery has retained completion evidence; explicit reconciliation required")
                 inbox._conn.execute("UPDATE task_inbox SET envelope_json=?,status=?,available_ms=0,owner=NULL,lease_until_ms=NULL,fence=fence+1,consecutive_crashes=0,consecutive_unknown=0 WHERE task_id=?", (delivered_body, "CANCELLED" if terminal else "READY", current["task_id"]))
                 inbox._audit(current["task_id"], int(time.time()*1000), actor, "adopt", {"reason": reason, "token": token, "previous_digest": hashlib.sha256(current["envelope_json"].encode("utf-8")).hexdigest(), "digest": delivered_digest})
                 inbox._conn.execute("INSERT INTO task_adoption_receipts VALUES (?,?,?,?)", (token,event_id,recipient,digest))

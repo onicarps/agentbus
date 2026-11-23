@@ -332,7 +332,7 @@ def test_timeout_reconciliation_retries_crash_after_inbox_commit(tmp_path, monke
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox_timeout_delivered").fetchone()[0] == 0
 
 
-def test_expiry_notice_retry_is_idempotent_after_publication_before_ack(tmp_path):
+def test_expiry_notice_retry_rolls_back_publication_when_ack_is_unavailable(tmp_path):
     with EventStore(tmp_path, auto_prune=False) as store:
         event = publish(store, status="PENDING_APPROVAL", pending_until="2000-01-01T00:00:00Z")
         store._conn.execute("CREATE TRIGGER block_notice BEFORE INSERT ON events "
@@ -343,7 +343,7 @@ def test_expiry_notice_retry_is_idempotent_after_publication_before_ack(tmp_path
         store._conn.execute("CREATE TRIGGER block_ack BEFORE DELETE ON hitl_expiry_notices "
                             "BEGIN SELECT RAISE(ABORT,'ack unavailable'); END")
         store._conn.commit()
-        assert len(store.poll("okf/handoff")["events"]) == 1
+        assert store.poll("okf/handoff")["events"] == []
         assert store._conn.execute("SELECT count(*) FROM hitl_expiry_notices").fetchone()[0] == 1
         store._conn.execute("DROP TRIGGER block_ack")
         store._conn.commit()

@@ -20,7 +20,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agentbus.sqlite_safety import sqlite_runtime_safe
+from agentbus.sqlite_safety import require_safe_sqlite, sqlite_runtime_safe
 
 
 def _digest(path: Path) -> str:
@@ -364,12 +364,20 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
         with closing(_connect(events_path)) as event_lock, closing(_connect(inbox_path)) as inbox_lock, \
              closing(_connect(events_path, readonly=True)) as event_reader, \
              closing(_connect(inbox_path, readonly=True)) as inbox_reader:
+            # Check both live stores before reserving either writer. A safe
+            # source journal does not make an independently WAL inbox safe.
+            for connection in (event_lock, inbox_lock):
+                mode = connection.execute("PRAGMA journal_mode").fetchone()[0].lower()
+                require_safe_sqlite(journal_mode=mode)
+                if mode not in {"wal", "delete", "truncate", "persist"}:
+                    raise ValueError(f"unsupported paired backup journal mode: {mode}")
             event_lock.execute("BEGIN IMMEDIATE")
             try:
                 inbox_lock.execute("BEGIN IMMEDIATE")
                 try:
                     for reader in (event_reader, inbox_reader):
                         mode = reader.execute("PRAGMA journal_mode").fetchone()[0].lower()
+                        require_safe_sqlite(journal_mode=mode)
                         if mode not in {"wal", "delete", "truncate", "persist"}:
                             raise ValueError(f"unsupported paired backup journal mode: {mode}")
                         reader.execute("BEGIN")

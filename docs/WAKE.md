@@ -323,9 +323,12 @@ host clock and outstanding leases before trusting a new baseline. An operator
 can record the intervention with `agentbus task clock-recover --inbox PATH
 --actor NAME --reason TEXT` (reason at most 500 characters). Recovery does not
 decide task outcomes. It resets the time high-water mark to the trusted clock,
-fences outstanding claims back to READY, and atomically increments a persisted
-recovery generation. Already-open inboxes observe that generation and reset their
-local error latch and baseline on their next lease operation. A later clock jump
+increments outstanding claim fences, clears their owners and leases, moves
+CLAIMED work to QUARANTINE, and atomically increments a persisted recovery
+generation. Quarantined work is not automatically claimable; reconcile any
+potentially running work before an explicit, reasoned redrive. Already-open
+inboxes observe that generation and reset their local error latch and baseline
+on their next lease operation. A later clock jump
 without another operator recovery still blocks lease operations.
 Recovery audit entries are protected from normal SQL update and deletion, but
 an actor with database schema or file access remains trusted. On platforms
@@ -364,9 +367,17 @@ commit real schema migrations atomically, recording the version last.
 Rejection/SLA timeout status, counters and notice publication share a writer
 transaction; a failed notice leaves the source transition retryable. Parent SLA
 clearance likewise commits only with the response insert.
+Automatic approval expiry may instead retain a durable notice intent when
+publication is unavailable. Retrying commits notice insertion and intent
+acknowledgement together, so a crash followed by event retention cannot
+republish a newly acknowledged notice. Failed insertion retains the intent.
+Retention also pins any still-retained pre-upgrade notice whose intent has not
+been acknowledged, allowing retry to reconcile it without republication.
 Capture installation, routing and adoption check the source connection's actual
 journal mode against the WAL runtime guard before source writes. Rollback modes
 remain usable, and the explicit development environment override remains available.
+Paired backup checks both live database journal modes against that same runtime
+guard before reserving either writer, then rechecks under the paired reservations.
 
 Experimental outbox capture supports exact, single direct recipients only.
 Wildcard, broadcast, comma-separated, and whitespace-padded destinations are
@@ -401,9 +412,13 @@ revocation of work already acknowledged as delivered before its SLA expired.
 Inbox claims also exclude legacy READY rows whose envelope says `TIMEOUT_FAILED`;
 explicit timeout notifications remain visible but unclaimable.
 
-If an inbox commit survived a lost source ACK, retry cancels the matching
-receipt and invalidates any issued claim fence before acknowledging expiry.
-Both stores audit this transition. Conflicting immutable content still requires
+If an inbox commit survived a lost source ACK and its source has since expired,
+retry terminalizes only unstarted work, including READY and QUARANTINE. Applying
+the terminal envelope increments its fence; READY work becomes CANCELLED and
+QUARANTINE work keeps its quarantine.
+CLAIMED and DONE tasks keep their envelope, owner, lease, fence and receipt,
+without extending the lease. Both stores audit unstarted-work transitions.
+Conflicting immutable content still requires
 quarantine resolution; timeout is not permission to overwrite unrelated work.
 The source retains terminal status per delivery before pruning, including for
 quarantined handoffs. Redrive/adoption after pruning cannot make timed-out work
@@ -425,10 +440,14 @@ Adoption also checks the retained artifact set before reserving a decision.
 An invalid adoption destination creates no reservation. Once an inbox write may
 have committed, its reservation remains pinned to the same decision and path;
 retry resumes from the durable receipt without replacing or fencing the task
-again, unless source work expired in the meantime, in which case the receipt is
-terminalized and its active claim fenced. Adoption must also match any retained
-delivery destination, not merely a matching task key in another inbox.
-An ineligible task with no receipt cancels its reservation.
+again. If source work expired in the meantime, only unstarted work (including
+READY and QUARANTINE) is terminalized and fenced; CLAIMED and DONE tasks preserve
+their envelope, owner, lease, fence and receipt, without extending the lease.
+Adoption must also match any retained delivery destination, not merely a
+matching task key in another inbox.
+An ineligible task with no receipt cancels its reservation. A new adoption
+cannot reactivate work with retained restore completion evidence; explicit
+completion reconciliation is required.
 
 The [assignment 63952 implementation ledger](plans/2026-11-20-restore-routing-integrity-63952.md)
 records claim dispositions, inherited review backlog and deferred platform gates.
