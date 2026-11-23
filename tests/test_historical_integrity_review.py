@@ -51,7 +51,7 @@ def test_concurrent_workspace_id_reader_syncs_winning_link(tmp_path, monkeypatch
 
     def observe(directory):
         sync(directory)
-        synced.append(threading.current_thread().name)
+        synced.append((threading.current_thread().name, directory))
 
     monkeypatch.setattr(workspace_identity.os, "link", pause_after_link)
     monkeypatch.setattr(task_backup, "_fsync_directory", observe)
@@ -60,11 +60,17 @@ def test_concurrent_workspace_id_reader_syncs_winning_link(tmp_path, monkeypatch
         try:
             assert linked.wait(10)
             winner = workspace_identity.ensure_workspace_id(tmp_path)
-            assert synced == [threading.current_thread().name]
+            assert synced == [
+                (threading.current_thread().name, tmp_path / ".agentbus"),
+                (threading.current_thread().name, tmp_path),
+            ]
         finally:
             release.set()
         assert creator.result(timeout=10) == winner
-    assert len(synced) == 2
+    assert len(synced) == 4
+    assert synced[2][0] == synced[3][0]
+    assert synced[2][1] == tmp_path / ".agentbus"
+    assert synced[3][1] == tmp_path
 
 
 @pytest.mark.parametrize("active", [10, 2000])
