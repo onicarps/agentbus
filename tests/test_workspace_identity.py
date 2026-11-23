@@ -55,3 +55,20 @@ def test_review_ambiguous_legacy_ids_preserve_trust_and_nonzero_cursor(tmp_path)
     with pytest.raises(ValueError, match="different workspace"):
         Cursor.load(cursor_path, trusted)
     assert json.loads(cursor_path.read_text())["delivered_events_total"] == 91
+
+
+def test_workspace_id_retries_parent_directory_sync_without_replacing_id(tmp_path, monkeypatch):
+    from agentbus import task_backup
+
+    synced = []
+    def sync(path):
+        synced.append(path)
+        if path == tmp_path and synced.count(path) == 1:
+            raise OSError("parent sync interrupted")
+
+    monkeypatch.setattr(task_backup, "_fsync_directory", sync)
+    with pytest.raises(OSError, match="parent sync interrupted"):
+        ensure_workspace_id(tmp_path)
+    existing = (tmp_path / ".agentbus" / "workspace_id").read_text().strip()
+    assert ensure_workspace_id(tmp_path) == existing
+    assert synced == [tmp_path / ".agentbus", tmp_path, tmp_path / ".agentbus", tmp_path]

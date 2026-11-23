@@ -58,4 +58,7 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
     from agentbus.task_backup import _fsync_directory
 
     _fsync_directory(state)
+    # Persist the .agentbus entry itself as well; retry on every observer in
+    # case the creator published the UUID but could not sync its parent.
+    _fsync_directory(workspace)
     return value
