@@ -254,7 +254,10 @@ func (s *Service) drain() (int, error) {
 		// Non-persistence dispatch failures retain legacy poison-pill handling:
 		// log, advance cursor, keep lease as short tombstone (no early release
 		// on success — factory-droid CR #1 poison-pill + #3 crash window).
-		dres, err := DispatchWithStore(s.cfg, s.workspace, ev, s.store)
+		fence := func(work func() error) error {
+			return s.leases.withLease(ev.Topic, ev.EventID, s.cfg.WorkerID, role, leaseID, work)
+		}
+		dres, err := dispatchWithFence(s.cfg, s.workspace, ev, s.store, fence)
 		if err != nil {
 			var persistence *wakePersistenceError
 			if errors.As(err, &persistence) {
@@ -263,7 +266,7 @@ func (s *Service) drain() (int, error) {
 				return matched, err
 			}
 			log.Printf("dispatch event_id=%d: %v (advancing cursor)", ev.EventID, err)
-			if err := SaveCursor(s.cursorPath(), ev.EventID); err != nil {
+			if err := fence(func() error { return SaveCursor(s.cursorPath(), ev.EventID) }); err != nil {
 				return matched, err
 			}
 			s.mu.Lock()
@@ -276,7 +279,7 @@ func (s *Service) drain() (int, error) {
 			continue
 		}
 		// Success: do NOT Release — lease TTL is dedupe tombstone until expiry.
-		if err := SaveCursor(s.cursorPath(), ev.EventID); err != nil {
+		if err := fence(func() error { return SaveCursor(s.cursorPath(), ev.EventID) }); err != nil {
 			return matched, err
 		}
 		s.mu.Lock()

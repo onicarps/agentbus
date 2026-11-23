@@ -267,8 +267,9 @@ modes reject missing or unauthenticated bus events in every lane.
 Malformed legacy bytes are retained as `<wake-path>.invalid-<sha256>` before
 writers replace the slot; readers report them separately and continue valid
 mailbox records and wait ticks. A failed quarantine write still refuses
-progression. Unreadable files, corrupt durable records and write failures are
-not silently removed or overwritten. Corrupt durable records stop intake visibly;
+progression. Unreadable files and write failures block intake. Corrupt durable
+records are not silently removed or overwritten: successfully synced quarantine
+permits valid records to continue, while a failed quarantine barrier blocks intake;
 missing or unauthorized bus events are logged and retained without marking
 them done. Repair/reconcile the evidence before retrying. Mailboxes are
 append-only, scanned on each drain, and have no automatic retention/compaction.
@@ -594,8 +595,10 @@ so a naive ID replacement changes replay deduplication keys.
 ### Durable wake recovery boundaries
 
 Wake writers sync newly created ancestor directory entries only as far as the
-workspace/repository anchor, not unrelated system ancestors. Required barriers
-inside that boundary still block on error and are retried.
+workspace/repository anchor, not unrelated system ancestors. Unmarked standalone
+paths use their outermost searchable ancestor below the filesystem root so a
+retry cannot move the anchor into a directory from the failed attempt. Required
+barriers inside the selected boundary still block on error and are retried.
 
 An invalid durable mailbox entry is atomically moved to
 `<entry>.corrupt-<sha256>`, with exact bytes retained and a structured
@@ -618,3 +621,23 @@ Exec actions persist an in-flight marker before launch. A crash without a
 confirmed outcome leaves the cursor held for explicit reconciliation, not
 automatic execution. This is not an exactly-once external-effects guarantee.
 Webhook-only owner receipts do not let a peer advance while delivery is pending.
+
+Expired-lease takeovers reconcile the displaced owner's execution receipt before
+running actions. An unsettled in-flight action refuses takeover until explicit
+operator reconciliation; settled executions are inherited. Receipt and cursor
+writes are fenced against lease expiry or ownership changes. This does not stop
+an external command already running when its lease expires.
+
+Turn checkpoints bind the workspace UUID, canonical event-content digest and
+event identity headers. A missing legacy binding or mismatch refuses adoption;
+it never authorizes replay. Paired restore quarantines default and registered
+custom checkpoints before database replacement. Restore rollback returns the
+archived checkpoints before runners resume. External custom checkpoint roots
+require explicit reconciliation before restore. Back up those roots too.
+
+Resume hints record whether the wake-file path was explicitly configured.
+Only legacy/unconfigured producer-default hints retain the runtime fallback.
+Resumes target the waiting runner identity, and foreign runners ignore them.
+File-only resumes do not depend on queue appends. Fresh uncleared SLA deadlines
+are checked before adapter execution without charging turn quota; recorded
+checkpoint bookkeeping remains retryable after source expiry.

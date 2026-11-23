@@ -56,7 +56,7 @@ def _directory_anchor(path: Path) -> Path:
         try:
             if (directory / ".agentbus").is_dir() or (directory / ".git").exists():
                 return directory
-            if existing is None and directory.is_dir():
+            if directory.parent != directory and directory.is_dir():
                 existing = directory
         except PermissionError:
             # Discovery above an existing writable tree may meet search-only
@@ -131,7 +131,7 @@ def preserve_legacy_wake(path: Path) -> None:
         body = json.loads(raw)
         _event_id(body)
         json.dumps(body, ensure_ascii=False).encode("utf-8")
-    except (ValueError, TypeError, OverflowError, UnicodeError):
+    except (ValueError, TypeError, OverflowError, UnicodeError, RecursionError):
         quarantine_legacy_wake(path, raw)
         return
     # A distinct filesystem lane retains audit-mode synthetic compatibility.
@@ -177,7 +177,7 @@ def read_mailbox(path: Path) -> list[dict[str, Any]]:
             data = json.loads(raw)
             if entry.name != f"{_event_id(data):020d}.json":
                 raise ValueError("wake filename does not match event_id")
-        except (ValueError, TypeError, OverflowError, UnicodeError):
+        except (ValueError, TypeError, OverflowError, UnicodeError, RecursionError):
             destination = entry.with_name(entry.name + ".corrupt-" + hashlib.sha256(raw).hexdigest())
             # Mailbox entries are immutable. Unlike the replaceable legacy
             # slot, this exact entry can be atomically moved out of intake.

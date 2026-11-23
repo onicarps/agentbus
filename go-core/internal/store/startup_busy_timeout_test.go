@@ -26,3 +26,18 @@ func TestBusyTimeoutIsInstalledBeforeFirstQuery(t *testing.T) {
 		})
 	}
 }
+
+func TestSynchronousExtraSurvivesPhysicalConnectionReplacement(t *testing.T) {
+	db, err := sql.Open("sqlite", eventStoreDSN(filepath.Join(t.TempDir(), "events.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxIdleConns(0)
+	for replacement := 0; replacement < 3; replacement++ {
+		var level int
+		if err := db.QueryRow("PRAGMA synchronous").Scan(&level); err != nil || level != 3 {
+			t.Fatalf("connection %d synchronous=%d err=%v", replacement, level, err)
+		}
+	}
+}

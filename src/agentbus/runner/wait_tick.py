@@ -79,6 +79,7 @@ def deliver_resume_intake(
         "payload": payload,
         "source": "resume",
         "wait_id": wait.wait_id,
+        "target": wait.runner_id or producer,
         "received_at": utc_now_iso(),
     }
 
@@ -87,7 +88,9 @@ def deliver_resume_intake(
         workspace, hint.get("wake_file"), f".agentbus/WAKE.{hint.get('runtime') or producer}.json"
     )
     paths = [wake_path]
-    if (hint.get("mode") == "wake_file" and hint.get("runtime")
+    if (hint.get("explicit_wake_file") is not True
+            and hint.get("mode") == "wake_file" and hint.get("runtime")
+            and hint["runtime"] != producer
             and hint.get("wake_file") == f".agentbus/WAKE.{producer}.json"):
         # Older registrations saved the producer default even when their
         # reader used runtime. Keep that path and also deliver to the reader.
@@ -105,7 +108,7 @@ def deliver_resume_intake(
     # Append queue record when runtime known (webhook_queue runners)
     runtime = hint.get("runtime") or producer
     mode = hint.get("mode")
-    if mode == "webhook_queue" or hint.get("queue_path") or runtime:
+    if mode != "wake_file" and (mode == "webhook_queue" or hint.get("queue_path") or runtime):
         if hint.get("queue_path"):
             default_rel = f".agentbus/ingress/{runtime}_wake_queue.jsonl"
             qpath = _confine_to_workspace(workspace, hint["queue_path"], default_rel)
@@ -121,12 +124,14 @@ def deliver_resume_intake(
             "summary": payload.get("summary"),
             "topic": "okf/handoff",
             "causation_id": causation_id,
+            "target": wait.runner_id or producer,
             "raw": {
                 "event_id": resume_event_id,
                 "topic": "okf/handoff",
                 "causation_id": causation_id,
                 "payload": payload,
                 "source": "resume",
+                "target": wait.runner_id or producer,
             },
         }
         with qpath.open("a", encoding="utf-8") as fh:

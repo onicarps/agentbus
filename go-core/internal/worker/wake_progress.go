@@ -61,15 +61,23 @@ func (p *wakeProgress) execError() error {
 	return nil
 }
 
+func (p *wakeProgress) deliverySettled() bool {
+	return !p.Result.WebhookAttempted || p.Result.WebhookOK || p.Result.DeadLetterOK ||
+		(p.FilesPersisted && len(p.Paths) > 0)
+}
+
 func ownerWakesPersisted(workspace, owner string, eventID int64) bool {
 	p, err := loadWakeProgress(workspace, owner, eventID)
 	if err != nil {
 		return false
 	}
+	if p.InFlight != "" {
+		return false
+	}
 	if len(p.Paths) == 0 {
 		// Exec-only completion or a settled webhook attempt, never the
 		// intermediate no-file state before POST.
-		return p.Complete
+		return p.Complete && p.deliverySettled()
 	}
 	if !p.FilesPersisted {
 		return false

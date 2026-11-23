@@ -51,12 +51,21 @@ func Dispatch(cfg *Config, workspace string, ev store.Event) (DispatchResult, er
 
 // DispatchWithStore is Dispatch plus optional EventStore for dead-letter escalate.
 func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.EventStore) (DispatchResult, error) {
+	return dispatchWithFence(cfg, workspace, ev, es, func(work func() error) error { return work() })
+}
+
+func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.EventStore, fence func(func() error) error) (DispatchResult, error) {
 	var res DispatchResult
 	progress, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
 	if err != nil {
 		return res, &wakePersistenceError{err}
 	}
-	encoded, err := json.Marshal(cfg.OnTask)
+	encoded, err := json.Marshal(struct {
+		Actions []OnTaskAction
+		Mode    string
+		URL     string
+		Token   string
+	}{cfg.OnTask, cfg.WakeMode, cfg.WebhookUrl, resolveWebhookToken(cfg)})
 	if err != nil {
 		return res, err
 	}
@@ -65,16 +74,19 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 		return res, &wakePersistenceError{fmt.Errorf("wake action configuration changed; reconcile event_id=%d", ev.EventID)}
 	}
 	progress.Actions = digest
+	persist := func() error {
+		return fence(func() error { return saveWakeProgress(workspace, progress) })
+	}
 	if progress.InFlight != "" {
 		return res, &wakePersistenceError{fmt.Errorf("exec action %s has an uncertain outcome; reconcile event_id=%d", progress.InFlight, ev.EventID)}
 	}
-	if progress.Complete && fileWakesPersisted(cfg, workspace, ev.EventID) {
+	if progress.Complete && progress.deliverySettled() && fileWakesPersisted(cfg, workspace, ev.EventID) {
 		return progress.Result, progress.execError()
 	}
 	wroteFile := false
 	for index, action := range cfg.OnTask {
 		if action.Write != nil {
-			if err := writeWake(cfg, workspace, action.Write.Path, ev); err != nil {
+			if err := fence(func() error { return writeWake(cfg, workspace, action.Write.Path, ev) }); err != nil {
 				return res, &wakePersistenceError{err}
 			}
 			wroteFile = true
@@ -83,7 +95,7 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 			key := fmt.Sprint(index)
 			if !progress.Executed[key] {
 				progress.InFlight = key
-				if err := saveWakeProgress(workspace, progress); err != nil {
+				if err := persist(); err != nil {
 					return res, &wakePersistenceError{err}
 				}
 				if err := runExec(workspace, action.Exec, ev); err != nil {
@@ -92,7 +104,7 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 					progress.Executed[key] = true
 				}
 				progress.InFlight = ""
-				if err := saveWakeProgress(workspace, progress); err != nil {
+				if err := persist(); err != nil {
 					return res, &wakePersistenceError{err}
 				}
 			}
@@ -105,7 +117,7 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 		}
 	}
 	progress.FilesPersisted = len(progress.Paths) > 0
-	if err := saveWakeProgress(workspace, progress); err != nil {
+	if err := persist(); err != nil {
 		return res, &wakePersistenceError{err}
 	}
 
@@ -119,9 +131,12 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 				res.DeadLetterOK = true
 			}
 			// File wake landed — cursor may advance; count fail for metrics.
-			progress.Complete, progress.Result = true, res
-			if err := saveWakeProgress(workspace, progress); err != nil {
+			progress.Complete, progress.Result = wroteFile || res.DeadLetterOK, res
+			if err := persist(); err != nil {
 				return res, &wakePersistenceError{err}
+			}
+			if !progress.Complete {
+				return res, &wakePersistenceError{fmt.Errorf("webhook delivery remains unsettled event_id=%d: %w", ev.EventID, err)}
 			}
 			if !wroteFile {
 				return res, fmt.Errorf("webhook: %w", err)
@@ -131,7 +146,7 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 		res.WebhookOK = true
 	}
 	progress.Complete, progress.Result = true, res
-	if err := saveWakeProgress(workspace, progress); err != nil {
+	if err := persist(); err != nil {
 		return res, &wakePersistenceError{err}
 	}
 	return res, progress.execError()

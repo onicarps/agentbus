@@ -914,6 +914,85 @@ def _preserve_live_inbox_sequence(
         os.fsync(stream.fileno())
 
 
+def _quarantine_runner_checkpoints(workspace: Path, journal: dict) -> dict:
+    """Invalidate old outcomes before either database is replaced."""
+    from agentbus.wake_mailbox import ensure_directory, write_synced_json
+
+    state = workspace / ".agentbus"
+    roots = set((state / "runs").glob("*"))
+    for registration in (state / "runner-checkpoint-roots").glob("*.json"):
+        entry = json.loads(registration.read_text(encoding="utf-8"))
+        path = Path(entry["path"])
+        if not path.is_absolute() or path.name != entry["runner_id"]:
+            raise ValueError("invalid runner checkpoint root registration")
+        roots.add(path)
+    checkpoints = []
+    for root in sorted(roots):
+        for checkpoint in sorted(root.glob("*/turn.json")):
+            if checkpoint.is_symlink() or not checkpoint.resolve().is_relative_to(workspace):
+                raise ValueError("external/aliased runner checkpoints require explicit reconciliation before restore")
+            checkpoints.append(checkpoint)
+    if not checkpoints:
+        return journal
+    archive = Path(tempfile.mkdtemp(prefix="runner-checkpoints-", dir=_checkpoint_quarantine_dir(state)))
+    ensure_directory(archive)
+    write_synced_json(archive / "manifest.json", {
+        "paths": [{"path": str(p), "sha256": _digest(p)} for p in checkpoints],
+    })
+    # Recovery must know the archive before the first rename. A rollback must
+    # restore these outcomes, not silently allow their actions to run again.
+    journal = {**journal, "runner_checkpoint_archive": str(archive)}
+    _write_restore_journal(state, journal)
+    for index, checkpoint in enumerate(checkpoints):
+        destination = archive / str(index) / "turn.json"
+        ensure_directory(destination.parent)
+        os.replace(checkpoint, destination)
+        with destination.open("r+b") as stream:
+            os.fsync(stream.fileno())
+        _fsync_directory(destination.parent)
+        _fsync_directory(checkpoint.parent)
+    return journal
+
+
+def _restore_runner_checkpoints(workspace: Path, journal: dict) -> None:
+    from agentbus.wake_mailbox import ensure_directory
+
+    name = journal.get("runner_checkpoint_archive")
+    if not name:
+        return
+    archive = Path(name)
+    if not archive.resolve().is_relative_to(workspace / ".agentbus/quarantine"):
+        raise ValueError("invalid runner checkpoint archive")
+    manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+    for index, entry in enumerate(manifest["paths"]):
+        target = Path(entry["path"])
+        if target.name != "turn.json" or not target.resolve().is_relative_to(workspace):
+            raise ValueError("invalid archived runner checkpoint path")
+        source = archive / str(index) / "turn.json"
+        if source.exists():
+            if source.is_symlink() or _digest(source) != entry["sha256"]:
+                raise ValueError("invalid archived runner checkpoint digest")
+            if target.exists() and _digest(target) != entry["sha256"]:
+                raise ValueError("conflicting runner checkpoint during rollback")
+            ensure_directory(target.parent)
+            os.replace(source, target)
+        if not target.is_file() or target.is_symlink() or _digest(target) != entry["sha256"]:
+            raise ValueError("runner checkpoint rollback incomplete")
+        with target.open("r+b") as stream:
+            os.fsync(stream.fileno())
+        _fsync_directory(target.parent)
+        if source.parent.exists():
+            _fsync_directory(source.parent)
+
+
+def _checkpoint_quarantine_dir(state: Path) -> Path:
+    from agentbus.wake_mailbox import ensure_directory
+
+    directory = state / "quarantine"
+    ensure_directory(directory)
+    return directory
+
+
 def restore_paired_databases(
     workspace: Path, inbox_path: Path, snapshot_path: Path, *, actor: str, reason: str,
     keep_previous: bool = False, allow_cross_workspace_restore: bool = False,
@@ -978,6 +1057,7 @@ def restore_paired_databases(
             _check_standalone_database(path)
         journal = {**journal, "staged_digests": [_digest(path) for path in staged]}
         journal = _advance_restore_journal(state, journal, "RESTORE_STAGED")
+        journal = _quarantine_runner_checkpoints(workspace, journal)
         journal = _advance_restore_journal(state, journal, "SWAPPING")
         for source, target in zip(staged, (events, inbox), strict=True):
             os.replace(source, target)
@@ -1141,6 +1221,8 @@ def recover_interrupted_restore(
                 _restore_rollback_pair(events, inbox, rollback / "events.db", rollback / "inbox.db",
                                        digests=digests)
                 journal = _advance_restore_journal(state, journal, "CLEANUP")
+        if journal.get("recovering_rollback"):
+            _restore_runner_checkpoints(workspace, journal)
         for live in (events, inbox):
             try:
                 _check_standalone_database(live)

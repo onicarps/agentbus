@@ -51,7 +51,7 @@ func wakeDirAnchor(path string) (string, error) {
 				return "", err
 			}
 		}
-		if existing == "" {
+		if filepath.Dir(current) != current {
 			if info, err := os.Stat(current); err == nil && info.IsDir() {
 				existing = current
 			}

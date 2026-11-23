@@ -211,7 +211,7 @@ def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
             data = json.loads(body)
             if not isinstance(data, dict) or (legacy := envelope_from_wake_file(data)) is None:
                 raise ValueError(f"invalid legacy wake {path}")
-        except (ValueError, UnicodeError):
+        except (ValueError, UnicodeError, RecursionError):
             quarantine_legacy_wake(path, body)
             logging.getLogger("agentbus.runner").error("invalid legacy wake retained separately: %s", path)
             legacy = None
@@ -226,6 +226,8 @@ def rehydrate_wake(
     workspace: Path,
     store: "EventStore",
     candidate: WakeEnvelope,
+    *,
+    allow_ineligible: bool = False,
 ) -> WakeEnvelope | None:
     """Replace caller-controlled wake content with the persisted event.
 
@@ -251,7 +253,7 @@ def rehydrate_wake(
             candidate.event_id, verification.reason,
         )
         return None
-    if event.status != "PUBLISHED":
+    if event.status != "PUBLISHED" and not allow_ineligible:
         logging.getLogger("agentbus.runner").error(
             "wake event_id=%s status=%s is not executable; retained",
             candidate.event_id, event.status,

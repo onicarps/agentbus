@@ -1,5 +1,9 @@
 # Candidate 7530b36 verification and review remediation, mission 64247
 
+Directed d499b21 continuation: [event 64279 remediation and exact review
+accounting](2026-11-23-directed-review-64279.md). Historical evidence below
+continues to refer to its named candidates, not the follow-up source.
+
 Implementation/development evidence only. No QA certification or review-gate
 clearance. Supervisor: Agy. Assignment `event://64247`; original candidate
 `7530b362d6978e27c19d6e526d973da48de65608`, branch

@@ -108,6 +108,9 @@ def initialize_offline_identity(workspace: Path, descriptor_path: Path) -> dict:
     root = _identity_dir(workspace)
     if root.exists() and any(root.iterdir()):
         raise IdentityError("identity_already_initialized")
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    workspace_id = ensure_workspace_id(workspace)
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
     os.chmod(root, 0o700)
     trust = {
@@ -120,7 +123,7 @@ def initialize_offline_identity(workspace: Path, descriptor_path: Path) -> dict:
     }
     _atomic_json(root / "trust-root.json", trust)
     state = {
-        "workspace_id": secrets.token_hex(16),
+        "workspace_id": workspace_id,
         "root_id": descriptor["root_id"],
         "policy_version": "0",
         "registry_version": "0",

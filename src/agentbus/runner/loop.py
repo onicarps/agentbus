@@ -91,6 +91,7 @@ def _intake_hint(cfg: RunnerConfig) -> dict[str, Any]:
         "runtime": cfg.intake.runtime,
         "queue_path": cfg.intake.queue_path,
         "wake_file": cfg.intake.wake_file or f".agentbus/WAKE.{cfg.intake.runtime or cfg.producer_id}.json",
+        "explicit_wake_file": bool(cfg.intake.wake_file),
     }
 
 
@@ -318,6 +319,35 @@ def detect_suspend(
     return TurnResult(status="suspended", summary=summary, detail=detail)
 
 
+def _wake_digest(wake: WakeEnvelope) -> str:
+    # Transport timestamps, source lanes, verification diagnostics and mutable
+    # event status are not event identity. Their changes must not replay a turn.
+    identity = {
+        key: getattr(wake, key)
+        for key in ("event_id", "topic", "from_agent", "to", "summary", "payload",
+                    "causation_id", "trace_id")
+    }
+    event = wake.raw.get("event", {})
+    identity["event_headers"] = {
+        key: event.get(key)
+        for key in ("timestamp", "producer_id", "schema_version", "idempotency_key",
+                    "identity_envelope")
+    }
+    encoded = json.dumps(
+        identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _register_checkpoint_root(workspace: Path, cfg: RunnerConfig, checkpoint: Path) -> None:
+    namespace = checkpoint.parent.parent.resolve()
+    name = hashlib.sha256(str(namespace).encode("utf-8")).hexdigest()
+    write_synced_json(workspace / ".agentbus/runner-checkpoint-roots" / f"{name}.json", {
+        "runner_id": cfg.runner_id, "path": str(namespace),
+    })
+
+
 def process_envelope(
     workspace: Path,
     cfg: RunnerConfig,
@@ -332,6 +362,17 @@ def process_envelope(
     if wake.event_id in done:
         return {"event_id": wake.event_id, "status": "already_done"}
 
+    incoming = wake.raw.get("wake", wake.raw)
+    target = incoming.get("target") if isinstance(incoming, dict) else None
+    if isinstance(incoming, dict) and target is None and isinstance(incoming.get("raw"), dict):
+        target = incoming["raw"].get("target")
+    if target is not None and target not in {cfg.producer_id, cfg.runner_id}:
+        return {"event_id": wake.event_id, "status": "foreign_target"}
+
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    workspace_id = ensure_workspace_id(workspace)
+    wake_digest = _wake_digest(wake)
     checkpoint = runner_artifact_dir(
         workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
         wake.event_id, fallback_runner_id=cfg.runner_id,
@@ -343,9 +384,23 @@ def process_envelope(
     if resume_only and completed is None:
         return {"event_id": wake.event_id, "status": "pending_checkpoint"}
     if completed is not None:
-        if completed["runner_id"] != cfg.runner_id or completed["wake"]["event_id"] != wake.event_id:
+        saved_wake = completed.get("wake", {})
+        if (completed.get("runner_id") != cfg.runner_id
+                or completed.get("workspace_id") != workspace_id
+                or completed.get("wake_digest") != wake_digest
+                or not isinstance(saved_wake, dict)
+                or any(saved_wake.get(k) != getattr(wake, k)
+                       for k in ("event_id", "causation_id", "from_agent", "topic"))
+                or _wake_digest(WakeEnvelope(**saved_wake)) != wake_digest):
             raise ValueError("runner completion identity mismatch")
-        wake = WakeEnvelope(**completed["wake"])
+        # Retain freshly authenticated input; only the outcome is resumed.
+    else:
+        event = wake.raw.get("event", {})
+        deadline = _parse_iso_utc(str(event.get("sla_deadline") or ""))
+        if (deadline is not None and not event.get("sla_cleared")
+                and deadline < datetime.now(timezone.utc)):
+            store.expire_sla_breaches()
+            return {"event_id": wake.event_id, "status": "sla_expired"}
     skip = should_skip(wake, cfg)
     if skip and completed is None:
         append_done_id(done_path, wake.event_id)
@@ -353,6 +408,8 @@ def process_envelope(
         log.info("skip event_id=%s reason=%s", wake.event_id, skip)
         return {"event_id": wake.event_id, "status": "skipped", "reason": skip}
 
+    # Root discovery must be durable before the adapter can produce effects.
+    _register_checkpoint_root(workspace, cfg, checkpoint)
     chain = budget.chain_key(wake.event_id, wake.causation_id)
     # Scan boundary from the event store (not wake.event_id): queue-injected
     # wakes often carry synthetic IDs that are not store event_ids. Captured
@@ -433,6 +490,7 @@ def process_envelope(
         result.detail = {**detail, "await": await_data}
     write_synced_json(checkpoint, {
         "runner_id": cfg.runner_id, "wake": asdict(wake),
+        "workspace_id": workspace_id, "wake_digest": wake_digest,
         "result": asdict(result), "scan_from_event_id": scan_from_event_id,
     })
     reply_to = wake.from_agent or "agy"
@@ -499,6 +557,7 @@ def process_envelope(
         # and publish a second, differently keyed companion acknowledgement.
         write_synced_json(checkpoint, {
             "runner_id": cfg.runner_id, "wake": asdict(wake),
+            "workspace_id": workspace_id, "wake_digest": wake_digest,
             "result": asdict(result), "scan_from_event_id": scan_from_event_id,
         })
         if result.status == "suspended":
@@ -703,18 +762,14 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
         for candidate in pending:
             # Earlier turns can change a later event's status, identity or
             # deadline. Never execute the batch's previously hydrated copy.
-            wake = rehydrate_wake(workspace, store, candidate)
-            resume_only = wake is None
+            checkpoint = runner_artifact_dir(
+                workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
+                candidate.event_id, fallback_runner_id=cfg.runner_id,
+            ) / "turn.json"
+            resume_only = checkpoint.is_file()
+            wake = rehydrate_wake(workspace, store, candidate, allow_ineligible=resume_only)
             if wake is None:
-                checkpoint = runner_artifact_dir(
-                    workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
-                    candidate.event_id, fallback_runner_id=cfg.runner_id,
-                ) / "turn.json"
-                if not checkpoint.is_file():
-                    continue
-                # Only finish an already recorded turn, never invoke an
-                # adapter for an event which is no longer executable.
-                wake = candidate
+                continue
             results.append(
                 process_envelope(
                     workspace,

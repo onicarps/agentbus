@@ -485,6 +485,7 @@ def test_restore_accepts_hash_linked_numeric_gaps_and_preserves_future_ids(tmp_p
 
 
 @pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_restored_legacy_inbox_keeps_issued_ids_and_immutable_audit(tmp_path, version):
     from agentbus.task_backup import restore_paired_databases
 

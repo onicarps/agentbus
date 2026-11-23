@@ -58,10 +58,17 @@ class MCPClient:
             },
         }
         self._next_id += 1
-        self._send(init_msg)
-        resp = self._read_response()
-        if not resp or "error" in resp:
-            raise RuntimeError(f"[{self._label}] MCP init failed: {resp}")
+        try:
+            self._send(init_msg)
+            resp = self._read_response()
+            if not resp or "error" in resp:
+                raise RuntimeError(f"[{self._label}] MCP init failed: {resp}")
+        except BaseException:
+            try:
+                self.stop()
+            except Exception:
+                pass  # Preserve the original initialization error.
+            raise
 
     def _send(self, msg: dict) -> None:
         assert self._proc and self._proc.stdin

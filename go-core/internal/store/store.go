@@ -168,6 +168,7 @@ func eventStoreDSN(dbPath string) string {
 	uri := &url.URL{Scheme: "file", Path: uriPath}
 	query := url.Values{}
 	query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", sqliteBusyTimeout()))
+	query.Add("_pragma", "synchronous(EXTRA)")
 	uri.RawQuery = query.Encode()
 	return uri.String()
 }
