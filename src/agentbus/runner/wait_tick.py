@@ -21,6 +21,11 @@ from agentbus.runner.wait_store import (
 )
 from agentbus.schemas import DEAD_LETTER_TOPIC
 from agentbus.store import EventStore
+from agentbus.wake_mailbox import (
+    enqueue_wake,
+    preserve_legacy_wake,
+    write_synced_json,
+)
 
 log = logging.getLogger("agentbus.runner.wait_tick")
 
@@ -82,9 +87,10 @@ def deliver_resume_intake(
         workspace, hint.get("wake_file"), f".agentbus/WAKE.{producer}.json"
     )
     wake_path.parent.mkdir(parents=True, exist_ok=True)
-    wake_path.write_text(
-        json.dumps(wake_body, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    if hint.get("mode") == "wake_file":
+        preserve_legacy_wake(wake_path)
+        enqueue_wake(wake_path, wake_body)
+    write_synced_json(wake_path, wake_body)
 
     # Append queue record when runtime known (webhook_queue runners)
     runtime = hint.get("runtime") or producer
@@ -270,9 +276,13 @@ def fulfill_wait(
         current.resume_published = True
         waits.save_progress(current)
 
-    # 2) Deliver intake at most once (O_EXCL marker + progress flag).
+    # 2) Deliver intake, then record progress. File mailbox retries are
+    # idempotent; webhook intake retains its existing O_EXCL marker.
     if not current.intake_delivered:
-        if _try_claim_intake_marker(waits, current.wait_id):
+        # File mailboxes are themselves idempotent. A pre-delivery marker
+        # would lose the resume if persistence failed or this process crashed.
+        file_intake = (current.intake_hint or {}).get("mode") == "wake_file"
+        if file_intake or _try_claim_intake_marker(waits, current.wait_id):
             try:
                 chain_causation = int(current.chain_key)
             except (TypeError, ValueError):

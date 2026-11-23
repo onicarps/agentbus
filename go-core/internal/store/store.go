@@ -110,13 +110,7 @@ func Open(workspace string) (*EventStore, error) {
 		}
 	}()
 	dbPath := filepath.Join(dir, "events.db")
-	// A bare pathname is parsed as a DSN, truncating names containing '?'.
-	uriPath := filepath.ToSlash(dbPath)
-	if !strings.HasPrefix(uriPath, "/") {
-		uriPath = "/" + uriPath // Windows drive path: file:///C:/...
-	}
-	dsn := (&url.URL{Scheme: "file", Path: uriPath}).String()
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", eventStoreDSN(dbPath))
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +147,31 @@ func Open(workspace string) (*EventStore, error) {
 	return s, nil
 }
 
+func sqliteBusyTimeout() int {
+	busy := 5000
+	if runtime.GOOS == "windows" {
+		busy = 10000
+	}
+	if v := os.Getenv("AGENTBUS_SQLITE_BUSY_TIMEOUT"); v != "" {
+		fmt.Sscanf(v, "%d", &busy)
+	}
+	return busy
+}
+
+func eventStoreDSN(dbPath string) string {
+	// Preserve literal '?' and configure the existing timeout on connection
+	// creation, BEFORE runtime inspection can encounter WAL recovery locks.
+	uriPath := filepath.ToSlash(dbPath)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	uri := &url.URL{Scheme: "file", Path: uriPath}
+	query := url.Values{}
+	query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", sqliteBusyTimeout()))
+	uri.RawQuery = query.Encode()
+	return uri.String()
+}
+
 // checkSQLiteRuntime rejects known-unsafe and unrecognized versions before WAL use.
 func checkSQLiteRuntime(db *sql.DB) error {
 	var version string
@@ -181,10 +200,8 @@ func (s *EventStore) configurePRAGMAs() error {
 
 func (s *EventStore) configureJournal(migrating bool) error {
 	journal := "WAL"
-	busy := 5000
 	if runtime.GOOS == "windows" {
 		journal = "MEMORY"
-		busy = 10000
 	}
 	if v := os.Getenv("AGENTBUS_SQLITE_JOURNAL"); v != "" {
 		journal = strings.ToUpper(strings.TrimSpace(v))
@@ -194,10 +211,7 @@ func (s *EventStore) configureJournal(migrating bool) error {
 	default:
 		return fmt.Errorf("invalid AGENTBUS_SQLITE_JOURNAL value %q", journal)
 	}
-	if v := os.Getenv("AGENTBUS_SQLITE_BUSY_TIMEOUT"); v != "" {
-		fmt.Sscanf(v, "%d", &busy)
-	}
-	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA busy_timeout = %d`, busy)); err != nil {
+	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA busy_timeout = %d`, sqliteBusyTimeout())); err != nil {
 		return err
 	}
 	// EXTRA syncs journal deletion in DELETE mode and is equivalent to FULL in WAL.

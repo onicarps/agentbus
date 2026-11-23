@@ -26,7 +26,7 @@ from agentbus.runner.intake import (
     append_done_id,
     iter_queue_envelopes,
     load_done_ids,
-    read_wake_file,
+    read_file_intake,
     rehydrate_wake,
 )
 from agentbus.runner.types import (
@@ -147,6 +147,10 @@ def _parse_iso_utc(ts: str) -> datetime | None:
 def wake_received_at(wake: WakeEnvelope) -> datetime | None:
     """Best-effort event time from queue/wake payload (for max_event_age_hours)."""
     raw = wake.raw or {}
+    authoritative = raw.get("event")
+    if isinstance(authoritative, dict):
+        received = authoritative.get("timestamp")
+        return _parse_iso_utc(received) if isinstance(received, str) else None
     candidates: list[Any] = [
         raw.get("received_at"),
         raw.get("woken_at"),
@@ -597,8 +601,7 @@ def collect_pending(
         q = _queue_path(workspace, cfg)
         candidates = list(iter_queue_envelopes(q, done))
     elif cfg.intake.mode == "wake_file":
-        env = read_wake_file(_wake_file_path(workspace, cfg), done)
-        candidates = [env] if env else []
+        candidates = read_file_intake(_wake_file_path(workspace, cfg), done)
     else:
         raise ValueError(f"unsupported intake mode {cfg.intake.mode}")
     return [
@@ -614,10 +617,11 @@ def run_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
 
     assert_workspace_supported(workspace)
     done_path = _done_path(workspace, cfg)
-    done = load_done_ids(done_path)
+    done = load_done_ids(done_path, strict=cfg.intake.mode == "wake_file")
     budget = ChainBudget(
         runner_state_path(workspace, cfg.runner_id),
         cfg.budget.max_turns_per_chain,
+        strict=cfg.intake.mode == "wake_file",
     )
     results: list[dict[str, Any]] = []
     store = EventStore(workspace)

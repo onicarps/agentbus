@@ -1,0 +1,78 @@
+package worker
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+func TestMailboxConcurrentDuplicateWriters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "WAKE.agent.json")
+	var wg sync.WaitGroup
+	for n := 0; n < 24; n++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			body := []byte(fmt.Sprintf(`{"event_id":%d}`, id))
+			if err := enqueueWake(path, body); err != nil {
+				t.Errorf("enqueue: %v", err)
+			}
+		}(n%8 + 1)
+	}
+	wg.Wait()
+	entries, err := os.ReadDir(path + ".d")
+	if err != nil || len(entries) != 8 {
+		t.Fatalf("entries=%v err=%v", entries, err)
+	}
+	for id := int64(1); id <= 8; id++ {
+		body, err := os.ReadFile(filepath.Join(path+".d", fmt.Sprintf("%020d.json", id)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := wakeID(body)
+		if err != nil || got != id {
+			t.Fatalf("id=%d got=%d err=%v", id, got, err)
+		}
+	}
+}
+
+func TestMailboxRefusesCorruptionWithoutOverwriting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "WAKE.agent.json")
+	if err := enqueueWake(path, []byte(`{"event_id":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(path+".d", "00000000000000000001.json")
+	if err := os.WriteFile(entry, []byte("{truncated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := enqueueWake(path, []byte(`{"event_id":1}`)); err == nil {
+		t.Fatal("corrupt entry accepted")
+	}
+	body, _ := os.ReadFile(entry)
+	if string(body) != "{truncated" {
+		t.Fatal("corrupt evidence overwritten")
+	}
+}
+
+func TestMailboxPreservesLegacyBeforeReplacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "WAKE.agent.json")
+	if err := os.WriteFile(path, []byte(`{"event_id":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := preserveLegacyWake(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := enqueueWake(path, []byte(`{"event_id":2}`)); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(path + ".d")
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("entries=%v err=%v", entries, err)
+	}
+	body, _ := os.ReadFile(path)
+	if string(body) != `{"event_id":1}` {
+		t.Fatal("legacy wake removed or modified")
+	}
+}

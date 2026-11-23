@@ -2,6 +2,7 @@ package worker
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -177,92 +178,114 @@ func (s *Service) drain() (int, error) {
 	for _, r := range s.cfg.Subscribe {
 		topics[r.Topic] = struct{}{}
 	}
-	// track highest processed for non-match advance
-	high := cur
+	// Merge one page per topic in global event order. Advancing a shared
+	// cursor after a later topic must not hide an earlier topic on restart.
+	pages := map[string][]store.Event{}
 	for topic := range topics {
-		// page until empty
-		since := cur
-		for {
-			res, err := s.store.Poll(topic, since, 100)
-			if err != nil {
-				return matched, err
-			}
-			if len(res.Events) == 0 {
-				break
-			}
-			for _, ev := range res.Events {
-				if ev.EventID > high {
-					high = ev.EventID
-				}
-				if !Match(s.cfg, ev, now) {
-					if err := SaveCursor(s.cursorPath(), ev.EventID); err != nil {
-						return matched, err
-					}
-					continue
-				}
-				matched++
-				s.mu.Lock()
-				s.state.MatchesTotal++
-				t := now
-				s.state.LastMatchAt = &t
-				s.mu.Unlock()
-
-				role := s.cfg.Role
-				if role == "" {
-					role = s.cfg.WorkerID
-				}
-				ok, leaseID, err := s.leases.TryAcquire(ev.Topic, ev.EventID, s.cfg.WorkerID, role, s.cfg.LeaseTTLSec)
+		pages[topic] = nil
+	}
+	for {
+		var next *store.Event
+		var nextTopic string
+		for topic, page := range pages {
+			if len(page) == 0 {
+				res, err := s.store.Poll(topic, cur, 100)
 				if err != nil {
 					return matched, err
 				}
-				if !ok {
-					// Same-role peer owns it — advance so we do not stall.
-					if err := SaveCursor(s.cursorPath(), ev.EventID); err != nil {
-						return matched, err
-					}
+				page = res.Events
+				if len(page) == 0 {
+					delete(pages, topic)
 					continue
 				}
-
-				// Dispatch failures are non-fatal by default (PRD on_task):
-				// log, advance cursor, keep lease as short tombstone (no early release
-				// on success — factory-droid CR #1 poison-pill + #3 crash window).
-				dres, err := DispatchWithStore(s.cfg, s.workspace, ev, s.store)
-				if err != nil {
-					log.Printf("dispatch event_id=%d: %v (advancing cursor)", ev.EventID, err)
-					if err := SaveCursor(s.cursorPath(), ev.EventID); err != nil {
-						return matched, err
-					}
-					s.mu.Lock()
-					if dres.WebhookAttempted && !dres.WebhookOK {
-						s.state.WebhookFailTotal++
-						_ = s.saveState()
-					}
-					s.mu.Unlock()
-					_ = leaseID
-					continue
-				}
-				// Success: do NOT Release — lease TTL is dedupe tombstone until expiry.
-				if err := SaveCursor(s.cursorPath(), ev.EventID); err != nil {
-					return matched, err
-				}
-				s.mu.Lock()
-				s.state.Dispatches++
-				s.state.LastEventID = ev.EventID
-				if dres.WebhookAttempted {
-					if dres.WebhookOK {
-						s.state.WebhookSuccessTotal++
-					} else {
-						s.state.WebhookFailTotal++
-					}
-				}
-				_ = s.saveState()
-				s.mu.Unlock()
+				pages[topic] = page
 			}
-			since = res.LatestID
-			if !res.HasMore {
-				break
+			if next == nil || page[0].EventID < next.EventID {
+				ev := page[0]
+				next = &ev
+				nextTopic = topic
 			}
 		}
+		if next == nil {
+			break
+		}
+		ev := *next
+		pages[nextTopic] = pages[nextTopic][1:]
+		cur = ev.EventID
+		if !Match(s.cfg, ev, now) {
+			if err := SaveCursor(s.cursorPath(), ev.EventID); err != nil {
+				return matched, err
+			}
+			continue
+		}
+		matched++
+		s.mu.Lock()
+		s.state.MatchesTotal++
+		t := now
+		s.state.LastMatchAt = &t
+		s.mu.Unlock()
+
+		role := s.cfg.Role
+		if role == "" {
+			role = s.cfg.WorkerID
+		}
+		ok, leaseID, err := s.leases.TryAcquire(ev.Topic, ev.EventID, s.cfg.WorkerID, role, s.cfg.LeaseTTLSec)
+		if err != nil {
+			return matched, err
+		}
+		if !ok {
+			// A lease is not a persistence receipt. Its owner may have
+			// crashed before publishing the mailbox record.
+			if !fileWakesPersisted(s.cfg, s.workspace, ev.EventID) {
+				return matched, fmt.Errorf("wake lease busy event_id=%d; cursor held", ev.EventID)
+			}
+			// Same-role peer owns it — advance so we do not stall.
+			if err := SaveCursor(s.cursorPath(), ev.EventID); err != nil {
+				return matched, err
+			}
+			continue
+		}
+
+		// Non-persistence dispatch failures retain legacy poison-pill handling:
+		// log, advance cursor, keep lease as short tombstone (no early release
+		// on success — factory-droid CR #1 poison-pill + #3 crash window).
+		dres, err := DispatchWithStore(s.cfg, s.workspace, ev, s.store)
+		if err != nil {
+			var persistence *wakePersistenceError
+			if errors.As(err, &persistence) || !fileWakesPersisted(s.cfg, s.workspace, ev.EventID) {
+				// Keep the cursor and the same-owner lease retryable.
+				// A queued reference alone is not successful execution.
+				return matched, err
+			}
+			log.Printf("dispatch event_id=%d: %v (advancing cursor)", ev.EventID, err)
+			if err := SaveCursor(s.cursorPath(), ev.EventID); err != nil {
+				return matched, err
+			}
+			s.mu.Lock()
+			if dres.WebhookAttempted && !dres.WebhookOK {
+				s.state.WebhookFailTotal++
+				_ = s.saveState()
+			}
+			s.mu.Unlock()
+			_ = leaseID
+			continue
+		}
+		// Success: do NOT Release — lease TTL is dedupe tombstone until expiry.
+		if err := SaveCursor(s.cursorPath(), ev.EventID); err != nil {
+			return matched, err
+		}
+		s.mu.Lock()
+		s.state.Dispatches++
+		s.state.LastEventID = ev.EventID
+		if dres.WebhookAttempted {
+			if dres.WebhookOK {
+				s.state.WebhookSuccessTotal++
+			} else {
+				s.state.WebhookFailTotal++
+			}
+		}
+		_ = s.saveState()
+		s.mu.Unlock()
 	}
 	return matched, nil
 }

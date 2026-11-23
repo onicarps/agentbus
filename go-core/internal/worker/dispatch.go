@@ -55,7 +55,7 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 	for _, action := range cfg.OnTask {
 		if action.Write != nil {
 			if err := writeWake(cfg, workspace, action.Write.Path, ev); err != nil {
-				return res, err
+				return res, &wakePersistenceError{err}
 			}
 			wroteFile = true
 		}
@@ -99,7 +99,7 @@ func makeWakeFile(cfg *Config, ev store.Event) WakeFile {
 		Hint: map[string]string{
 			"suggested_prompt_tokens_budget": "task-only",
 			"do_not":                         "full-system-prompt-replay-for-idle-check",
-			"ack_with_causation_id":           fmt.Sprintf("%d", ev.EventID),
+			"ack_with_causation_id":          fmt.Sprintf("%d", ev.EventID),
 		},
 	}
 }
@@ -156,12 +156,12 @@ func escalateWebhookDeadLetter(es *store.EventStore, workspace string, cfg *Conf
 	}
 	// File spillover always (even when bus publish works) for audit trail under load.
 	_ = appendSpillover(workspace, map[string]any{
-		"reason":             "RETRY_EXHAUSTED",
-		"original_event_id":  ev.EventID,
-		"original_event":     original,
-		"summary":            summary,
-		"spilled_at":         time.Now().UTC().Format("2006-01-02T15:04:05Z"),
-		"kind":               "webhook_delivery",
+		"reason":            "RETRY_EXHAUSTED",
+		"original_event_id": ev.EventID,
+		"original_event":    original,
+		"summary":           summary,
+		"spilled_at":        time.Now().UTC().Format("2006-01-02T15:04:05Z"),
+		"kind":              "webhook_delivery",
 	})
 
 	if es == nil {
@@ -175,10 +175,10 @@ func escalateWebhookDeadLetter(es *store.EventStore, workspace string, cfg *Conf
 	idem := fmt.Sprintf("webhook-retry-exhausted:%s:%d", cfg.WorkerID, ev.EventID)
 	causation := ev.EventID
 	payload := map[string]any{
-		"reason":             "RETRY_EXHAUSTED",
-		"original_event_id":  oid,
-		"original_event":     original,
-		"summary":            summary,
+		"reason":            "RETRY_EXHAUSTED",
+		"original_event_id": oid,
+		"original_event":    original,
+		"summary":           summary,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -273,6 +273,12 @@ func writeWake(cfg *Config, workspace, rel string, ev store.Event) error {
 	if err != nil {
 		return err
 	}
+	if err := preserveLegacyWake(path); err != nil {
+		return err
+	}
+	if err := enqueueWake(path, b); err != nil {
+		return err
+	}
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
@@ -283,11 +289,20 @@ func writeWake(cfg *Config, workspace, rel string, ev store.Event) error {
 		os.Remove(tmp)
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return syncWakeDir(filepath.Dir(path))
 }
 
 func runExec(workspace string, ex *ExecAction, ev store.Event) error {

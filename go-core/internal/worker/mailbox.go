@@ -1,0 +1,145 @@
+package worker
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+)
+
+// A mailbox is scoped to the configured wake path, never to a shared role.
+// Records are immutable, atomically linked and synced before cursor progression.
+// They are attention receipts, NOT execution/completion receipts.
+func syncWakeDir(path string) error {
+	// Windows does not expose POSIX directory fsync via os.File.Sync.
+	// Keep atomic publication; native Windows durability needs separate checks.
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
+func wakeID(body []byte) (int64, error) {
+	var ref struct {
+		EventID int64 `json:"event_id"`
+	}
+	if err := json.Unmarshal(body, &ref); err != nil {
+		return 0, err
+	}
+	if ref.EventID <= 0 {
+		return 0, fmt.Errorf("wake event_id must be a positive integer")
+	}
+	return ref.EventID, nil
+}
+
+func enqueueWake(path string, body []byte) error {
+	id, err := wakeID(body)
+	if err != nil {
+		return err
+	}
+	dir := path + ".d"
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := syncWakeDir(filepath.Dir(dir)); err != nil {
+		return err
+	}
+	dest := filepath.Join(dir, fmt.Sprintf("%020d.json", id))
+	f, err := os.CreateTemp(dir, ".wake-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(body); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Link(tmp, dest); err != nil {
+		if !os.IsExist(err) {
+			return err
+		}
+		// A retry must not overwrite a corrupt receipt and conceal data loss.
+		existing, err := os.ReadFile(dest)
+		if err != nil {
+			return err
+		}
+		existingID, err := wakeID(existing)
+		if err != nil || existingID != id {
+			return fmt.Errorf("corrupt wake mailbox entry %s", dest)
+		}
+	}
+	return syncWakeDir(dir)
+}
+
+// Preserve the current legacy slot before any upgraded writer replaces it.
+// No bus scan is performed: historical dispatch/completion cannot be inferred.
+func preserveLegacyWake(path string) error {
+	body, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return enqueueWake(path, body)
+}
+
+func fileWakesPersisted(cfg *Config, workspace string, eventID int64) bool {
+	for _, action := range cfg.OnTask {
+		if action.Write == nil {
+			continue
+		}
+		dir := ResolvePath(workspace, action.Write.Path) + ".d"
+		body, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("%020d.json", eventID)))
+		if err != nil {
+			return false
+		}
+		id, err := wakeID(body)
+		if err != nil || id != eventID {
+			return false
+		}
+		// A peer may have linked the record but not yet synced its directory.
+		// Finish that persistence barrier before allowing cursor progression.
+		if err := syncWakeDir(dir); err != nil {
+			return false
+		}
+		snapshot := ResolvePath(workspace, action.Write.Path)
+		body, err = os.ReadFile(snapshot)
+		if err != nil {
+			return false
+		}
+		snapshotID, err := wakeID(body)
+		if err != nil || snapshotID < eventID {
+			return false
+		}
+		f, err := os.Open(snapshot)
+		if err != nil {
+			return false
+		}
+		err = f.Sync()
+		closeErr := f.Close()
+		if err != nil || closeErr != nil || syncWakeDir(filepath.Dir(snapshot)) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+type wakePersistenceError struct{ err error }
+
+func (e *wakePersistenceError) Error() string { return "wake persistence: " + e.err.Error() }
+func (e *wakePersistenceError) Unwrap() error { return e.err }

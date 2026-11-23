@@ -174,6 +174,88 @@ replace the runner identity or standing-order section.
 Tech design: Phase B–F under `initiatives/agentbus/decisions/v0.15-*.md`  
 Dual intake: `webhook_queue` | `wake_file`.
 
+### Durable file intake and migration
+
+`wake_file` runners now consume an append-only mailbox beside their existing
+wake path. For `.agentbus/WAKE.agy.json`, records live at
+`.agentbus/WAKE.agy.json.d/<20-digit-event-id>.json`. No YAML change is needed.
+The legacy JSON file remains an atomic latest-attention snapshot for existing
+notification tools. **An old runner that reads only that snapshot can still
+lose intermediate wakes. Upgrade both worker and runner before relying on
+buffered intake.** This is not a live-swarm deployment instruction.
+
+For each configured `on_task.write`, the Go worker:
+
+1. Preserves the current legacy slot in the mailbox before replacing it.
+2. Writes a unique temporary record, syncs its content, atomically hard-links it
+   under its event ID without replacing an existing record, and syncs the
+   mailbox directory. Repeated dispatch of an ID is idempotent.
+3. Atomically refreshes and syncs the legacy snapshot.
+4. Advances its cursor only after persistence. Persistence errors hold the
+   cursor and surface in `once`/worker logs; same-owner leases remain retryable.
+   A foreign lease alone cannot advance a file worker: the configured mailbox
+   must contain the persisted record. Competing workers should share the wake
+   path, while independent agents must use distinct paths and lease roles.
+
+Subscribed topics are merged in event-ID order before shared cursor advancement.
+A failure on an earlier topic cannot be hidden by advancing a later topic.
+Existing exec/webhook poison-pill behavior is retained only once all configured
+file records exist, or for webhook/exec-only workers with no file action.
+The existing SQLite busy timeout is installed at connection creation, before
+runtime inspection can encounter a concurrent WAL-recovery lock; its configured
+value and platform defaults are unchanged.
+
+The runner merges committed mailbox records with the legacy slot, deduplicates
+by event ID, excludes its **existing** done ledger, and orders each pending
+snapshot by event ID. Concurrent arrivals after that snapshot wait for its next
+iteration. This is ordering among available committed records, not a global
+barrier for other writers that have not yet published their records.
+Only IDs come from the mailbox: topic, payload, sender, recipient, causation,
+trace and event timestamp are rehydrated from `events.db`. Non-PUBLISHED events
+cannot execute. Protected/strict modes still require verified AgentID events.
+The existing Go refusal to directly poll AgentID-restricted topics when a trust
+root exists is unchanged; this feature does not replace the authenticated broker.
+Subscription filtering remains worker-side; the runner's recipient, broadcast,
+ops-noise, age and chain-budget checks remain in force.
+Mailbox contents are not a new authorization boundary against a same-UID actor.
+
+Mailbox persistence means **pending attention**, never successful execution.
+The existing runner outcomes, ACK/SUSPEND handling and done ledger remain the
+completion/deduplication authority. File runners fail visibly on corrupt budget
+or done state rather than resetting it and silently replaying completed work.
+Done appends and file-runner budget saves are synced. A process crash before the
+done append can still repeat an adapter invocation or its external effects,
+including after a result/ACK was written. This is **at-least-once delivery, not
+exactly-once execution**; implementations must make their effects idempotent.
+Do not run multiple independent consumers against one runner state/done ledger.
+
+File-mode await resumes use the same mailbox before snapshot replacement.
+Their idempotent mailbox commit precedes `intake_delivered` progress, without
+a pre-delivery marker that could swallow a failed write. Existing webhook
+JSONL intake and its marker protocol are not migrated by this change.
+
+Migration preserves the current legacy wake and existing runner ID, budget,
+done ledger and worker cursor. It does **not** reset cursors or scan historical
+bus ranges: eligibility and prior completion cannot safely be reconstructed.
+Already overwritten historical wakes need explicit reconciliation and a bounded
+operator redrive policy, not an automatic replay. Standalone audit-mode
+synthetic legacy wakes retain their existing compatibility. A synthetic wake
+copied into the durable mailbox has no persisted bus event to authenticate:
+its original record is retained and logged for reconciliation, not executed.
+
+Malformed/unreadable records, invalid legacy JSON and write failures are not
+silently removed or overwritten. Corrupt records stop file intake visibly;
+missing or unauthorized bus events are logged and retained without marking
+them done. Repair/reconcile the evidence before retrying. Mailboxes are
+append-only, scanned on each drain, and have no automatic retention/compaction.
+Back up mailboxes, bus events, runner budget and done state together while
+quiesced; restoring only some can replay work or leave references unresolved.
+Retaining a mailbox does not pin events against bus retention.
+Native filesystems must support atomic same-filesystem hard links. Unsupported
+links and directory-sync errors refuse progression rather than falling back to
+the lossy slot. Windows lacks POSIX directory fsync here; native NTFS process
+crash/power-loss durability is not established by Linux development checks.
+
 ### Swarm composition (Phase F)
 
 `.agentbus/swarm.yaml` may declare runners with **`enabled: false`** (default off):

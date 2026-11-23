@@ -3,27 +3,38 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
 from agentbus.identity import configured as identity_configured, load_trust_state
 from agentbus.runner.types import WakeEnvelope
+from agentbus.wake_mailbox import read_mailbox, sync_directory
 
 if TYPE_CHECKING:
     from agentbus.store import EventStore
 
 
-def load_done_ids(path: Path) -> set[int]:
-    if not path.is_file():
+def load_done_ids(path: Path, *, strict: bool = False) -> set[int]:
+    if not path.exists():
         return set()
     done: set[int] = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
+    contents = path.read_text(encoding="utf-8")
+    if strict and contents and not contents.endswith("\n"):
+        raise ValueError(f"incomplete runner done ledger {path}")
+    for line in contents.splitlines():
         line = line.strip()
         if not line:
             continue
         try:
-            done.add(int(line))
+            eid = int(line)
+            if strict and eid <= 0:
+                raise ValueError("nonpositive event id")
+            done.add(eid)
         except ValueError:
+            if strict:
+                raise ValueError(f"corrupt runner done ledger {path}") from None
             continue
     return done
 
@@ -33,6 +44,8 @@ def append_done_id(path: Path, event_id: int) -> None:
     with path.open("a", encoding="utf-8") as fh:
         fh.write(f"{event_id}\n")
         fh.flush()
+        os.fsync(fh.fileno())
+    sync_directory(path.parent)
 
 
 def _payload_fields(payload: dict[str, Any] | None) -> tuple[str, str, str]:
@@ -95,9 +108,8 @@ def envelope_from_queue_record(rec: dict[str, Any]) -> WakeEnvelope | None:
 
 
 def envelope_from_wake_file(data: dict[str, Any]) -> WakeEnvelope | None:
-    try:
-        eid = int(data.get("event_id"))
-    except (TypeError, ValueError):
+    eid = data.get("event_id")
+    if type(eid) is not int or not 0 < eid <= 2**63 - 1:
         return None
     payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
     frm, to, summary = _payload_fields(payload)
@@ -159,6 +171,30 @@ def read_wake_file(path: Path, done: set[int]) -> WakeEnvelope | None:
     return env
 
 
+def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
+    """Merge the durable mailbox and legacy slot without a high-water replay."""
+    pending: dict[int, WakeEnvelope] = {}
+    for record in read_mailbox(path):
+        env = envelope_from_wake_file(record)
+        if env is not None and env.event_id not in done:
+            env.source = "wake_mailbox"
+            pending[env.event_id] = env
+    # Legacy-only audit-mode synthetic wakes retain their original compatibility.
+    try:
+        body = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        legacy = None
+    else:
+        data = json.loads(body)
+        if not isinstance(data, dict) or (legacy := envelope_from_wake_file(data)) is None:
+            raise ValueError(f"invalid legacy wake {path}")
+        if legacy.event_id in done:
+            legacy = None
+    if legacy is not None:
+        pending.setdefault(legacy.event_id, legacy)
+    return [pending[eid] for eid in sorted(pending)]
+
+
 def rehydrate_wake(
     workspace: Path,
     store: "EventStore",
@@ -174,11 +210,25 @@ def rehydrate_wake(
     protected = state is not None and state.mode in {"protected", "strict"}
     event, verification = store.get_verified_event(candidate.event_id)
     if event is None:
-        if protected:
+        if protected or candidate.source == "wake_mailbox":
+            logging.getLogger("agentbus.runner").error(
+                "wake event_id=%s cannot be rehydrated; retained for reconciliation",
+                candidate.event_id,
+            )
             return None
         candidate.verification_reason = "legacy_synthetic_wake"
         return candidate
     if protected and not verification.verified:
+        logging.getLogger("agentbus.runner").error(
+            "wake event_id=%s authentication rejected: %s",
+            candidate.event_id, verification.reason,
+        )
+        return None
+    if event.status != "PUBLISHED":
+        logging.getLogger("agentbus.runner").error(
+            "wake event_id=%s status=%s is not executable; retained",
+            candidate.event_id, event.status,
+        )
         return None
     payload = event.payload if isinstance(event.payload, dict) else {}
     frm, to, summary = _payload_fields(payload)

@@ -6,28 +6,41 @@ import json
 from pathlib import Path
 from typing import Any
 
+from agentbus.wake_mailbox import write_synced_json
+
 
 class ChainBudget:
-    def __init__(self, path: Path, max_turns: int) -> None:
+    def __init__(self, path: Path, max_turns: int, *, strict: bool = False) -> None:
         self.path = path
         self.max_turns = max_turns
+        self.strict = strict
         self._counts: dict[str, int] = {}
         self._load()
 
     def _load(self) -> None:
-        if not self.path.is_file():
+        if not self.path.exists():
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
+            if self.strict:
+                raise
             return
         chains = data.get("chains") if isinstance(data, dict) else None
+        if self.strict and (
+            not isinstance(chains, dict)
+            or any(type(v) is not int or v < 0 for v in chains.values())
+        ):
+            raise ValueError(f"corrupt runner chain budget {self.path}")
         if isinstance(chains, dict):
             self._counts = {str(k): int(v) for k, v in chains.items()}
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {"chains": self._counts}
+        if self.strict:
+            write_synced_json(self.path, payload)
+            return
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         tmp.replace(self.path)
