@@ -444,7 +444,7 @@ For Node.js projects, install [`@agentbus/agentbus-client`](https://www.npmjs.co
 npm install @agentbus/agentbus-client
 ```
 
-> **Prerequisites:** Node.js 18+ and the `agentbus` command available on your PATH.
+> **Prerequisites:** Node.js 20+ and the `agentbus` command available on your PATH.
 
 ```typescript
 import { AgentBus } from "@agentbus/agentbus-client";

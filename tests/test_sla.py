@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
+from agentbus import task_outbox
 from agentbus.schemas import DEAD_LETTER_TOPIC, validate_payload
 from agentbus.store import STATUS_PUBLISHED, STATUS_TIMEOUT_FAILED, EventStore
 
@@ -102,6 +105,31 @@ def test_poll_triggers_sla_expiry(store):
     _backdate_sla_deadline(store, event.event_id, "2020-01-01T00:00:00Z")
     store.poll("okf/handoff", since_id=0)
     assert store.get_event(event.event_id).status == STATUS_TIMEOUT_FAILED
+
+
+def test_poll_defers_sla_when_capture_makes_existing_memory_connection_unsafe(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "MEMORY")
+    with EventStore(tmp_path, auto_prune=False) as store:
+        event, _ = store.publish(
+            topic="okf/handoff", producer_id="grok", schema_version="1.0",
+            payload=_handoff("Expired work"), sla_timeout_minutes=1,
+        )
+        _backdate_sla_deadline(store, event.event_id, "2020-01-01T00:00:00Z")
+        with sqlite3.connect(store.db_path) as other:
+            task_outbox.install_capture(other, [("hermes", "grok")])
+        assert store._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "memory"
+        assert store.poll("unrelated", since_id=0)["events"] == []
+        assert store.get_event(event.event_id).status == STATUS_PUBLISHED
+        with pytest.raises(RuntimeError, match="durable SQLite journaling"):
+            store.expire_sla_breaches()
+        with pytest.raises(RuntimeError, match="durable SQLite journaling"):
+            store.publish(topic="okf/handoff", producer_id="grok", schema_version="1.0",
+                          payload=_handoff("Must not write"))
+
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+    with EventStore(tmp_path, auto_prune=False) as reopened:
+        assert reopened.expire_sla_breaches() == [event.event_id]
+        assert reopened.get_event(event.event_id).status == STATUS_TIMEOUT_FAILED
 
 
 def test_invalid_sla_minutes_rejected(store):

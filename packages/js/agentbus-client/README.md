@@ -10,6 +10,8 @@ TypeScript / Node.js EventEmitter client for [AgentBus](https://github.com/onica
 
 ## Prerequisites
 
+Node.js 20 or newer is required.
+
 1. Python AgentBus installed and on `PATH` (or set `AGENTBUS_BIN`):
 
    ```bash

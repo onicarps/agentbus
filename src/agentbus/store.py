@@ -68,6 +68,10 @@ SLA_BREACH_REASON = "SLA_BREACH"
 CONTENT_DEDUP_SECONDS = int(os.environ.get("AGENTBUS_CONTENT_DEDUP_SECONDS", "60"))
 
 
+class DurableJournalRequiredError(RuntimeError):
+    """A write requires reopening the store with durable journaling."""
+
+
 @dataclass
 class Event:
     event_id: int
@@ -910,7 +914,7 @@ class EventStore:
                 )
             except _NoLongerExpired:
                 continue
-            except (sqlite3.DatabaseError, RetryExhaustedError, _identity_error()) as exc:
+            except (sqlite3.DatabaseError, RetryExhaustedError, DurableJournalRequiredError, _identity_error()) as exc:
                 if not _defer_notice_errors:
                     raise
                 # The rolled-back source remains the durable retry intent.
@@ -1618,13 +1622,13 @@ class EventStore:
         mode = self._conn.execute("PRAGMA journal_mode").fetchone()[0]
         require_safe_sqlite(allow_unsafe_sqlite=self._allow_unsafe_sqlite, journal_mode=mode)
         if mode.lower() == "off":
-            raise RuntimeError(
+            raise DurableJournalRequiredError(
                 "OFF cannot provide rollback or durable SQLite journaling; reopen EventStore"
             )
         if self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
         ).fetchone() and mode.lower() in {"memory", "off"}:
-            raise RuntimeError(
+            raise DurableJournalRequiredError(
                 "captured publish requires durable SQLite journaling; reopen EventStore"
             )
 
