@@ -39,6 +39,11 @@ class ChainBudget:
         if not isinstance(charged, dict) or any(not isinstance(v, str) for v in charged.values()):
             raise ValueError(f"corrupt runner charged-event ledger {self.path}")
         self._charged = charged
+        if self.strict:
+            from collections import Counter
+
+            if any(self._counts.get(chain, 0) < count for chain, count in Counter(charged.values()).items()):
+                raise ValueError(f"inconsistent runner charged-event ledger {self.path}")
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

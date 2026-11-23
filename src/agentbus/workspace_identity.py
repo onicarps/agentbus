@@ -41,8 +41,8 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
     value = target.read_text(encoding="utf-8").strip()
     try:
         uuid.UUID(value)
-    except (ValueError, TypeError, AttributeError) as exc:
-        raise ValueError(f"workspace_id in {target} is not a valid UUID: {value!r}") from exc
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError(f"workspace_id in {target} is not a valid UUID") from None
     if trusted is not None and value != trusted:
         # A legacy telemetry UUID has no authenticated binding to the signed
         # workspace. Preserve both it and its cursor until explicitly reconciled.

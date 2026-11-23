@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 
 from agentbus.identity import configured as identity_configured, load_trust_state
 from agentbus.runner.types import WakeEnvelope
-from agentbus.wake_mailbox import ensure_directory, quarantine_legacy_wake, read_mailbox, sync_directory
+from agentbus.wake_mailbox import ensure_directory, positive_int64, quarantine_legacy_wake, read_mailbox, sync_directory
 
 if TYPE_CHECKING:
     from agentbus.store import EventStore
@@ -20,22 +20,39 @@ def load_done_ids(path: Path, *, strict: bool = False) -> set[int]:
     if not path.exists():
         return set()
     done: set[int] = set()
-    contents = path.read_text(encoding="utf-8")
-    if strict and contents and not contents.endswith("\n"):
-        raise ValueError(f"incomplete runner done ledger {path}")
+    body = path.read_bytes()
+    prefix = body
+    if strict and body and not body.endswith(b"\n"):
+        prefix = body[:body.rfind(b"\n") + 1]
+    contents = prefix.decode("utf-8")
     for line in contents.splitlines():
         line = line.strip()
         if not line:
             continue
         try:
             eid = int(line)
-            if strict and eid <= 0:
+            if strict and not 0 < eid <= 2**63 - 1:
                 raise ValueError("nonpositive event id")
             done.add(eid)
         except ValueError:
             if strict:
                 raise ValueError(f"corrupt runner done ledger {path}") from None
             continue
+    if strict:
+        if prefix != body:
+            # Preserve all observed bytes before discarding an uncommitted tail.
+            quarantine_legacy_wake(path, body)
+            with path.open("r+b") as stream:
+                stream.truncate(len(prefix))
+                stream.flush()
+                os.fsync(stream.fileno())
+            logging.getLogger("agentbus.runner").error("interrupted done tail retained separately: %s", path)
+        # A visible full line may follow a failed append sync. Never trust it
+        # until this observer has completed the same persistence barriers.
+        with path.open("r+b") as stream:
+            os.fsync(stream.fileno())
+        ensure_directory(path.parent)
+        sync_directory(path.parent)
     return done
 
 
@@ -62,7 +79,7 @@ def envelope_from_queue_record(rec: dict[str, Any]) -> WakeEnvelope | None:
     if event_id is None and isinstance(rec.get("raw"), dict):
         event_id = rec["raw"].get("event_id")
     try:
-        eid = int(event_id)
+        eid = positive_int64(event_id)
     except (TypeError, ValueError):
         return None
 
@@ -88,9 +105,9 @@ def envelope_from_queue_record(rec: dict[str, Any]) -> WakeEnvelope | None:
     if causation is None:
         causation = raw_wake.get("causation_id")
     try:
-        causation_id = int(causation) if causation is not None else None
-    except (TypeError, ValueError):
-        causation_id = None
+        causation_id = positive_int64(causation) if causation is not None else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
     trace = rec.get("trace_id") or raw_wake.get("trace_id")
     return WakeEnvelope(
@@ -115,9 +132,9 @@ def envelope_from_wake_file(data: dict[str, Any]) -> WakeEnvelope | None:
     frm, to, summary = _payload_fields(payload)
     causation = data.get("causation_id")
     try:
-        causation_id = int(causation) if causation is not None else None
-    except (TypeError, ValueError):
-        causation_id = None
+        causation_id = positive_int64(causation) if causation is not None else None
+    except (TypeError, ValueError, OverflowError):
+        return None
     # v0.16 synthetic resume wakes tag source=resume in the wake body
     src = str(data.get("source") or "wake_file")
     if src not in ("wake_file", "webhook_queue", "resume"):
@@ -178,12 +195,12 @@ def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
         env = envelope_from_wake_file(record)
         if env is not None and env.event_id not in done:
             env.source = "wake_mailbox"
-            pending[env.event_id] = env
+            pending.setdefault(env.event_id, env)
     for record in read_mailbox(Path(str(path) + ".legacy")):
         env = envelope_from_wake_file(record)
         if env is not None and env.event_id not in done:
             env.source = "legacy_wake"
-            pending[env.event_id] = env
+            pending.setdefault(env.event_id, env)
     # Legacy-only audit-mode synthetic wakes retain their original compatibility.
     try:
         body = path.read_bytes()

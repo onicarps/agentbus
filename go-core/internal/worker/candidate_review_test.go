@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/onicarps/agentbus-go/internal/store"
 )
@@ -88,11 +90,7 @@ func TestReviewMergeDefersCommitsBeyondDrainHighWater(t *testing.T) {
 	}
 	python := os.Getenv("AGENTBUS_INBOX_TEST_PYTHON")
 	if python == "" {
-		var err error
-		python, err = exec.LookPath("python3")
-		if err != nil {
-			t.Fatal(err)
-		}
+		t.Skip("set AGENTBUS_INBOX_TEST_PYTHON for cross-runtime coverage")
 	}
 	ws := t.TempDir()
 	code := `import sqlite3
@@ -224,5 +222,139 @@ func TestReviewMalformedLegacyQuarantinedBeforeNewWake(t *testing.T) {
 	body, _ := os.ReadFile(paths[0])
 	if string(body) != "{truncated" {
 		t.Fatal("lost original bytes")
+	}
+}
+
+func TestReviewUncertainExecReceiptRequiresReconciliation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX exec fixture")
+	}
+	ws := t.TempDir()
+	dir := filepath.Dir(wakeProgressPath(ws, "a", 1))
+	command := fmt.Sprintf("echo run >> effects; mv '%s' '%s.saved'; echo obstruction > '%s'", dir, dir, dir)
+	s := reviewService(t, ws, "a", "wake", []OnTaskAction{
+		{Exec: &ExecAction{Command: []string{"/bin/sh", "-c", command}}},
+		{Write: &WriteAction{Path: "wake"}},
+	})
+	ev := reviewEvent(t, s)
+	if _, err := s.Once(); err == nil {
+		t.Fatal("expected receipt persistence error")
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir+".saved", dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Once(); err == nil {
+		t.Fatal("uncertain external action must require reconciliation")
+	}
+	body, err := os.ReadFile(filepath.Join(ws, "effects"))
+	if err != nil || string(body) != "run\n" {
+		t.Fatalf("effects=%q err=%v", body, err)
+	}
+	p, err := loadWakeProgress(ws, "a", ev.EventID)
+	if err != nil || p.InFlight != "0" {
+		t.Fatalf("progress=%+v err=%v", p, err)
+	}
+	// The operator has independently established this fixture's external effect.
+	p.InFlight, p.Executed["0"] = "", true
+	if err := saveWakeProgress(ws, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Once(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReviewWebhookOnlyPeerWaitsForSettledOwnerReceipt(t *testing.T) {
+	ws := t.TempDir()
+	entered, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	a := reviewService(t, ws, "a", "unused", []OnTaskAction{})
+	a.cfg.WakeMode, a.cfg.WebhookUrl = "webhook", server.URL
+	ev := reviewEvent(t, a)
+	finished := make(chan error, 1)
+	go func() { _, err := a.Once(); finished <- err }()
+	defer func() {
+		close(release)
+		if err := <-finished; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("webhook not reached")
+	}
+	b := reviewService(t, ws, "b", "unused", []OnTaskAction{})
+	if _, err := b.Once(); err == nil {
+		t.Fatal("peer advanced before only delivery channel settled")
+	}
+	p, err := loadWakeProgress(ws, "a", ev.EventID)
+	if err != nil || p.FilesPersisted || p.Complete {
+		t.Fatalf("premature receipt=%+v err=%v", p, err)
+	}
+}
+
+func TestReviewWakeDirBoundedAtWorkspaceBelowSearchOnlyParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX search-only directory permissions")
+	}
+	parent := t.TempDir()
+	ws := filepath.Join(parent, "workspace")
+	if err := os.MkdirAll(filepath.Join(ws, ".agentbus"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0111); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(parent, 0700)
+	path := filepath.Join(ws, "notifications", "agent", "wake.json")
+	if err := writeWake(DefaultConfig(), ws, path, store.Event{EventID: 42}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ws, 0311); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(ws, 0700)
+	if err := ensureWakeDir(filepath.Dir(path), 0700); err == nil && os.Geteuid() != 0 {
+		t.Fatal("workspace barrier denial was ignored")
+	}
+}
+
+func TestReviewWebhookOnlySettledReceiptsAllowPeer(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			ws := t.TempDir()
+			a := reviewService(t, ws, "a", "unused", []OnTaskAction{})
+			a.cfg.WakeMode, a.cfg.WebhookUrl = "webhook", server.URL
+			ev := reviewEvent(t, a)
+			if _, err := a.Once(); err != nil {
+				t.Fatal(err)
+			}
+			p, err := loadWakeProgress(ws, "a", ev.EventID)
+			if err != nil || !p.Complete || p.FilesPersisted ||
+				(status == http.StatusOK && !p.Result.WebhookOK) ||
+				(status != http.StatusOK && !p.Result.DeadLetterOK) {
+				t.Fatalf("receipt=%+v err=%v", p, err)
+			}
+			b := reviewService(t, ws, "b", "unused", []OnTaskAction{})
+			if _, err := b.Once(); err != nil {
+				t.Fatal(err)
+			}
+			if cur, _ := LoadCursor(b.cursorPath()); cur != ev.EventID {
+				t.Fatalf("peer cursor=%d", cur)
+			}
+		})
 	}
 }

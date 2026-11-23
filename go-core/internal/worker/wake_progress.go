@@ -15,6 +15,7 @@ type wakeProgress struct {
 	EventID        int64           `json:"event_id"`
 	Actions        string          `json:"actions"`
 	Executed       map[string]bool `json:"executed"`
+	InFlight       string          `json:"in_flight,omitempty"`
 	ExecError      string          `json:"exec_error"`
 	Paths          []string        `json:"paths"`
 	FilesPersisted bool            `json:"files_persisted"`
@@ -62,7 +63,15 @@ func (p *wakeProgress) execError() error {
 
 func ownerWakesPersisted(workspace, owner string, eventID int64) bool {
 	p, err := loadWakeProgress(workspace, owner, eventID)
-	if err != nil || !p.FilesPersisted {
+	if err != nil {
+		return false
+	}
+	if len(p.Paths) == 0 {
+		// Exec-only completion or a settled webhook attempt, never the
+		// intermediate no-file state before POST.
+		return p.Complete
+	}
+	if !p.FilesPersisted {
 		return false
 	}
 	cfg := &Config{WorkerID: owner}

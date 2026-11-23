@@ -195,6 +195,7 @@ os._exit(0)
         assert inbox.enqueue(3, "codex", {}) > 2
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_restore_busy_checkpoint_preserves_live_data_and_can_retry(tmp_path, monkeypatch):
     from agentbus import task_backup
 
@@ -260,7 +261,8 @@ def test_restore_refuses_unsafe_crash_sidecar_before_recovery(tmp_path, kind):
 
 
 
-@pytest.mark.parametrize("operation", ["backup", "prepare", "event_state", "inbox_sequence", "restore"])
+@pytest.mark.parametrize("operation", ["backup", "prepare", "event_state", "inbox_sequence",
+    pytest.param("restore", marks=pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled"))])
 def test_staged_files_are_synced_through_nontruncating_writable_handles(tmp_path, monkeypatch, operation):
     from agentbus import task_backup
 
@@ -458,6 +460,7 @@ def test_restore_preflight_rejects_broken_hash_chain(tmp_path, checkpoint, damag
     assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_restore_accepts_hash_linked_numeric_gaps_and_preserves_future_ids(tmp_path):
     from agentbus.task_backup import restore_paired_databases
 
@@ -1562,6 +1565,7 @@ def test_restore_keeps_pending_destination_and_committed_task_identity(tmp_path,
             assert inbox.claim("codex", "another") is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_restore_preserves_live_sequence_and_replay_state(tmp_path):
     from agentbus.task_backup import restore_paired_databases
 

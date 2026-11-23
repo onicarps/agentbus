@@ -173,3 +173,151 @@ intermittent lease timing, dependency/Node limits, native Windows/macOS and
 power-loss evidence. RELEASE HOLD v0.29.0, MERGE HOLD v0.30.0 and WINDOWS RESTORE
 DURABILITY HOLD remain. No live deployment, delegation, push, merge, tag,
 release, architectural ratification or certification is performed here.
+
+## Follow-up direction 64265, candidate a7b4a39 review
+
+Agy's 2026-11-23 claims-47/49/14 decision authorizes this checkpoint on the
+same isolated branch. The interrupted previous turn's uncommitted repairs
+were inspected and resumed, not discarded.
+
+- Claim 47: Python and Go stop parent barriers at a discovered `.agentbus`
+  workspace or `.git` repository boundary. Standalone paths use their existing
+  directory anchor. Search-only system ancestors do not block publication;
+  a denied workspace barrier still refuses. Real POSIX permission checks and
+  an injected uncertain workspace barrier exercise both sides.
+- Claim 49: atomically rename invalid immutable mailbox records to
+  `.corrupt-<sha256>`, preserve their bytes, emit structured error fields, and
+  finish file/directory barriers before continuing valid work. Existing
+  quarantine entries re-establish those barriers after interrupted recovery.
+  Quarantine I/O errors remain blocking; no corrupt reference is marked done.
+- Claim 14: rejected as a blocker by Agy, not silently fixed with a new event
+  identity scheme. The existing real restore sequence/replay test exercises
+  deletion of issued live IDs and requires the next inserted ID to exceed
+  their pre-restore maximum. Event-hash binding remains defense-in-depth backlog.
+- Other scoped repairs: persist uncertain exec in-flight state before launch;
+  settle webhook-only owner receipts after delivery/escalation; validate positive
+  int64 IDs; retry complete done-ledger barriers and preserve torn suffixes;
+  serialize same-runner invocations; honor environment-selected workspaces;
+  require a checkpoint for rejected-source bookkeeping; tolerate non-dictionary
+  suspend await data; refuse unmigrated inbox backups before publication.
+- Existing crash tests now model explicit fixture/operator reconciliation of an
+  uncertain external action, rather than expecting a config change to authorize
+  replay. Tests expecting the environment to be ignored or a torn append to
+  block forever were aligned with this explicit directive. No sandbox, signature,
+  containment, complete-line corruption, or durability assertion was weakened.
+- The added `tests/test_review_direction_64265.py` reproduced 22 failures before
+  these directed changes (four controls succeeded). Initial resumed regression
+  failures included unfinished fixture mistakes, ambient coordination environment
+  leakage, and superseded policy assertions; these are retained in logs.
+- Development evidence: `/tmp/agentbus-64265-regression-final.log`, 223 successful
+  Python cases in 108.66s, zero skips; uncached Go race suite
+  `/tmp/agentbus-64265-go-race.log`, all packages clean, store 39.763s and worker
+  10.991s. The Go toolchain is explicitly on PATH. Durable wake tests now enforce
+  `AGENTBUS_REQUIRE_GO_WORKER=1` instead of skipping a missing toolchain.
+- Tests run with `AGENTBUS_WORKSPACE` unset inside the test subprocess, not
+  redirected to the implementation checkout. Shared swarm communication still
+  uses the OKF root. Tests that exercise environment selection set it explicitly.
+- Full committed-candidate Python and fresh committed CodeRabbit must follow
+  this checkpoint. Earlier Python runs remain incomplete/superseded or red as
+  recorded above. No review clearance, independent certification or hold waiver.
+
+### Exact a7b4a39 review accounting
+
+Ordinals refer only to `.agentbus/reviews/coderabbit-a7b4a39-candidate.log`.
+All 90 claims are retained individually below. “Local repair” is development
+evidence, not CodeRabbit clearance. In particular major claim 32 remains an
+open legacy identity/cursor migration prerequisite; this bounded follow-up does
+not invent a migration or relabel telemetry identities. All original backlog
+entries above remain available even if the new review omits them.
+
+| # | Severity | Claim | Disposition |
+| --- | --- | --- | --- || 1 | minor | Check that the duplicate response returns the original event ID. | Retained, unresolved; no waiver or clearance. |
+| 2 | minor | Check that the rejected publish leaves no event before retrying. | Retained, unresolved; no waiver or clearance. |
+| 3 | minor | Remove the fixture root if initialization fails. | Retained, unresolved; no waiver or clearance. |
+| 4 | minor | Compare persisted routing state in the second-resume check. | Retained, unresolved; no waiver or clearance. |
+| 5 | minor | Check that the source event survives at both later split-store boundaries. | Retained, unresolved; no waiver or clearance. |
+| 6 | minor | Test the approval on a row the first snapshot still has to read. | Retained, unresolved; no waiver or clearance. |
+| 7 | minor | Keep the owner marker until fixture cleanup can finish. | Retained, unresolved; no waiver or clearance. |
+| 8 | minor | Keep the Python test checks active under optimization. | Retained, unresolved; no waiver or clearance. |
+| 9 | trivial | Reuse the bounded Python test helper. | Retained, unresolved; no waiver or clearance. |
+| 10 | minor | Apply `synchronous=EXTRA` to replacement connections. | Retained, unresolved; no waiver or clearance. |
+| 11 | major | Do not rerun a completed command when saving its receipt fails. | Local repair: In-flight exec marker; uncertain outcome requires reconciliation. |
+| 12 | minor | Keep Python optional for the Go-only test suite. | Retained, unresolved; no waiver or clearance. |
+| 13 | major | Require webhook delivery before a peer advances a webhook-only wake. | Local repair: No empty-path intermediate owner receipt; busy and settled webhook cases. |
+| 14 | major | Bind wake receipts and mailbox files to the event identity, not only the numeric event ID. | Rejected as blocker by Agy: restore retains issued ID maxima and sequence. |
+| 15 | minor | Compare the opened database file by identity, not by path string. | Retained, unresolved; no waiver or clearance. |
+| 16 | major | Open the snapshot with write access before syncing it. | Local repair: Snapshot opened O_RDWR without truncation. |
+| 17 | major | Quarantine legacy records with invalid numeric fields. | Local repair: Malformed legacy numeric fields quarantined; valid attention continues. |
+| 18 | major | Retry the durability barrier before trusting a completion line. | Local repair: Retry file and directory syncs before trusting visible done lines. |
+| 19 | minor | Do not fail `doctor` when a fresh store will use rollback journaling. | Retained, unresolved; no waiver or clearance. |
+| 20 | minor | Validate charge records against the chain counts. | Local repair: Strict charged-event counts checked against chain counters. |
+| 21 | major | Keep an interrupted append from blocking the entire runner. | Local repair: Preserve torn suffix, recover complete prefix, retry unfinished ID. |
+| 22 | major | Honor `AGENTBUSWORKSPACE` before inferring a restore target. | Local repair: Command-line workspace, then environment, then inbox inference. |
+| 23 | minor | Unlock the Windows initialization lock before closing its descriptor. | Retained, unresolved; no waiver or clearance. |
+| 24 | major | Keep the primary mailbox record when IDs collide. | Local repair: Primary reference wins over legacy ID collision. |
+| 25 | minor | Let operators read subcommand help without an inbox. | Retained, unresolved; no waiver or clearance. |
+| 26 | minor | Convert workspace resolution failures to CLI errors. | Local repair: Shared task workspace resolver maps failures to CLI diagnostics. |
+| 27 | minor | Reject non-regular database paths before reading the header. | Retained, unresolved; no waiver or clearance. |
+| 28 | minor | Recheck the contending lease after commit. | Retained, unresolved; no waiver or clearance. |
+| 29 | minor | Handle provisioning `OSError` in identity bootstrap. | Retained, unresolved; no waiver or clearance. |
+| 30 | minor | Scope the `sqliteruntime` field to the local store, or label it as the CLI process runtime. | Retained, unresolved; no waiver or clearance. |
+| 31 | minor | Reject a reparse-point `restore.lock` on Windows before locking it. | Retained, unresolved; no waiver or clearance. |
+| 32 | major | Add an operator reconciliation path for legacy PostHog workspace IDs before this upgrade ships. | Retained, unresolved; no waiver or clearance. |
+| 33 | minor | Take the event initialization lock around the fresh-database journal change in `LeaseStore`. | Retained, unresolved; no waiver or clearance. |
+| 34 | major | Serialize budget accounting across overlapping runner invocations. | Local repair: Exclusive per-runner lock acquired before loading budget/done state. |
+| 35 | minor | Keep file-intake retries from appending duplicate queue records. | Retained, unresolved; no waiver or clearance. |
+| 36 | minor | Do not let a corrupt lookahead row block the current page. | Retained, unresolved; no waiver or clearance. |
+| 37 | major | Make checkpoint recovery a resume-only operation. | Local repair: Rejected-source recovery requires its checkpoint throughout. |
+| 38 | major | Handle a null `await` value before merging suspend data. | Local repair: Non-dictionary await uses defaults without rerunning adapter. |
+| 39 | major | Reject or migrate inbox snapshots that restore cannot install. | Local repair: Legacy missing task_audit refused before backup/restore publication. |
+| 40 | minor | Fall back to `receivedat` when the nested event timestamp is unusable. | Local repair: Unusable nested timestamp falls back to received_at. |
+| 41 | minor | Guard `TaskBroker` session and claim state against concurrent calls. | Retained, unresolved; no waiver or clearance. |
+| 42 | minor | Reject a source connection opened before a paired restore. | Retained, unresolved; no waiver or clearance. |
+| 43 | minor | Fail the directory sync after the budget file is replaced. | Local repair: Inject actual post-replace directory barrier failure. |
+| 44 | minor | Reject an unlock that occurs before the advertised expiry. | Retained, unresolved; no waiver or clearance. |
+| 45 | minor | Do not include invalid `workspaceid` contents in the error. | Local repair: Invalid identity contents omitted from error. |
+| 46 | minor | Assert the audit scan work, not only the query count. | Local repair: Restore tests bound real SQLite VM steps at 100/1,000/3,000 tasks. |
+| 47 | major | Do not require read access to unrelated wake-path ancestors. | Local repair: Bounded workspace/repository sync; search-only-parent coverage. |
+| 48 | minor | Check the durable mailbox for the configured reader. | Local repair: Assert actual reader mailbox references. |
+| 49 | major | Isolate unreadable mailbox entries so one damaged file cannot stop wake intake. | Local repair: Atomic content-addressed quarantine, structured alert, mandatory barriers. |
+| 50 | minor | Filter completed wake files before JSON decoding. | Retained, unresolved; no waiver or clearance. |
+| 51 | minor | Apply the simulated clock to envelope verification. | Retained, unresolved; no waiver or clearance. |
+| 52 | minor | Include the malformed legacy slot in the test cases. | Retained, unresolved; no waiver or clearance. |
+| 53 | minor | Stop the MCP child if initialization fails. | Retained, unresolved; no waiver or clearance. |
+| 54 | minor | Check that the worker cannot write to the permission fixture. | Retained, unresolved; no waiver or clearance. |
+| 55 | minor | Send a new same-chain event after the runner restarts. | Retained, unresolved; no waiver or clearance. |
+| 56 | trivial | Synchronize the workers just before `enqueue`. | Retained, unresolved; no waiver or clearance. |
+| 57 | minor | Make the notification consume part of the response deadline. | Retained, unresolved; no waiver or clearance. |
+| 58 | minor | Windows CI runs the inboxshadow CLI tests, and the CLI module has no platform guard. | Retained, unresolved; no waiver or clearance. |
+| 59 | minor | Compare replay fences across restore iterations. | Retained, unresolved; no waiver or clearance. |
+| 60 | trivial | Check the committed discard audit from the second connection. | Retained, unresolved; no waiver or clearance. |
+| 61 | minor | Assert that recovery does not replace either live file before validation. | Retained, unresolved; no waiver or clearance. |
+| 62 | minor | Make the recovery case fail for the nested lock domain. | Retained, unresolved; no waiver or clearance. |
+| 63 | minor | Require the restore decision to reference the matching completion proof. | Retained, unresolved; no waiver or clearance. |
+| 64 | trivial | Check lock release before garbage collection can mask a regression. | Retained, unresolved; no waiver or clearance. |
+| 65 | minor | Check symlink capability before running these cases. | Retained, unresolved; no waiver or clearance. |
+| 66 | minor | Check rollback of the cancellation audit. | Retained, unresolved; no waiver or clearance. |
+| 67 | minor | Handle SQLite builds with a lower variable limit. | Retained, unresolved; no waiver or clearance. |
+| 68 | minor | Set the SQLite override in the WAL cases of the warm-open and cold-start tests. | Retained, unresolved; no waiver or clearance. |
+| 69 | minor | Normalize traced SQL before checking for writes. | Retained, unresolved; no waiver or clearance. |
+| 70 | minor | Assert that publication encounters the retention refusal. | Retained, unresolved; no waiver or clearance. |
+| 71 | minor | Close the capture connection before reopening the store. | Retained, unresolved; no waiver or clearance. |
+| 72 | minor | Set the SQLite safety premise in the POSIX WAL test. | Retained, unresolved; no waiver or clearance. |
+| 73 | minor | Inject the crash at the publication boundary. | Retained, unresolved; no waiver or clearance. |
+| 74 | minor | Assert the fixture refusal reason, not only exit code 2. | Retained, unresolved; no waiver or clearance. |
+| 75 | minor | Assert that the sidecar actually disappeared during the check. | Retained, unresolved; no waiver or clearance. |
+| 76 | minor | Check that the winning file survives the losing publication. | Retained, unresolved; no waiver or clearance. |
+| 77 | minor | Require the unrelated task to remain claimable. | Retained, unresolved; no waiver or clearance. |
+| 78 | minor | Give the live and rollback events databases different data. | Retained, unresolved; no waiver or clearance. |
+| 79 | minor | Check capability eviction before requesting stale completion. | Retained, unresolved; no waiver or clearance. |
+| 80 | minor | Track the expected router cursor independently. | Retained, unresolved; no waiver or clearance. |
+| 81 | minor | Compare completed delivery keys, not just counts. | Retained, unresolved; no waiver or clearance. |
+| 82 | major | Skip the restore success cases on native Windows. | Local repair: Windows-disabled restore success cases marked; refusal checks retained. |
+| 83 | minor | Read the refusal text from `result.stderr` in the Windows restore test. | Local repair: Windows refusal checked on stderr. |
+| 84 | minor | Require a lock-contention error in the cleanup probe. | Retained, unresolved; no waiver or clearance. |
+| 85 | minor | Make the rejection crash test exercise on-disk recovery. | Retained, unresolved; no waiver or clearance. |
+| 86 | minor | Compare the retained clock sample with the destination sample. | Retained, unresolved; no waiver or clearance. |
+| 87 | minor | Snapshot the counters that rejection changes. | Retained, unresolved; no waiver or clearance. |
+| 88 | minor | Check the committed clock generation after process death. | Retained, unresolved; no waiver or clearance. |
+| 89 | minor | The signedpayload case fails the row-consistency check first, so its assertion passes for the wrong reason. | Retained, unresolved; no waiver or clearance. |
+| 90 | minor | Validate UTF-8 serialization of legacy records before the enqueue calls. | Local repair: Reject non-UTF-8 serializable legacy data before enqueue. |

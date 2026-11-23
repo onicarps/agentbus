@@ -26,6 +26,8 @@ def worker_binary():
     binary = root / "go-core/bin/agentbus-go-worker"
     go = os.environ.get("AGENTBUS_TEST_GO", "go")
     if not shutil.which(go):
+        if os.environ.get("AGENTBUS_REQUIRE_GO_WORKER") == "1":
+            pytest.fail("Go toolchain required for durable wake integration tests")
         pytest.skip("Go toolchain unavailable, as for existing worker integration tests")
     subprocess.run(
         [go, "build", "-o", str(binary), "./cmd/agentbus-go-worker"],
@@ -165,6 +167,13 @@ def test_worker_crash_before_cursor_then_runner_restart(tmp_path, worker_binary,
     assert not (tmp_path / ".agentbus/runner.durable-test.done.ids").exists()
     worker["on_task"].pop(kill_index)
     config_path.write_text(yaml.safe_dump(worker))
+    # A killed exec is uncertain. Only an explicit fixture/operator
+    # reconciliation may clear its receipt, never a configuration change.
+    receipts = list((tmp_path / ".agentbus/wake-dispatch").glob("*/*.json"))
+    assert len(receipts) == 1
+    progress = json.loads(receipts[0].read_text())
+    assert progress["in_flight"] == str(kill_index)
+    receipts[0].unlink()
     dispatch(worker_binary, tmp_path)  # Same-owner lease and enqueue are retryable.
     assert runner_process(tmp_path, crash=True).returncode == 87
     assert not (tmp_path / ".agentbus/runner.durable-test.done.ids").exists()
@@ -203,7 +212,8 @@ def test_legacy_slot_migrates_before_worker_replaces_it(tmp_path, worker_binary,
         (tmp_path / ".agentbus/runner.durable-test.done.ids").write_text(f"{old}\n")
     new = publish(tmp_path, "new arrival")
     dispatch(worker_binary, tmp_path)
-    assert [r["event_id"] for r in read_mailbox(wake)] == [old, new]
+    assert [r["event_id"] for r in read_mailbox(wake)] == [new]
+    assert [r["event_id"] for r in read_mailbox(Path(str(wake) + ".legacy"))] == [old]
     result_ids = [r["event_id"] for r in run_once(tmp_path, cfg)]
     assert result_ids == ([new] if completed else [old, new])
     assert unrelated not in result_ids
@@ -222,19 +232,17 @@ def test_mailbox_errors_are_visible_and_retryable(tmp_path, worker_binary, failu
     elif failure == "corrupt":
         mailbox.mkdir()
         entry.write_text("{truncated")
-    else:
-        wake.write_text("{truncated")
     result = dispatch(worker_binary, tmp_path, check=False)
     assert result.returncode != 0
     assert not (tmp_path / ".agentbus/test.cursor").exists()
-    with pytest.raises((OSError, ValueError)):
-        run_once(tmp_path, cfg)
     if failure == "unwritable":
+        with pytest.raises(OSError):
+            run_once(tmp_path, cfg)
         mailbox.unlink()
     elif failure == "corrupt":
-        entry.unlink()
-    else:
-        wake.unlink()
+        assert run_once(tmp_path, cfg) == []
+        assert not entry.exists()
+        assert [p.read_bytes() for p in mailbox.glob("*.corrupt-*")] == [b"{truncated"]
     dispatch(worker_binary, tmp_path)
     assert [r["event_id"] for r in run_once(tmp_path, cfg)] == [eid]
 
@@ -477,6 +485,11 @@ def test_corrupt_runner_state_refuses_silent_replay(tmp_path, target, contents):
     enqueue_wake(tmp_path / ".agentbus/WAKE.hermes.json", {"event_id": eid})
     state = tmp_path / f".agentbus/runner.durable-test.{target}"
     state.write_text(contents)
+    if target == "done.ids" and contents == "1":
+        assert [r["event_id"] for r in run_once(tmp_path, cfg)] == [eid]
+        assert state.read_text() == f"{eid}\n"
+        assert [p.read_bytes() for p in state.parent.glob(state.name + ".invalid-*")] == [b"1"]
+        return
     with pytest.raises(ValueError):
         run_once(tmp_path, cfg)
     assert state.read_text() == contents

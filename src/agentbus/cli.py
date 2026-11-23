@@ -1140,29 +1140,40 @@ def task_group(ctx: click.Context, inbox_path: Path | None, workspace: str | Non
     """Inspect an experimental local inbox by explicit path."""
     if inbox_path is None and ctx.invoked_subcommand not in {"clock-recover", "backup", "restore"}:
         raise click.UsageError("--inbox is required")
-    explicit_workspace = ctx.get_parameter_source("workspace") == click.core.ParameterSource.COMMANDLINE
+    explicit_workspace = ctx.get_parameter_source("workspace") in {
+        click.core.ParameterSource.COMMANDLINE, click.core.ParameterSource.ENVIRONMENT,
+    }
     if ctx.invoked_subcommand in {"clock-recover", "backup", "restore"}:
         ctx.obj = {"inbox_path": inbox_path, "workspace_arg": workspace,
                    "explicit_workspace": explicit_workspace}
         return
     if inbox_path is not None and not explicit_workspace:
-        target = _cli_workspace(str(resolve_workspace_from_inbox(inbox_path.resolve())))
+        target = _task_workspace(str(resolve_workspace_from_inbox(inbox_path.resolve())))
     else:
-        target = _cli_workspace(workspace)
+        target = _task_workspace(workspace)
         if inbox_path is not None and not inbox_path.resolve().is_relative_to(target.resolve()):
             raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
     ctx.obj = {"inbox_path": inbox_path, "workspace": target, "explicit_workspace": explicit_workspace}
 
 
+def _task_workspace(workspace: str | None) -> Path:
+    try:
+        return _cli_workspace(workspace)
+    except (ValueError, OSError) as exc:
+        raise _task_error(exc) from exc
+
+
 def _task_child_workspace(ctx: click.Context, workspace: str | None, path: Path | None) -> Path:
     if ctx.get_parameter_source("workspace") == click.core.ParameterSource.COMMANDLINE:
-        target = _cli_workspace(workspace)
+        target = _task_workspace(workspace)
     elif ctx.obj["explicit_workspace"]:
-        target = _cli_workspace(ctx.obj["workspace_arg"])
+        target = _task_workspace(ctx.obj["workspace_arg"])
+    elif ctx.get_parameter_source("workspace") == click.core.ParameterSource.ENVIRONMENT:
+        target = _task_workspace(workspace)
     elif path is not None:
-        target = _cli_workspace(str(resolve_workspace_from_inbox(path)))
+        target = _task_workspace(str(resolve_workspace_from_inbox(path)))
     else:
-        target = _cli_workspace(workspace or ctx.obj["workspace_arg"])
+        target = _task_workspace(workspace or ctx.obj["workspace_arg"])
     if path is not None and not path.resolve().is_relative_to(target.resolve()):
         raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
     return target

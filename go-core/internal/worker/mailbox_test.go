@@ -66,14 +66,14 @@ func TestMailboxPreservesLegacyBeforeReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(path + ".d")
-	if err != nil || len(entries) != 2 {
+	if err != nil || len(entries) != 1 {
 		t.Fatalf("entries=%v err=%v", entries, err)
 	}
 	body, _ := os.ReadFile(path)
 	if id, err := wakeID(body); err != nil || id != 2 {
 		t.Fatal("new snapshot not installed")
 	}
-	old, _ := os.ReadFile(filepath.Join(path+".d", "00000000000000000001.json"))
+	old, _ := os.ReadFile(filepath.Join(path+".legacy.d", "00000000000000000001.json"))
 	if string(old) != `{"event_id":1}` {
 		t.Fatal("legacy body removed or modified")
 	}

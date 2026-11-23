@@ -1,5 +1,6 @@
 import json
 import inspect
+import os
 import sqlite3
 from contextlib import closing
 
@@ -31,14 +32,14 @@ def test_windows_restore_cli_reports_refusal_without_mutation(tmp_path, monkeypa
     args += ["--recover"] if recover else [str(tmp_path / "missing-snapshot"), "--reason", "test"]
     result = _runner().invoke(main, args)
     assert result.exit_code != 0
-    assert "Windows paired restore is disabled" in result.output
-    assert "Traceback" not in result.output
+    assert "Windows paired restore is disabled" in result.stderr
+    assert "Traceback" not in result.stderr
     assert {path.name: path.read_bytes() for path in state.iterdir()} == before
 
 
 @pytest.mark.parametrize("command", ["backup", "restore", "clock-recover"])
 @pytest.mark.parametrize("selection", ["child_workspace", "child_inbox", "group_inbox", "default"])
-def test_child_workspace_resolution_ignores_unsupported_default(tmp_path, monkeypatch, command, selection):
+def test_child_workspace_resolution_honors_environment_unless_overridden(tmp_path, monkeypatch, command, selection):
     from agentbus import task_backup, workspace_guard
 
     root = tmp_path / "supported"
@@ -76,12 +77,20 @@ def test_child_workspace_resolution_ignores_unsupported_default(tmp_path, monkey
     else:
         args += ["--actor", "op", "--reason", "checked"]
     result = _runner().invoke(main, args)
+    if selection in {"child_inbox", "group_inbox"}:
+        assert result.exit_code != 0
+        assert "Workspace not found" in result.stderr
+        assert "Traceback" not in result.stderr
+        assert root not in checked
+        assert not (tmp_path / "backup").exists()
+        return
     assert result.exit_code == 0, result.output
     assert root in checked
     assert unsupported not in checked
     assert isinstance(json.loads(result.stdout), dict)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_restore_cli_installs_snapshot_and_reports_generation(tmp_path):
     from agentbus.store import EventStore
     from agentbus.task_backup import backup_paired_databases
@@ -205,7 +214,7 @@ def test_command_inbox_override_selects_and_checks_workspace(tmp_path, monkeypat
     inbox.chmod(0o600)
     checked = []
     calls = []
-    monkeypatch.setenv("AGENTBUS_WORKSPACE", str(tmp_path))
+    monkeypatch.delenv("AGENTBUS_WORKSPACE", raising=False)
     original = workspace_guard.assert_workspace_supported
 
     def check(path):
@@ -243,7 +252,7 @@ def test_command_inbox_override_selects_and_checks_workspace(tmp_path, monkeypat
     assert root in checked
 
 
-def test_group_inbox_ignores_missing_default_workspace(tmp_path, monkeypatch):
+def test_group_inbox_refuses_missing_environment_workspace(tmp_path, monkeypatch):
     root = tmp_path / "valid"
     inbox = root / ".agentbus" / "task_inbox.db"
     inbox.parent.mkdir(parents=True)
@@ -251,4 +260,7 @@ def test_group_inbox_ignores_missing_default_workspace(tmp_path, monkeypatch):
     inbox.chmod(0o600)
     monkeypatch.setenv("AGENTBUS_WORKSPACE", str(tmp_path / "missing"))
     result = _runner().invoke(main, ["task", "--inbox", str(inbox), "list"])
-    assert "file is not a database" in result.stderr
+    assert result.exit_code != 0
+    assert "Workspace not found" in result.stderr
+    assert "file is not a database" not in result.stderr
+    assert inbox.read_bytes() == b"invalid"

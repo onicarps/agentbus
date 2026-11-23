@@ -156,6 +156,10 @@ def validate_paired_backup(backup_dir: Path) -> dict:
                     raise ValueError(f"integrity check failed for {name}")
                 if type(expected_version) is not int or conn.execute("PRAGMA user_version").fetchone()[0] != expected_version:
                     raise ValueError(f"schema version mismatch for {name}")
+                if name == "inbox.db" and not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_audit'"
+                ).fetchone():
+                    raise ValueError("legacy inbox schema cannot be restored; open the live inbox with TaskInbox to migrate, then take a new backup")
                 marker = conn.execute("SELECT generation_id FROM agentbus_snapshot_generation WHERE singleton=1").fetchone()
                 if marker != (generation,):
                     raise ValueError(f"snapshot generation mismatch for {name}")

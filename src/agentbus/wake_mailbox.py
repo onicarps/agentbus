@@ -8,10 +8,23 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Any
+
+log = logging.getLogger("agentbus.runner")
+
+
+def positive_int64(value: Any) -> int:
+    if type(value) is not int and not isinstance(value, str):
+        raise ValueError("wake identifier must be a positive int64")
+    number = int(value)
+    if not 0 < number <= 2**63 - 1:
+        raise ValueError("wake identifier must be a positive int64")
+    return number
 
 
 def sync_directory(path: Path) -> None:
@@ -30,16 +43,40 @@ def _event_id(data: Any) -> int:
     eid = data.get("event_id")
     if type(eid) is not int or not 0 < eid <= 2**63 - 1:
         raise ValueError("wake event_id must be a positive int64")
+    if data.get("causation_id") is not None:
+        positive_int64(data["causation_id"])
     return eid
 
 
+def _directory_anchor(path: Path) -> Path:
+    existing = None
+    for directory in (path, *path.parents):
+        if directory.name == ".agentbus":
+            return directory.parent
+        try:
+            if (directory / ".agentbus").is_dir() or (directory / ".git").exists():
+                return directory
+            if existing is None and directory.is_dir():
+                existing = directory
+        except PermissionError:
+            # Discovery above an existing writable tree may meet search-only
+            # system parents. Actual barriers below the anchor still must work.
+            break
+    if existing is None:
+        raise ValueError(f"no existing durability anchor for {path}")
+    return existing
+
+
 def ensure_directory(path: Path, *, mode: int = 0o755) -> None:
+    path = path.absolute()
+    anchor = _directory_anchor(path)
     path.mkdir(mode=mode, parents=True, exist_ok=True)
     # Also finish barriers left uncertain by a prior failed mkdir/fsync.
-    # Syncing only the leaf cannot persist newly created ancestors.
-    for directory in (path, *path.parents):
-        if directory.parent != directory:
-            sync_directory(directory.parent)
+    # Never open immutable system ancestors above the workspace/repository.
+    directory = path
+    while directory != anchor:
+        directory = directory.parent
+        sync_directory(directory)
 
 
 def quarantine_legacy_wake(path: Path, body: bytes) -> None:
@@ -93,13 +130,13 @@ def preserve_legacy_wake(path: Path) -> None:
     try:
         body = json.loads(raw)
         _event_id(body)
-    except (ValueError, UnicodeError):
+        json.dumps(body, ensure_ascii=False).encode("utf-8")
+    except (ValueError, TypeError, OverflowError, UnicodeError):
         quarantine_legacy_wake(path, raw)
         return
     # A distinct filesystem lane retains audit-mode synthetic compatibility.
     # A field in an ordinary mailbox body cannot grant that exception.
     enqueue_wake(Path(str(path) + ".legacy"), body)
-    enqueue_wake(path, body)
 
 
 def write_synced_json(path: Path, body: dict[str, Any]) -> None:
@@ -128,8 +165,37 @@ def read_mailbox(path: Path) -> list[dict[str, Any]]:
     for entry in entries:
         if entry.name.startswith(".wake-") and entry.name.endswith(".tmp"):
             continue  # Uncommitted files left by interrupted writers.
-        data = json.loads(entry.read_text(encoding="utf-8"))
-        if entry.name != f"{_event_id(data):020d}.json":
-            raise ValueError(f"corrupt wake mailbox entry {entry}")
+        raw = entry.read_bytes()
+        quarantined = re.fullmatch(r".+\.corrupt-([0-9a-f]{64})", entry.name)
+        if quarantined:
+            if hashlib.sha256(raw).hexdigest() != quarantined[1]:
+                raise ValueError(f"corrupt wake quarantine {entry}")
+            # Complete barriers if the previous reader died after rename.
+            _sync_quarantine(entry)
+            continue
+        try:
+            data = json.loads(raw)
+            if entry.name != f"{_event_id(data):020d}.json":
+                raise ValueError("wake filename does not match event_id")
+        except (ValueError, TypeError, OverflowError, UnicodeError):
+            destination = entry.with_name(entry.name + ".corrupt-" + hashlib.sha256(raw).hexdigest())
+            # Mailbox entries are immutable. Unlike the replaceable legacy
+            # slot, this exact entry can be atomically moved out of intake.
+            if destination.exists() and destination.read_bytes() != raw:
+                raise ValueError(f"conflicting wake quarantine {destination}")
+            os.replace(entry, destination)
+            log.error(
+                "wake mailbox corruption quarantined: %s -> %s", entry, destination,
+                extra={"alert": "wake_mailbox_corruption", "corrupt_path": str(entry),
+                       "quarantine_path": str(destination)},
+            )
+            _sync_quarantine(destination)
+            continue
         records.append(data)
     return records
+
+
+def _sync_quarantine(path: Path) -> None:
+    with path.open("r+b") as stream:
+        os.fsync(stream.fileno())
+    sync_directory(path.parent)

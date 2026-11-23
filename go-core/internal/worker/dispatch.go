@@ -65,6 +65,9 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 		return res, &wakePersistenceError{fmt.Errorf("wake action configuration changed; reconcile event_id=%d", ev.EventID)}
 	}
 	progress.Actions = digest
+	if progress.InFlight != "" {
+		return res, &wakePersistenceError{fmt.Errorf("exec action %s has an uncertain outcome; reconcile event_id=%d", progress.InFlight, ev.EventID)}
+	}
 	if progress.Complete && fileWakesPersisted(cfg, workspace, ev.EventID) {
 		return progress.Result, progress.execError()
 	}
@@ -79,11 +82,16 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 		if action.Exec != nil && len(action.Exec.Command) > 0 && progress.ExecError == "" {
 			key := fmt.Sprint(index)
 			if !progress.Executed[key] {
+				progress.InFlight = key
+				if err := saveWakeProgress(workspace, progress); err != nil {
+					return res, &wakePersistenceError{err}
+				}
 				if err := runExec(workspace, action.Exec, ev); err != nil {
 					progress.ExecError = fmt.Sprintf("exec action %d failed", index)
 				} else {
 					progress.Executed[key] = true
 				}
+				progress.InFlight = ""
 				if err := saveWakeProgress(workspace, progress); err != nil {
 					return res, &wakePersistenceError{err}
 				}
@@ -96,7 +104,7 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 			progress.Paths = append(progress.Paths, action.Write.Path)
 		}
 	}
-	progress.FilesPersisted = true
+	progress.FilesPersisted = len(progress.Paths) > 0
 	if err := saveWakeProgress(workspace, progress); err != nil {
 		return res, &wakePersistenceError{err}
 	}
@@ -110,13 +118,13 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 			if escalateWebhookDeadLetter(es, workspace, cfg, ev, err) {
 				res.DeadLetterOK = true
 			}
-			if !wroteFile {
-				return res, fmt.Errorf("webhook: %w", err)
-			}
 			// File wake landed — cursor may advance; count fail for metrics.
 			progress.Complete, progress.Result = true, res
 			if err := saveWakeProgress(workspace, progress); err != nil {
 				return res, &wakePersistenceError{err}
+			}
+			if !wroteFile {
+				return res, fmt.Errorf("webhook: %w", err)
 			}
 			return res, progress.execError()
 		}

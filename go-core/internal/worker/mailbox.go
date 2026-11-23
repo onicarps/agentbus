@@ -3,26 +3,67 @@ package worker
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 )
 
 func ensureWakeDir(path string, mode os.FileMode) error {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	anchor, err := wakeDirAnchor(path)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(path, mode); err != nil {
 		return err
 	}
 	// Complete uncertain barriers from earlier interrupted attempts too.
-	for current := filepath.Clean(path); ; current = filepath.Dir(current) {
+	for current := path; current != anchor; current = filepath.Dir(current) {
 		parent := filepath.Dir(current)
-		if parent == current {
-			return nil
-		}
 		if err := syncWakeDir(parent); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+func wakeDirAnchor(path string) (string, error) {
+	existing := ""
+	for current := path; ; current = filepath.Dir(current) {
+		if filepath.Base(current) == ".agentbus" {
+			return filepath.Dir(current), nil
+		}
+		for _, marker := range []string{".agentbus", ".git"} {
+			if _, err := os.Stat(filepath.Join(current, marker)); err == nil {
+				return current, nil
+			} else if os.IsPermission(err) {
+				if existing != "" {
+					return existing, nil
+				}
+				return "", err
+			} else if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+				return "", err
+			}
+		}
+		if existing == "" {
+			if info, err := os.Stat(current); err == nil && info.IsDir() {
+				existing = current
+			}
+		}
+		if filepath.Dir(current) == current {
+			break
+		}
+	}
+	if existing == "" {
+		return "", fmt.Errorf("no existing wake durability anchor for %s", path)
+	}
+	return existing, nil
 }
 
 func writeWakeBytes(path string, body []byte) error {
@@ -143,7 +184,7 @@ func preserveLegacyWake(path string) error {
 	if err := enqueueWake(path+".legacy", body); err != nil {
 		return err
 	}
-	return enqueueWake(path, body)
+	return nil
 }
 
 func fileWakesPersisted(cfg *Config, workspace string, eventID int64) bool {
@@ -174,7 +215,7 @@ func fileWakesPersisted(cfg *Config, workspace string, eventID int64) bool {
 		if err != nil || snapshotID < eventID {
 			return false
 		}
-		f, err := os.Open(snapshot)
+		f, err := os.OpenFile(snapshot, os.O_RDWR, 0)
 		if err != nil {
 			return false
 		}

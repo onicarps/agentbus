@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import hashlib
 import logging
+import os
+import stat
 import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,7 +46,7 @@ from agentbus.runner.wait_store import (
 )
 from agentbus.runner.wait_tick import register_wait_from_await_drop, tick_waits
 from agentbus.store import EventStore
-from agentbus.wake_mailbox import write_synced_json
+from agentbus.wake_mailbox import ensure_directory, write_synced_json
 
 log = logging.getLogger("agentbus.runner")
 
@@ -154,7 +157,9 @@ def wake_received_at(wake: WakeEnvelope) -> datetime | None:
     if isinstance(authoritative, dict):
         received = authoritative.get("timestamp")
         if isinstance(received, str):
-            return _parse_iso_utc(received)
+            parsed = _parse_iso_utc(received)
+            if parsed is not None:
+                return parsed
     candidates: list[Any] = [
         raw.get("received_at"),
         raw.get("woken_at"),
@@ -322,6 +327,7 @@ def process_envelope(
     budget: ChainBudget,
     done_path: Path,
     done: set[int],
+    resume_only: bool = False,
 ) -> dict[str, Any]:
     if wake.event_id in done:
         return {"event_id": wake.event_id, "status": "already_done"}
@@ -334,6 +340,8 @@ def process_envelope(
         completed = json.loads(checkpoint.read_text(encoding="utf-8"))
     except FileNotFoundError:
         completed = None
+    if resume_only and completed is None:
+        return {"event_id": wake.event_id, "status": "pending_checkpoint"}
     if completed is not None:
         if completed["runner_id"] != cfg.runner_id or completed["wake"]["event_id"] != wake.event_id:
             raise ValueError("runner completion identity mismatch")
@@ -414,7 +422,11 @@ def process_envelope(
     # checkpoint precedes ACK, budget and done-ledger writes, all retryable.
     if result.status == "suspended":
         detail = dict(result.detail or {})
-        await_data = {**(load_await_drop(workspace, wake.event_id) or {}), **detail.get("await", {})}
+        adapter_await = detail.get("await")
+        await_data = {
+            **(load_await_drop(workspace, wake.event_id) or {}),
+            **(adapter_await if isinstance(adapter_await, dict) else {}),
+        }
         if not await_data.get("wait_id"):
             identity = f"{cfg.runner_id}:{wake.event_id}".encode("utf-8")
             await_data["wait_id"] = "w_" + hashlib.sha256(identity).hexdigest()[:24]
@@ -644,11 +656,39 @@ def collect_pending(
     return candidates
 
 
+@contextmanager
+def _runner_lock(workspace: Path, cfg: RunnerConfig):
+    from agentbus.restore_lock import _lock, _unlock
+
+    path = runner_state_path(workspace, cfg.runner_id).with_suffix(".lock")
+    ensure_directory(path.parent)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    acquired = False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("runner lock must be a regular file without hard links")
+        _lock(fd, exclusive=True)
+        acquired = True
+        yield
+    finally:
+        try:
+            if acquired:
+                _unlock(fd)
+        finally:
+            os.close(fd)
+
+
 def run_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
-    """Process all currently pending envelopes; tick waits; return result dicts."""
+    """Exclusively process one runner's current envelopes and wait tick."""
     from agentbus.workspace_guard import assert_workspace_supported
 
     assert_workspace_supported(workspace)
+    with _runner_lock(workspace, cfg):
+        return _run_once_locked(workspace, cfg)
+
+
+def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
     done_path = _done_path(workspace, cfg)
     done = load_done_ids(done_path, strict=cfg.intake.mode == "wake_file")
     budget = ChainBudget(
@@ -664,6 +704,7 @@ def run_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
             # Earlier turns can change a later event's status, identity or
             # deadline. Never execute the batch's previously hydrated copy.
             wake = rehydrate_wake(workspace, store, candidate)
+            resume_only = wake is None
             if wake is None:
                 checkpoint = runner_artifact_dir(
                     workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
@@ -683,6 +724,7 @@ def run_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
                     budget=budget,
                     done_path=done_path,
                     done=done,
+                    resume_only=resume_only,
                 )
             )
         # Wait plane: resolve timeouts + fulfillments (lost-wakeup safe)

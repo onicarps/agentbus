@@ -354,6 +354,12 @@ sample under the write lock, avoiding stale-clock rejection after contention.
 
 ### Experimental inbox backup and restore
 
+Task commands use an explicit command-line workspace first, then
+`AGENTBUS_WORKSPACE`. Only when neither is selected do they infer the workspace
+from `--inbox`. A foreign inbox is rejected, not an implicit workspace override.
+Legacy inboxes without `task_audit` cannot be backed up or restored: open the
+live inbox with the current `TaskInbox` to migrate it, then take a new backup.
+
 Paired backups sync both snapshot files and the manifest before returning success;
 on supported POSIX filesystems they also sync the publication directories.
 The staged pair must pass the same
@@ -584,3 +590,31 @@ implemented. Preserve all three and obtain an explicitly authorized, resumable
 migration plan; do not delete the cursor, reset it to zero, or relabel it to
 force startup. Telemetry event UUIDs also depend on the exporter workspace ID,
 so a naive ID replacement changes replay deduplication keys.
+
+### Durable wake recovery boundaries
+
+Wake writers sync newly created ancestor directory entries only as far as the
+workspace/repository anchor, not unrelated system ancestors. Required barriers
+inside that boundary still block on error and are retried.
+
+An invalid durable mailbox entry is atomically moved to
+`<entry>.corrupt-<sha256>`, with exact bytes retained and a structured
+`wake_mailbox_corruption` error naming both paths. The file and directory are
+synced before valid entries continue. A failed quarantine barrier blocks intake
+until retry; evidence is never silently discarded. Quarantined references are
+not completions. Operators must inspect the retained bytes and the authoritative
+event before any explicit redrive. Replaceable legacy slots continue to use
+their separate `.invalid-*` preservation lane.
+
+Each runner holds its own exclusive lock through intake, execution, budget and
+completion accounting. An interrupted done-ledger suffix is retained separately,
+the valid newline-terminated prefix is recovered, and the unfinished completion
+is retried from its turn checkpoint without treating partial digits as done.
+Corruption in earlier complete lines still refuses. A completion checkpoint can
+finish bookkeeping after its source becomes ineligible, but its absence never
+authorizes executing the rejected candidate.
+
+Exec actions persist an in-flight marker before launch. A crash without a
+confirmed outcome leaves the cursor held for explicit reconciliation, not
+automatic execution. This is not an exactly-once external-effects guarantee.
+Webhook-only owner receipts do not let a peer advance while delivery is pending.
