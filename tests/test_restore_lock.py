@@ -13,6 +13,14 @@ from agentbus.store import EventStore
 from agentbus.restore_lock import acquire_exclusive_restore_lock, acquire_shared_restore_lock, release_restore_lock
 
 
+@pytest.fixture(autouse=True)
+def isolate_mutex_errors_from_restore_platform_gate(monkeypatch):
+    # These tests exercise mutex errors/recovery plumbing, not support for
+    # durable Windows restores. The real gate stays covered independently in
+    # test_windows_restore_gate.py, without this fixture.
+    monkeypatch.setattr("agentbus.task_backup._require_restore_durability", lambda: None)
+
+
 @pytest.mark.parametrize("exclusive", [False, True])
 def test_restore_mutex_rejects_hard_links_before_locking(tmp_path, monkeypatch, exclusive):
     from agentbus import restore_lock

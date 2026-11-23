@@ -17,7 +17,7 @@ from agentbus.runner.config import load_runner_config
 from agentbus.runner.loop import run_once
 from agentbus.runner.types import TurnResult
 from agentbus.store import EventStore
-from agentbus.wake_mailbox import enqueue_wake, read_mailbox, write_synced_json
+from agentbus.wake_mailbox import enqueue_wake, read_mailbox
 
 
 @pytest.fixture(scope="module")
@@ -210,7 +210,7 @@ def test_legacy_slot_migrates_before_worker_replaces_it(tmp_path, worker_binary,
     assert wake.exists()
 
 
-@pytest.mark.parametrize("failure", ["unwritable", "corrupt", "invalid_legacy"])
+@pytest.mark.parametrize("failure", ["unwritable", "corrupt"])
 def test_mailbox_errors_are_visible_and_retryable(tmp_path, worker_binary, failure):
     cfg = setup(tmp_path)
     eid = publish(tmp_path, "must not disappear")
@@ -490,11 +490,11 @@ def test_failed_exec_before_write_cannot_consume_unpersisted_wake(tmp_path, work
     worker["on_task"].insert(0, {"exec": {"command": [sys.executable, "-c", "exit(1)"]}})
     path.write_text(yaml.safe_dump(worker))
     result = dispatch(worker_binary, tmp_path, check=False)
-    assert result.returncode != 0
-    assert not (tmp_path / ".agentbus/test.cursor").exists()
-    worker["on_task"].pop(0)
-    path.write_text(yaml.safe_dump(worker))
-    dispatch(worker_binary, tmp_path)
+    # Exec errors remain poison-pill errors, but cannot prevent later required
+    # file wakes from becoming durable. Progression now has a real receipt.
+    assert result.returncode == 0
+    assert (tmp_path / ".agentbus/test.cursor").read_text().strip() == str(eid)
+    assert [r["event_id"] for r in read_mailbox(tmp_path / ".agentbus/WAKE.hermes.json")] == [eid]
     assert [r["event_id"] for r in run_once(tmp_path, cfg)] == [eid]
 
 
@@ -519,12 +519,23 @@ def test_foreign_lease_is_not_a_dispatch_receipt(tmp_path, worker_binary):
     assert result.returncode != 0 and "cursor held" in result.stderr
     assert not (tmp_path / ".agentbus/test.cursor").exists()
     assert run_once(tmp_path, cfg) == []
-    # A real persisted record from the owner permits the peer to advance,
-    # without waiting for execution or treating persistence as completion.
-    enqueue_wake(tmp_path / ".agentbus/WAKE.hermes.json", {"event_id": eid})
-    write_synced_json(tmp_path / ".agentbus/WAKE.hermes.json", {"event_id": eid})
+    # Let the actual owner persist its own receipt. A mailbox entry alone,
+    # especially at the waiting worker's path, cannot represent that owner.
+    config = tmp_path / ".agentbus/worker.yaml"
+    owner = yaml.safe_load(config.read_text())
+    owner["worker_id"] = "other-worker"
+    owner["cursor_path"] = ".agentbus/owner.cursor"
+    owner["on_task"] = [{"write": {"path": ".agentbus/owner-wake.json"}}]
+    config.write_text(yaml.safe_dump(owner))
+    dispatch(worker_binary, tmp_path)
+    owner["worker_id"] = "test-hermes"
+    owner["cursor_path"] = ".agentbus/test.cursor"
+    owner["on_task"] = [{"write": {"path": ".agentbus/WAKE.hermes.json"}}]
+    config.write_text(yaml.safe_dump(owner))
     dispatch(worker_binary, tmp_path)
     assert (tmp_path / ".agentbus/test.cursor").read_text().strip() == str(eid)
+    assert run_once(tmp_path, cfg) == []
+    cfg.intake.wake_file = ".agentbus/owner-wake.json"
     assert [r["event_id"] for r in run_once(tmp_path, cfg)] == [eid]
 
 
@@ -583,6 +594,6 @@ def test_invalid_legacy_event_id_never_executes(tmp_path, event_id):
     wake.write_text(json.dumps({"event_id": event_id, "payload": {
         "from": "agy", "to": "hermes", "summary": "invalid reference",
     }}))
-    with pytest.raises(ValueError, match="invalid legacy wake"):
-        run_once(tmp_path, cfg)
+    assert run_once(tmp_path, cfg) == []
+    assert list(wake.parent.glob(wake.name + ".invalid-*"))
     assert not (tmp_path / ".agentbus/runner.durable-test.done.ids").exists()

@@ -747,10 +747,16 @@ def _reconcile_live_completions(
         )
     if conn.execute("SELECT 1 FROM live.sqlite_master WHERE name='task_restore_completions'").fetchone():
         conn.execute("INSERT OR IGNORE INTO main.task_restore_completions SELECT * FROM live.task_restore_completions")
+    completed_audits: dict[int, list[dict]] = {}
+    # The live audit table need not have a task_id index (old snapshots do
+    # not). One primary-key ordered pass avoids one full scan per DONE task.
+    for audit in conn.execute(
+        "SELECT a.* FROM live.task_audit a JOIN live.task_inbox t ON t.task_id=a.task_id "
+        "WHERE t.status='DONE' ORDER BY a.audit_id"
+    ):
+        completed_audits.setdefault(audit["task_id"], []).append(dict(audit))
     for row in conn.execute("SELECT * FROM live.task_inbox WHERE status='DONE'").fetchall():
-        audits = [dict(audit) for audit in conn.execute(
-            "SELECT * FROM live.task_audit WHERE task_id=? ORDER BY audit_id", (row["task_id"],)
-        )]
+        audits = completed_audits.pop(row["task_id"], [])
         detail = json.dumps({"task": dict(row), "audit": audits}, sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(detail.encode("utf-8")).hexdigest()
         conn.execute(

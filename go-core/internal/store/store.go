@@ -887,6 +887,11 @@ func (s *EventStore) Publish(ctx context.Context, req PublishRequest) (Event, bo
 
 // Poll returns events after sinceID for topic (PUBLISHED only for MVP parity).
 func (s *EventStore) Poll(topic string, sinceID int64, limit int) (PollResult, error) {
+	return s.PollThrough(topic, sinceID, 1<<63-1, limit)
+}
+
+// PollThrough bounds independently polled topics to one drain high-water mark.
+func (s *EventStore) PollThrough(topic string, sinceID, upperID int64, limit int) (PollResult, error) {
 	if s.identityRestricted(topic) {
 		return PollResult{}, fmt.Errorf("403 Forbidden: restricted topic requires AgentID broker")
 	}
@@ -901,9 +906,9 @@ SELECT event_id, topic, producer_id, timestamp, schema_version, payload,
        causation_id, COALESCE(scoped_idempotency_key, idempotency_key), status,
        trace_id, span_id, parent_span_id
 FROM events
-WHERE topic = ? AND event_id > ? AND status = ?
+WHERE topic = ? AND event_id > ? AND event_id <= ? AND status = ?
 ORDER BY event_id ASC
-LIMIT ?`, topic, sinceID, StatusPublished, limit+1)
+LIMIT ?`, topic, sinceID, upperID, StatusPublished, limit+1)
 	if err != nil {
 		return PollResult{}, err
 	}

@@ -2,6 +2,7 @@ package worker
 
 import (
 	"fmt"
+	"github.com/onicarps/agentbus-go/internal/store"
 	"os"
 	"path/filepath"
 	"sync"
@@ -61,10 +62,7 @@ func TestMailboxPreservesLegacyBeforeReplacement(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"event_id":1}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := preserveLegacyWake(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := enqueueWake(path, []byte(`{"event_id":2}`)); err != nil {
+	if err := writeWake(DefaultConfig(), filepath.Dir(path), path, store.Event{EventID: 2}); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(path + ".d")
@@ -72,7 +70,11 @@ func TestMailboxPreservesLegacyBeforeReplacement(t *testing.T) {
 		t.Fatalf("entries=%v err=%v", entries, err)
 	}
 	body, _ := os.ReadFile(path)
-	if string(body) != `{"event_id":1}` {
-		t.Fatal("legacy wake removed or modified")
+	if id, err := wakeID(body); err != nil || id != 2 {
+		t.Fatal("new snapshot not installed")
+	}
+	old, _ := os.ReadFile(filepath.Join(path+".d", "00000000000000000001.json"))
+	if string(old) != `{"event_id":1}` {
+		t.Fatal("legacy body removed or modified")
 	}
 }

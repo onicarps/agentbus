@@ -173,6 +173,10 @@ func (s *Service) drain() (int, error) {
 	}
 	now := time.Now().UTC()
 	matched := 0
+	upper, err := s.store.MaxEventID()
+	if err != nil {
+		return 0, err
+	}
 
 	topics := map[string]struct{}{}
 	for _, r := range s.cfg.Subscribe {
@@ -189,7 +193,7 @@ func (s *Service) drain() (int, error) {
 		var nextTopic string
 		for topic, page := range pages {
 			if len(page) == 0 {
-				res, err := s.store.Poll(topic, cur, 100)
+				res, err := s.store.PollThrough(topic, cur, upper, 100)
 				if err != nil {
 					return matched, err
 				}
@@ -236,7 +240,8 @@ func (s *Service) drain() (int, error) {
 		if !ok {
 			// A lease is not a persistence receipt. Its owner may have
 			// crashed before publishing the mailbox record.
-			if !fileWakesPersisted(s.cfg, s.workspace, ev.EventID) {
+			owner, err := s.leases.Owner(ev.Topic, ev.EventID, role)
+			if err != nil || !ownerWakesPersisted(s.workspace, owner, ev.EventID) {
 				return matched, fmt.Errorf("wake lease busy event_id=%d; cursor held", ev.EventID)
 			}
 			// Same-role peer owns it — advance so we do not stall.
@@ -252,7 +257,7 @@ func (s *Service) drain() (int, error) {
 		dres, err := DispatchWithStore(s.cfg, s.workspace, ev, s.store)
 		if err != nil {
 			var persistence *wakePersistenceError
-			if errors.As(err, &persistence) || !fileWakesPersisted(s.cfg, s.workspace, ev.EventID) {
+			if errors.As(err, &persistence) {
 				// Keep the cursor and the same-owner lease retryable.
 				// A queued reference alone is not successful execution.
 				return matched, err

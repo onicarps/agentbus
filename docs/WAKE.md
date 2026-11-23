@@ -193,14 +193,26 @@ For each configured `on_task.write`, the Go worker:
 3. Atomically refreshes and syncs the legacy snapshot.
 4. Advances its cursor only after persistence. Persistence errors hold the
    cursor and surface in `once`/worker logs; same-owner leases remain retryable.
-   A foreign lease alone cannot advance a file worker: the configured mailbox
-   must contain the persisted record. Competing workers should share the wake
-   path, while independent agents must use distinct paths and lease roles.
+   A foreign lease alone cannot advance a file worker: the lease owner's
+   per-event receipt must name durable file wakes at that owner's paths.
+   Competing same-role workers may use different paths; independent agents
+   still require distinct paths and lease roles.
 
-Subscribed topics are merged in event-ID order before shared cursor advancement.
+Subscribed topics are merged in event-ID order, bounded by one event high-water
+mark sampled before polling any topic, before shared cursor advancement.
 A failure on an earlier topic cannot be hidden by advancing a later topic.
 Existing exec/webhook poison-pill behavior is retained only once all configured
 file records exist, or for webhook/exec-only workers with no file action.
+An exec error does not prevent subsequent required file writes. Successful exec
+actions are checkpointed in `.agentbus/wake-dispatch/<hashed-worker>/<event>.json`
+before moving to later actions, so a failed file-write retry does not repeat
+them. Preserve action configuration while retrying an incomplete dispatch.
+These are observed-result checkpoints, not exactly-once external effects:
+a crash after exec but before its checkpoint remains ambiguous.
+New wake directory entries and their ancestors are synced before progression;
+retries also finish uncertain parent-directory barriers.
+The worker's shared event/lease connection uses durable journaling from startup,
+including when capture is installed later.
 The existing SQLite busy timeout is installed at connection creation, before
 runtime inspection can encounter a concurrent WAL-recovery lock; its configured
 value and platform defaults are unchanged.
@@ -211,7 +223,8 @@ snapshot by event ID. Concurrent arrivals after that snapshot wait for its next
 iteration. This is ordering among available committed records, not a global
 barrier for other writers that have not yet published their records.
 Only IDs come from the mailbox: topic, payload, sender, recipient, causation,
-trace and event timestamp are rehydrated from `events.db`. Non-PUBLISHED events
+trace and event timestamp are rehydrated from `events.db` immediately before
+each turn, not just when collecting the batch. Non-PUBLISHED events
 cannot execute. Protected/strict modes still require verified AgentID events.
 The existing Go refusal to directly poll AgentID-restricted topics when a trust
 root exists is unchanged; this feature does not replace the authenticated broker.
@@ -223,9 +236,12 @@ Mailbox persistence means **pending attention**, never successful execution.
 The existing runner outcomes, ACK/SUSPEND handling and done ledger remain the
 completion/deduplication authority. File runners fail visibly on corrupt budget
 or done state rather than resetting it and silently replaying completed work.
-Done appends and file-runner budget saves are synced. A process crash before the
-done append can still repeat an adapter invocation or its external effects,
-including after a result/ACK was written. This is **at-least-once delivery, not
+Done appends and file-runner budget saves are synced. A durable per-event
+`turn.json` checkpoint precedes post-turn ACK, budget and done bookkeeping.
+Retries of that bookkeeping do not rerun the adapter or charge its event twice.
+Keep checkpoints with the runner budget/done state. A process crash after an
+adapter's effects but before its turn checkpoint can still repeat the invocation
+or its effects. This is **at-least-once delivery, not
 exactly-once execution**; implementations must make their effects idempotent.
 Do not run multiple independent consumers against one runner state/done ledger.
 
@@ -233,18 +249,26 @@ File-mode await resumes use the same mailbox before snapshot replacement.
 Their idempotent mailbox commit precedes `intake_delivered` progress, without
 a pre-delivery marker that could swallow a failed write. Existing webhook
 JSONL intake and its marker protocol are not migrated by this change.
+Default paths use `intake.runtime` before producer identity, matching file
+intake. Older pending wait hints that saved the producer default also deliver
+to the runtime default. Already terminal waits are not automatically replayed.
 
 Migration preserves the current legacy wake and existing runner ID, budget,
 done ledger and worker cursor. It does **not** reset cursors or scan historical
 bus ranges: eligibility and prior completion cannot safely be reconstructed.
 Already overwritten historical wakes need explicit reconciliation and a bounded
 operator redrive policy, not an automatic replay. Standalone audit-mode
-synthetic legacy wakes retain their existing compatibility. A synthetic wake
-copied into the durable mailbox has no persisted bus event to authenticate:
-its original record is retained and logged for reconciliation, not executed.
+synthetic legacy wakes retain their compatibility in a separate
+`<wake-path>.legacy.d` lane when preserved across snapshot replacement.
+Only that migration lane and the original slot retain the audit-mode exception.
+An ordinary mailbox body cannot opt out of store hydration. Protected/strict
+modes reject missing or unauthenticated bus events in every lane.
 
-Malformed/unreadable records, invalid legacy JSON and write failures are not
-silently removed or overwritten. Corrupt records stop file intake visibly;
+Malformed legacy bytes are retained as `<wake-path>.invalid-<sha256>` before
+writers replace the slot; readers report them separately and continue valid
+mailbox records and wait ticks. A failed quarantine write still refuses
+progression. Unreadable files, corrupt durable records and write failures are
+not silently removed or overwritten. Corrupt durable records stop intake visibly;
 missing or unauthorized bus events are logged and retained without marking
 them done. Repair/reconcile the evidence before retrying. Mailboxes are
 append-only, scanned on each drain, and have no automatic retention/compaction.
@@ -525,6 +549,10 @@ verified identity envelope are quarantined, not implicitly authorized; neither
 redrive nor adoption bypasses that rule. Unsigned digest metadata is not an
 authenticated declaration.
 Adoption also checks the retained artifact set before reserving a decision.
+If the original source still exists, redrive may reload repaired source artifacts
+under its source writer reservation when quarantine retained no artifact copy.
+Their entire set must match the original signed declaration. A damaged embedded
+copy, or a pruned source without a valid retained copy, still refuses redrive.
 
 An invalid adoption destination creates no reservation. Once an inbox write may
 have committed, its reservation remains pinned to the same decision and path;

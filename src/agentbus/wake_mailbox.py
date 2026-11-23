@@ -7,6 +7,7 @@ as authenticated event content. The runner rehydrates their IDs from events.db.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import tempfile
@@ -32,11 +33,40 @@ def _event_id(data: Any) -> int:
     return eid
 
 
+def ensure_directory(path: Path, *, mode: int = 0o755) -> None:
+    path.mkdir(mode=mode, parents=True, exist_ok=True)
+    # Also finish barriers left uncertain by a prior failed mkdir/fsync.
+    # Syncing only the leaf cannot persist newly created ancestors.
+    for directory in (path, *path.parents):
+        if directory.parent != directory:
+            sync_directory(directory.parent)
+
+
+def quarantine_legacy_wake(path: Path, body: bytes) -> None:
+    """Retain invalid bytes without renaming a concurrently replaced slot."""
+    destination = path.with_name(path.name + ".invalid-" + hashlib.sha256(body).hexdigest())
+    ensure_directory(path.parent)
+    fd, name = tempfile.mkstemp(prefix=".wake-", suffix=".tmp", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(body)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.link(temporary, destination)
+        except FileExistsError:
+            if destination.read_bytes() != body:
+                raise ValueError(f"conflicting legacy quarantine {destination}")
+        sync_directory(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def enqueue_wake(path: Path, body: dict[str, Any]) -> None:
     eid = _event_id(body)
     directory = Path(str(path) + ".d")
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    sync_directory(directory.parent)
+    ensure_directory(directory, mode=0o700)
     destination = directory / f"{eid:020d}.json"
     fd, name = tempfile.mkstemp(prefix=".wake-", suffix=".tmp", dir=directory)
     temporary = Path(name)
@@ -57,15 +87,24 @@ def enqueue_wake(path: Path, body: dict[str, Any]) -> None:
 
 def preserve_legacy_wake(path: Path) -> None:
     try:
-        body = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
     except FileNotFoundError:
         return
-    enqueue_wake(path, json.loads(body))
+    try:
+        body = json.loads(raw)
+        _event_id(body)
+    except (ValueError, UnicodeError):
+        quarantine_legacy_wake(path, raw)
+        return
+    # A distinct filesystem lane retains audit-mode synthetic compatibility.
+    # A field in an ordinary mailbox body cannot grant that exception.
+    enqueue_wake(Path(str(path) + ".legacy"), body)
+    enqueue_wake(path, body)
 
 
 def write_synced_json(path: Path, body: dict[str, Any]) -> None:
     """Atomically replace a JSON snapshot and sync its file and directory."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_directory(path.parent)
     fd, name = tempfile.mkstemp(prefix=".wake-", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
     try:

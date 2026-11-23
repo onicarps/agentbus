@@ -84,13 +84,23 @@ def deliver_resume_intake(
 
     # Always write classical WAKE.<producer>.json (wake_file runners + fallback)
     wake_path = _confine_to_workspace(
-        workspace, hint.get("wake_file"), f".agentbus/WAKE.{producer}.json"
+        workspace, hint.get("wake_file"), f".agentbus/WAKE.{hint.get('runtime') or producer}.json"
     )
-    wake_path.parent.mkdir(parents=True, exist_ok=True)
-    if hint.get("mode") == "wake_file":
-        preserve_legacy_wake(wake_path)
-        enqueue_wake(wake_path, wake_body)
-    write_synced_json(wake_path, wake_body)
+    paths = [wake_path]
+    if (hint.get("mode") == "wake_file" and hint.get("runtime")
+            and hint.get("wake_file") == f".agentbus/WAKE.{producer}.json"):
+        # Older registrations saved the producer default even when their
+        # reader used runtime. Keep that path and also deliver to the reader.
+        runtime_path = _confine_to_workspace(
+            workspace, None, f".agentbus/WAKE.{hint['runtime']}.json"
+        )
+        if runtime_path not in paths:
+            paths.append(runtime_path)
+    for path in paths:
+        if hint.get("mode") == "wake_file":
+            preserve_legacy_wake(path)
+            enqueue_wake(path, wake_body)
+        write_synced_json(path, wake_body)
 
     # Append queue record when runtime known (webhook_queue runners)
     runtime = hint.get("runtime") or producer

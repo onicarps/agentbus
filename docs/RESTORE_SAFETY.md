@@ -156,6 +156,10 @@ their separate durable-journal requirement.
 
 ## Paired backup consistency and startup
 
+Completion reconciliation reads live audits in one audit-ID-ordered pass, rather
+than rescanning the audit table for every completed task. Audit order and retained
+completion evidence are unchanged; this also works with pre-index snapshots.
+
 Use the inbox that contains the source's acknowledged deliveries. Backup and
 restore preflight require every DELIVERED key to have a matching inbox envelope
 and digest, including when source retention has compacted the envelope. Adopted

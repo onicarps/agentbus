@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -51,19 +52,53 @@ func Dispatch(cfg *Config, workspace string, ev store.Event) (DispatchResult, er
 // DispatchWithStore is Dispatch plus optional EventStore for dead-letter escalate.
 func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.EventStore) (DispatchResult, error) {
 	var res DispatchResult
+	progress, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
+	if err != nil {
+		return res, &wakePersistenceError{err}
+	}
+	encoded, err := json.Marshal(cfg.OnTask)
+	if err != nil {
+		return res, err
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(encoded))
+	if progress.Actions != "" && progress.Actions != digest {
+		return res, &wakePersistenceError{fmt.Errorf("wake action configuration changed; reconcile event_id=%d", ev.EventID)}
+	}
+	progress.Actions = digest
+	if progress.Complete && fileWakesPersisted(cfg, workspace, ev.EventID) {
+		return progress.Result, progress.execError()
+	}
 	wroteFile := false
-	for _, action := range cfg.OnTask {
+	for index, action := range cfg.OnTask {
 		if action.Write != nil {
 			if err := writeWake(cfg, workspace, action.Write.Path, ev); err != nil {
 				return res, &wakePersistenceError{err}
 			}
 			wroteFile = true
 		}
-		if action.Exec != nil && len(action.Exec.Command) > 0 {
-			if err := runExec(workspace, action.Exec, ev); err != nil {
-				return res, err
+		if action.Exec != nil && len(action.Exec.Command) > 0 && progress.ExecError == "" {
+			key := fmt.Sprint(index)
+			if !progress.Executed[key] {
+				if err := runExec(workspace, action.Exec, ev); err != nil {
+					progress.ExecError = fmt.Sprintf("exec action %d failed", index)
+				} else {
+					progress.Executed[key] = true
+				}
+				if err := saveWakeProgress(workspace, progress); err != nil {
+					return res, &wakePersistenceError{err}
+				}
 			}
 		}
+	}
+	progress.Paths = nil
+	for _, action := range cfg.OnTask {
+		if action.Write != nil {
+			progress.Paths = append(progress.Paths, action.Write.Path)
+		}
+	}
+	progress.FilesPersisted = true
+	if err := saveWakeProgress(workspace, progress); err != nil {
+		return res, &wakePersistenceError{err}
 	}
 
 	// Dual-signal: webhook is additive push for Hermes/Factory runtimes.
@@ -79,11 +114,19 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 				return res, fmt.Errorf("webhook: %w", err)
 			}
 			// File wake landed — cursor may advance; count fail for metrics.
-			return res, nil
+			progress.Complete, progress.Result = true, res
+			if err := saveWakeProgress(workspace, progress); err != nil {
+				return res, &wakePersistenceError{err}
+			}
+			return res, progress.execError()
 		}
 		res.WebhookOK = true
 	}
-	return res, nil
+	progress.Complete, progress.Result = true, res
+	if err := saveWakeProgress(workspace, progress); err != nil {
+		return res, &wakePersistenceError{err}
+	}
+	return res, progress.execError()
 }
 
 func makeWakeFile(cfg *Config, ev store.Event) WakeFile {
@@ -265,7 +308,7 @@ func resolveWebhookToken(cfg *Config) string {
 
 func writeWake(cfg *Config, workspace, rel string, ev store.Event) error {
 	path := ResolvePath(workspace, rel)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := ensureWakeDir(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
 	wf := makeWakeFile(cfg, ev)

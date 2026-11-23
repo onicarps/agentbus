@@ -1,12 +1,56 @@
 package worker
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 )
+
+func ensureWakeDir(path string, mode os.FileMode) error {
+	if err := os.MkdirAll(path, mode); err != nil {
+		return err
+	}
+	// Complete uncertain barriers from earlier interrupted attempts too.
+	for current := filepath.Clean(path); ; current = filepath.Dir(current) {
+		parent := filepath.Dir(current)
+		if parent == current {
+			return nil
+		}
+		if err := syncWakeDir(parent); err != nil {
+			return err
+		}
+	}
+}
+
+func writeWakeBytes(path string, body []byte) error {
+	if err := ensureWakeDir(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".wake-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(body); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncWakeDir(filepath.Dir(path))
+}
 
 // A mailbox is scoped to the configured wake path, never to a shared role.
 // Records are immutable, atomically linked and synced before cursor progression.
@@ -44,10 +88,7 @@ func enqueueWake(path string, body []byte) error {
 		return err
 	}
 	dir := path + ".d"
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	if err := syncWakeDir(filepath.Dir(dir)); err != nil {
+	if err := ensureWakeDir(dir, 0o700); err != nil {
 		return err
 	}
 	dest := filepath.Join(dir, fmt.Sprintf("%020d.json", id))
@@ -93,6 +134,13 @@ func preserveLegacyWake(path string) error {
 		return nil
 	}
 	if err != nil {
+		return err
+	}
+	if _, err := wakeID(body); err != nil {
+		// Keep the bytes, not a rename of a slot a peer might have replaced.
+		return writeWakeBytes(fmt.Sprintf("%s.invalid-%x", path, sha256.Sum256(body)), body)
+	}
+	if err := enqueueWake(path+".legacy", body); err != nil {
 		return err
 	}
 	return enqueueWake(path, body)

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 
 from agentbus.identity import configured as identity_configured, load_trust_state
 from agentbus.runner.types import WakeEnvelope
-from agentbus.wake_mailbox import read_mailbox, sync_directory
+from agentbus.wake_mailbox import ensure_directory, quarantine_legacy_wake, read_mailbox, sync_directory
 
 if TYPE_CHECKING:
     from agentbus.store import EventStore
@@ -40,7 +40,7 @@ def load_done_ids(path: Path, *, strict: bool = False) -> set[int]:
 
 
 def append_done_id(path: Path, event_id: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_directory(path.parent)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(f"{event_id}\n")
         fh.flush()
@@ -179,16 +179,26 @@ def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
         if env is not None and env.event_id not in done:
             env.source = "wake_mailbox"
             pending[env.event_id] = env
+    for record in read_mailbox(Path(str(path) + ".legacy")):
+        env = envelope_from_wake_file(record)
+        if env is not None and env.event_id not in done:
+            env.source = "legacy_wake"
+            pending[env.event_id] = env
     # Legacy-only audit-mode synthetic wakes retain their original compatibility.
     try:
-        body = path.read_text(encoding="utf-8")
+        body = path.read_bytes()
     except FileNotFoundError:
         legacy = None
     else:
-        data = json.loads(body)
-        if not isinstance(data, dict) or (legacy := envelope_from_wake_file(data)) is None:
-            raise ValueError(f"invalid legacy wake {path}")
-        if legacy.event_id in done:
+        try:
+            data = json.loads(body)
+            if not isinstance(data, dict) or (legacy := envelope_from_wake_file(data)) is None:
+                raise ValueError(f"invalid legacy wake {path}")
+        except (ValueError, UnicodeError):
+            quarantine_legacy_wake(path, body)
+            logging.getLogger("agentbus.runner").error("invalid legacy wake retained separately: %s", path)
+            legacy = None
+        if legacy is not None and legacy.event_id in done:
             legacy = None
     if legacy is not None:
         pending.setdefault(legacy.event_id, legacy)

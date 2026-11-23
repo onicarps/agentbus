@@ -1,0 +1,73 @@
+package worker
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// Progress records checkpoint observed action results, not external exactly-once
+// effects. A crash between exec and this receipt still needs reconciliation.
+type wakeProgress struct {
+	Owner          string          `json:"owner"`
+	EventID        int64           `json:"event_id"`
+	Actions        string          `json:"actions"`
+	Executed       map[string]bool `json:"executed"`
+	ExecError      string          `json:"exec_error"`
+	Paths          []string        `json:"paths"`
+	FilesPersisted bool            `json:"files_persisted"`
+	Complete       bool            `json:"complete"`
+	Result         DispatchResult  `json:"result"`
+}
+
+func wakeProgressPath(workspace, owner string, eventID int64) string {
+	return filepath.Join(workspace, ".agentbus", "wake-dispatch",
+		fmt.Sprintf("%x", sha256.Sum256([]byte(owner))), fmt.Sprintf("%020d.json", eventID))
+}
+
+func loadWakeProgress(workspace, owner string, eventID int64) (*wakeProgress, error) {
+	p := &wakeProgress{Owner: owner, EventID: eventID, Executed: map[string]bool{}}
+	body, err := os.ReadFile(wakeProgressPath(workspace, owner, eventID))
+	if os.IsNotExist(err) {
+		return p, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(body, p); err != nil {
+		return nil, err
+	}
+	if p.Owner != owner || p.EventID != eventID || p.Executed == nil {
+		return nil, fmt.Errorf("invalid wake dispatch receipt event_id=%d", eventID)
+	}
+	return p, nil
+}
+
+func saveWakeProgress(workspace string, p *wakeProgress) error {
+	body, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return writeWakeBytes(wakeProgressPath(workspace, p.Owner, p.EventID), body)
+}
+
+func (p *wakeProgress) execError() error {
+	if p.ExecError != "" {
+		return fmt.Errorf("%s", p.ExecError)
+	}
+	return nil
+}
+
+func ownerWakesPersisted(workspace, owner string, eventID int64) bool {
+	p, err := loadWakeProgress(workspace, owner, eventID)
+	if err != nil || !p.FilesPersisted {
+		return false
+	}
+	cfg := &Config{WorkerID: owner}
+	for _, path := range p.Paths {
+		cfg.OnTask = append(cfg.OnTask, OnTaskAction{Write: &WriteAction{Path: path}})
+	}
+	return fileWakesPersisted(cfg, workspace, eventID)
+}

@@ -835,6 +835,7 @@ def _route_pending_locked(
 
 def _validate_quarantine_body(
     body: str, digest: str, event_id: int, recipient: str, original: str,
+    *, source_artifacts: list[dict] | None = None,
 ) -> dict:
     """Check the retained receipt, not a newly hashed replacement of it."""
     if not isinstance(body, str) or hashlib.sha256(body.encode("utf-8")).hexdigest() != digest:
@@ -865,7 +866,12 @@ def _validate_quarantine_body(
                 or signed.get("payload") != {key: value for key, value in payload.items() if key != "artifacts"}):
             raise ValueError("quarantine immutable identity mismatch")
     if not _artifact_set_matches(envelope, payload.get("artifacts", [])):
-        raise ValueError("artifact_digest_mismatch")
+        # A capture quarantined for absent source artifacts has no embedded
+        # copy. Permit repair only from a still-live source under the caller's
+        # writer reservation. Never replace a damaged retained artifact set.
+        if ("artifacts" in payload or source_artifacts is None
+                or not _artifact_set_matches(envelope, source_artifacts)):
+            raise ValueError("artifact_digest_mismatch")
     return envelope
 
 
@@ -896,7 +902,17 @@ def redrive_quarantined(
         if row is None:
             _commit(connection)
             return False
-        _validate_quarantine_body(row[0], row[1], event_id, recipient, row[2])
+        source_artifacts = None
+        if connection.execute("SELECT 1 FROM events WHERE event_id=?", (event_id,)).fetchone():
+            source_artifacts = [
+                {"type": artifact[0], "name": artifact[1], "content": artifact[2]}
+                for artifact in connection.execute(
+                    "SELECT type,name,content_blob FROM artifacts WHERE event_id=? ORDER BY id", (event_id,)
+                )
+            ]
+        _validate_quarantine_body(
+            row[0], row[1], event_id, recipient, row[2], source_artifacts=source_artifacts,
+        )
         cursor = connection.execute(
             "UPDATE inbox_outbox SET state='PENDING', envelope_json=COALESCE((SELECT envelope_json FROM inbox_outbox_quarantine q WHERE q.event_id=inbox_outbox.event_id AND q.recipient=inbox_outbox.recipient),envelope_json) WHERE event_id=? AND recipient=? AND state IN ('QUARANTINE','QUARANTINED_DETACHED') AND EXISTS (SELECT 1 FROM inbox_outbox_quarantine q WHERE q.event_id=inbox_outbox.event_id AND q.recipient=inbox_outbox.recipient AND q.resolution='OPEN') AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption a WHERE a.event_id=inbox_outbox.event_id AND a.recipient=inbox_outbox.recipient)",
             (event_id, recipient),

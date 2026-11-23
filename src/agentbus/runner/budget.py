@@ -15,6 +15,7 @@ class ChainBudget:
         self.max_turns = max_turns
         self.strict = strict
         self._counts: dict[str, int] = {}
+        self._charged: dict[str, str] = {}
         self._load()
 
     def _load(self) -> None:
@@ -34,10 +35,14 @@ class ChainBudget:
             raise ValueError(f"corrupt runner chain budget {self.path}")
         if isinstance(chains, dict):
             self._counts = {str(k): int(v) for k, v in chains.items()}
+        charged = data.get("charged_events", {}) if isinstance(data, dict) else {}
+        if not isinstance(charged, dict) or any(not isinstance(v, str) for v in charged.values()):
+            raise ValueError(f"corrupt runner charged-event ledger {self.path}")
+        self._charged = charged
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload: dict[str, Any] = {"chains": self._counts}
+        payload: dict[str, Any] = {"chains": self._counts, "charged_events": self._charged}
         if self.strict:
             write_synced_json(self.path, payload)
             return
@@ -55,7 +60,15 @@ class ChainBudget:
     def would_exceed(self, chain_key: str) -> bool:
         return self.remaining(chain_key) <= 0
 
-    def record(self, chain_key: str) -> int:
-        self._counts[chain_key] = self._counts.get(chain_key, 0) + 1
+    def record(self, chain_key: str, *, event_id: int | None = None) -> int:
+        key = str(event_id) if event_id is not None else None
+        if key in self._charged and self._charged[key] != chain_key:
+            raise ValueError("runner completion chain mismatch")
+        if key is None or key not in self._charged:
+            self._counts[chain_key] = self._counts.get(chain_key, 0) + 1
+            if key is not None:
+                self._charged[key] = chain_key
+        # Repeat the persistence barrier even if the last replace succeeded
+        # but its directory fsync raised.
         self.save()
         return self._counts[chain_key]

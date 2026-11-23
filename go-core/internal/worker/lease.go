@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,6 +18,20 @@ type LeaseStore struct {
 
 func NewLeaseStore(db *sql.DB, workspace string) (*LeaseStore, error) {
 	ls := &LeaseStore{db: db, workspace: workspace}
+	// The worker also writes leases, not only events. Keep this connection
+	// durable before Python can install capture during its lifetime.
+	var journal string
+	if err := db.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(journal, "OFF") || strings.EqualFold(journal, "MEMORY") {
+		if err := db.QueryRow("PRAGMA journal_mode=DELETE").Scan(&journal); err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(journal, "DELETE") {
+			return nil, fmt.Errorf("worker leases require durable journaling, got %s", journal)
+		}
+	}
 	_, err := db.Exec(`
 CREATE TABLE IF NOT EXISTS leases (
   lease_id TEXT PRIMARY KEY,
@@ -29,6 +44,13 @@ CREATE INDEX IF NOT EXISTS idx_leases_resource ON leases(resource);
 CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at);
 `)
 	return ls, err
+}
+
+func (ls *LeaseStore) Owner(topic string, eventID int64, role string) (string, error) {
+	var owner string
+	err := ls.db.QueryRow("SELECT owner_id FROM leases WHERE resource=?",
+		ls.resourcePath(topic, eventID, role)).Scan(&owner)
+	return owner, err
 }
 
 func (ls *LeaseStore) resourcePath(topic string, eventID int64, role string) string {

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import time
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,7 @@ from agentbus.runner.wait_store import (
 )
 from agentbus.runner.wait_tick import register_wait_from_await_drop, tick_waits
 from agentbus.store import EventStore
+from agentbus.wake_mailbox import write_synced_json
 
 log = logging.getLogger("agentbus.runner")
 
@@ -84,7 +87,7 @@ def _intake_hint(cfg: RunnerConfig) -> dict[str, Any]:
         "mode": cfg.intake.mode,
         "runtime": cfg.intake.runtime,
         "queue_path": cfg.intake.queue_path,
-        "wake_file": cfg.intake.wake_file or f".agentbus/WAKE.{cfg.producer_id}.json",
+        "wake_file": cfg.intake.wake_file or f".agentbus/WAKE.{cfg.intake.runtime or cfg.producer_id}.json",
     }
 
 
@@ -150,7 +153,8 @@ def wake_received_at(wake: WakeEnvelope) -> datetime | None:
     authoritative = raw.get("event")
     if isinstance(authoritative, dict):
         received = authoritative.get("timestamp")
-        return _parse_iso_utc(received) if isinstance(received, str) else None
+        if isinstance(received, str):
+            return _parse_iso_utc(received)
     candidates: list[Any] = [
         raw.get("received_at"),
         raw.get("woken_at"),
@@ -322,8 +326,20 @@ def process_envelope(
     if wake.event_id in done:
         return {"event_id": wake.event_id, "status": "already_done"}
 
+    checkpoint = runner_artifact_dir(
+        workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
+        wake.event_id, fallback_runner_id=cfg.runner_id,
+    ) / "turn.json"
+    try:
+        completed = json.loads(checkpoint.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        completed = None
+    if completed is not None:
+        if completed["runner_id"] != cfg.runner_id or completed["wake"]["event_id"] != wake.event_id:
+            raise ValueError("runner completion identity mismatch")
+        wake = WakeEnvelope(**completed["wake"])
     skip = should_skip(wake, cfg)
-    if skip:
+    if skip and completed is None:
         append_done_id(done_path, wake.event_id)
         done.add(wake.event_id)
         log.info("skip event_id=%s reason=%s", wake.event_id, skip)
@@ -334,7 +350,10 @@ def process_envelope(
     # wakes often carry synthetic IDs that are not store event_ids. Captured
     # before the adapter so events concurrent with the turn still fulfill.
     scan_from_event_id = store.latest_event_id()
-    if budget.would_exceed(chain):
+    if completed is not None:
+        result = TurnResult(**completed["result"])
+        scan_from_event_id = completed["scan_from_event_id"]
+    elif budget.would_exceed(chain):
         result = TurnResult(
             ok=False,
             summary=(
@@ -391,6 +410,19 @@ def process_envelope(
         except Exception:  # telemetry must never break runner execution
             log.exception("runner telemetry hook failed event_id=%s", wake.event_id)
 
+    # A post-turn bookkeeping retry must not invoke the adapter again. This
+    # checkpoint precedes ACK, budget and done-ledger writes, all retryable.
+    if result.status == "suspended":
+        detail = dict(result.detail or {})
+        await_data = {**(load_await_drop(workspace, wake.event_id) or {}), **detail.get("await", {})}
+        if not await_data.get("wait_id"):
+            identity = f"{cfg.runner_id}:{wake.event_id}".encode("utf-8")
+            await_data["wait_id"] = "w_" + hashlib.sha256(identity).hexdigest()[:24]
+        result.detail = {**detail, "await": await_data}
+    write_synced_json(checkpoint, {
+        "runner_id": cfg.runner_id, "wake": asdict(wake),
+        "result": asdict(result), "scan_from_event_id": scan_from_event_id,
+    })
     reply_to = wake.from_agent or "agy"
     if not reply_to or reply_to == cfg.producer_id:
         reply_to = wake.from_agent or "all"
@@ -450,6 +482,13 @@ def process_envelope(
                     detail=result.detail,
                 )
 
+        # Registration can finalize the turn as an error. Record that decision
+        # before ACK/budget so a bookkeeping retry cannot create another wait
+        # and publish a second, differently keyed companion acknowledgement.
+        write_synced_json(checkpoint, {
+            "runner_id": cfg.runner_id, "wake": asdict(wake),
+            "result": asdict(result), "scan_from_event_id": scan_from_event_id,
+        })
         if result.status == "suspended":
             # Persist the finalized suspended record (matches the published ACK).
             _write_run_log(workspace, cfg, wake, result)
@@ -476,7 +515,7 @@ def process_envelope(
                     pub.get("path"),
                     pub.get("error"),
                 )
-                budget.record(chain)
+                budget.record(chain, event_id=wake.event_id)
                 append_done_id(done_path, wake.event_id)
                 done.add(wake.event_id)
                 return {
@@ -494,8 +533,7 @@ def process_envelope(
             event = pub["event"]
             duplicate = bool(pub.get("duplicate"))
             # Suspend turn counts as 1 (LLM already ran); idle wait = 0
-            if not duplicate:
-                budget.record(chain)
+            budget.record(chain, event_id=wake.event_id)
             append_done_id(done_path, wake.event_id)
             done.add(wake.event_id)
             return {
@@ -518,7 +556,7 @@ def process_envelope(
     # v0.16.1 busy-wait circuit breaker: adapter/LLM signalled CHAIN_BREAK /
     # TERMINAL_IDLE / NO-OP — mark done + budget but do not publish companion ACK.
     if result.suppress_ack:
-        budget.record(chain)
+        budget.record(chain, event_id=wake.event_id)
         append_done_id(done_path, wake.event_id)
         done.add(wake.event_id)
         log.info(
@@ -557,7 +595,7 @@ def process_envelope(
             pub.get("path"),
             pub.get("error"),
         )
-        budget.record(chain)
+        budget.record(chain, event_id=wake.event_id)
         append_done_id(done_path, wake.event_id)
         done.add(wake.event_id)
         return {
@@ -576,8 +614,7 @@ def process_envelope(
     duplicate = bool(pub.get("duplicate"))
 
     # Count every executed turn (success or error) toward chain budget.
-    if not duplicate:
-        budget.record(chain)
+    budget.record(chain, event_id=wake.event_id)
 
     append_done_id(done_path, wake.event_id)
     done.add(wake.event_id)
@@ -604,11 +641,7 @@ def collect_pending(
         candidates = read_file_intake(_wake_file_path(workspace, cfg), done)
     else:
         raise ValueError(f"unsupported intake mode {cfg.intake.mode}")
-    return [
-        hydrated
-        for candidate in candidates
-        if (hydrated := rehydrate_wake(workspace, store, candidate)) is not None
-    ]
+    return candidates
 
 
 def run_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
@@ -627,7 +660,20 @@ def run_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
     store = EventStore(workspace)
     try:
         pending = collect_pending(workspace, cfg, done, store)
-        for wake in pending:
+        for candidate in pending:
+            # Earlier turns can change a later event's status, identity or
+            # deadline. Never execute the batch's previously hydrated copy.
+            wake = rehydrate_wake(workspace, store, candidate)
+            if wake is None:
+                checkpoint = runner_artifact_dir(
+                    workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
+                    candidate.event_id, fallback_runner_id=cfg.runner_id,
+                ) / "turn.json"
+                if not checkpoint.is_file():
+                    continue
+                # Only finish an already recorded turn, never invoke an
+                # adapter for an event which is no longer executable.
+                wake = candidate
             results.append(
                 process_envelope(
                     workspace,
