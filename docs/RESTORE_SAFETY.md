@@ -60,6 +60,25 @@ work completed without a durable DONE receipt, or work whose evidence has been
 lost outside the retained database pair. Application-level idempotency remains
 necessary.
 
+## Task fences across repeated restores
+
+Restore carries forward per-task fence high-water marks in
+`task_restore_fences`, even for task IDs absent from the installed snapshot.
+Reinstating an older READY task cannot recycle a previously issued worker
+fence. The private staged inbox merges both databases' retained history and
+current task fences before the existing lease invalidation and completion
+reconciliation. This metadata follows the same paired journal, digest,
+rollback and recovery protocol, and is included in subsequent backups.
+It has no task foreign key or automatic retention; deleting a task must not
+erase its fence history while older snapshots can reinstate it.
+
+Older inboxes and snapshots acquire this metadata during an upgraded restore,
+without resetting the task schema version, identity or sequences. This cannot
+reconstruct fences already lost through a pre-upgrade restore that removed
+their last record. Reconcile and retire those old workers before restoring
+such history. Fence validation does not stop external side effects already
+in progress.
+
 Cross-workspace restore keeps the destination clock sample, recovery generation
 and rollback watermark, not the snapshot's unrelated clock history. This also
 applies when the destination has only part of the clock guard, or no accepted
@@ -166,7 +185,12 @@ poll, with durable cursor progress; contention during cursor persistence keeps
 the last committed cursor and does not discard queued notices or abort the
 unrelated topic read. Other persistence errors still propagate.
 Expired approval requests remain stored for expiry retry but do not occupy live
-review pages. Approval starts its SLA from a fresh clock sample after writer
+review pages. Pending requests with approval deadlines, future or elapsed, pin
+the ordered retention suffix until approval or rejection commits. This also
+protects expiry retries when authorization or durable notice publication is
+unavailable. Legacy pending rows without a deadline keep their existing
+retention policy.
+Approval starts its SLA from a fresh clock sample after writer
 reservation, also used for the approval-TTL check. Claim acquisition compares a
 bound source's observed SLA deadline with its final effective clock without
 invalidating an already active legitimate claim.

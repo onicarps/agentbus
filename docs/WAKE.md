@@ -455,6 +455,13 @@ acknowledgement together, so a crash followed by event retention cannot
 republish a newly acknowledged notice. Failed insertion retains the intent.
 Retention also pins any still-retained pre-upgrade notice whose intent has not
 been acknowledged, allowing retry to reconcile it without republication.
+An idempotency-key duplicate is acknowledged only after its persisted event is
+re-read and authenticated under the ACK writer reservation and matches the
+expected producer, topic, schema, causal source, payload and published status.
+A conflict keeps the intent queued and logs an expiry-notice conflict; do not
+delete or rewrite the signed event to force reconciliation. Pending approval
+sources with a deadline also pin retention until their transition commits,
+including when expiry authorization is temporarily unavailable.
 Capture installation, routing and adoption check the source connection's actual
 journal mode against the WAL runtime guard before source writes. Rollback modes
 remain usable, and the explicit development environment override remains available.

@@ -859,9 +859,35 @@ def _preserve_live_inbox_sequence(
                     "INSERT INTO main.task_clock SELECT id,high_water_ms FROM live.task_clock WHERE id=1 "
                     f"ON CONFLICT(id) DO UPDATE SET high_water_ms={merge}"
                 )
+            # A later snapshot can reinstate an ID removed by an earlier
+            # restore. Retain its issued fence even while no task row exists.
+            # This is restore metadata, seeded lazily for older snapshots.
+            conn.execute("""CREATE TABLE IF NOT EXISTS main.task_restore_fences (
+                task_id INTEGER PRIMARY KEY CHECK(task_id > 0),
+                fence INTEGER NOT NULL CHECK(typeof(fence)='integer' AND fence >= 0))""")
             conn.execute(
-                "UPDATE main.task_inbox SET fence=MAX(fence, COALESCE("
-                "(SELECT fence FROM live.task_inbox WHERE task_id=main.task_inbox.task_id), fence))"
+                "CREATE TRIGGER IF NOT EXISTS main.task_restore_fences_no_delete "
+                "BEFORE DELETE ON task_restore_fences "
+                "BEGIN SELECT RAISE(ABORT, 'restore fence history is retained'); END"
+            )
+            conn.execute(
+                "CREATE TRIGGER IF NOT EXISTS main.task_restore_fences_no_lower "
+                "BEFORE UPDATE ON task_restore_fences "
+                "WHEN NEW.task_id != OLD.task_id OR NEW.fence < OLD.fence "
+                "BEGIN SELECT RAISE(ABORT, 'restore fence history is monotonic'); END"
+            )
+            sources = ["live.task_inbox", "main.task_inbox"]
+            if "task_restore_fences" in live_tables:
+                sources.append("live.task_restore_fences")
+            for source in sources:
+                conn.execute(
+                    f"INSERT INTO main.task_restore_fences(task_id,fence) "
+                    f"SELECT task_id,fence FROM {source} WHERE 1 "
+                    "ON CONFLICT(task_id) DO UPDATE SET fence=MAX(fence,excluded.fence)"
+                )
+            conn.execute(
+                "UPDATE main.task_inbox SET fence=MAX(fence, "
+                "(SELECT fence FROM main.task_restore_fences WHERE task_id=main.task_inbox.task_id))"
             )
             for name in ("task_inbox", "task_audit"):
                 high = conn.execute(

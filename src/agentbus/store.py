@@ -663,6 +663,10 @@ class EventStore:
                     event_id = int(row["event_id"])
                     if row["timestamp"] >= cutoff_str or (pinned is not None and event_id >= pinned):
                         break
+                    # Until approval/rejection commits, a timed pending source
+                    # is itself the durable record for a deferred expiry retry.
+                    if row["status"] == STATUS_PENDING and row["pending_until"] is not None:
+                        break
                     # A captured delivery may already be acknowledged without
                     # its unresolved SLA being materialized in the terminal ledger.
                     # Keep the ordered source prefix until that outcome commits.
@@ -836,6 +840,9 @@ class EventStore:
         class _NoticeAlreadyAcknowledged(Exception):
             pass
 
+        class _ExpiryNoticeConflict(Exception):
+            pass
+
         def acknowledge(event_id: int) -> None:
             # Called under publish's writer reservation, before insertion. Both
             # changes roll back on any insert/nonce/hash/commit failure.
@@ -850,9 +857,10 @@ class EventStore:
 
         for row in rows:
             try:
-                _, duplicate = self.publish(
+                payload = json.loads(row["payload"])
+                event, duplicate = self.publish(
                     topic="okf/handoff", producer_id="hitl", schema_version=row["schema_version"],
-                    payload=json.loads(row["payload"]), causation_id=row["event_id"],
+                    payload=payload, causation_id=row["event_id"],
                     idempotency_key=f"hitl-expiry-notice:{row['event_id']}",
                     skip_intercept=True, skip_rbac=True,
                     _before_insert=lambda: acknowledge(row["event_id"]),
@@ -862,6 +870,17 @@ class EventStore:
                     # idempotency winner) without inserting a second event.
                     self._conn.execute("BEGIN IMMEDIATE")
                     self._require_durable_capture()
+                    # The key alone proves neither delivery nor notice identity.
+                    # Re-read and authenticate under the ACK writer reservation.
+                    retained = self._conn.execute(
+                        "SELECT * FROM events WHERE event_id=?", (event.event_id,),
+                    ).fetchone()
+                    notice = self._authoritative_event_from_row(retained) if retained is not None else None
+                    if (notice is None or notice.topic != "okf/handoff" or notice.producer_id != "hitl"
+                            or notice.schema_version != row["schema_version"]
+                            or notice.causation_id != row["event_id"] or notice.payload != payload
+                            or notice.status != STATUS_PUBLISHED):
+                        raise _ExpiryNoticeConflict
                     acknowledge(row["event_id"])
                     self._conn.commit()
             except _NoticeAlreadyAcknowledged:
