@@ -1383,7 +1383,7 @@ class EventStore:
         # Prune is best-effort; lock on prune must not fail a successful insert.
         try:
             self.prune_expired()
-        except (sqlite3.OperationalError, sqlite3.IntegrityError) as exc:
+        except (sqlite3.OperationalError, sqlite3.IntegrityError, DurableJournalRequiredError) as exc:
             logging.getLogger(__name__).warning("Post-commit retention deferred: %s", exc)
         row = self._conn.execute(
             "SELECT * FROM events WHERE event_id = ?", (event_id,)
@@ -1573,7 +1573,7 @@ class EventStore:
 
     def review_pending(self, topic: str | None = None, limit: int = 50) -> list[dict]:
         self.expire_pending()
-        self.expire_sla_breaches()
+        self.expire_sla_breaches(_defer_notice_errors=True)
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if topic:
             rows = self._conn.execute(

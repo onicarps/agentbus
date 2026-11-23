@@ -8,7 +8,7 @@ import pytest
 
 from agentbus import task_outbox
 from agentbus.schemas import DEAD_LETTER_TOPIC, validate_payload
-from agentbus.store import STATUS_PUBLISHED, STATUS_TIMEOUT_FAILED, EventStore
+from agentbus.store import DurableJournalRequiredError, STATUS_PUBLISHED, STATUS_TIMEOUT_FAILED, EventStore
 
 
 @pytest.fixture
@@ -119,6 +119,7 @@ def test_poll_defers_sla_when_capture_makes_existing_memory_connection_unsafe(tm
             task_outbox.install_capture(other, [("hermes", "grok")])
         assert store._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "memory"
         assert store.poll("unrelated", since_id=0)["events"] == []
+        assert store.review_pending() == []
         assert store.get_event(event.event_id).status == STATUS_PUBLISHED
         with pytest.raises(RuntimeError, match="durable SQLite journaling"):
             store.expire_sla_breaches()
@@ -130,6 +131,19 @@ def test_poll_defers_sla_when_capture_makes_existing_memory_connection_unsafe(tm
     with EventStore(tmp_path, auto_prune=False) as reopened:
         assert reopened.expire_sla_breaches() == [event.event_id]
         assert reopened.get_event(event.event_id).status == STATUS_TIMEOUT_FAILED
+
+
+def test_committed_publish_survives_deferred_retention_refusal(store, monkeypatch):
+    def refuse_prune(_self):
+        raise DurableJournalRequiredError("reopen EventStore")
+
+    monkeypatch.setattr(EventStore, "prune_expired", refuse_prune)
+    event, duplicate = store.publish(
+        topic="okf/handoff", producer_id="grok", schema_version="1.0",
+        payload=_handoff("Already committed"),
+    )
+    assert not duplicate
+    assert store.get_event(event.event_id).status == STATUS_PUBLISHED
 
 
 def test_invalid_sla_minutes_rejected(store):
