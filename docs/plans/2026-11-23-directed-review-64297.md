@@ -134,13 +134,101 @@ the prior PostHog-only diagnosis. That fixture now uses the plain placeholder
 `changeme`, with its inode-replacement assertions unchanged. No security control
 is disabled or suppressed.
 
-The authorized candidate includes all 23 previously staged files and has
-direct parent `d4523a0627e74a672d5e9ef3a616fc80a1f68e0e`. Fresh development
-regressions and a fresh committed review against `origin/main` will be
-reported here after they finish. Historical staged-source results above are
-not attributed to the new candidate. The old `/tmp/agentbus-64297-*`
+Candidate `2059b5fd43ce1c4b53cff6863b2c2602f0a85ea8` includes all 23
+previously staged files (+1,716/-87 lines) and has direct parent
+`d4523a0627e74a672d5e9ef3a616fc80a1f68e0e`. Historical staged-source results
+above are not attributed to the new candidate. The old `/tmp/agentbus-64297-*`
 evidence files are absent in this turn's environment, so their numbers remain
 historical handoff/ledger evidence, not newly reverified logs.
+
+Fresh development evidence on the committed candidate:
+
+- Focused existing and directed Python suites: 120 tests, zero skips, exit 0
+  in 57.86s, `/tmp/agentbus-64315-focused-2059b5f.log`.
+- Uncached `go test -race -count=1 -timeout=180s ./...`: all packages clean,
+  exit 0, with cross-runtime Python enabled (store 42.061s, worker 25.912s),
+  `/tmp/agentbus-64315-go-race-2059b5f.log`.
+- Existing Ruff and committed/worktree whitespace checks: clean, exit 0,
+  `/tmp/agentbus-64315-static-2059b5f.log`.
+- First full Python attempt stopped at collection with missing declared
+  `ruamel.yaml`, exit 2. Installed it only in the ignored venv; the previously
+  blocked existing writer suite then returned 63 tests in 4.96s, exit 0,
+  `/tmp/agentbus-64315-yaml-dependency-check.log`.
+- First executing full Python run: 2,129 tests successful, seven environment-caused
+  test failures, three skips and three successful subtests in 1,157.80s, exit 1,
+  `/tmp/agentbus-64315-full-pytest-2059b5f-rerun.log`. Errors were one unsupported
+  MCP version, four CLI tests inheriting the headless coordination workspace,
+  and two active import probes without a venv-installed candidate.
+- Corrected only the ignored test environment: installed declared MCP 2.3.0
+  and the editable candidate, and unset coordination-workspace/PYTHONPATH
+  variables in test child processes (not in shared bus tools). All seven
+  previously failing cases plus two existing dependency guards now succeed:
+  nine tests in 2.96s, `/tmp/agentbus-64315-environment-correction-final.log`.
+- Final-environment uncached Go race rerun: all packages clean, exit 0, with
+  cross-runtime Python (store 41.342s, worker 24.998s),
+  `/tmp/agentbus-64315-go-race-2059b5f-final.log`.
+- Final-environment full Python rerun: **2,136 tests successful, three skips,
+  three successful subtests in 1,174.60s, exit 0**,
+  `/tmp/agentbus-64315-full-pytest-2059b5f-final.log`. Skips are one inapplicable
+  same-store shadow argument and two native Windows lock gates. No test
+  assertion or production code was changed to obtain this result.
+- Exact commands, recreated SQLite 3.51.3 runtime, and environment limits:
+  `/tmp/agentbus-64315-implementation-report.md`. Initial inherited MCP 2.0.0
+  was below the declared minimum; final MCP 2.3.0 satisfies it. Native
+  Windows/macOS and physical power-loss checks were not run. Git also reported its inherited non-executable
+  pre-commit hook was ignored; no hook bypass or permission change was made.
+
+### Fresh committed 2059b5f CodeRabbit outcome
+
+`coderabbit review --committed --fresh --agent --base origin/main` completed
+with exit 0 and **105 findings: 22 major, 72 minor, 11 trivial**. Exit 0 is
+command completion, not a clean review. The base resolved to
+`cff993dbdce869f08e1bd08b2daa64a829359d40`.
+
+Source of record: coordination
+`.agentbus/reviews/coderabbit-2059b5f-candidate.log`, byte-identical to
+`/tmp/agentbus-64315-coderabbit-2059b5f.log`, SHA-256
+`d8255daa2440799e5a8e1ed0a01c710ef7e14ed70948520a3976127bf7746ea3`.
+All 105 findings remain **Open, unadjudicated, without waiver**. This
+continuation does not implement additional review remediation or conflate the
+new ordinals with the historical d4523a0 ledger below. Minor/trivial claims
+remain individually recorded in the raw source of record.
+
+The 22 major claims are indexed here for the Agy/Codex follow-up:
+
+| New ordinal | Location | Review claim (not a reproduction claim) |
+| --- | --- | --- |
+| 8 | `go-core/internal/store/database.go:124` | Managed cancellation context for transaction SQL |
+| 9 | `go-core/internal/store/database.go:119` | Borrower registration through driver rollback |
+| 12 | `go-core/internal/store/store.go:885` | Cancellation before publish admission |
+| 13 | `go-core/internal/store/store.go:1033` | Unbounded pool-counter shutdown wait |
+| 19 | `go-core/internal/worker/mailbox.go:218` | Validate and sync the same wake snapshot |
+| 21 | `go-core/internal/worker/lease.go:216` | Failed claim commit can strand an unstarted action |
+| 23 | `go-core/internal/worker/dispatch.go:54` | Public dispatch claim atomicity |
+| 24 | `go-core/internal/worker/lease.go:100` | Python expiry cleanup versus unsettled Go receipts |
+| 28 | `src/agentbus/runner/intake.py:28` | Strict done records require LF delimiters |
+| 32 | `src/agentbus/runner/intake.py:220` | Mailbox availability when legacy quarantine cannot persist |
+| 36 | `src/agentbus/runner/wait_tick.py:324` | One unavailable resume destination blocks other waits |
+| 37 | `src/agentbus/runner/loop.py:531` | Adapter replay after the first checkpoint write error |
+| 38 | `src/agentbus/task_inbox.py:749` | Cleared SLA versus stale cancellation deadline |
+| 39 | `src/agentbus/runner/wait_tick.py:155` | Torn UTF-8 resume-queue tails |
+| 41 | `src/agentbus/store.py:673` | Retain SLA retry intent until outcome commit |
+| 42 | `src/agentbus/task_backup.py:1031` | Hydrate stored artifacts before checkpoint matching |
+| 45 | `src/agentbus/runner/wait_tick.py:165` | Shared ingress writers lack resume locking/boundary checks |
+| 53 | `src/agentbus/workspace_identity.py:105` | Recovered pending-journal durability before cursor replay |
+| 55 | `src/agentbus/wake_mailbox.py:186` | Shared-runner mailbox quarantine serialization |
+| 56 | `src/agentbus/workspace_identity.py:92` | Streamer-lock acquisition before resolving workspace ID |
+| 57 | `src/agentbus/wake_mailbox.py:161` | Retained-mailbox idle scan cost |
+| 91 | `tests/test_task_broker.py:169` | Contention signal depends on SQLite timeout |
+
+Any follow-up shutdown design must preserve restore exclusion through actual
+connection closure; a review suggestion to release exclusion on a deadline is
+not accepted as architecture or a waiver here.
+
+The post-review ledger completion is a documentation-only follow-up to 2059b5f.
+Python, Go race and CodeRabbit evidence above belongs to 2059b5f, not a claim
+that a later documentation-only HEAD was separately reviewed. Production,
+test, Go and experiment source trees remain identical to the reviewed candidate.
 
 All standing holds and the 86-finding accounting below remain unchanged.
 No independent certification, push, merge, tag, release, or live UUID repair
