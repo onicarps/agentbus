@@ -899,6 +899,12 @@ class EventStore:
                 self._require_durable_capture()
                 self._set_meta("hitl_expiry_retry_cursor", str(rows[-1]["event_id"]))
                 self._conn.commit()
+            except DurableJournalRequiredError:
+                if started:
+                    self._conn.rollback()
+                logging.getLogger(__name__).warning(
+                    "Approval expiry retry cursor remains at its last commit; reopen store for durable capture",
+                )
             except sqlite3.OperationalError as exc:
                 if started:
                     self._conn.rollback()

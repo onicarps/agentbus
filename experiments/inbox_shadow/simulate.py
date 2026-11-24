@@ -36,6 +36,7 @@ from .fixture import (
     assert_regular_exclusive_file,
     assert_within,
     harden_file_permissions,
+    read_manifest,
     scan_for_marker,
     shadow_rows_contain_marker,
     shadow_sidecars,
@@ -78,6 +79,11 @@ def _assert_store_paths(fixture: SimulationFixture) -> None:
     assert_no_symlink_components(fixture.root, fixture.shadow_db)
     assert_regular_exclusive_file(fixture.source_db)
     assert_regular_exclusive_file(fixture.shadow_db)
+    identities = read_manifest(fixture.manifest_path).get("fixture_identity", {}).get("stores", {})
+    for path in {fixture.source_db, fixture.shadow_db}:
+        info = path.stat()
+        if [info.st_dev, info.st_ino] != identities.get(path.name):
+            raise SimulationError("simulation store identity changed")
     if fixture.mode == "split_store":
         assert_distinct_stores(fixture.source_db, fixture.shadow_db)
 
@@ -263,6 +269,9 @@ def resume(fixture: SimulationFixture) -> None:
 
     # Split store: shadow first, then the internal outbox acknowledgement.
     pending = _outbox_rows(fixture.source_db)
+    source_ids = set(_source_event_ids(fixture.source_db))
+    if any(int(item.split(":", 1)[0]) not in source_ids for item in pending):
+        raise SimulationError("committed outbox source event is missing")
     for item, status_value in pending.items():
         event_id = int(item.split(":", 1)[0])
         recipient = item.split(":", 1)[1]
@@ -370,10 +379,12 @@ def _contains_crash_state(
         checks.append({"name": "outbox_pending_at_kill", "ok": outbox_status == "PENDING"})
     elif boundary == "post_shadow_commit_pre_source_ack":
         outbox_status = before.get("outbox_by_key", {}).get(event_key)
+        checks.append({"name": "committed_source_row_present_at_kill", "ok": present})
         checks.append({"name": "shadow_present_at_kill", "ok": in_shadow})
         checks.append({"name": "outbox_pending_before_resume", "ok": outbox_status == "PENDING"})
     elif boundary == "post_ack":
         outbox_status = before.get("outbox_by_key", {}).get(event_key)
+        checks.append({"name": "committed_source_row_present_at_kill", "ok": present})
         checks.append({"name": "shadow_present_at_kill", "ok": in_shadow})
         checks.append(
             {
@@ -427,6 +438,7 @@ def run_simulation(fixture: SimulationFixture) -> dict[str, Any]:
                 if proc.stderr is not None:
                     proc.stderr.close()
 
+        _assert_store_paths(fixture)
         harden_file_permissions(fixture.source_db)
         if fixture.mode == "split_store":
             harden_file_permissions(fixture.shadow_db)
@@ -500,6 +512,13 @@ def run_simulation(fixture: SimulationFixture) -> dict[str, Any]:
     expected_committed = sorted(fixture.expected_committed_keys)
     expected_rolled_back = sorted(fixture.expected_rolled_back_keys)
     final_checks = [
+        {
+            "name": "final_source_ids_equal_manifest",
+            "ok": final_state["event_ids"] == sorted(
+                item["event_id"] for item in read_manifest(fixture.manifest_path)["boundaries"]
+                if item["expected"] == "committed"
+            ),
+        },
         {
             "name": "final_keys_equal_manifest",
             "ok": observed_keys == expected_committed,

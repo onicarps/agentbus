@@ -48,6 +48,31 @@ successful HTTP 200 response. Non-retryable 400/401/403/422 batches are recorded
 without event content in `.agentbus/posthog_quarantine.jsonl`. A singleton lock
 is held at `.agentbus/posthog_streamer.pid`.
 
+## Reconcile a legacy workspace UUID
+
+If the telemetry UUID predates a different signed AgentID workspace UUID,
+normal store/exporter startup refuses the mismatch without changing the cursor.
+Do not delete either UUID or reset `posthog_cursor.json`.
+
+Stop all workspace clients and the PostHog streamer. Independently confirm the
+legacy UUID in `.agentbus/workspace_id` and the intended signed UUID in the
+verified identity policy, then explicitly bind them:
+
+```bash
+agentbus doctor --workspace /path/to/workspace --reconcile-workspace-id \
+  --expected-legacy-id LEGACY-UUID --expected-signed-id SIGNED-UUID --json
+```
+
+The command verifies the signed trust state, excludes open database clients and
+the streamer, journals the original cursor, and adopts the signed UUID while
+preserving its event position, counts, timestamps, and unknown fields. It does
+not rewrite trust policy, export data, or replay already exported events.
+An interrupted repair blocks normal startup: rerun the exact command to finish.
+The completed journal remains as `workspace_id_reconciliation.*.json`.
+Future exported records use the signed UUID; historical remote UUIDs are not
+rewritten. Invalid signatures, unexpected UUIDs, and conflicting cursors refuse
+repair rather than guessing a binding.
+
 ## Privacy contract
 
 The exporter uses a separate allowlist for each event taxonomy. Handoff summary

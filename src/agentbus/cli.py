@@ -3224,15 +3224,32 @@ def await_cmd(
 @main.command("doctor")
 @click.option("--workspace", type=click.Path(file_okay=False), default=None)
 @click.option("--json", "as_json", is_flag=True, help="Emit a machine-readable report.")
+@click.option("--reconcile-workspace-id", is_flag=True,
+              help="Offline: adopt the verified signed UUID without resetting the PostHog cursor.")
+@click.option("--expected-legacy-id", default=None, help="Explicit legacy UUID being reconciled.")
+@click.option("--expected-signed-id", default=None, help="Explicit verified signed workspace UUID.")
 @click.option(
     "--strict", is_flag=True, help="Return non-zero for warnings as well as failures."
 )
-def doctor_cmd(workspace: str | None, as_json: bool, strict: bool) -> None:
-    """Run read-only workspace checks plus isolated runtime probes."""
+def doctor_cmd(workspace: str | None, as_json: bool, strict: bool,
+               reconcile_workspace_id: bool, expected_legacy_id: str | None,
+               expected_signed_id: str | None) -> None:
+    """Run workspace checks, or an explicitly requested offline identity repair."""
     from agentbus.doctor import run_doctor
 
     try:
         ws = _cli_workspace(workspace)
+        if reconcile_workspace_id:
+            if not expected_legacy_id or not expected_signed_id:
+                raise ValueError("reconciliation requires --expected-legacy-id and --expected-signed-id")
+            from agentbus.workspace_identity import reconcile_workspace_id as reconcile
+
+            result = reconcile(ws, expected_legacy_id=expected_legacy_id,
+                               expected_signed_id=expected_signed_id)
+            click.echo(json.dumps(result, indent=2))
+            return
+        if expected_legacy_id or expected_signed_id:
+            raise ValueError("expected identity options require --reconcile-workspace-id")
         report = run_doctor(ws)
     except (OSError, RuntimeError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc

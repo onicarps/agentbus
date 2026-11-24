@@ -81,6 +81,11 @@ type EventStore struct {
 	closed          chan struct{}
 	closeMu         sync.Mutex
 	closedB         bool
+	txWg            sync.WaitGroup
+	borrowers       map[uint64]context.CancelFunc
+	nextBorrower    uint64
+	closeDone       chan struct{}
+	closeErr        error
 	// Owned only by the writer loop. A rejected, unwritten request is never
 	// replayed; repair its connection before a subsequent request instead.
 	captureRecoveryNeeded bool
@@ -871,13 +876,28 @@ func (s *EventStore) Publish(ctx context.Context, req PublishRequest) (Event, bo
 	if req.Result == nil {
 		req.Result = make(chan PublishResult, 1)
 	}
-	select {
-	case <-s.closed:
-		return Event{}, false, fmt.Errorf("store closed")
-	case <-ctx.Done():
-		return Event{}, false, ctx.Err()
-	case s.writeCh <- req:
+	for {
+		s.closeMu.Lock()
+		if s.closedB {
+			s.closeMu.Unlock()
+			return Event{}, false, ErrStoreClosed
+		}
+		select {
+		case s.writeCh <- req:
+			s.closeMu.Unlock()
+			goto submitted
+		default:
+			s.closeMu.Unlock()
+		}
+		select {
+		case <-s.closed:
+			return Event{}, false, ErrStoreClosed
+		case <-ctx.Done():
+			return Event{}, false, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
 	}
+submitted:
 	select {
 	case <-ctx.Done():
 		return Event{}, false, ctx.Err()
@@ -893,6 +913,11 @@ func (s *EventStore) Poll(topic string, sinceID int64, limit int) (PollResult, e
 
 // PollThrough bounds independently polled topics to one drain high-water mark.
 func (s *EventStore) PollThrough(topic string, sinceID, upperID int64, limit int) (PollResult, error) {
+	ctx, finish, err := s.beginWork(context.Background())
+	if err != nil {
+		return PollResult{}, err
+	}
+	defer finish()
 	if s.identityRestricted(topic) {
 		return PollResult{}, fmt.Errorf("403 Forbidden: restricted topic requires AgentID broker")
 	}
@@ -902,7 +927,7 @@ func (s *EventStore) PollThrough(topic string, sinceID, upperID int64, limit int
 	if limit > 100 {
 		limit = 100
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.db.QueryContext(ctx, `
 SELECT event_id, topic, producer_id, timestamp, schema_version, payload,
        causation_id, COALESCE(scoped_idempotency_key, idempotency_key), status,
        trace_id, span_id, parent_span_id
@@ -923,6 +948,9 @@ LIMIT ?`, topic, sinceID, upperID, StatusPublished, limit+1)
 		}
 		events = append(events, *ev)
 	}
+	if err := rows.Err(); err != nil {
+		return PollResult{}, err
+	}
 	hasMore := false
 	if len(events) > limit {
 		hasMore = true
@@ -938,7 +966,7 @@ LIMIT ?`, topic, sinceID, upperID, StatusPublished, limit+1)
 // Status returns a minimal health payload.
 func (s *EventStore) Status() (map[string]any, error) {
 	var count, maxID int64
-	err := s.db.QueryRow(`
+	err := s.DB().QueryRow(`
 SELECT COALESCE(MAX(CASE WHEN name = 'total_events' THEN value END), 0),
        COALESCE(MAX(CASE WHEN name = 'latest_event_id' THEN value END), 0)
 FROM counters`).Scan(&count, &maxID)
@@ -956,12 +984,12 @@ FROM counters`).Scan(&count, &maxID)
 // MaxEventID returns the highest event_id (0 if empty).
 func (s *EventStore) MaxEventID() (int64, error) {
 	var maxID int64
-	err := s.db.QueryRow(`SELECT COALESCE(MAX(event_id), 0) FROM events`).Scan(&maxID)
+	err := s.DB().QueryRow(`SELECT COALESCE(MAX(event_id), 0) FROM events`).Scan(&maxID)
 	return maxID, err
 }
 
-// DB exposes the underlying connection for lease helpers (same events.db).
-func (s *EventStore) DB() *sql.DB { return s.db }
+// DB exposes managed database work for lease helpers (same events.db).
+func (s *EventStore) DB() *Database { return &Database{store: s} }
 
 // Workspace returns the workspace root inferred from db path.
 func (s *EventStore) Workspace() string {
@@ -972,19 +1000,44 @@ func (s *EventStore) Workspace() string {
 func (s *EventStore) Close() error {
 	s.closeMu.Lock()
 	if s.closedB {
+		done := s.closeDone
 		s.closeMu.Unlock()
-		return nil
+		<-done
+		return s.closeErr
 	}
 	s.closedB = true
+	s.closeDone = make(chan struct{})
 	close(s.closed)
 	s.closeMu.Unlock()
-	s.wg.Wait()
-	err := s.db.Close()
-	lockErr := s.restoreLockFile.Close()
-	if err != nil {
-		return err
+	drained := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		s.txWg.Wait()
+		close(drained)
+	}()
+	timer := time.NewTimer(5 * time.Second)
+	select {
+	case <-drained:
+		timer.Stop()
+	case <-timer.C:
+		s.closeMu.Lock()
+		for _, cancel := range s.borrowers {
+			cancel()
+		}
+		s.closeMu.Unlock()
+		<-drained
 	}
-	return lockErr
+	s.closeErr = s.db.Close()
+	// database/sql may be completing its context-triggered rollback after a
+	// managed wrapper observes ErrTxDone. Retain exclusion through driver close.
+	for s.db.Stats().OpenConnections != 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if err := s.restoreLockFile.Close(); s.closeErr == nil {
+		s.closeErr = err
+	}
+	close(s.closeDone)
+	return s.closeErr
 }
 
 type rowScanner interface {

@@ -319,6 +319,11 @@ def detect_suspend(
     return TurnResult(status="suspended", summary=summary, detail=detail)
 
 
+def _event_headers(wake: WakeEnvelope) -> dict[str, Any]:
+    event = wake.raw.get("event")
+    return event if wake.source.endswith(":store") and isinstance(event, dict) else {}
+
+
 def _wake_digest(wake: WakeEnvelope) -> str:
     # Transport timestamps, source lanes, verification diagnostics and mutable
     # event status are not event identity. Their changes must not replay a turn.
@@ -327,7 +332,7 @@ def _wake_digest(wake: WakeEnvelope) -> str:
         for key in ("event_id", "topic", "from_agent", "to", "summary", "payload",
                     "causation_id", "trace_id")
     }
-    event = wake.raw.get("event", {})
+    event = _event_headers(wake)
     identity["event_headers"] = {
         key: event.get(key)
         for key in ("timestamp", "producer_id", "schema_version", "idempotency_key",
@@ -348,6 +353,37 @@ def _register_checkpoint_root(workspace: Path, cfg: RunnerConfig, checkpoint: Pa
     })
 
 
+def _recover_archived_checkpoint(
+    workspace: Path, checkpoint: Path, wake: WakeEnvelope, workspace_id: str,
+    runner_id: str,
+) -> None:
+    """Recover matching pre-upgrade quarantine evidence before any new turn."""
+    matches = []
+    for manifest in sorted((workspace / ".agentbus/quarantine").glob("runner-checkpoints-*/manifest.json")):
+        archive = json.loads(manifest.read_text(encoding="utf-8"))
+        for index, entry in enumerate(archive["paths"]):
+            if Path(entry["path"]) != checkpoint:
+                continue
+            source = manifest.parent / str(index) / "turn.json"
+            if not source.is_file():
+                continue
+            if source.is_symlink() or not source.resolve().is_relative_to(workspace):
+                raise ValueError("unsafe archived runner checkpoint")
+            body = source.read_bytes()
+            if hashlib.sha256(body).hexdigest() != entry["sha256"]:
+                raise ValueError("invalid archived runner checkpoint digest")
+            saved = json.loads(body)
+            if (saved.get("runner_id") == runner_id
+                    and saved.get("workspace_id") == workspace_id
+                    and saved.get("wake_digest") == _wake_digest(wake)
+                    and _wake_digest(WakeEnvelope(**saved["wake"])) == _wake_digest(wake)):
+                matches.append(saved)
+    if matches:
+        if any(saved != matches[0] for saved in matches):
+            raise ValueError("conflicting archived runner outcomes require reconciliation")
+        write_synced_json(checkpoint, matches[0])
+
+
 def process_envelope(
     workspace: Path,
     cfg: RunnerConfig,
@@ -366,6 +402,8 @@ def process_envelope(
     target = incoming.get("target") if isinstance(incoming, dict) else None
     if isinstance(incoming, dict) and target is None and isinstance(incoming.get("raw"), dict):
         target = incoming["raw"].get("target")
+    if target is not None and not isinstance(target, str):
+        return {"event_id": wake.event_id, "status": "invalid_target"}
     if target is not None and target not in {cfg.producer_id, cfg.runner_id}:
         return {"event_id": wake.event_id, "status": "foreign_target"}
 
@@ -377,6 +415,8 @@ def process_envelope(
         workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
         wake.event_id, fallback_runner_id=cfg.runner_id,
     ) / "turn.json"
+    if not checkpoint.exists():
+        _recover_archived_checkpoint(workspace, checkpoint, wake, workspace_id, cfg.runner_id)
     try:
         completed = json.loads(checkpoint.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -395,7 +435,7 @@ def process_envelope(
             raise ValueError("runner completion identity mismatch")
         # Retain freshly authenticated input; only the outcome is resumed.
     else:
-        event = wake.raw.get("event", {})
+        event = _event_headers(wake)
         deadline = _parse_iso_utc(str(event.get("sla_deadline") or ""))
         if (deadline is not None and not event.get("sla_cleared")
                 and deadline < datetime.now(timezone.utc)):
@@ -604,7 +644,7 @@ def process_envelope(
             event = pub["event"]
             duplicate = bool(pub.get("duplicate"))
             # Suspend turn counts as 1 (LLM already ran); idle wait = 0
-            budget.record(chain, event_id=wake.event_id)
+            budget.record(chain, event_id=wake.event_id, duplicate_ack=duplicate)
             append_done_id(done_path, wake.event_id)
             done.add(wake.event_id)
             return {
@@ -685,7 +725,7 @@ def process_envelope(
     duplicate = bool(pub.get("duplicate"))
 
     # Count every executed turn (success or error) toward chain budget.
-    budget.record(chain, event_id=wake.event_id)
+    budget.record(chain, event_id=wake.event_id, duplicate_ack=duplicate)
 
     append_done_id(done_path, wake.event_id)
     done.add(wake.event_id)

@@ -170,6 +170,18 @@ def _ensure_token(workspace: Path) -> str:
     return (workspace / ".agentbus" / "token").read_text().strip()
 
 
+def ttl_expiry_observed(observations: list[dict], expires_at: datetime) -> bool:
+    if not observations or observations[-1]["locked"] is not False:
+        return False
+    return all(
+        (item["locked"] is not False
+         or datetime.fromisoformat(item["responded_at"]) >= expires_at)
+        and (item["locked"] is not True
+             or datetime.fromisoformat(item["requested_at"]) < expires_at)
+        for item in observations
+    )
+
+
 def run_validation(workspace: Path | None = None) -> TestResult:
     """Run all Agy event-56 scenarios. Uses temp workspace if none provided."""
     results = TestResult()
@@ -249,7 +261,8 @@ def run_validation(workspace: Path | None = None) -> TestResult:
                 if st.get("locked") is False or requested_at >= expires_at or remaining <= 0:
                     break
                 time.sleep(min(0.1, remaining))
-            results.record("TTL expired (no heartbeat)", st.get("locked") is False, json.dumps({
+            results.record("TTL expired (no heartbeat)",
+                           ttl_expiry_observed(observations, expires_at), json.dumps({
                 "status": st, "advertised_expiry": r4a["expires_at"], "observations": observations,
             }))
             r4b = client.call_tool(

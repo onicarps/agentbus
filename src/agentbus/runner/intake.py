@@ -206,6 +206,11 @@ def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
         body = path.read_bytes()
     except FileNotFoundError:
         legacy = None
+    except OSError as exc:
+        logging.getLogger("agentbus.runner").error(
+            "legacy wake is unreadable; durable mailbox retained: %s (%s)", path, type(exc).__name__,
+        )
+        legacy = None
     else:
         try:
             data = json.loads(body)

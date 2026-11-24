@@ -1,0 +1,129 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"sync"
+)
+
+var ErrStoreClosed = errors.New("store closed")
+
+// Database is the lifetime-managed borrowing API. It deliberately does not
+// expose *sql.DB or untracked connections that could outlive restore exclusion.
+type Database struct{ store *EventStore }
+
+func (s *EventStore) beginWork(parent context.Context) (context.Context, func(), error) {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	if s.closedB {
+		return nil, nil, ErrStoreClosed
+	}
+	ctx, cancel := context.WithCancel(parent)
+	s.nextBorrower++
+	id := s.nextBorrower
+	if s.borrowers == nil {
+		s.borrowers = make(map[uint64]context.CancelFunc)
+	}
+	s.borrowers[id] = cancel
+	s.txWg.Add(1)
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() {
+			cancel()
+			s.closeMu.Lock()
+			delete(s.borrowers, id)
+			s.closeMu.Unlock()
+			s.txWg.Done()
+		})
+	}, nil
+}
+
+func (db *Database) Exec(query string, args ...any) (sql.Result, error) {
+	ctx, finish, err := db.store.beginWork(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
+	return db.store.db.ExecContext(ctx, query, args...)
+}
+
+// Row defers borrowing until Scan, so an ignored QueryRow cannot leak a lease.
+type Row struct {
+	db    *Database
+	query string
+	args  []any
+}
+
+func (db *Database) QueryRow(query string, args ...any) *Row {
+	return &Row{db: db, query: query, args: args}
+}
+
+func (r *Row) Scan(dest ...any) error {
+	ctx, finish, err := r.db.store.beginWork(context.Background())
+	if err != nil {
+		return err
+	}
+	defer finish()
+	return r.db.store.db.QueryRowContext(ctx, r.query, r.args...).Scan(dest...)
+}
+
+// Transaction is drained on Commit/Rollback and canceled after shutdown grace.
+type Transaction struct {
+	tx     *sql.Tx
+	finish func()
+	done   chan struct{}
+	once   sync.Once
+}
+
+func (db *Database) Begin() (*Transaction, error) {
+	return db.BeginTx(context.Background(), nil)
+}
+
+func (db *Database) BeginTx(parent context.Context, opts *sql.TxOptions) (*Transaction, error) {
+	ctx, finish, err := db.store.beginWork(parent)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := db.store.db.BeginTx(ctx, opts)
+	if err != nil {
+		finish()
+		return nil, err
+	}
+	managed := &Transaction{tx: tx, finish: finish, done: make(chan struct{})}
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = managed.Rollback()
+		case <-managed.done:
+		}
+	}()
+	return managed, nil
+}
+
+func (tx *Transaction) finished() {
+	tx.once.Do(func() {
+		close(tx.done)
+		tx.finish()
+	})
+}
+
+func (tx *Transaction) Commit() error {
+	err := tx.tx.Commit()
+	tx.finished()
+	return err
+}
+
+func (tx *Transaction) Rollback() error {
+	err := tx.tx.Rollback()
+	tx.finished()
+	return err
+}
+
+func (tx *Transaction) Exec(query string, args ...any) (sql.Result, error) {
+	return tx.tx.Exec(query, args...)
+}
+
+func (tx *Transaction) QueryRow(query string, args ...any) *sql.Row {
+	return tx.tx.QueryRow(query, args...)
+}

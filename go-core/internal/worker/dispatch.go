@@ -54,7 +54,7 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 	return dispatchWithFence(cfg, workspace, ev, es, func(work func() error) error { return work() })
 }
 
-func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.EventStore, fence func(func() error) error) (DispatchResult, error) {
+func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.EventStore, fence func(func() error) error, outcomeFences ...func(func() error) error) (DispatchResult, error) {
 	var res DispatchResult
 	progress, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
 	if err != nil {
@@ -74,8 +74,56 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 		return res, &wakePersistenceError{fmt.Errorf("wake action configuration changed; reconcile event_id=%d", ev.EventID)}
 	}
 	progress.Actions = digest
+	outcomeFence := fence
+	if len(outcomeFences) > 0 {
+		outcomeFence = outcomeFences[0]
+	}
+	persistWith := func(commit func(func() error) error) error {
+		return commit(func() error {
+			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
+			if err != nil {
+				return err
+			}
+			if current.Revision != progress.Revision {
+				// Another process with this WorkerID made progress. This is
+				// ordinary contention, not proof of corrupt execution state.
+				return &wakePersistenceError{fmt.Errorf("wake lease busy event_id=%d; receipt changed, retry with fresh state", ev.EventID)}
+			}
+			progress.Revision++
+			return saveWakeProgress(workspace, progress)
+		})
+	}
 	persist := func() error {
-		return fence(func() error { return saveWakeProgress(workspace, progress) })
+		return persistWith(fence)
+	}
+	claim := func(key string) (bool, error) {
+		execute := false
+		err := fence(func() error {
+			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
+			if err != nil {
+				return err
+			}
+			if current.InFlight != "" {
+				return &wakePersistenceError{fmt.Errorf("action %s has an uncertain outcome; reconcile event_id=%d", current.InFlight, ev.EventID)}
+			}
+			if current.Actions != "" && current.Actions != digest {
+				return &wakePersistenceError{fmt.Errorf("wake action configuration changed; reconcile event_id=%d", ev.EventID)}
+			}
+			progress = current
+			progress.Actions = digest
+			if (key != "webhook" && (progress.Executed[key] || progress.ExecError != "")) ||
+				(key == "webhook" && (progress.Result.WebhookOK || progress.Result.DeadLetterOK)) {
+				return nil
+			}
+			progress.InFlight = key
+			if key == "webhook" {
+				progress.Result.WebhookAttempted = true
+			}
+			progress.Revision++
+			execute = true
+			return saveWakeProgress(workspace, progress)
+		})
+		return execute, err
 	}
 	if progress.InFlight != "" {
 		return res, &wakePersistenceError{fmt.Errorf("exec action %s has an uncertain outcome; reconcile event_id=%d", progress.InFlight, ev.EventID)}
@@ -94,9 +142,12 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 		if action.Exec != nil && len(action.Exec.Command) > 0 && progress.ExecError == "" {
 			key := fmt.Sprint(index)
 			if !progress.Executed[key] {
-				progress.InFlight = key
-				if err := persist(); err != nil {
+				execute, err := claim(key)
+				if err != nil {
 					return res, &wakePersistenceError{err}
+				}
+				if !execute {
+					continue
 				}
 				if err := runExec(workspace, action.Exec, ev); err != nil {
 					progress.ExecError = fmt.Sprintf("exec action %d failed", index)
@@ -104,7 +155,7 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 					progress.Executed[key] = true
 				}
 				progress.InFlight = ""
-				if err := persist(); err != nil {
+				if err := persistWith(outcomeFence); err != nil {
 					return res, &wakePersistenceError{err}
 				}
 			}
@@ -123,8 +174,17 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 
 	// Dual-signal: webhook is additive push for Hermes/Factory runtimes.
 	if cfg.WakeMode == "webhook" {
+		execute, err := claim("webhook")
+		if err != nil {
+			return res, &wakePersistenceError{err}
+		}
+		if !execute {
+			return progress.Result, progress.execError()
+		}
 		res.WebhookAttempted = true
-		if err := postWebhookWithRetry(cfg, ev); err != nil {
+		postErr := postWebhookWithRetry(cfg, ev, webhookDeliveryKey(workspace, cfg, ev))
+		progress.InFlight = ""
+		if err := postErr; err != nil {
 			log.Printf("webhook failed after retries event_id=%d: %v", ev.EventID, err)
 			// Escalate to okf/dead-letter (RETRY_EXHAUSTED) + spillover file.
 			if escalateWebhookDeadLetter(es, workspace, cfg, ev, err) {
@@ -132,7 +192,7 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 			}
 			// File wake landed — cursor may advance; count fail for metrics.
 			progress.Complete, progress.Result = wroteFile || res.DeadLetterOK, res
-			if err := persist(); err != nil {
+			if err := persistWith(outcomeFence); err != nil {
 				return res, &wakePersistenceError{err}
 			}
 			if !progress.Complete {
@@ -144,6 +204,11 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 			return res, progress.execError()
 		}
 		res.WebhookOK = true
+		progress.Complete, progress.Result = true, res
+		if err := persistWith(outcomeFence); err != nil {
+			return res, &wakePersistenceError{err}
+		}
+		return res, progress.execError()
 	}
 	progress.Complete, progress.Result = true, res
 	if err := persist(); err != nil {
@@ -170,10 +235,26 @@ func makeWakeFile(cfg *Config, ev store.Event) WakeFile {
 	}
 }
 
-func postWebhookWithRetry(cfg *Config, ev store.Event) error {
+func webhookDeliveryKey(workspace string, cfg *Config, ev store.Event) string {
+	namespace, _ := filepath.Abs(workspace)
+	if canonical, err := filepath.EvalSymlinks(namespace); err == nil {
+		namespace = canonical
+	}
+	if id, err := os.ReadFile(filepath.Join(namespace, ".agentbus", "workspace_id")); err == nil {
+		namespace = string(id)
+	}
+	role := cfg.Role
+	if role == "" {
+		role = cfg.WorkerID
+	}
+	body, _ := json.Marshal([]any{namespace, role, ev.Topic, ev.EventID, cfg.WebhookUrl})
+	return fmt.Sprintf("agentbus:%x", sha256.Sum256(body))
+}
+
+func postWebhookWithRetry(cfg *Config, ev store.Event, deliveryKey string) error {
 	var last error
 	for attempt := 1; attempt <= webhookMaxTries; attempt++ {
-		last = postWebhookOnce(cfg, ev)
+		last = postWebhookOnce(cfg, ev, deliveryKey)
 		if last == nil {
 			return nil
 		}
@@ -284,7 +365,7 @@ func appendSpillover(workspace string, record map[string]any) error {
 	return nil
 }
 
-func postWebhookOnce(cfg *Config, ev store.Event) error {
+func postWebhookOnce(cfg *Config, ev store.Event, deliveryKey string) error {
 	wf := makeWakeFile(cfg, ev)
 	b, err := json.Marshal(wf)
 	if err != nil {
@@ -299,8 +380,7 @@ func postWebhookOnce(cfg *Config, ev store.Event) error {
 	req.Header.Set("User-Agent", "agentbus-go-worker/0.13")
 	req.Header.Set("X-AgentBus-Event-Id", fmt.Sprintf("%d", ev.EventID))
 	req.Header.Set("X-AgentBus-Worker-Id", cfg.WorkerID)
-	idem := fmt.Sprintf("%s:%d", cfg.WorkerID, ev.EventID)
-	req.Header.Set("Idempotency-Key", idem)
+	req.Header.Set("Idempotency-Key", deliveryKey)
 	if tok := resolveWebhookToken(cfg); tok != "" {
 		req.Header.Set("X-AgentBus-Token", tok)
 		req.Header.Set("Authorization", "Bearer "+tok)

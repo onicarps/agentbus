@@ -167,6 +167,19 @@ func TestDirectionLeaseLostDuringExecCannotFinalizeReceiptOrCursor(t *testing.T)
 			})
 			ev := reviewEvent(t, s)
 			_, err := s.Once()
+			if loss == "expiry" {
+				if err != nil {
+					t.Fatalf("current-token observed outcome could not renew: %v", err)
+				}
+				p, err := loadWakeProgress(ws, "a", ev.EventID)
+				if err != nil || p.InFlight != "" || !p.Complete || !p.Executed["0"] {
+					t.Fatalf("known outcome not finalized: %+v %v", p, err)
+				}
+				if cur, _ := LoadCursor(s.cursorPath()); cur != ev.EventID {
+					t.Fatal("renewed current owner did not advance")
+				}
+				return
+			}
 			var persistence *wakePersistenceError
 			if !errors.As(err, &persistence) || !strings.Contains(err.Error(), "lease lost or expired") {
 				t.Fatalf("stale finalization accepted: %v", err)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -40,8 +41,6 @@ class ChainBudget:
             raise ValueError(f"corrupt runner charged-event ledger {self.path}")
         self._charged = charged
         if self.strict:
-            from collections import Counter
-
             if any(self._counts.get(chain, 0) < count for chain, count in Counter(charged.values()).items()):
                 raise ValueError(f"inconsistent runner charged-event ledger {self.path}")
 
@@ -65,10 +64,14 @@ class ChainBudget:
     def would_exceed(self, chain_key: str) -> bool:
         return self.remaining(chain_key) <= 0
 
-    def record(self, chain_key: str, *, event_id: int | None = None) -> int:
+    def record(self, chain_key: str, *, event_id: int | None = None,
+               duplicate_ack: bool = False) -> int:
         key = str(event_id) if event_id is not None else None
         if key in self._charged and self._charged[key] != chain_key:
             raise ValueError("runner completion chain mismatch")
+        if (duplicate_ack and key not in self._charged
+                and self._counts.get(chain_key, 0) > Counter(self._charged.values())[chain_key]):
+            raise ValueError("legacy runner budget requires explicit reconciliation before charging duplicate ACK")
         if key is None or key not in self._charged:
             self._counts[chain_key] = self._counts.get(chain_key, 0) + 1
             if key is not None:

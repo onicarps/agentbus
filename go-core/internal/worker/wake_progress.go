@@ -13,6 +13,7 @@ import (
 type wakeProgress struct {
 	Owner          string          `json:"owner"`
 	EventID        int64           `json:"event_id"`
+	Revision       uint64          `json:"revision,omitempty"`
 	Actions        string          `json:"actions"`
 	Executed       map[string]bool `json:"executed"`
 	InFlight       string          `json:"in_flight,omitempty"`
@@ -71,7 +72,7 @@ func ownerWakesPersisted(workspace, owner string, eventID int64) bool {
 	if err != nil {
 		return false
 	}
-	if p.InFlight != "" {
+	if p.InFlight != "" || !p.Complete || !p.deliverySettled() {
 		return false
 	}
 	if len(p.Paths) == 0 {

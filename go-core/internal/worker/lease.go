@@ -3,20 +3,22 @@ package worker
 import (
 	"database/sql"
 	"fmt"
+	"log"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/onicarps/agentbus-go/internal/store"
 )
 
 // LeaseStore is a minimal local advisory lease table in events.db (Python parity).
 type LeaseStore struct {
-	db        *sql.DB
+	db        *store.Database
 	workspace string
 }
 
-func NewLeaseStore(db *sql.DB, workspace string) (*LeaseStore, error) {
+func NewLeaseStore(db *store.Database, workspace string) (*LeaseStore, error) {
 	ls := &LeaseStore{db: db, workspace: workspace}
 	// The worker also writes leases, not only events. Keep this connection
 	// durable before Python can install capture during its lifetime.
@@ -63,7 +65,7 @@ func (ls *LeaseStore) resourcePath(topic string, eventID int64, role string) str
 }
 
 func fmtUTC(t time.Time) string {
-	return t.UTC().Format("2006-01-02T15:04:05Z")
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 // TryAcquire returns true if this owner holds the lease for the event+role.
@@ -88,7 +90,11 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 		`SELECT owner_id, lease_id, expires_at FROM leases WHERE resource = ?`, res,
 	).Scan(&curOwner, &leaseID, &exp)
 	if err == nil {
-		if exp > fmtUTC(now) {
+		expiresAt, err := time.Parse(time.RFC3339Nano, exp)
+		if err != nil {
+			return false, "", err
+		}
+		if now.Before(expiresAt) {
 			return curOwner == owner, leaseID, nil
 		}
 		if curOwner != owner {
@@ -100,6 +106,11 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 				return false, "", &wakePersistenceError{fmt.Errorf(
 					"takeover refused: displaced owner %s has unsettled in-flight exec action %s for event_id=%d; operator reconciliation required",
 					curOwner, displaced.InFlight, eventID)}
+			}
+			if ownerWakesPersisted(ls.workspace, curOwner, eventID) {
+				// Its complete receipt proves delivery using its own paths;
+				// the successor's configuration is irrelevant to settled work.
+				return false, leaseID, nil
 			}
 			if displaced.Actions != "" {
 				own, err := loadWakeProgress(ls.workspace, owner, eventID)
@@ -118,6 +129,16 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 				if err := saveWakeProgress(ls.workspace, displaced); err != nil {
 					return false, "", &wakePersistenceError{err}
 				}
+			}
+		} else {
+			current, err := loadWakeProgress(ls.workspace, owner, eventID)
+			if err != nil {
+				return false, "", &wakePersistenceError{err}
+			}
+			if current.InFlight != "" {
+				// A live executor may still record a definitive outcome with
+				// this token. A retry cannot replace its execution claim.
+				return true, leaseID, nil
 			}
 		}
 	} else if err != sql.ErrNoRows {
@@ -141,14 +162,25 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 }
 
 func (ls *LeaseStore) withLease(topic string, eventID int64, owner, role, leaseID string, work func() error) error {
+	return ls.withLeaseMode(topic, eventID, owner, role, leaseID, 0, work)
+}
+
+func (ls *LeaseStore) withLeaseCommitOrRenew(topic string, eventID int64, owner, role, leaseID string, ttlSec int, work func() error) error {
+	if ttlSec <= 0 {
+		ttlSec = 300
+	}
+	return ls.withLeaseMode(topic, eventID, owner, role, leaseID, ttlSec, work)
+}
+
+func (ls *LeaseStore) withLeaseMode(topic string, eventID int64, owner, role, leaseID string, renewSec int, work func() error) error {
 	tx, err := ls.db.Begin()
 	if err != nil {
 		return &wakePersistenceError{err}
 	}
 	defer tx.Rollback()
+	resource := ls.resourcePath(topic, eventID, role)
 	result, err := tx.Exec(`UPDATE leases SET owner_id=owner_id
-		WHERE resource=? AND owner_id=? AND lease_id=? AND expires_at>?`,
-		ls.resourcePath(topic, eventID, role), owner, leaseID, fmtUTC(time.Now()))
+		WHERE resource=? AND owner_id=? AND lease_id=?`, resource, owner, leaseID)
 	if err != nil {
 		return &wakePersistenceError{err}
 	}
@@ -157,7 +189,25 @@ func (ls *LeaseStore) withLease(topic string, eventID int64, owner, role, leaseI
 		return &wakePersistenceError{err}
 	}
 	if count != 1 {
+		log.Printf("wake_lease_fence_rejected event_id=%d owner=%q outcome_commit=%t", eventID, owner, renewSec > 0)
 		return &wakePersistenceError{fmt.Errorf("wake lease lost or expired event_id=%d; reconciliation required", eventID)}
+	}
+	// Sample time only after obtaining the SQLite writer reservation. Parse
+	// both legacy second precision and new fractional expiry timestamps.
+	if renewSec > 0 {
+		if _, err := tx.Exec(`UPDATE leases SET expires_at=? WHERE resource=? AND owner_id=? AND lease_id=?`,
+			fmtUTC(time.Now().Add(time.Duration(renewSec)*time.Second)), resource, owner, leaseID); err != nil {
+			return &wakePersistenceError{err}
+		}
+	} else {
+		var expiry string
+		if err := tx.QueryRow("SELECT expires_at FROM leases WHERE resource=?", resource).Scan(&expiry); err != nil {
+			return &wakePersistenceError{err}
+		}
+		expiresAt, err := time.Parse(time.RFC3339Nano, expiry)
+		if err != nil || !time.Now().Before(expiresAt) {
+			return &wakePersistenceError{fmt.Errorf("wake lease lost or expired event_id=%d; reconciliation required", eventID)}
+		}
 	}
 	// A takeover cannot interleave with the receipt/cursor publication.
 	if err := work(); err != nil {

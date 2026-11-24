@@ -993,6 +993,63 @@ def _checkpoint_quarantine_dir(state: Path) -> Path:
     return directory
 
 
+def _reconcile_runner_checkpoints(workspace: Path, journal: dict) -> None:
+    """Project only exact restored event outcomes; keep the archive as evidence."""
+    from agentbus.runner.intake import _payload_fields
+    from agentbus.runner.loop import _wake_digest
+    from agentbus.runner.types import WakeEnvelope
+    from agentbus.store import EventStore
+    from agentbus.wake_mailbox import write_synced_json
+
+    name = journal.get("runner_checkpoint_archive")
+    if not name:
+        return
+    archive = Path(name)
+    if archive.is_symlink() or not archive.resolve().is_relative_to(workspace / ".agentbus/quarantine"):
+        raise ValueError("invalid runner checkpoint archive")
+    manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+    workspace_id = (workspace / ".agentbus/workspace_id").read_text(encoding="utf-8").strip()
+    # Do not open EventStore while holding exclusive restore exclusion.
+    with closing(_connect(workspace / ".agentbus/events.db")) as connection:
+        connection.row_factory = sqlite3.Row
+        for index, entry in enumerate(manifest["paths"]):
+            source = archive / str(index) / "turn.json"
+            if not source.exists():
+                continue
+            if source.is_symlink() or _digest(source) != entry["sha256"]:
+                raise ValueError("invalid archived runner checkpoint digest")
+            target = Path(entry["path"])
+            if (target.name != "turn.json" or target.is_symlink()
+                    or not target.resolve().is_relative_to(workspace)):
+                raise ValueError("invalid archived runner checkpoint path")
+            try:
+                saved = json.loads(source.read_text(encoding="utf-8"))
+                wake = WakeEnvelope(**saved["wake"])
+                row = connection.execute("SELECT * FROM events WHERE event_id=?", (wake.event_id,)).fetchone()
+                if row is None or saved.get("workspace_id") != workspace_id:
+                    continue
+                event = EventStore._row_to_event(row)
+                payload = event.payload if isinstance(event.payload, dict) else {}
+                frm, to, summary = _payload_fields(payload)
+                restored = WakeEnvelope(
+                    event_id=event.event_id, topic=event.topic,
+                    from_agent=frm or event.producer_id, to=to, summary=summary,
+                    payload=payload, causation_id=event.causation_id,
+                    trace_id=event.trace_id, source="restore:store",
+                    raw={"event": event.to_dict()},
+                )
+                if (saved.get("runner_id") != target.parent.parent.name
+                        or saved.get("wake_digest") != _wake_digest(wake)
+                        or saved["wake_digest"] != _wake_digest(restored)):
+                    continue
+            except (KeyError, TypeError, ValueError, RecursionError):
+                # Unbound legacy or malformed outcomes stay quarantined.
+                continue
+            if target.exists() and _digest(target) != entry["sha256"]:
+                raise ValueError("conflicting runner checkpoint during reconciliation")
+            write_synced_json(target, saved)
+
+
 def restore_paired_databases(
     workspace: Path, inbox_path: Path, snapshot_path: Path, *, actor: str, reason: str,
     keep_previous: bool = False, allow_cross_workspace_restore: bool = False,
@@ -1065,6 +1122,7 @@ def restore_paired_databases(
         for path in (events, inbox):
             _check_standalone_database(path)
         journal = _advance_restore_journal(state, journal, "SWAPPED")
+        _reconcile_runner_checkpoints(workspace, journal)
         journal = _advance_restore_journal(state, journal, "CLEANUP")
         _cleanup_restore_artifacts(state, journal, staged)
         return manifest["snapshot_generation_id"]
@@ -1223,6 +1281,8 @@ def recover_interrupted_restore(
                 journal = _advance_restore_journal(state, journal, "CLEANUP")
         if journal.get("recovering_rollback"):
             _restore_runner_checkpoints(workspace, journal)
+        else:
+            _reconcile_runner_checkpoints(workspace, journal)
         for live in (events, inbox):
             try:
                 _check_standalone_database(live)

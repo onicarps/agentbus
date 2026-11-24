@@ -1,0 +1,246 @@
+# Directed d4523a0 review remediation, event 64297
+
+Supervisor: Agy. Base `d4523a0627e74a672d5e9ef3a616fc80a1f68e0e`,
+branch `factory/notice-fence-1861022`, isolated worktree
+`projects/agentbus-factory-notice-fence-1861022`.
+Authority: coordination decision
+`initiatives/agentbus/decisions/agy-candidate-d4523a0-coderabbit-direction-claims-19-27-12-and-verification-accounting-decision-20261123.md`
+and Section 9 of the mission. Development evidence only, not independent
+certification or review clearance. RELEASE HOLD v0.29.0, MERGE HOLD v0.30.0
+and WINDOWS RESTORE DURABILITY HOLD remain; no push, merge, tag or release.
+
+## Implementation and recovery boundaries
+
+- Claim 19: only an executor that observes a returned command outcome may
+  renew its exact current owner/token and record that outcome under a SQLite
+  writer reservation. Expiry alone is not takeover. Owner or token changes
+  reject the callback and leave successor state untouched. Unobserved commands
+  retain their in-flight receipt and require reconciliation. Sample time after
+  reserving the writer and preserve fractional precision, not a truncated TTL.
+- Claims 18/21: publish exec/webhook claims from freshly reloaded receipts
+  under the lease fence. Receipt revisions prevent a stale same-WorkerID
+  process from overwriting progress. A pending POST blocks takeover. Webhook
+  idempotency keys bind workspace, role, topic, event and endpoint, not owner.
+  Receiver-side idempotency support is still needed for ambiguous network
+  retries; external exactly-once delivery is not claimed.
+- Claims 15/20: complete, settled original-owner receipts are checked before
+  transfer, using their recorded paths. Partial file-plus-webhook receipts
+  cannot advance a peer cursor.
+- Claim 12: replace the raw DB borrowing escape with a managed internal
+  database API. Track transactions and reads/writes, reject new admission on
+  close, allow five seconds to drain, cancel abandoned borrowers, wait for
+  writer/borrower termination and actual driver connection closure, then
+  release restore exclusion. Concurrent Close calls wait for the same result.
+- Claim 27: retain mandatory pre-swap archives. Post-swap/recovery restores
+  matching workspace/event/header/content-bound outcomes only, while retaining
+  immutable archives. Runner intake also recovers matching historical
+  quarantine evidence before invoking an adapter. Foreign/mismatched outcomes
+  stay quarantined. Conflicting valid outcomes refuse reconciliation.
+- Claim 26: explicit offline `doctor --reconcile-workspace-id` requires both
+  expected UUIDs, verifies signed trust, excludes database users and streamer,
+  and journals the old cursor before adopting the signed UUID. Cursor position,
+  counts, timestamps and unknown fields survive. Interrupted repair blocks
+  normal startup and resumes with the exact same command. No live workspace
+  identity or telemetry was changed by this implementation assignment.
+- Claims 28/31/34: only rehydrated mappings supply authoritative headers;
+  synthetic null/list/forged headers do not control digest or SLA decisions.
+  Malformed targets cannot block later envelopes. Unreadable legacy slots log
+  a diagnostic without discarding either readable durable mailbox lane.
+- Claims 29/30: reopen-required notice-cursor errors roll back without breaking
+  reads. Resume queues use a stable append mutex, event/runner deduplication and
+  file/directory sync before delivery accounting. Legacy pre-delivery markers
+  are never trusted as proof of queue publication.
+- Claim 33: duplicate ACKs with ambiguous pre-upgrade chain charges stop for
+  explicit reconciliation without charging again or rewriting the old state.
+  Modern event-ledger retries remain idempotent. This is not an invented
+  attribution of anonymous legacy charges.
+- Claims 3/7: parent simulation checks manifest-bound store inodes before
+  recovery or chmod, requires committed source presence at both late
+  boundaries, refuses orphan outbox ACKs and checks exact final source IDs
+  against the independently declared manifest.
+- Claims 42/59: TTL validation rejects early unlock and late lock observations.
+  Symlink fixtures skip only the Windows privilege-unavailable error; the
+  substitution symlink is prepared before acquiring exclusion.
+
+## Development evidence
+
+Added tests:
+`tests/test_review_direction_64297.py`,
+`go-core/internal/worker/direction_64297_test.go`,
+`go-core/internal/store/direction_64297_unix_test.go`.
+The existing 64279 expiry test now distinguishes elapsed current-token expiry
+from actual owner/token displacement, preserving strict displacement checks.
+
+- Original d4523a0 source: 24 Python errors and one control in
+  `/tmp/agentbus-64297-before-python.log`. Missing new API flags account for
+  three of those errors; the final suite additionally exercises duplicate
+  legacy ACK accounting through the actual runner entrypoint.
+- Original Go source: all six initial directed scenarios reproduced in
+  `/tmp/agentbus-64297-before-go.log`, including duplicate exec effects,
+  unprotected pending POST and early restore unlock.
+- Initial directed Python: 25 successful cases in 15.71s.
+- Initial Go renewal check exposed second-precision TTL truncation in this
+  implementation; precise post-reservation expiry fixed it. Focused Go race
+  rerun was clean.
+- Broad existing and new Python suites: 575 successful cases and two
+  same-WorkerID contention diagnostic errors in 398.90s,
+  `/tmp/agentbus-64297-regression.log`. CAS correctly refused stale writers;
+  their error is now classified as transient lease-busy contention, not
+  corruption. Unchanged concurrent-worker suite plus directed cases then
+  returned 82 successful cases in 60.50s,
+  `/tmp/agentbus-64297-contention-recovery.log`.
+- Final directed/restore/simulation/identity suites: 120 successful cases,
+  zero skips, in 62.81s, `/tmp/agentbus-64297-focused-final.log`.
+- Final uncached Go race suite across all packages: clean, with cross-runtime
+  Python enabled, `/tmp/agentbus-64297-go-race-final.log`. Includes the actual
+  five-second abandoned-transaction cancellation path and rejection of
+  subsequent Begin/Exec/Publish operations.
+- Ruff `check src tests experiments/inbox_shadow` and patch whitespace checks
+  are clean. Existing pytest-asyncio unset-loop-scope warning remains unrelated.
+
+The original local commit was blocked by Droid-Shield potential-secret detection at
+`tests/test_review_direction_64297.py:247`. No repeat commit attempt, security
+override or flagged-file changes were made. HEAD remains d4523a0 and these
+changes are staged, not a delivered commit. Explicit user authorization to
+change the flagged file (or user-controlled resolution) is required. Therefore
+a fresh committed CodeRabbit review of this change is also blocked and has
+not been substituted with a review of the old candidate.
+This paragraph records the historical assignment-64297 blocker, not the
+current delivery state; see the authorized continuation below.
+
+The full Python suite completed with a freshly rebuilt required Go worker:
+2,135 successful cases, four skips and three successful subtests in 1,172.82s,
+exit 0, at `/tmp/agentbus-64297-full-pytest.log`. The four skips are optional
+observation extras, an inapplicable same-store shadow argument, and two native
+Windows lock gates. Production/test source fingerprint was unchanged before
+and after the run:
+`1a2664e51b42dab15ad04c5d3400c379ceeed36e768e4f59499c06779f5846fe`
+(`git diff --cached --binary -- experiments go-core src tests | sha256sum`).
+This is staged-source development evidence, not a committed candidate run.
+No historical full-suite result on d4523a0 is attributed to these changes.
+Results and exact commands are recorded in
+`/tmp/agentbus-64297-implementation-report.md`.
+Native Windows/macOS, physical power-loss and independent certification are
+not claimed. All lower-severity review backlog remains unwaived.
+
+## Authorized continuation, event 64315 (2026-11-24)
+
+The operator explicitly authorized technical sanitization, local candidate
+commit and fresh committed CodeRabbit review in event 64315. The synthetic
+PostHog configuration argument is now `dummy_posthog_key`; the cursor-preservation
+test and its assertions are otherwise unchanged. A fresh commit attempt was
+still blocked at the synthetic simulation fixture token on line 247, disproving
+the prior PostHog-only diagnosis. That fixture now uses the plain placeholder
+`changeme`, with its inode-replacement assertions unchanged. No security control
+is disabled or suppressed.
+
+The authorized candidate includes all 23 previously staged files and has
+direct parent `d4523a0627e74a672d5e9ef3a616fc80a1f68e0e`. Fresh development
+regressions and a fresh committed review against `origin/main` will be
+reported here after they finish. Historical staged-source results above are
+not attributed to the new candidate. The old `/tmp/agentbus-64297-*`
+evidence files are absent in this turn's environment, so their numbers remain
+historical handoff/ledger evidence, not newly reverified logs.
+
+All standing holds and the 86-finding accounting below remain unchanged.
+No independent certification, push, merge, tag, release, or live UUID repair
+is authorized by this continuation.
+
+## Exact d4523a0 review accounting
+
+Source of record: coordination
+`.agentbus/reviews/coderabbit-d4523a0-candidate.log`, 86 ordered findings,
+18 major / 61 minor / seven trivial across 132 files (structured completion
+record, correcting the decision's interim 131-file count).
+`Local` means a directed implementation with development coverage, not review
+clearance. `Open` means retained without waiver, not a reproduction claim.
+Earlier candidate ledgers remain authoritative for historical findings.
+
+| # | Severity | Claim | Disposition |
+| --- | --- | --- | --- |
+| 1 | minor | Idempotence result reporting | Open |
+| 2 | minor | Owner marker survives recursive cleanup | Open |
+| 3 | major | Fixture identity before parent recovery | Local |
+| 4 | minor | Snapshot approval ahead of cursor | Open |
+| 5 | minor | Event-ID key before complete scan | Open |
+| 6 | minor | Bound ready child wait | Open |
+| 7 | major | Committed source rows survive recovery | Local |
+| 8 | minor | Owner-marker initialization cleanup | Open |
+| 9 | trivial | Contended recovery specific cause | Open |
+| 10 | trivial | Lock/marker rejection specificity | Open |
+| 11 | minor | Journal override rejection cause | Open |
+| 12 | major | Restore exclusion through SQLite connection closure | Local |
+| 13 | minor | Python assertions under optimization | Open |
+| 14 | minor | Publisher retry versus reopen guidance | Open |
+| 15 | major | Settled expired peer delivery paths | Local |
+| 16 | trivial | Distinct immutability duplicate bodies | Open |
+| 17 | minor | Successful webhook metrics after exec error | Open |
+| 18 | major | Webhook takeover protection | Local |
+| 19 | major | Current-token observed exec outcome renewal | Local |
+| 20 | major | Complete dispatch before peer advance | Local |
+| 21 | major | Same-WorkerID fresh fenced exec claim | Local |
+| 22 | minor | Nonregular journal probe files | Open |
+| 23 | minor | Lease check versus write errors | Open |
+| 24 | minor | Missing inbox restore recovery path | Open |
+| 25 | minor | Cold events.db startup journal policy | Open |
+| 26 | major | Explicit signed/telemetry UUID reconciliation | Local |
+| 27 | major | Matching restored runner outcome evidence | Local |
+| 28 | major | Authoritative rehydrated headers only | Local |
+| 29 | major | Expiry retry cursor reopen-required handling | Local |
+| 30 | major | Retryable webhook resume queue delivery | Local |
+| 31 | major | Wake target type validation | Local |
+| 32 | minor | Explicit Windows initialization unlock | Open |
+| 33 | major | Ambiguous legacy duplicate ACK budget charges | Local |
+| 34 | major | Durable mailbox survives unreadable legacy slot | Local |
+| 35 | trivial | Charged-event ledger persistence cost | Open |
+| 36 | minor | Shared wake-file done ledger serialization | Open |
+| 37 | minor | Default WAL journal transition contention | Open |
+| 38 | minor | Canonical checkpoint root deduplication | Open |
+| 39 | minor | Retained timeout evidence in inbox status | Open |
+| 40 | minor | Final inbox symlink validation | Open |
+| 41 | minor | TTL polling-budget exhaustion accounting | Open |
+| 42 | major | Reject early lease unlock | Local |
+| 43 | minor | Mailbox lost-rename race serialization | Open |
+| 44 | minor | Specific live-store contention error | Open |
+| 45 | minor | Notification response-deadline invariance | Open |
+| 46 | minor | Both POSIX lock-contention codes | Open |
+| 47 | minor | Effective directory permission controls | Open |
+| 48 | minor | Persisted wait defaults | Open |
+| 49 | trivial | Fixture-owned test-worker build | Open |
+| 50 | minor | Both intermediate-arrival assertions | Open |
+| 51 | minor | Competing-runner lock refusal specificity | Open |
+| 52 | minor | Windows restore crash matrix gating | Open |
+| 53 | trivial | Capacity reservation worker synchronization | Open |
+| 54 | minor | Verification clock advancement | Open |
+| 55 | minor | Restore decision matching completion evidence | Open |
+| 56 | minor | Constructor cleanup before garbage collection | Open |
+| 57 | minor | Neither live DB replaced on invalid recovery | Open |
+| 58 | minor | Local timeout progress under foreign backlog | Open |
+| 59 | major | Windows symlink privilege conditioning | Local |
+| 60 | minor | Duplicate lookup/mutation reachability | Open |
+| 61 | minor | Forced descriptor reuse process isolation | Open |
+| 62 | minor | Unexpired age control with intact hash chain | Open |
+| 63 | minor | Lock-domain recovery guard specificity | Open |
+| 64 | minor | Resume success after quarantine | Open |
+| 65 | minor | Nonempty read controls | Open |
+| 66 | minor | Task state before receipt backup | Open |
+| 67 | minor | Observe every completion-evidence read | Open |
+| 68 | minor | Lower SQLite variable limits | Open |
+| 69 | minor | Cancellation audit rollback | Open |
+| 70 | minor | Quarantine rename before barrier retry | Open |
+| 71 | trivial | Distinguish intended path rejection | Open |
+| 72 | minor | Capture installer connection cleanup | Open |
+| 73 | minor | Injected retention refusal reachability | Open |
+| 74 | minor | External WAL writer patched SQLite | Open |
+| 75 | minor | Exactly one initial live DB replacement | Open |
+| 76 | minor | Stub POSIX WAL runtime check | Open |
+| 77 | minor | Windows live-fence restore test gate | Open |
+| 78 | minor | Set SQLite override before retained-WAL open | Open |
+| 79 | minor | Single cold-start deadline | Open |
+| 80 | minor | Unrelated task remains claimable | Open |
+| 81 | minor | Winning database survives publication race | Open |
+| 82 | minor | WAL writer lock after second inbox open | Open |
+| 83 | minor | Committed clock generation after crash | Open |
+| 84 | minor | Workspace-only selection test | Open |
+| 85 | minor | Restored versus destination clock sample | Open |
+| 86 | minor | Redrive rejection specificity and healthy control | Open |

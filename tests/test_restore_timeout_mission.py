@@ -37,6 +37,15 @@ def exclusive_available(workspace):
     restore_lock.release_restore_lock(fd)
 
 
+def symlink_or_skip(path, target, *, directory=False):
+    try:
+        path.symlink_to(target, target_is_directory=directory)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege unavailable")
+        raise
+
+
 @pytest.mark.parametrize("failure", [None, "connect", "schema"])
 def test_lease_store_restore_lifetime(tmp_path, monkeypatch, failure):
     if failure:
@@ -82,7 +91,7 @@ def test_inbox_parent_alias_change_keeps_canonical_lock_and_database(tmp_path, m
     for workspace in (a, b):
         (workspace / ".agentbus").mkdir(parents=True)
     alias = tmp_path / "alias"
-    alias.symlink_to(a, target_is_directory=True)
+    symlink_or_skip(alias, a, directory=True)
     acquire = restore_lock.acquire_startup_restore_lock
     def redirect(workspace, *args):
         fd = acquire(workspace, *args)
@@ -107,7 +116,7 @@ def test_inbox_rejects_final_symlink_even_when_canonical_target_is_private(tmp_p
     with TaskInbox(target):
         pass
     alias = tmp_path / "alias.db"
-    alias.symlink_to(target)
+    symlink_or_skip(alias, target)
     with pytest.raises(ValueError, match="regular file"):
         TaskInbox(alias)
 
@@ -117,11 +126,13 @@ def test_canonical_parent_substitution_is_rejected_before_sqlite(tmp_path, monke
     workspace.mkdir()
     foreign.mkdir()
     (workspace / "nested").mkdir()
+    replacement = workspace / "replacement"
+    symlink_or_skip(replacement, foreign, directory=True)
     acquire = restore_lock.acquire_startup_restore_lock
     def substitute(*args):
         fd = acquire(*args)
         (workspace / "nested").rmdir()
-        (workspace / "nested").symlink_to(foreign, target_is_directory=True)
+        replacement.rename(workspace / "nested")
         return fd
     monkeypatch.setattr(restore_lock, "acquire_startup_restore_lock", substitute)
     with pytest.raises(ValueError, match="canonical parent changed"):

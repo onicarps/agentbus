@@ -1,6 +1,8 @@
 """Persistent workspace identifier shared by backup and identity bootstrap."""
 
 import os
+import json
+import stat
 import tempfile
 import uuid
 from pathlib import Path
@@ -20,6 +22,8 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
     state = workspace / ".agentbus"
     state.mkdir(parents=True, exist_ok=True)
     target = state / "workspace_id"
+    if (state / "workspace_id_reconciliation.pending.json").exists():
+        raise ValueError("workspace identity reconciliation interrupted; rerun doctor --reconcile-workspace-id")
     if not target.exists():
         value = preferred if preferred is not None else trusted or str(uuid.uuid4())
         try:
@@ -62,3 +66,94 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
     # case the creator published the UUID but could not sync its parent.
     _fsync_directory(workspace)
     return value
+
+
+def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
+                           expected_signed_id: str) -> dict:
+    """Explicit offline adoption of a verified signed UUID, never a cursor reset."""
+    from agentbus.identity import load_trust_state
+    from agentbus.posthog import Cursor
+    from agentbus.restore_lock import _lock, acquire_exclusive_restore_lock, release_restore_lock
+    from agentbus.task_backup import _fsync_directory
+    from agentbus.wake_mailbox import write_synced_json
+
+    workspace = workspace.resolve(strict=True)
+    for value in (expected_legacy_id, expected_signed_id):
+        uuid.UUID(value)
+    fd = acquire_exclusive_restore_lock(workspace)
+    streamer_fd = None
+    try:
+        state = workspace / ".agentbus"
+        streamer_fd = os.open(state / "posthog_streamer.pid",
+                              os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        info = os.fstat(streamer_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("unsafe PostHog streamer lock")
+        _lock(streamer_fd, exclusive=True)
+        trust = load_trust_state(workspace)
+        if trust.workspace_id != expected_signed_id:
+            raise ValueError("expected signed workspace identity does not match verified trust state")
+        identity = state / "workspace_id"
+        cursor_path = state / "posthog_cursor.json"
+        pending = state / "workspace_id_reconciliation.pending.json"
+        audit = state / f"workspace_id_reconciliation.{expected_legacy_id}.{expected_signed_id}.json"
+        for path in (identity, cursor_path, pending, audit):
+            if path.exists() or path.is_symlink():
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("reconciliation requires private regular state files")
+        if pending.exists() or audit.exists():
+            journal = json.loads((pending if pending.exists() else audit).read_text(encoding="utf-8"))
+            if (journal.get("legacy_id") != expected_legacy_id
+                    or journal.get("signed_id") != expected_signed_id):
+                raise ValueError("reconciliation journal identity mismatch")
+        else:
+            if identity.read_text(encoding="utf-8").strip() != expected_legacy_id:
+                raise ValueError("expected legacy workspace identity does not match file")
+            cursor_raw = cursor_path.read_text(encoding="utf-8") if cursor_path.exists() else None
+            if cursor_raw is not None:
+                Cursor.load(cursor_path, expected_legacy_id)
+            journal = {"legacy_id": expected_legacy_id, "signed_id": expected_signed_id,
+                       "cursor_before": cursor_raw}
+            write_synced_json(pending, journal)
+        if identity.read_text(encoding="utf-8").strip() not in {expected_legacy_id, expected_signed_id}:
+            raise ValueError("workspace identity changed during reconciliation")
+        original = journal["cursor_before"]
+        updated = {**json.loads(original), "workspace_id": expected_signed_id} if original is not None else None
+        if cursor_path.exists():
+            current = json.loads(cursor_path.read_text(encoding="utf-8"))
+            if original is None or current not in (json.loads(original), updated):
+                raise ValueError("PostHog cursor changed during reconciliation")
+        elif original is not None:
+            raise ValueError("PostHog cursor disappeared during reconciliation")
+        # Journal first, cursor second, identity last. Any intermediate state
+        # blocks normal open; rerunning the exact command finishes idempotently.
+        if updated is not None:
+            write_synced_json(cursor_path, updated)
+        _replace_workspace_id(identity, expected_signed_id)
+        if pending.exists():
+            if audit.exists() and json.loads(audit.read_text(encoding="utf-8")) != journal:
+                raise ValueError("conflicting workspace identity reconciliation audit")
+            os.replace(pending, audit)
+        _fsync_directory(state)
+        return {"workspace_id": expected_signed_id, "legacy_workspace_id": expected_legacy_id,
+                "cursor_preserved": True, "audit": str(audit)}
+    finally:
+        if streamer_fd is not None:
+            os.close(streamer_fd)
+        release_restore_lock(fd)
+
+
+def _replace_workspace_id(path: Path, value: str) -> None:
+    from agentbus.task_backup import _fsync_directory
+
+    fd, name = tempfile.mkstemp(prefix=".workspace-id-reconcile-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(value + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        _fsync_directory(path.parent)
+    finally:
+        Path(name).unlink(missing_ok=True)

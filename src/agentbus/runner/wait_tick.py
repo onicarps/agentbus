@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -24,6 +25,7 @@ from agentbus.store import EventStore
 from agentbus.wake_mailbox import (
     enqueue_wake,
     preserve_legacy_wake,
+    sync_directory,
     write_synced_json,
 )
 
@@ -134,8 +136,41 @@ def deliver_resume_intake(
                 "target": wait.runner_id or producer,
             },
         }
-        with qpath.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        _append_resume_queue(qpath, rec)
+
+
+def _append_resume_queue(path: Path, record: dict[str, Any]) -> None:
+    """Deduplicate under a stable queue mutex, repeating durability on retry."""
+    from agentbus.restore_lock import _lock
+
+    fd = os.open(str(path) + ".resume.lock",
+                 os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("resume queue lock must be a private regular file")
+        _lock(fd, exclusive=True)
+        with path.open("a+", encoding="utf-8") as stream:
+            stream.seek(0)
+            contents = stream.read()
+            present = False
+            for line in contents.splitlines():
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(item, dict) and item.get("event_id") == record["event_id"]
+                        and item.get("target") == record["target"]):
+                    present = True
+            if not present:
+                if contents and not contents.endswith("\n"):
+                    stream.write("\n")
+                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        sync_directory(path.parent)
+    finally:
+        os.close(fd)
 
 
 def _publish_resume(
@@ -210,18 +245,6 @@ def _wait_terminal_status(resume_status: str) -> str:
     return "fulfilled"
 
 
-def _try_claim_intake_marker(waits: WaitStore, wait_id: str) -> bool:
-    """O_EXCL marker so concurrent fulfillers deliver intake at most once."""
-    waits.ensure_dir()
-    marker = waits.waits_dir / f".{wait_id}.intake_done"
-    try:
-        fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        os.close(fd)
-        return True
-    except FileExistsError:
-        return False
-
-
 def fulfill_wait(
     workspace: Path,
     store: EventStore,
@@ -242,7 +265,7 @@ def fulfill_wait(
     are persisted so a crash mid-path can resume without double-wake or lost
     delivery. Concurrent timeout vs match ticks: only the first exclusive claim
     proceeds; resume publish uses a fixed ``fulfilled_by`` from the claim;
-    intake uses an O_EXCL marker for exactly-once delivery.
+    intake uses idempotent mailbox/queue publication before recording delivery.
 
     ``status`` is the resume payload status (``ok`` | ``timeout``).
 
@@ -291,29 +314,25 @@ def fulfill_wait(
         current.resume_published = True
         waits.save_progress(current)
 
-    # 2) Deliver intake, then record progress. File mailbox retries are
-    # idempotent; webhook intake retains its existing O_EXCL marker.
+    # 2) Deliver intake, then record progress. Neither legacy markers nor a
+    # visible compatibility wake prove that a webhook queue append committed.
     if not current.intake_delivered:
-        # File mailboxes are themselves idempotent. A pre-delivery marker
-        # would lose the resume if persistence failed or this process crashed.
-        file_intake = (current.intake_hint or {}).get("mode") == "wake_file"
-        if file_intake or _try_claim_intake_marker(waits, current.wait_id):
-            try:
-                chain_causation = int(current.chain_key)
-            except (TypeError, ValueError):
-                chain_causation = current.origin_event_id
-            deliver_resume_intake(
-                workspace,
+        try:
+            chain_causation = int(current.chain_key)
+        except (TypeError, ValueError):
+            chain_causation = current.origin_event_id
+        deliver_resume_intake(
+            workspace,
+            current,
+            resume_event_id=int(event.event_id),
+            payload=build_resume_payload(
                 current,
-                resume_event_id=int(event.event_id),
-                payload=build_resume_payload(
-                    current,
-                    fulfilled_by=claimed_by,
-                    status=resume_status,
-                    reason=claim_reason,
-                ),
-                causation_id=chain_causation,
-            )
+                fulfilled_by=claimed_by,
+                status=resume_status,
+                reason=claim_reason,
+            ),
+            causation_id=chain_causation,
+        )
         current.intake_delivered = True
         waits.save_progress(current)
 
