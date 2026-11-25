@@ -1012,6 +1012,9 @@ def _reconcile_runner_checkpoints(workspace: Path, journal: dict) -> None:
     # Do not open EventStore while holding exclusive restore exclusion.
     with closing(_connect(workspace / ".agentbus/events.db")) as connection:
         connection.row_factory = sqlite3.Row
+        has_artifacts = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts'"
+        ).fetchone() is not None
         for index, entry in enumerate(manifest["paths"]):
             source = archive / str(index) / "turn.json"
             if not source.exists():
@@ -1030,6 +1033,21 @@ def _reconcile_runner_checkpoints(workspace: Path, journal: dict) -> None:
                     continue
                 event = EventStore._row_to_event(row)
                 payload = event.payload if isinstance(event.payload, dict) else {}
+                if has_artifacts and isinstance(event.payload, dict):
+                    artifact_rows = connection.execute(
+                        "SELECT type, name, content_blob FROM artifacts "
+                        "WHERE event_id=? ORDER BY id ASC",
+                        (event.event_id,),
+                    ).fetchall()
+                    if artifact_rows:
+                        # Event rows store payloads without artifacts, but the
+                        # checkpoint digest binds the hydrated form runners
+                        # observed. Restore it before any header/digest match.
+                        payload = {**event.payload, "artifacts": [
+                            {"type": r["type"], "name": r["name"],
+                             "content": r["content_blob"]}
+                            for r in artifact_rows
+                        ]}
                 frm, to, summary = _payload_fields(payload)
                 restored = WakeEnvelope(
                     event_id=event.event_id, topic=event.topic,

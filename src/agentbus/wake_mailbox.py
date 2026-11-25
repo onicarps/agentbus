@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 from typing import Any
 
 log = logging.getLogger("agentbus.runner")
@@ -155,6 +156,54 @@ def write_synced_json(path: Path, body: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _acquire_quarantine_lock(path: Path) -> int:
+    """Hold the stable per-mailbox quarantine mutex (outside the .d directory).
+
+    Runners with distinct IDs share one wake mailbox, so quarantine moves of
+    the same entry must serialize on a cross-process file lock, never on a
+    threading lock or the mutable entry itself.
+    """
+    from agentbus.restore_lock import _is_lock_contention, _lock
+
+    fd = os.open(
+        Path(str(path) + ".quarantine.lock"),
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600,
+    )
+    try:
+        try:
+            budget_ms = int(os.environ.get("AGENTBUS_SQLITE_BUSY_TIMEOUT") or "0")
+        except ValueError:
+            budget_ms = 0
+        if budget_ms <= 0:
+            budget_ms = 10000 if os.name == "nt" else 5000
+        deadline = time.monotonic() + budget_ms / 1000
+        while True:
+            try:
+                _lock(fd, exclusive=True)
+                return fd
+            except OSError as exc:
+                if not _is_lock_contention(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "wake mailbox quarantine lock deadline exceeded"
+                    ) from exc
+                time.sleep(min(0.01, remaining))
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _release_quarantine_lock(fd: int) -> None:
+    from agentbus.restore_lock import _unlock
+
+    try:
+        _unlock(fd)
+    finally:
+        os.close(fd)
+
+
 def read_mailbox(path: Path) -> list[dict[str, Any]]:
     directory = Path(str(path) + ".d")
     try:
@@ -165,7 +214,10 @@ def read_mailbox(path: Path) -> list[dict[str, Any]]:
     for entry in entries:
         if entry.name.startswith(".wake-") and entry.name.endswith(".tmp"):
             continue  # Uncommitted files left by interrupted writers.
-        raw = entry.read_bytes()
+        try:
+            raw = entry.read_bytes()
+        except FileNotFoundError:
+            continue  # A peer quarantined the entry after our directory listing.
         quarantined = re.fullmatch(r".+\.corrupt-([0-9a-f]{64})", entry.name)
         if quarantined:
             if hashlib.sha256(raw).hexdigest() != quarantined[1]:
@@ -181,15 +233,30 @@ def read_mailbox(path: Path) -> list[dict[str, Any]]:
             destination = entry.with_name(entry.name + ".corrupt-" + hashlib.sha256(raw).hexdigest())
             # Mailbox entries are immutable. Unlike the replaceable legacy
             # slot, this exact entry can be atomically moved out of intake.
-            if destination.exists() and destination.read_bytes() != raw:
-                raise ValueError(f"conflicting wake quarantine {destination}")
-            os.replace(entry, destination)
-            log.error(
-                "wake mailbox corruption quarantined: %s -> %s", entry, destination,
-                extra={"alert": "wake_mailbox_corruption", "corrupt_path": str(entry),
-                       "quarantine_path": str(destination)},
-            )
-            _sync_quarantine(destination)
+            # Serialize the move across the runners sharing this mailbox and
+            # act only on the exact corrupt bytes this reader validated.
+            fd = _acquire_quarantine_lock(path)
+            try:
+                try:
+                    current = entry.read_bytes()
+                except FileNotFoundError:
+                    continue
+                if current != raw:
+                    # A peer already quarantined the corrupt bytes and a
+                    # producer linked a replacement; never move fresh content
+                    # under a quarantine name derived from the stale read.
+                    continue
+                if destination.exists() and destination.read_bytes() != raw:
+                    raise ValueError(f"conflicting wake quarantine {destination}")
+                os.replace(entry, destination)
+                log.error(
+                    "wake mailbox corruption quarantined: %s -> %s", entry, destination,
+                    extra={"alert": "wake_mailbox_corruption", "corrupt_path": str(entry),
+                           "quarantine_path": str(destination)},
+                )
+                _sync_quarantine(destination)
+            finally:
+                _release_quarantine_lock(fd)
             continue
         records.append(data)
     return records

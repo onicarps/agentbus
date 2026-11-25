@@ -39,6 +39,24 @@ def normalize_resource(workspace: Path, resource: str) -> str:
     return str(path)
 
 
+_GO_WAKE_LOCK_SEGMENT = "/.agentbus/wake-locks/"
+
+
+def require_advisory_resource(path: str) -> str:
+    """Keep Python advisory locks out of the Go worker's fencing namespace.
+
+    Expired wake-lock rows are Go takeover tombstones; letting Python tools
+    acquire, renew, release, inspect, or purge them can erase the only row a
+    fenced contender checks before re-executing an unsettled action.
+    """
+    if _GO_WAKE_LOCK_SEGMENT in path.replace("\\", "/"):
+        raise ValueError(
+            "invalid_resource: .agentbus/wake-locks/ leases belong to the Go "
+            "worker fencing runtime; Python advisory locks cannot manage them"
+        )
+    return path
+
+
 def clamp_ttl(ttl_seconds: int | None, default: int = DEFAULT_TTL_SECONDS) -> int:
     if ttl_seconds is None:
         return default
@@ -201,7 +219,8 @@ class LeaseStore:
         # microsecond-precision rows. Raw string comparison would order the
         # two ISO variants incorrectly at the same second.
         self._conn.execute(
-            "DELETE FROM leases WHERE julianday(expires_at) <= julianday(?)",
+            "DELETE FROM leases WHERE julianday(expires_at) <= julianday(?)"
+            " AND instr(replace(resource, '\\', '/'), '/.agentbus/wake-locks/') = 0",
             (_fmt(now),),
         )
 
@@ -243,7 +262,7 @@ class LeaseStore:
         ttl_seconds: int | None = None,
     ) -> dict:
         validate_owner_id(owner_id)
-        path = normalize_resource(self.workspace, resource)
+        path = require_advisory_resource(normalize_resource(self.workspace, resource))
         ttl = clamp_ttl(ttl_seconds, self.default_ttl)
         # Serialize purge/check/insert and sample the clock only after waiting
         # for the writer. Otherwise concurrent acquirers can both see no row,
@@ -291,7 +310,7 @@ class LeaseStore:
     @_serialized
     def lock_release(self, resource: str, lease_id: str, owner_id: str) -> dict:
         validate_owner_id(owner_id)
-        path = normalize_resource(self.workspace, resource)
+        path = require_advisory_resource(normalize_resource(self.workspace, resource))
         self._purge_expired()
         self._begin_write()
         try:
@@ -333,7 +352,7 @@ class LeaseStore:
         ttl_seconds: int | None = None,
     ) -> dict:
         validate_owner_id(owner_id)
-        path = normalize_resource(self.workspace, resource)
+        path = require_advisory_resource(normalize_resource(self.workspace, resource))
         ttl = clamp_ttl(ttl_seconds, self.default_ttl)
         self._begin_write()
         try:
@@ -372,7 +391,7 @@ class LeaseStore:
 
     @_serialized
     def lock_status(self, resource: str) -> dict:
-        path = normalize_resource(self.workspace, resource)
+        path = require_advisory_resource(normalize_resource(self.workspace, resource))
         row = self._active_row(path)
         if not row:
             return {

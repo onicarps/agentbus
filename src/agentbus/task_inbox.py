@@ -746,6 +746,13 @@ class TaskInbox:
                         and not isinstance(envelope[key], bool) and envelope[key] <= now
                         for key in ("sla_deadline_ms", "expires_at_ms")
                     )
+                if (not expired and now_ms is None and source_deadline is not None
+                        and source_deadline <= now / 86_400_000 + 2_440_587.5):
+                    # The first source read may predate a reply that cleared
+                    # the SLA before the refreshed clock crossed its stale
+                    # deadline; only a fresh observation may cancel here.
+                    expired, source_deadline = self._source_expiry(
+                        candidate["event_id"], recipient)
                 expired = expired or (
                     source_deadline is not None
                     and source_deadline <= now / 86_400_000 + 2_440_587.5

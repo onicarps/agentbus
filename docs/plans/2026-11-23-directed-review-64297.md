@@ -332,3 +332,72 @@ Earlier candidate ledgers remain authoritative for historical findings.
 | 84 | minor | Workspace-only selection test | Open |
 | 85 | minor | Restored versus destination clock sample | Open |
 | 86 | minor | Redrive rejection specificity and healthy control | Open |
+
+---
+
+## Event 64323 remediation notes (Agy candidate-2059b5f triage, 104 accepted)
+
+Checkpoint-commit accounting only; these are worker-scope development
+results, not the final consolidated candidate or its final gates. Base
+remains 297e107; no rejected alternative (37 pre-adapter intent, 13
+Option 1 deadline unlock, 57 completed-wake deletion) was implemented.
+
+### Milestone 1 P0 blockers (ordinals 24, 38, 42, 55)
+
+- Ordinal 24 (Python advisory leases vs Go wake locks): `src/agentbus/leases.py`
+  now rejects normalized `/.agentbus/wake-locks/` resources (forward and
+  backslash forms) in `lock_acquire`/`lock_renew`/`lock_release`/`lock_status`
+  via `require_advisory_resource`, and `_delete_expired` excludes Go wake-lock
+  rows with the triage's `instr(replace(resource, '\', '/'), ...)` clause.
+  Ordinary expired leases still purge. Regressions:
+  `tests/test_review_64323_p0.py::test_ord_024_advisory_methods_reject_go_wake_lock_namespace`,
+  `::test_ord_024_expiry_purge_preserves_go_rows_purges_ordinary[posix/windows]`,
+  and the real cross-runtime
+  `::test_ord_024_python_cli_ops_leave_go_fence_and_takeover_stays_blocked`
+  (actual Go worker holds an in-flight exec lease; Python CLI
+  status/acquire/renew/release run against the shared events.db; the expired
+  Go row survives value-identical; the rival worker's takeover stays refused;
+  the owner then completes exactly one exec).
+- Ordinal 38 (source SLA re-read): `src/agentbus/task_inbox.py` `claim` re-reads
+  `_source_expiry` after the refreshed clock newly crosses the previously
+  observed source deadline, only when `now_ms is None` and the candidate is
+  not otherwise expired; envelope expiry and explicit clocks keep their prior
+  single-read behavior. Regressions:
+  `::test_ord_038_claim_rereads_source_sla_after_clock_crossing[True/False]`
+  (real routed events.db; a committed reply clear between first source read
+  and clock refresh saves the claim; an uncleared deadline still cancels),
+  `::test_ord_038_envelope_expiry_still_cancels_without_source_reread`,
+  `::test_ord_038_explicit_now_ms_keeps_single_source_read`.
+- Ordinal 42 (artifact hydration before checkpoint reconciliation):
+  `src/agentbus/task_backup.py` `_reconcile_runner_checkpoints` queries
+  `SELECT type, name, content_blob FROM artifacts WHERE event_id=? ORDER BY id
+  ASC` on the existing restore connection and hydrates the payload before
+  `_payload_fields`/`_wake_digest` matching. Regressions:
+  `::test_ord_042_restore_reconciles_artifact_bearing_checkpoint` (actual
+  runner interruption checkpoint for a two-artifact event survives a real
+  paired backup/restore; no adapter replay; event recorded done),
+  `::test_ord_042_changed_artifact_evidence_stays_rejected` (tampered artifact
+  stays quarantined and the adapter replays).
+- Ordinal 55 (shared-mailbox quarantine serialization): `src/agentbus/wake_mailbox.py`
+  adds the stable `<wake_file>.quarantine.lock` outside `.d` (exclusive,
+  bounded-contention, via `restore_lock._lock`/`_unlock`), guards the initial
+  `read_bytes` against disappearance, and re-reads under the lock, moving only
+  byte-identical corruption. Regressions:
+  `::test_ord_055_locked_reread_never_quarantines_fresh_replacement` (stale
+  reader subprocess plus peer quarantine plus fresh producer link; quarantine
+  evidence and the replacement survive),
+  `::test_ord_055_peer_reader_blocks_on_quarantine_lock`,
+  `::test_ord_055_entry_vanishing_between_listing_and_read_is_tolerated`.
+
+Scoped worker checks (all on this branch before the scoped commit): the new
+file failed pre-fix for the intended reasons (9 hard failures; the envelope,
+explicit-clock, changed-artifact controls and one purge variant already
+passed) and now passes 13/13 post-fix; affected suites
+test_leases/test_task_inbox/test_retained_review_edges/
+test_retained_review_backlog/test_task_backup/test_review_direction_64279/
+test_review_direction_64297/test_wake_ingress/test_sla/test_cli_lock
+307 passed; test_durable_wakes/test_factory_mcp_validation/test_runner 62
+passed; milestone gate focused Python 78 passed (2074 deselected); uncached
+`go test -race -count=1 -timeout=180s ./...` clean with the Python bridge;
+`ruff check src tests experiments/inbox_shadow` and both diff whitespace
+checks clean. Full pytest and final CodeRabbit remain final-candidate work.
