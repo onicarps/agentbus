@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -68,8 +69,8 @@ func TestRestoreLockLifetimeAndMarkers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-		t.Fatal("exclusive lock succeeded while store was open")
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("unexpected lock result: %v", err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -77,8 +78,8 @@ func TestRestoreLockLifetimeAndMarkers(t *testing.T) {
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(workspace); err == nil {
-		t.Fatal("store opened under exclusive lock")
+	if _, err := Open(workspace); err == nil || !strings.Contains(err.Error(), "database locked by restore") {
+		t.Fatalf("unexpected restore lock result: %v", err)
 	}
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
 		t.Fatal(err)
@@ -88,8 +89,8 @@ func TestRestoreLockLifetimeAndMarkers(t *testing.T) {
 		if err := os.WriteFile(name, []byte("{}"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Open(workspace); err == nil {
-			t.Fatalf("store opened with %s", marker)
+		if _, err := Open(workspace); err == nil || !strings.Contains(err.Error(), "unresolved restore state") || !strings.Contains(err.Error(), marker) {
+			t.Fatalf("unexpected marker result for %s: %v", marker, err)
 		}
 		if err := os.Remove(name); err != nil {
 			t.Fatal(err)

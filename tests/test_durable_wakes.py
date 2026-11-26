@@ -301,15 +301,16 @@ def test_mailbox_rehydrates_signed_event_not_forged_contents(tmp_path, worker_bi
 
 def test_queued_delivery_keeps_chain_budget_across_restarts(tmp_path, worker_binary):
     setup(tmp_path, budget={"max_turns_per_chain": 1})
-    ids = [publish(tmp_path, f"chain item {i}", causation_id=12345) for i in range(2)]
-    dispatch(worker_binary, tmp_path)
-    result = runner_process(tmp_path)
-    assert result.returncode == 0, result.stderr
-    rows = json.loads(result.stdout)
-    assert [r["event_id"] for r in rows] == ids
-    assert [r["ok"] for r in rows] == [True, False]
-    assert "budget exceeded" in rows[1]["summary"]
-    assert json.loads(runner_process(tmp_path).stdout) == []
+    for i in range(2):
+        event_id = publish(tmp_path, f"chain item {i}", causation_id=12345)
+        dispatch(worker_binary, tmp_path)
+        result = runner_process(tmp_path)
+        assert result.returncode == 0, result.stderr
+        rows = json.loads(result.stdout)
+        assert [r["event_id"] for r in rows] == [event_id]
+        assert [r["ok"] for r in rows] == [i == 0]
+        if i == 1:
+            assert "budget exceeded" in rows[0]["summary"]
 
 
 def test_concurrent_python_mailbox_writers_and_temporary_files(tmp_path):

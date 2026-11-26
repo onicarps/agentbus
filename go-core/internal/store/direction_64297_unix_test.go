@@ -96,7 +96,14 @@ func TestDirection64297CloseDrainsBorrowedTransactionBeforeUnlock(t *testing.T) 
 	}
 	done := make(chan error, 1)
 	go func() { done <- s.Close() }()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-s.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("close did not begin")
+	}
+	if _, err := s.DB().Begin(); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("new work admitted during close: %v", err)
+	}
 	probe, err := os.OpenFile(filepath.Join(ws, ".agentbus/restore.lock"), os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)

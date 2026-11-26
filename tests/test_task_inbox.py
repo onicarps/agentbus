@@ -240,13 +240,17 @@ def test_sidecar_removed_before_chmod_is_ignored(tmp_path, monkeypatch):
     sidecar.touch()
     sidecar.chmod(0o666)
     real_chmod = os.chmod
+    unlinked = []
 
     def unlink_before_chmod(path, mode, **kwargs):
         sidecar.unlink()
+        unlinked.append(sidecar)
         return real_chmod(path, mode, **kwargs)
 
     monkeypatch.setattr(os, "chmod", unlink_before_chmod)
     TaskInbox._secure_sidecars(path)
+    assert unlinked == [sidecar]
+    assert not sidecar.exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX sidecar security")
@@ -306,7 +310,7 @@ def test_initialized_open_does_not_take_write_lock(tmp_path: Path) -> None:
                 with TaskInbox(path):
                     if os.name == "posix":
                         # Verify the original writer retains its process lock after the inner open.
-                        _assert_record_lock_conflict(path, length=1, offset=0x40000002)
+                        _assert_record_lock_conflict(Path(str(path) + "-shm"), length=1, offset=120)
             finally:
                 writer.rollback()
 

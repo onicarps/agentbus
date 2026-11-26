@@ -348,7 +348,7 @@ def test_workspace_identity_reconciliation_refuses_unverified_binding(tmp_path, 
 
 @pytest.mark.parametrize("locked,requested,responded,expected", [
     (False, -2, -1, False), (True, 0, 1, False),
-    (False, -1, 0, True), (False, 0, 1, True),
+    (False, -1, 0, False), (False, 0, 1, True),
 ])
 def test_ttl_validator_rejects_early_unlock_and_late_lock(locked, requested, responded, expected):
     from datetime import datetime, timedelta, timezone
@@ -361,6 +361,19 @@ def test_ttl_validator_rejects_early_unlock_and_late_lock(locked, requested, res
         "responded_at": (expiry + timedelta(seconds=responded)).isoformat(),
     }]
     assert ttl_expiry_observed(observations, expiry) is expected
+
+
+def test_ttl_validator_accepts_straddling_only_after_a_fresh_sample():
+    from datetime import datetime, timedelta, timezone
+    from factory_validate import ttl_expiry_observed
+
+    expiry = datetime.now(timezone.utc)
+    observations = [
+        {"locked": False, "requested_at": (expiry - timedelta(seconds=1)).isoformat(),
+         "responded_at": expiry.isoformat()},
+        {"locked": False, "requested_at": expiry.isoformat(), "responded_at": expiry.isoformat()},
+    ]
+    assert ttl_expiry_observed(observations, expiry)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX synthetic crash fixture")

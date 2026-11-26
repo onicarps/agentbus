@@ -173,6 +173,8 @@ def _ensure_token(workspace: Path) -> str:
 def ttl_expiry_observed(observations: list[dict], expires_at: datetime) -> bool:
     if not observations or observations[-1]["locked"] is not False:
         return False
+    if datetime.fromisoformat(observations[-1]["requested_at"]) < expires_at:
+        return False
     return all(
         (item["locked"] is not False
          or datetime.fromisoformat(item["responded_at"]) >= expires_at)
@@ -242,47 +244,58 @@ def run_validation(workspace: Path | None = None) -> TestResult:
             deadline = time.monotonic() + 10
             expires_at = datetime.fromisoformat(r4a["expires_at"].replace("Z", "+00:00"))
             observations = []
-            while True:
-                requested_at = datetime.now(timezone.utc)
-                requested_mono = time.monotonic()
-                st = client.call_tool(
-                    "agentbus_lock_status", {"resource": resource},
-                    timeout_seconds=max(0, deadline - time.monotonic()),
+            timed_out = False
+            try:
+                while True:
+                    requested_at = datetime.now(timezone.utc)
+                    requested_mono = time.monotonic()
+                    st = client.call_tool(
+                        "agentbus_lock_status", {"resource": resource},
+                        timeout_seconds=max(0, deadline - time.monotonic()),
+                    )
+                    observations.append({
+                        "requested_at": requested_at.isoformat(),
+                        "responded_at": datetime.now(timezone.utc).isoformat(),
+                        "request_monotonic": requested_mono,
+                        "response_monotonic": time.monotonic(), "locked": st.get("locked"),
+                    })
+                    remaining = deadline - time.monotonic()
+                    # A response sampled after the advertised expiry must be
+                    # unlocked: the overall deadline must not hide a late expiry.
+                    if (st.get("locked") is False and datetime.now(timezone.utc) < expires_at) or requested_at >= expires_at or remaining <= 0:
+                        break
+                    time.sleep(min(0.1, remaining))
+                results.record("TTL expired (no heartbeat)",
+                               ttl_expiry_observed(observations, expires_at), json.dumps({
+                    "status": st, "advertised_expiry": r4a["expires_at"], "observations": observations,
+                }))
+            except TimeoutError as exc:
+                timed_out = True
+                results.record("TTL expired (no heartbeat)", False, json.dumps({
+                    "advertised_expiry": r4a["expires_at"], "observations": observations, "error": str(exc),
+                }))
+                client.stop()
+                client = MCPClient(workspace, token=token, label="primary-restarted")
+                client.start()
+            if not timed_out:
+                r4b = client.call_tool(
+                    "agentbus_lock_acquire",
+                    {"resource": resource, "ttl_seconds": 300, "owner_id": "droid-b"},
                 )
-                observations.append({
-                    "requested_at": requested_at.isoformat(),
-                    "responded_at": datetime.now(timezone.utc).isoformat(),
-                    "request_monotonic": requested_mono,
-                    "response_monotonic": time.monotonic(), "locked": st.get("locked"),
-                })
-                remaining = deadline - time.monotonic()
-                # A response sampled after the advertised expiry must be
-                # unlocked: the overall deadline must not hide a late expiry.
-                if st.get("locked") is False or requested_at >= expires_at or remaining <= 0:
-                    break
-                time.sleep(min(0.1, remaining))
-            results.record("TTL expired (no heartbeat)",
-                           ttl_expiry_observed(observations, expires_at), json.dumps({
-                "status": st, "advertised_expiry": r4a["expires_at"], "observations": observations,
-            }))
-            r4b = client.call_tool(
-                "agentbus_lock_acquire",
-                {"resource": resource, "ttl_seconds": 300, "owner_id": "droid-b"},
-            )
-            results.record(
-                "Droid B acquires after TTL expiry",
-                r4b.get("acquired") is True,
-                f"lease_id={r4b.get('lease_id')}",
-            )
-            if r4b.get("acquired"):
-                client.call_tool(
-                    "agentbus_lock_release",
-                    {
-                        "resource": resource,
-                        "lease_id": r4b["lease_id"],
-                        "owner_id": "droid-b",
-                    },
+                results.record(
+                    "Droid B acquires after TTL expiry",
+                    r4b.get("acquired") is True,
+                    f"lease_id={r4b.get('lease_id')}",
                 )
+                if r4b.get("acquired"):
+                    client.call_tool(
+                        "agentbus_lock_release",
+                        {
+                            "resource": resource,
+                            "lease_id": r4b["lease_id"],
+                            "owner_id": "droid-b",
+                        },
+                    )
 
         # Scenario 5: Auth enforcement via MCP (wrong auth_token)
         r5 = client.call_tool(

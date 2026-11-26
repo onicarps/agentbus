@@ -103,6 +103,10 @@ func Open(workspace string) (*EventStore, error) {
 }
 
 func openWithDriver(workspace string, drv driver.Driver) (*EventStore, error) {
+	return openWithDriverAndHook(workspace, drv, nil)
+}
+
+func openWithDriverAndHook(workspace string, drv driver.Driver, afterJournal func(*EventStore)) (*EventStore, error) {
 	ws, err := filepath.Abs(workspace)
 	if err != nil {
 		return nil, err
@@ -154,6 +158,9 @@ func openWithDriver(workspace string, drv driver.Driver) (*EventStore, error) {
 	if err := s.configureJournal(true); err != nil {
 		closeDB()
 		return nil, err
+	}
+	if afterJournal != nil {
+		afterJournal(s)
 	}
 	if err := s.initSchema(); err != nil {
 		closeDB()

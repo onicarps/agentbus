@@ -461,9 +461,35 @@ def test_delivered_timeout_metadata_tolerates_reentrant_trigger_installation(tmp
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 @pytest.mark.parametrize("operation", ["restore", "recover"])
-def test_nested_events_destination_cannot_use_parent_restore_lock(tmp_path, operation):
-    events, inbox, backup = pair(tmp_path)
-    child = tmp_path / "child"
+def test_nested_events_destination_cannot_use_parent_restore_lock(tmp_path, monkeypatch, operation):
+    def stage(workspace, inbox, backup):
+        advance = task_backup._advance_restore_journal
+
+        def stop(state, journal, phase):
+            updated = advance(state, journal, phase)
+            if phase == "SWAPPING":
+                raise OSError("interrupted after SWAPPING")
+            return updated
+
+        with monkeypatch.context() as patch:
+            patch.setattr(task_backup, "_advance_restore_journal", stop)
+            with pytest.raises(OSError, match="interrupted after SWAPPING"):
+                task_backup.restore_paired_databases(workspace, inbox, backup, actor="op", reason="nested")
+        journal = json.loads((workspace / ".agentbus" / "restore_journal.json").read_text())
+        assert journal["state"] == "SWAPPING" and journal["rollback_digests"]
+
+    if operation == "recover":
+        control = tmp_path / "control"
+        control.mkdir()
+        _, control_inbox, control_backup = pair(control)
+        stage(control, control_inbox, control_backup)
+        assert task_backup.recover_interrupted_restore(control, control_inbox)
+    workspace = tmp_path / "target"
+    workspace.mkdir()
+    events, inbox, backup = pair(workspace)
+    if operation == "recover":
+        stage(workspace, inbox, backup)
+    child = workspace / "child"
     child.mkdir()
     with EventStore(child, auto_prune=False) as nested:
         events.unlink()
@@ -471,15 +497,15 @@ def test_nested_events_destination_cannot_use_parent_restore_lock(tmp_path, oper
         before = nested.db_path.read_bytes(), inbox.read_bytes()
         if operation == "restore":
             with pytest.raises(ValueError, match="canonical workspace conflicts"):
-                task_backup.restore_paired_databases(tmp_path, inbox, backup, actor="op", reason="nested")
+                task_backup.restore_paired_databases(workspace, inbox, backup, actor="op", reason="nested")
         else:
-            (tmp_path / ".agentbus" / "restore_journal.json").write_text(json.dumps({
-                "state": "SWAPPING", "keep_previous": False, "inbox_path": str(inbox),
-            }))
             with pytest.raises(restore_lock.DatabaseInconsistentError):
-                task_backup.recover_interrupted_restore(tmp_path, inbox)
+                task_backup.recover_interrupted_restore(workspace, inbox)
+            marker = json.loads((workspace / ".agentbus" / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").read_text())
+            assert marker["reason"] == "invalid restore journal paths"
+            assert any("canonical workspace conflicts" in error for error in marker["errors"])
+            assert (workspace / ".agentbus" / ".rollback" / "events.db").exists()
         assert before == (nested.db_path.read_bytes(), inbox.read_bytes())
-        assert not (tmp_path / ".agentbus" / ".rollback").exists()
 
 
 @pytest.mark.parametrize("backlog", [2000, 30000])

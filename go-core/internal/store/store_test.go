@@ -39,8 +39,8 @@ INSERT INTO inbox_capture_meta VALUES(1,2)`); err != nil {
 				t.Fatal(err)
 			}
 			defer tx.Rollback()
-			var version int
-			if err := tx.QueryRow(`SELECT version FROM inbox_capture_meta`).Scan(&version); err != nil {
+			var count int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&count); err != nil || count != 0 {
 				s.Close()
 				t.Fatal(err)
 			}
@@ -70,8 +70,11 @@ INSERT INTO inbox_capture_meta VALUES(1,2)`); err != nil {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := tx.QueryRow(`SELECT version FROM inbox_capture_meta`).Scan(&version); err != nil || version != 2 {
-				t.Fatalf("reader snapshot damaged: version=%d err=%v", version, err)
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&count); err != nil || count != 0 {
+				t.Fatalf("reader snapshot changed: count=%d err=%v", count, err)
+			}
+			if err := reopened.db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("writer event missing: count=%d err=%v", count, err)
 			}
 		})
 	}

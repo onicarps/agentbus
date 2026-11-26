@@ -90,8 +90,8 @@ func TestCaptureRecoveryContentionRetainsRejectionAndCanRetry(t *testing.T) {
 			if _, err := locker.Exec(`BEGIN IMMEDIATE`); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := s.Publish(context.Background(), req); err == nil {
-				t.Fatal("contended recovery reported success")
+			if _, _, err := s.Publish(context.Background(), req); err == nil || !strings.Contains(err.Error(), "SQLITE_BUSY") {
+				t.Fatalf("contended recovery returned unexpected error: %v", err)
 			}
 			if _, err := locker.Exec(`ROLLBACK`); err != nil {
 				t.Fatal(err)

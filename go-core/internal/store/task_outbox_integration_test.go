@@ -19,6 +19,50 @@ import (
 // Pause Open at its configure/schema boundary, then run the actual capture
 // installer on another live connection. Startup may upgrade the stale connection
 // rather than refuse it, but every migration write must be durable and atomic.
+func TestCaptureInstalledAtOpenBoundary(t *testing.T) {
+	if os.Getenv("AGENTBUS_INBOX_TEST_PYTHON") == "" {
+		t.Skip("set AGENTBUS_INBOX_TEST_PYTHON to run cross-runtime integration")
+	}
+	for _, mode := range []string{"MEMORY", "OFF"} {
+		t.Run(mode, func(t *testing.T) {
+			workspace := t.TempDir()
+			t.Setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+			initial, err := Open(workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := initial.dbPath
+			if err := initial.Close(); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AGENTBUS_SQLITE_JOURNAL", mode)
+			probe := &captureReadDriver{Driver: &sqlite.Driver{}}
+			writes := 0
+			s, err := openWithDriverAndHook(workspace, probe, func(_ *EventStore) {
+				runPythonCapture(t, path, false)
+				probe.beforeExec = func(ctx context.Context, conn driver.Conn, query string) {
+					if strings.TrimSpace(query) != "ROLLBACK" {
+						writes++
+						assertDurableMigrationConnection(t, ctx, conn)
+					}
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			probe.beforeExec = nil
+			defer s.Close()
+			if writes == 0 {
+				t.Fatal("startup migration writes were not observed")
+			}
+			var actual string
+			if err := s.db.QueryRow("PRAGMA journal_mode").Scan(&actual); err != nil || actual != "delete" {
+				t.Fatalf("capture startup journal=%s err=%v", actual, err)
+			}
+		})
+	}
+}
+
 func TestCaptureInstalledDuringOpenCannotWriteUnsafeSchema(t *testing.T) {
 	if os.Getenv("AGENTBUS_INBOX_TEST_PYTHON") == "" {
 		t.Skip("set AGENTBUS_INBOX_TEST_PYTHON to run cross-runtime integration")
@@ -457,7 +501,9 @@ func TestPythonInboxCaptureWithGoPublisher(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(python, "-c", `import sys
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, python, "-c", `import sys
 from pathlib import Path
 from agentbus.store import EventStore
 from agentbus.task_outbox import install_capture
@@ -487,7 +533,19 @@ s.close()`, workspace)
 	if status == "verified" {
 		t.Fatal("unsigned Go event unexpectedly verified")
 	}
+	verified, err := s.db.Exec(`INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,verification_status)
+SELECT topic,producer_id,timestamp,schema_version,payload,'verified' FROM events WHERE event_id=?`, ev.EventID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifiedID, err := verified.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var count int
+	if err := s.db.QueryRow("SELECT count(*) FROM inbox_outbox WHERE event_id=?", verifiedID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("verified event capture count=%d err=%v", count, err)
+	}
 	if err := s.db.QueryRow("SELECT count(*) FROM inbox_outbox WHERE event_id=?", ev.EventID).Scan(&count); err != nil {
 		t.Fatal(err)
 	}

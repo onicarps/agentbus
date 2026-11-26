@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -331,7 +332,9 @@ func TestReviewWakeDirBoundedAtWorkspaceBelowSearchOnlyParent(t *testing.T) {
 func TestReviewWebhookOnlySettledReceiptsAllowPeer(t *testing.T) {
 	for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var hits atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
 				w.WriteHeader(status)
 			}))
 			defer server.Close()
@@ -347,6 +350,13 @@ func TestReviewWebhookOnlySettledReceiptsAllowPeer(t *testing.T) {
 				(status == http.StatusOK && !p.Result.WebhookOK) ||
 				(status != http.StatusOK && !p.Result.DeadLetterOK) {
 				t.Fatalf("receipt=%+v err=%v", p, err)
+			}
+			expected := int32(1)
+			if status == http.StatusServiceUnavailable {
+				expected = webhookMaxTries
+			}
+			if got := hits.Load(); got != expected {
+				t.Fatalf("webhook requests=%d, want %d", got, expected)
 			}
 			b := reviewService(t, ws, "b", "unused", []OnTaskAction{})
 			if _, err := b.Once(); err != nil {
