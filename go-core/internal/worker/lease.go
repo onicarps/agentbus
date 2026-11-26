@@ -118,7 +118,11 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 				// the successor's configuration is irrelevant to settled work.
 				return false, leaseID, nil
 			}
-			if displaced.Actions != "" {
+			unusedClaim := displaced.ClaimPending && !displaced.Result.WebhookAttempted && displaced.ExecError == ""
+			for _, executed := range displaced.Executed {
+				unusedClaim = unusedClaim && !executed
+			}
+			if displaced.Actions != "" && !unusedClaim {
 				own, err := loadWakeProgress(ls.workspace, owner, eventID)
 				if err != nil {
 					return false, "", &wakePersistenceError{err}
@@ -180,12 +184,17 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 }
 
 // recoverUncommittedStart is called only while holding the SQLite writer lock.
-func (ls *LeaseStore) recoverUncommittedStart(tx *store.Transaction, resource, owner string, p *wakeProgress) (bool, error) {
+func (ls *LeaseStore) recoverUncommittedStart(tx *store.Transaction, _ string, owner string, p *wakeProgress) (bool, error) {
 	if p.InFlight == "" || p.ClaimPending || p.StartNonce == "" {
 		return false, nil
 	}
+	// Older receipts lack the exact resource used by the committed marker.
+	// They must remain fenced rather than guessing from the current lease key.
+	if p.StartResource == "" {
+		return false, nil
+	}
 	var n int
-	if err := tx.QueryRow(`SELECT count(*) FROM wake_claim_starts WHERE resource=? AND owner_id=? AND start_nonce=?`, resource, owner, p.StartNonce).Scan(&n); err != nil {
+	if err := tx.QueryRow(`SELECT count(*) FROM wake_claim_starts WHERE resource=? AND owner_id=? AND start_nonce=?`, p.StartResource, owner, p.StartNonce).Scan(&n); err != nil {
 		return false, err
 	}
 	if n != 0 {
@@ -195,6 +204,7 @@ func (ls *LeaseStore) recoverUncommittedStart(tx *store.Transaction, resource, o
 		p.Result.WebhookAttempted = p.StartPriorWebhookAttempted
 	}
 	p.InFlight, p.StartNonce = "", ""
+	p.StartResource = ""
 	p.StartPriorWebhookAttempted = false
 	p.Revision++
 	if err := saveWakeProgress(ls.workspace, p); err != nil {

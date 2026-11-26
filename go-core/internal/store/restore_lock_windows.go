@@ -24,5 +24,11 @@ func acquireRestoreLock(dir string) (*os.File, error) {
 		_ = file.Close()
 		return nil, err
 	}
+	// Flush the lock handle; paired restore itself remains unsupported on
+	// Windows (task_backup.py returns ENOTSUP for that operation).
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("flush restore lock: %w", err)
+	}
 	return file, nil
 }

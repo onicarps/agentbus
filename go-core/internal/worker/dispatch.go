@@ -96,14 +96,16 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 }
 
 type dispatchFences struct {
-	live    func(func(*store.Transaction) error) error
-	start   func(string, func() error) error
-	token   func(func(*store.Transaction) error) error
-	recover func(*store.Transaction, *wakeProgress) (bool, error)
+	resource string
+	live     func(func(*store.Transaction) error) error
+	start    func(string, func() error) error
+	token    func(func(*store.Transaction) error) error
+	recover  func(*store.Transaction, *wakeProgress) (bool, error)
 }
 
 func leaseDispatchFences(ls *LeaseStore, ev store.Event, owner, role, token string) dispatchFences {
 	return dispatchFences{
+		resource: ls.resourcePath(ev.Topic, ev.EventID, role),
 		live: func(work func(*store.Transaction) error) error {
 			return ls.withLeaseSpecial(ev.Topic, ev.EventID, owner, role, token, "", true, work)
 		},
@@ -197,6 +199,7 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 				return nil
 			}
 			current.InFlight, current.ClaimPending, current.StartNonce = "", false, ""
+			current.StartResource = ""
 			if !pending && key == "webhook" {
 				current.Result.WebhookAttempted = attempted
 			}
@@ -301,6 +304,7 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 			attempted = current.Result.WebhookAttempted
 			if special != nil {
 				current.StartNonce = nonce
+				current.StartResource = special.resource
 				current.StartPriorWebhookAttempted = attempted
 			}
 			current.ClaimPending = false
@@ -353,6 +357,7 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 				}
 				progress.InFlight = ""
 				progress.StartNonce = ""
+				progress.StartResource = ""
 				progress.StartPriorWebhookAttempted = false
 				if err := persistWith(outcomeFence); err != nil {
 					return res, &wakePersistenceError{err}
@@ -384,6 +389,7 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 		postErr := postWebhookWithRetry(cfg, ev, progress.WebhookDeliveryKey, progress.WebhookBody)
 		progress.InFlight = ""
 		progress.StartNonce = ""
+		progress.StartResource = ""
 		progress.StartPriorWebhookAttempted = false
 		if err := postErr; err != nil {
 			log.Printf("webhook failed after retries event_id=%d: %v", ev.EventID, err)

@@ -479,7 +479,13 @@ func TestEvent64323CommittedStartNonceRemainsFenced(t *testing.T) {
 				if err := saveWakeProgress(fx.ws, p); err != nil {
 					t.Fatal(err)
 				}
-				resource := a.leases.resourcePath(ev.Topic, ev.EventID, a.cfg.Role)
+				// A start can predate a workspace key migration. Recovery must
+				// inspect the resource recorded at start, not the current key.
+				resource := a.leases.resourcePath(ev.Topic, ev.EventID, a.cfg.Role) + "-old"
+				p.StartResource = resource
+				if err := saveWakeProgress(fx.ws, p); err != nil {
+					t.Fatal(err)
+				}
 				if _, err := a.store.DB().Exec(`INSERT INTO wake_claim_starts(resource,owner_id,start_nonce,committed_at) VALUES(?,?,?,?)`, resource, "a", p.StartNonce, fmtUTC(time.Now())); err != nil {
 					t.Fatal(err)
 				}

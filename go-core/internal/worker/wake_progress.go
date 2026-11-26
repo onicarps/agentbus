@@ -20,6 +20,7 @@ type wakeProgress struct {
 	Executed                   map[string]bool `json:"executed"`
 	InFlight                   string          `json:"in_flight,omitempty"`
 	StartNonce                 string          `json:"start_nonce,omitempty"`
+	StartResource              string          `json:"start_resource,omitempty"`
 	StartPriorWebhookAttempted bool            `json:"start_prior_webhook_attempted,omitempty"`
 	ClaimPending               bool            `json:"claim_pending,omitempty"`
 	ExecError                  string          `json:"exec_error"`
@@ -83,7 +84,7 @@ func ownerWakesPersisted(workspace, owner string, eventID int64) bool {
 	if len(p.Paths) == 0 {
 		// Exec-only completion or a settled webhook attempt, never the
 		// intermediate no-file state before POST.
-		return p.Complete && p.deliverySettled()
+		return syncWakeDir(filepath.Dir(wakeProgressPath(workspace, owner, eventID))) == nil
 	}
 	if !p.FilesPersisted {
 		return false

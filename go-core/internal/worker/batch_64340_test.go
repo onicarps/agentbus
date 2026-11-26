@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -165,9 +166,10 @@ func TestPublicDispatchSharesServiceLease(t *testing.T) {
 			entered, release := make(chan struct{}, 1), make(chan struct{})
 			var requests atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				requests.Add(1)
-				entered <- struct{}{}
-				<-release
+				if requests.Add(1) == 1 {
+					entered <- struct{}{}
+					<-release
+				}
 			}))
 			defer server.Close()
 			s := reviewService(t, ws, "a", "unused", []OnTaskAction{})
@@ -193,8 +195,8 @@ func TestPublicDispatchSharesServiceLease(t *testing.T) {
 			if serviceErr := <-done; serviceErr != nil {
 				t.Fatal(serviceErr)
 			}
-			if err == nil {
-				t.Fatal("public dispatch bypassed live service lease")
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("wake lease busy event_id=%d", ev.EventID)) {
+				t.Fatalf("public dispatch must report busy lease, got %v", err)
 			}
 			if n := requests.Load(); n != 1 {
 				t.Fatalf("webhook requests=%d", n)

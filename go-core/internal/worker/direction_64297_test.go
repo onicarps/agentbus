@@ -231,3 +231,27 @@ func TestDirection64297OutcomeRenewalRejectsChangedOwnerOrToken(t *testing.T) {
 		})
 	}
 }
+
+func TestPendingUnstartedTakeoverAllowsNewActions(t *testing.T) {
+	ws := t.TempDir()
+	a := reviewService(t, ws, "a", "old-wake", nil)
+	ev := reviewEvent(t, a)
+	ok, _, err := a.leases.TryAcquire(ev.Topic, ev.EventID, "a", a.cfg.Role, 300)
+	if err != nil || !ok {
+		t.Fatalf("initial lease: %v %v", ok, err)
+	}
+	p := &wakeProgress{Owner: "a", EventID: ev.EventID, Actions: "old-actions", Executed: map[string]bool{}, InFlight: "0", ClaimPending: true}
+	if err := saveWakeProgress(ws, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.store.DB().Exec("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'"); err != nil {
+		t.Fatal(err)
+	}
+	b := reviewService(t, ws, "b", "new-wake", nil)
+	if _, err := b.Once(); err != nil {
+		t.Fatalf("successor: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "new-wake")); err != nil {
+		t.Fatal(err)
+	}
+}
