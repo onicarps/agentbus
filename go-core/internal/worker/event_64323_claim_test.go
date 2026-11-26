@@ -353,50 +353,148 @@ func TestEvent64323Ordinal021CleanupPreservesSuccessorRevision(t *testing.T) {
 
 func TestEvent64323Ordinal021FailedCleanupKeepsPendingClaimRecoverable(t *testing.T) {
 	for _, family := range ord021Families {
+		for _, phase := range []string{"claim", "start"} {
+			for _, failure := range []string{"expired", "transient"} {
+				for _, recovery := range []string{"same-owner", "takeover"} {
+					t.Run(family+"/"+phase+"/"+failure+"/"+recovery, func(t *testing.T) {
+						fx := newOrd021Fixture(t, family)
+						a := fx.service("a", "")
+						ev := reviewEvent(t, a)
+						token := fx.acquire(a, ev)
+						fault := &ord021Fault{phase: phase, after: func() {
+							if failure == "expired" {
+								if _, err := a.store.DB().Exec("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'"); err != nil {
+									t.Error(err)
+								}
+							}
+						}}
+						special := leaseDispatchFences(a.leases, ev, a.cfg.WorkerID, a.cfg.Role, token)
+						realLive := special.live
+						special.live = func(work func(*store.Transaction) error) error {
+							var releaseReader func()
+							err := realLive(func(tx *store.Transaction) error {
+								if err := work(tx); err != nil {
+									return err
+								}
+								if phase != "claim" || fault.injected {
+									return nil
+								}
+								p, err := loadWakeProgress(fx.ws, a.cfg.WorkerID, ev.EventID)
+								if err != nil {
+									return err
+								}
+								releaseReader, err = ord021HoldReadLock(fx.ws)
+								if err != nil {
+									return err
+								}
+								fault.injected, fault.revision = true, p.Revision
+								return nil
+							})
+							if releaseReader != nil {
+								releaseReader()
+								fault.commitErr = err
+								fault.after()
+							}
+							return err
+						}
+						realStart := special.start
+						special.start = func(nonce string, work func() error) error {
+							var releaseReader func()
+							err := realStart(nonce, func() error {
+								if err := work(); err != nil {
+									return err
+								}
+								if phase != "start" || fault.injected {
+									return nil
+								}
+								p, err := loadWakeProgress(fx.ws, a.cfg.WorkerID, ev.EventID)
+								if err != nil {
+									return err
+								}
+								releaseReader, err = ord021HoldReadLock(fx.ws)
+								if err != nil {
+									return err
+								}
+								fault.injected, fault.revision = true, p.Revision
+								return nil
+							})
+							if releaseReader != nil {
+								releaseReader()
+								fault.commitErr = err
+								fault.after()
+							}
+							return err
+						}
+						if failure == "transient" {
+							special.token = func(func(*store.Transaction) error) error { return fmt.Errorf("injected cleanup error") }
+						}
+						_, err := dispatchWithFence(a.cfg, fx.ws, ev, a.store, ord021Fence(fx, a, ev, token, fault), ord021OutcomeFence(a, ev, token), special)
+						ord021RequireCommitFailure(t, fault, err)
+						if n := fx.effects(); n != 0 {
+							t.Fatalf("action ran without a durable start: %d", n)
+						}
+						p := fx.receipt("a", ev.EventID)
+						if failure == "transient" && (p.InFlight != fx.key || p.ClaimPending != (phase == "claim")) {
+							t.Fatalf("failed cleanup lost claim: %+v", p)
+						}
+						if failure == "transient" {
+							if _, err := a.store.DB().Exec("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'"); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if recovery == "same-owner" {
+							if _, err := a.Once(); err != nil {
+								t.Fatalf("same-owner recovery: %v", err)
+							}
+							fx.assertSettled(a, ev)
+						} else {
+							b := fx.service("b", "")
+							if _, err := b.Once(); err != nil {
+								t.Fatalf("takeover recovery: %v", err)
+							}
+							fx.assertSettled(b, ev)
+						}
+						if n := fx.effects(); n != 1 {
+							t.Fatalf("effects=%d want 1", n)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestEvent64323CommittedStartNonceRemainsFenced(t *testing.T) {
+	for _, family := range ord021Families {
 		for _, recovery := range []string{"same-owner", "takeover"} {
 			t.Run(family+"/"+recovery, func(t *testing.T) {
 				fx := newOrd021Fixture(t, family)
 				a := fx.service("a", "")
 				ev := reviewEvent(t, a)
-				token := fx.acquire(a, ev)
-				// The lease expires between the failed commit and cleanup,
-				// so the fenced cleanup itself is refused.
-				fault := &ord021Fault{phase: "claim", after: func() {
-					if _, err := a.store.DB().Exec("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'"); err != nil {
-						t.Error(err)
-					}
-				}}
-				_, err := dispatchWithFence(a.cfg, fx.ws, ev, a.store, ord021Fence(fx, a, ev, token, fault), ord021OutcomeFence(a, ev, token))
-				ord021RequireCommitFailure(t, fault, err)
-				if n := fx.effects(); n != 0 {
-					t.Fatalf("action ran without a durable start: %d", n)
-				}
+				fx.acquire(a, ev)
 				p := fx.receipt("a", ev.EventID)
-				if p.InFlight != fx.key || !p.ClaimPending || p.Revision != fault.revision {
-					t.Fatalf("refused cleanup must leave the exact pending claim: %+v", p)
+				p.InFlight = fx.key
+				p.StartNonce = "committed-start"
+				p.ClaimPending = false
+				if err := saveWakeProgress(fx.ws, p); err != nil {
+					t.Fatal(err)
 				}
-				switch recovery {
-				case "same-owner":
-					if _, err := a.Once(); err != nil {
-						t.Fatalf("same-owner pending recovery: %v", err)
-					}
-					fx.assertSettled(a, ev)
-					var lease string
-					if err := a.store.DB().QueryRow("SELECT lease_id FROM leases").Scan(&lease); err != nil || lease == token {
-						t.Fatalf("expired pending claim kept its stale token: %q %v", lease, err)
-					}
-				case "takeover":
-					b := fx.service("b", "")
-					if _, err := b.Once(); err != nil {
-						t.Fatalf("takeover of pending claim: %v", err)
-					}
-					fx.assertSettled(b, ev)
-					if _, err := a.Once(); err != nil {
-						t.Fatalf("displaced owner after successor settled: %v", err)
-					}
+				resource := a.leases.resourcePath(ev.Topic, ev.EventID, a.cfg.Role)
+				if _, err := a.store.DB().Exec(`INSERT INTO wake_claim_starts(resource,owner_id,start_nonce,committed_at) VALUES(?,?,?,?)`, resource, "a", p.StartNonce, fmtUTC(time.Now())); err != nil {
+					t.Fatal(err)
 				}
-				if n := fx.effects(); n != 1 {
-					t.Fatalf("effects=%d want 1", n)
+				if _, err := a.store.DB().Exec("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'"); err != nil {
+					t.Fatal(err)
+				}
+				s := a
+				if recovery == "takeover" {
+					s = fx.service("b", "")
+				}
+				if _, err := s.Once(); err == nil {
+					t.Fatal("committed start must stay fenced")
+				}
+				if n := fx.effects(); n != 0 {
+					t.Fatalf("unexpected effects: %d", n)
 				}
 			})
 		}

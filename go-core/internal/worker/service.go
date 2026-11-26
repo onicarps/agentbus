@@ -260,7 +260,7 @@ func (s *Service) drain() (int, error) {
 		outcomeFence := func(work func() error) error {
 			return s.leases.withLeaseCommitOrRenew(ev.Topic, ev.EventID, s.cfg.WorkerID, role, leaseID, s.cfg.LeaseTTLSec, work)
 		}
-		dres, err := dispatchWithFence(s.cfg, s.workspace, ev, s.store, fence, outcomeFence)
+		dres, err := dispatchWithFence(s.cfg, s.workspace, ev, s.store, fence, outcomeFence, leaseDispatchFences(s.leases, ev, s.cfg.WorkerID, role, leaseID))
 		if err != nil {
 			var persistence *wakePersistenceError
 			if errors.As(err, &persistence) {

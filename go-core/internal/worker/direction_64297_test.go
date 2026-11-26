@@ -174,7 +174,7 @@ func TestDirection64297SameIdentityConcurrentExecUsesFreshFencedClaim(t *testing
 	}
 	done := make(chan error, 2)
 	for range 2 {
-		go func() { _, err := dispatchWithFence(s.cfg, ws, ev, s.store, fence); done <- err }()
+		go func() { _, err := dispatchWithFence(s.cfg, ws, ev, s.store, fence, fence); done <- err }()
 	}
 	completed := 0
 	for range 2 {

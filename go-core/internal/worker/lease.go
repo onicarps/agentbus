@@ -42,6 +42,9 @@ CREATE TABLE IF NOT EXISTS leases (
   acquired_at TEXT NOT NULL,
   expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS wake_claim_starts (
+  resource TEXT NOT NULL, owner_id TEXT NOT NULL, start_nonce TEXT NOT NULL, committed_at TEXT NOT NULL, PRIMARY KEY(resource, owner_id, start_nonce)
+);
 CREATE INDEX IF NOT EXISTS idx_leases_resource ON leases(resource);
 CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at);
 `)
@@ -102,6 +105,9 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 			if err != nil {
 				return false, "", &wakePersistenceError{err}
 			}
+			if _, err := ls.recoverUncommittedStart(tx, res, curOwner, displaced); err != nil {
+				return false, "", &wakePersistenceError{err}
+			}
 			if displaced.InFlight != "" && !displaced.ClaimPending {
 				return false, "", &wakePersistenceError{fmt.Errorf(
 					"takeover refused: displaced owner %s has unsettled in-flight exec action %s for event_id=%d; operator reconciliation required",
@@ -115,6 +121,9 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 			if displaced.Actions != "" {
 				own, err := loadWakeProgress(ls.workspace, owner, eventID)
 				if err != nil {
+					return false, "", &wakePersistenceError{err}
+				}
+				if _, err := ls.recoverUncommittedStart(tx, res, owner, own); err != nil {
 					return false, "", &wakePersistenceError{err}
 				}
 				if (own.InFlight != "" && !own.ClaimPending) || (own.Actions != "" && own.Actions != displaced.Actions) {
@@ -138,6 +147,9 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 		} else {
 			current, err := loadWakeProgress(ls.workspace, owner, eventID)
 			if err != nil {
+				return false, "", &wakePersistenceError{err}
+			}
+			if _, err := ls.recoverUncommittedStart(tx, res, owner, current); err != nil {
 				return false, "", &wakePersistenceError{err}
 			}
 			if current.InFlight != "" && !current.ClaimPending {
@@ -165,6 +177,82 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 		return false, "", err
 	}
 	return true, id, nil
+}
+
+// recoverUncommittedStart is called only while holding the SQLite writer lock.
+func (ls *LeaseStore) recoverUncommittedStart(tx *store.Transaction, resource, owner string, p *wakeProgress) (bool, error) {
+	if p.InFlight == "" || p.ClaimPending || p.StartNonce == "" {
+		return false, nil
+	}
+	var n int
+	if err := tx.QueryRow(`SELECT count(*) FROM wake_claim_starts WHERE resource=? AND owner_id=? AND start_nonce=?`, resource, owner, p.StartNonce).Scan(&n); err != nil {
+		return false, err
+	}
+	if n != 0 {
+		return false, nil
+	}
+	if p.InFlight == "webhook" {
+		p.Result.WebhookAttempted = p.StartPriorWebhookAttempted
+	}
+	p.InFlight, p.StartNonce = "", ""
+	p.StartPriorWebhookAttempted = false
+	p.Revision++
+	if err := saveWakeProgress(ls.workspace, p); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// withLeaseSpecial reserves the writer and validates the exact token. A start
+// marker and its file receipt are committed under that same reservation.
+func (ls *LeaseStore) withLeaseSpecial(topic string, eventID int64, owner, role, leaseID, nonce string, requireLive bool, work func(*store.Transaction) error) error {
+	tx, err := ls.db.Begin()
+	if err != nil {
+		return &wakePersistenceError{err}
+	}
+	defer tx.Rollback()
+	resource := ls.resourcePath(topic, eventID, role)
+	result, err := tx.Exec(`UPDATE leases SET owner_id=owner_id WHERE resource=? AND owner_id=? AND lease_id=?`, resource, owner, leaseID)
+	if err != nil {
+		return &wakePersistenceError{err}
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return &wakePersistenceError{err}
+	}
+	if n != 1 {
+		return &wakePersistenceError{fmt.Errorf("wake lease lost event_id=%d", eventID)}
+	}
+	if requireLive {
+		var exp string
+		if err := tx.QueryRow(`SELECT expires_at FROM leases WHERE resource=?`, resource).Scan(&exp); err != nil {
+			return &wakePersistenceError{err}
+		}
+		expires, err := time.Parse(time.RFC3339Nano, exp)
+		if err != nil || !time.Now().Before(expires) {
+			return &wakePersistenceError{fmt.Errorf("wake lease expired event_id=%d", eventID)}
+		}
+	}
+	if nonce != "" {
+		if _, err := tx.Exec(`INSERT INTO wake_claim_starts(resource,owner_id,start_nonce,committed_at) VALUES(?,?,?,?)`, resource, owner, nonce, fmtUTC(time.Now())); err != nil {
+			return &wakePersistenceError{err}
+		}
+	}
+	if err := work(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return &wakePersistenceError{err}
+	}
+	return nil
+}
+
+func (ls *LeaseStore) withLeaseStart(topic string, eventID int64, owner, role, leaseID, nonce string, work func() error) error {
+	return ls.withLeaseSpecial(topic, eventID, owner, role, leaseID, nonce, true, func(*store.Transaction) error { return work() })
+}
+
+func (ls *LeaseStore) withLeaseToken(topic string, eventID int64, owner, role, leaseID string, work func(*store.Transaction) error) error {
+	return ls.withLeaseSpecial(topic, eventID, owner, role, leaseID, "", false, work)
 }
 
 func (ls *LeaseStore) withLease(topic string, eventID int64, owner, role, leaseID string, work func() error) error {

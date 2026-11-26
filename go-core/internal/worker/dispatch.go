@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/onicarps/agentbus-go/internal/store"
 )
 
@@ -91,14 +92,56 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 	outcome := func(work func() error) error {
 		return leases.withLeaseCommitOrRenew(ev.Topic, ev.EventID, cfg.WorkerID, role, token, cfg.LeaseTTLSec, work)
 	}
-	return dispatchWithFence(cfg, workspace, ev, es, fence, outcome)
+	return dispatchWithFence(cfg, workspace, ev, es, fence, outcome, leaseDispatchFences(leases, ev, cfg.WorkerID, role, token))
 }
 
-func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.EventStore, fence func(func() error) error, outcomeFences ...func(func() error) error) (DispatchResult, error) {
+type dispatchFences struct {
+	live    func(func(*store.Transaction) error) error
+	start   func(string, func() error) error
+	token   func(func(*store.Transaction) error) error
+	recover func(*store.Transaction, *wakeProgress) (bool, error)
+}
+
+func leaseDispatchFences(ls *LeaseStore, ev store.Event, owner, role, token string) dispatchFences {
+	return dispatchFences{
+		live: func(work func(*store.Transaction) error) error {
+			return ls.withLeaseSpecial(ev.Topic, ev.EventID, owner, role, token, "", true, work)
+		},
+		start: func(nonce string, work func() error) error {
+			return ls.withLeaseStart(ev.Topic, ev.EventID, owner, role, token, nonce, work)
+		},
+		token: func(work func(*store.Transaction) error) error {
+			return ls.withLeaseToken(ev.Topic, ev.EventID, owner, role, token, work)
+		},
+		recover: func(tx *store.Transaction, p *wakeProgress) (bool, error) {
+			return ls.recoverUncommittedStart(tx, ls.resourcePath(ev.Topic, ev.EventID, role), owner, p)
+		},
+	}
+}
+func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.EventStore, fence, outcomeFence func(func() error) error, options ...dispatchFences) (DispatchResult, error) {
 	var res DispatchResult
+	var special *dispatchFences
+	if len(options) > 0 {
+		special = &options[0]
+	}
+
 	progress, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
 	if err != nil {
 		return res, &wakePersistenceError{err}
+	}
+	if special != nil && progress.InFlight != "" && !progress.ClaimPending && progress.StartNonce != "" {
+		err = special.token(func(tx *store.Transaction) error {
+			var e error
+			progress, e = loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
+			if e != nil {
+				return e
+			}
+			_, e = special.recover(tx, progress)
+			return e
+		})
+		if err != nil {
+			return res, &wakePersistenceError{err}
+		}
 	}
 	encoded, err := json.Marshal(struct {
 		Actions []OnTaskAction
@@ -114,10 +157,6 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 		return res, &wakePersistenceError{fmt.Errorf("wake action configuration changed; reconcile event_id=%d", ev.EventID)}
 	}
 	progress.Actions = digest
-	outcomeFence := fence
-	if len(outcomeFences) > 0 {
-		outcomeFence = outcomeFences[0]
-	}
 	persistWith := func(commit func(func() error) error) error {
 		return commit(func() error {
 			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
@@ -139,7 +178,7 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 	// release clears this dispatcher's own unstarted claim. Only the exact
 	// revision it wrote is eligible, so a successor's receipt is never erased.
 	release := func(key string, revision uint64, pending, attempted bool) {
-		err := fence(func() error {
+		cleanup := func(tx *store.Transaction) error {
 			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
 			if err != nil {
 				return err
@@ -147,13 +186,29 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 			if current.Revision != revision || current.InFlight != key || current.ClaimPending != pending {
 				return nil
 			}
-			current.InFlight, current.ClaimPending = "", false
+			if !pending && current.StartNonce != "" && special != nil {
+				recovered, err := special.recover(tx, current)
+				if err != nil {
+					return err
+				}
+				if !recovered {
+					return nil
+				}
+				return nil
+			}
+			current.InFlight, current.ClaimPending, current.StartNonce = "", false, ""
 			if !pending && key == "webhook" {
 				current.Result.WebhookAttempted = attempted
 			}
 			current.Revision++
 			return saveWakeProgress(workspace, current)
-		})
+		}
+		var err error
+		if special != nil {
+			err = special.token(cleanup)
+		} else {
+			err = fence(func() error { return cleanup(nil) })
+		}
 		if err != nil {
 			log.Printf("wake_claim_release_failed event_id=%d action=%s revision=%d: %v", ev.EventID, key, revision, err)
 		}
@@ -165,10 +220,15 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 	// recoverable, while a started one remains fail-closed.
 	claim := func(key string) (bool, error) {
 		var claimed uint64
-		err := fence(func() error {
+		claimWork := func(tx *store.Transaction) error {
 			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
 			if err != nil {
 				return err
+			}
+			if special != nil {
+				if _, err := special.recover(tx, current); err != nil {
+					return err
+				}
 			}
 			if current.InFlight != "" && !current.ClaimPending {
 				return &wakePersistenceError{fmt.Errorf("action %s has an uncertain outcome; reconcile event_id=%d", current.InFlight, ev.EventID)}
@@ -205,7 +265,13 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 			progress.Revision++
 			claimed = progress.Revision
 			return saveWakeProgress(workspace, progress)
-		})
+		}
+		var err error
+		if special != nil {
+			err = special.live(claimWork)
+		} else {
+			err = fence(func() error { return claimWork(nil) })
+		}
 		if err != nil {
 			if claimed != 0 {
 				release(key, claimed, true, false)
@@ -217,7 +283,14 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 		}
 		var started uint64
 		attempted := false
-		err = fence(func() error {
+		nonce := uuid.NewString()
+		start := func(work func() error) error {
+			if special != nil {
+				return special.start(nonce, work)
+			}
+			return fence(work)
+		}
+		err = start(func() error {
 			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
 			if err != nil {
 				return err
@@ -226,6 +299,10 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 				return &wakePersistenceError{fmt.Errorf("wake claim displaced event_id=%d; retry with fresh state", ev.EventID)}
 			}
 			attempted = current.Result.WebhookAttempted
+			if special != nil {
+				current.StartNonce = nonce
+				current.StartPriorWebhookAttempted = attempted
+			}
 			current.ClaimPending = false
 			if key == "webhook" {
 				current.Result.WebhookAttempted = true
@@ -275,6 +352,8 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 					progress.Executed[key] = true
 				}
 				progress.InFlight = ""
+				progress.StartNonce = ""
+				progress.StartPriorWebhookAttempted = false
 				if err := persistWith(outcomeFence); err != nil {
 					return res, &wakePersistenceError{err}
 				}
@@ -304,6 +383,8 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 		res.WebhookAttempted = true
 		postErr := postWebhookWithRetry(cfg, ev, progress.WebhookDeliveryKey, progress.WebhookBody)
 		progress.InFlight = ""
+		progress.StartNonce = ""
+		progress.StartPriorWebhookAttempted = false
 		if err := postErr; err != nil {
 			log.Printf("webhook failed after retries event_id=%d: %v", ev.EventID, err)
 			// Escalate to okf/dead-letter (RETRY_EXHAUSTED) + spillover file.
