@@ -104,31 +104,48 @@ func (ls *LeaseStore) migrateLegacyResources() error {
 	}
 	resolvedPaths := make(map[string]string)
 	for _, resource := range resources {
-		at := strings.LastIndex(resource, marker)
-		if at < 0 {
-			continue
-		}
-		oldWorkspace := resource[:at]
-		if oldWorkspace == ls.workspace {
+		if strings.HasPrefix(resource, ls.workspace+marker) {
 			continue
 		}
 		var oldCount int
 		if err := tx.QueryRow(`SELECT count(*) FROM leases WHERE resource=?`, resource).Scan(&oldCount); err != nil {
 			return err
 		}
-		resolved, cached := resolvedPaths[oldWorkspace]
-		if !cached {
-			resolved, err = filepath.EvalSymlinks(oldWorkspace)
-			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) && oldCount == 0 {
-					log.Printf("legacy wake marker workspace %q no longer exists; retaining marker", oldWorkspace)
-					continue
-				}
-				return fmt.Errorf("cannot resolve legacy wake lease workspace %q: %w", oldWorkspace, err)
+		at := -1
+		var resolutionErr error
+		for start := 0; start < len(resource); {
+			i := strings.Index(resource[start:], marker)
+			if i < 0 {
+				break
 			}
-			resolvedPaths[oldWorkspace] = resolved
+			i += start
+			oldWorkspace := resource[:i]
+			resolved, cached := resolvedPaths[oldWorkspace]
+			if !cached {
+				resolved, err = filepath.EvalSymlinks(oldWorkspace)
+				if err != nil {
+					if resolutionErr == nil {
+						resolutionErr = fmt.Errorf("cannot resolve legacy wake lease workspace %q: %w", oldWorkspace, err)
+					}
+				} else {
+					resolvedPaths[oldWorkspace] = resolved
+				}
+			}
+			if err == nil && resolved == ls.workspace {
+				at = i
+				break
+			}
+			err = nil
+			start = i + len(marker)
 		}
-		if resolved != ls.workspace {
+		if at < 0 {
+			if resolutionErr != nil {
+				if errors.Is(resolutionErr, fs.ErrNotExist) && oldCount == 0 {
+					log.Printf("legacy wake marker workspace no longer exists; retaining marker: %v", resolutionErr)
+				} else {
+					return resolutionErr
+				}
+			}
 			continue
 		}
 		canonical := ls.workspace + resource[at:]

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,5 +55,33 @@ func TestLeaseAliasMigrationAndConflict(t *testing.T) {
 				t.Fatalf("legacy start count=%d err=%v", count, err)
 			}
 		})
+	}
+}
+
+func TestLeaseAliasWithMarkersInAncestorAndTopic(t *testing.T) {
+	root := t.TempDir()
+	ws := filepath.Join(root, ".agentbus", "wake-locks", "workspace")
+	if err := os.MkdirAll(ws, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(ws, alias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	s := reviewService(t, ws, "owner", "wake", nil)
+	topic := filepath.Join("topic", ".agentbus", "wake-locks", "nested")
+	canonical := s.leases.resourcePath(topic, 42, "role")
+	legacy := filepath.Join(alias, ".agentbus", "wake-locks", topic, "42", "role")
+	for i, resource := range []string{legacy, s.leases.resourcePath(topic, 43, "role")} {
+		if _, err := s.store.DB().Exec(`INSERT INTO leases VALUES(?,?,?,?,?)`, fmt.Sprint(i), resource, "owner", "2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := NewLeaseStore(s.store.DB(), ws); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.store.DB().QueryRow(`SELECT count(*) FROM leases WHERE resource=?`, canonical).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("canonical count %d: %v", n, err)
 	}
 }

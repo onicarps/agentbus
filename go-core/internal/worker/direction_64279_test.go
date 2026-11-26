@@ -18,6 +18,15 @@ func TestDirectionWebhookConfigurationChangesRequireReconciliation(t *testing.T)
 			if _, err := DispatchWithStore(s.cfg, ws, ev, s.store); err != nil {
 				t.Fatal(err)
 			}
+			if _, err := s.store.DB().Exec("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := DispatchWithStore(s.cfg, ws, ev, s.store); err != nil {
+				t.Fatalf("unchanged repeat: %v", err)
+			}
+			if _, err := s.store.DB().Exec("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'"); err != nil {
+				t.Fatal(err)
+			}
 			switch change {
 			case "mode":
 				s.cfg.WakeMode = "webhook"
@@ -28,7 +37,7 @@ func TestDirectionWebhookConfigurationChangesRequireReconciliation(t *testing.T)
 			}
 			_, err := DispatchWithStore(s.cfg, ws, ev, s.store)
 			var persistence *wakePersistenceError
-			if !errors.As(err, &persistence) {
+			if !errors.As(err, &persistence) || !strings.Contains(err.Error(), "wake action configuration changed; reconcile") {
 				t.Fatalf("configuration change accepted: %v", err)
 			}
 		})

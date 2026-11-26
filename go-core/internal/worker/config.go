@@ -11,23 +11,23 @@ import (
 
 // Config is .agentbus/worker.yaml (version 1.0).
 type Config struct {
-	Version     string         `yaml:"version"`
-	WorkerID    string         `yaml:"worker_id"`
-	Role        string         `yaml:"role"`
-	ProducerID  string         `yaml:"producer_id"`
-	CursorPath  string         `yaml:"cursor_path"`
-	StatePath   string         `yaml:"state_path"`
+	Version     string          `yaml:"version"`
+	WorkerID    string          `yaml:"worker_id"`
+	Role        string          `yaml:"role"`
+	ProducerID  string          `yaml:"producer_id"`
+	CursorPath  string          `yaml:"cursor_path"`
+	StatePath   string          `yaml:"state_path"`
 	Subscribe   []SubscribeRule `yaml:"subscribe"`
-	Watch       WatchConfig    `yaml:"watch"`
-	OnTask      []OnTaskAction `yaml:"on_task"`
-	Budget      BudgetConfig   `yaml:"budget"`
-	Dispatch    DispatchConfig `yaml:"dispatch"`
-	Dedupe      DedupeConfig   `yaml:"dedupe"`
-	LeaseTTLSec   int    `yaml:"lease_ttl_seconds"`
-	WakeMode      string `yaml:"wake_mode"`
-	WebhookUrl    string `yaml:"webhook_url"`
+	Watch       WatchConfig     `yaml:"watch"`
+	OnTask      []OnTaskAction  `yaml:"on_task"`
+	Budget      BudgetConfig    `yaml:"budget"`
+	Dispatch    DispatchConfig  `yaml:"dispatch"`
+	Dedupe      DedupeConfig    `yaml:"dedupe"`
+	LeaseTTLSec int             `yaml:"lease_ttl_seconds"`
+	WakeMode    string          `yaml:"wake_mode"`
+	WebhookUrl  string          `yaml:"webhook_url"`
 	// WebhookToken optional shared secret → X-AgentBus-Token + Authorization Bearer.
-	WebhookToken  string `yaml:"webhook_token"`
+	WebhookToken string `yaml:"webhook_token"`
 }
 
 type SubscribeRule struct {
@@ -75,14 +75,14 @@ type DedupeConfig struct {
 
 // State is persisted sleep/run state.
 type State struct {
-	Sleeping           bool       `json:"sleeping"`
-	SleptAt            *time.Time `json:"slept_at,omitempty"`
-	LastMatchAt        *time.Time `json:"last_match_at,omitempty"`
-	LastEventID        int64      `json:"last_event_id"`
-	MatchesTotal       int64      `json:"matches_total"`
-	Dispatches         int64      `json:"dispatches_total"`
-	WebhookSuccessTotal int64     `json:"webhook_success_total"`
-	WebhookFailTotal   int64      `json:"webhook_fail_total"`
+	Sleeping            bool       `json:"sleeping"`
+	SleptAt             *time.Time `json:"slept_at,omitempty"`
+	LastMatchAt         *time.Time `json:"last_match_at,omitempty"`
+	LastEventID         int64      `json:"last_event_id"`
+	MatchesTotal        int64      `json:"matches_total"`
+	Dispatches          int64      `json:"dispatches_total"`
+	WebhookSuccessTotal int64      `json:"webhook_success_total"`
+	WebhookFailTotal    int64      `json:"webhook_fail_total"`
 }
 
 // DefaultConfig returns implementer-oriented defaults.
@@ -134,7 +134,7 @@ func DefaultConfig() *Config {
 	}
 }
 
-func LoadConfig(path string) (*Config, error) {
+func loadConfigFile(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -163,6 +163,85 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.WakeMode == "webhook" && cfg.WebhookUrl == "" {
 		return nil, fmt.Errorf("webhook_url required when wake_mode is webhook")
+	}
+	return cfg, nil
+}
+
+// ValidateWorkspaceWorkerConfigs rejects shared wake destinations across worker identities.
+func ValidateWorkspaceWorkerConfigs(workspace string, configs ...*Config) error {
+	paths := make(map[string]string)
+	for _, cfg := range configs {
+		for _, action := range cfg.OnTask {
+			if action.Write == nil || action.Write.Path == "" {
+				continue
+			}
+			path, err := filepath.Abs(ResolvePath(workspace, action.Write.Path))
+			if err != nil {
+				return err
+			}
+			// Resolve existing ancestors as wake files need not exist at startup.
+			parent := path
+			var suffix []string
+			for {
+				resolved, err := filepath.EvalSymlinks(parent)
+				if err == nil {
+					for i := len(suffix) - 1; i >= 0; i-- {
+						resolved = filepath.Join(resolved, suffix[i])
+					}
+					path = resolved
+					break
+				}
+				if !os.IsNotExist(err) {
+					return fmt.Errorf("resolve write.path %q: %w", path, err)
+				}
+				next := filepath.Dir(parent)
+				if next == parent {
+					return fmt.Errorf("resolve write.path %q: %w", path, err)
+				}
+				suffix = append(suffix, filepath.Base(parent))
+				parent = next
+			}
+			if owner, ok := paths[path]; ok && owner != cfg.WorkerID {
+				return fmt.Errorf("duplicate write.path %q for workers %q and %q", path, owner, cfg.WorkerID)
+			}
+			paths[path] = cfg.WorkerID
+		}
+	}
+	return nil
+}
+
+func LoadConfig(path string) (*Config, error) {
+	cfg, err := loadConfigFile(path)
+	if err != nil {
+		return nil, err
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(abs)
+	if filepath.Base(dir) != ".agentbus" {
+		return cfg, nil
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "worker*.yaml"))
+	if err != nil {
+		return nil, err
+	}
+	configs := []*Config{cfg}
+	for _, sibling := range files {
+		if sibling == abs {
+			continue
+		}
+		other, err := loadConfigFile(sibling)
+		if err != nil {
+			return nil, fmt.Errorf("load sibling worker config %q: %w", sibling, err)
+		}
+		if other.WorkerID != cfg.WorkerID {
+			configs = append(configs, other)
+		}
+	}
+	if err := ValidateWorkspaceWorkerConfigs(filepath.Dir(dir), configs...); err != nil {
+		return nil, err
 	}
 	return cfg, nil
 }
