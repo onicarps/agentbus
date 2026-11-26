@@ -15,16 +15,16 @@ func TestWorkspaceWorkerWritePaths(t *testing.T) {
 	}
 	a := filepath.Join(dir, "worker.a.yaml")
 	b := filepath.Join(dir, "worker.b.yaml")
-	if err := os.WriteFile(a, []byte("worker_id: a\non_task:\n  - write:\n      path: .agentbus/wake\n"), 0600); err != nil {
+	if err := os.WriteFile(a, []byte("worker_id: a\nrole: a\non_task:\n  - write:\n      path: .agentbus/wake\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(b, []byte("worker_id: b\non_task:\n  - write:\n      path: .agentbus/other/../wake\n"), 0600); err != nil {
+	if err := os.WriteFile(b, []byte("worker_id: b\nrole: b\non_task:\n  - write:\n      path: .agentbus/other/../wake\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadConfig(a); err == nil || !strings.Contains(err.Error(), "duplicate write.path") {
 		t.Fatalf("duplicate accepted: %v", err)
 	}
-	if err := os.WriteFile(b, []byte("worker_id: b\non_task:\n  - write:\n      path: .agentbus/wake-b\n"), 0600); err != nil {
+	if err := os.WriteFile(b, []byte("worker_id: b\nrole: b\non_task:\n  - write:\n      path: .agentbus/wake-b\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadConfig(a); err != nil {
@@ -34,7 +34,7 @@ func TestWorkspaceWorkerWritePaths(t *testing.T) {
 	if err := os.Symlink(dir, alias); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
-	if err := os.WriteFile(b, []byte("worker_id: b\non_task:\n  - write:\n      path: alias/wake\n"), 0600); err != nil {
+	if err := os.WriteFile(b, []byte("worker_id: b\nrole: b\non_task:\n  - write:\n      path: alias/wake\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadConfig(a); err == nil || !strings.Contains(err.Error(), "duplicate write.path") {
@@ -48,11 +48,11 @@ func TestSiblingConfigsLiteralDirectoryAndMailboxCollision(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "worker.backup.yaml"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "worker.a.yaml"), []byte("worker_id: a\non_task:\n  - write:\n      path: wake\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "worker.a.yaml"), []byte("worker_id: a\nrole: a\non_task:\n  - write:\n      path: wake\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	external := filepath.Join(t.TempDir(), "external.yaml")
-	if err := os.WriteFile(external, []byte("worker_id: b\non_task:\n  - write:\n      path: wake.d\n"), 0600); err != nil {
+	if err := os.WriteFile(external, []byte("worker_id: b\nrole: b\non_task:\n  - write:\n      path: wake.d\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadConfig(external)
@@ -78,5 +78,66 @@ func TestMissingWakeDestinationCase(t *testing.T) {
 	err = ValidateWorkspaceWorkerConfigs(ws, a, b)
 	if (err != nil) != insensitive {
 		t.Fatalf("case insensitive=%v, error=%v", insensitive, err)
+	}
+}
+
+func TestWorkspaceDestinationRolesAndAncestors(t *testing.T) {
+	ws := t.TempDir()
+	cfg := func(id, role, path string) *Config {
+		return &Config{WorkerID: id, Role: role, OnTask: []OnTaskAction{{Write: &WriteAction{Path: path}}}}
+	}
+	cases := []struct {
+		name     string
+		a, b     *Config
+		conflict bool
+	}{
+		{"shared role", cfg("a", "role", "wake"), cfg("b", "role", "wake"), false},
+		{"different roles", cfg("a", "one", "wake"), cfg("b", "two", "wake"), true},
+		{"fallback identities", cfg("a", "", "wake"), cfg("b", "", "wake"), true},
+		{"mailbox", cfg("a", "role", "wake"), cfg("b", "role", "wake.d"), true},
+		{"ancestor", cfg("a", "role", "out"), cfg("b", "role", "out/wake.json"), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateWorkspaceWorkerConfigs(ws, tc.a, tc.b)
+			if (err != nil) != tc.conflict {
+				t.Fatalf("conflict=%v err=%v", tc.conflict, err)
+			}
+		})
+	}
+}
+
+func TestMailboxSymlinkCollision(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.Mkdir(filepath.Join(ws, "target"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(ws, "target"), filepath.Join(ws, "wake.d")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	a := &Config{WorkerID: "a", OnTask: []OnTaskAction{{Write: &WriteAction{Path: "wake"}}}}
+	b := &Config{WorkerID: "b", OnTask: []OnTaskAction{{Write: &WriteAction{Path: filepath.Join(ws, "target")}}}}
+	if err := ValidateWorkspaceWorkerConfigs(ws, a, b); err == nil {
+		t.Fatal("mailbox symlink collision accepted")
+	}
+}
+
+func TestAbsolutePathResolutionMatchesDispatch(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "real", "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(ws, "real", "sub"), filepath.Join(ws, "link")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	raw := filepath.Join(ws, "link") + string(filepath.Separator) + ".." + string(filepath.Separator) + "wake"
+	want := filepath.Join(ws, "wake")
+	if got := ResolvePath(ws, raw); got != want {
+		t.Fatalf("ResolvePath = %q, want %q", got, want)
+	}
+	a := &Config{WorkerID: "a", OnTask: []OnTaskAction{{Write: &WriteAction{Path: raw}}}}
+	b := &Config{WorkerID: "b", OnTask: []OnTaskAction{{Write: &WriteAction{Path: want}}}}
+	if err := ValidateWorkspaceWorkerConfigs(ws, a, b); err == nil {
+		t.Fatal("absolute collision accepted")
 	}
 }

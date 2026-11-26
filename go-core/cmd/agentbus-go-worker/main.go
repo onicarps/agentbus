@@ -48,28 +48,26 @@ func main() {
 	if cfgPath == "" {
 		cfgPath = filepath.Join(*ws, ".agentbus", "worker.yaml")
 	}
-	if _, err := os.Stat(cfgPath); os.IsNotExist(err) && *cmd != "status" {
+	if _, err := os.Stat(cfgPath); os.IsNotExist(err) && *cmd != "status" && *config == "" {
 		// auto-init implementer preset
 		if _, err := worker.WritePresetImplementer(*ws, *to); err != nil {
 			fail(err)
 		}
 	}
-	cfg, err := worker.LoadConfig(cfgPath)
+	cfg, err := worker.LoadConfigFile(cfgPath)
 	if err != nil {
-		// last resort defaults in memory + write
-		cfg = worker.DefaultConfig()
-		if *cmd != "status" {
-			_, _ = worker.WritePresetImplementer(*ws, cfg.ProducerID)
-			cfg, err = worker.LoadConfig(cfgPath)
-			if err != nil {
-				fail(err)
-			}
+		if *cmd == "status" && os.IsNotExist(err) {
+			cfg = worker.DefaultConfig()
+		} else {
+			fail(err)
+		}
+	}
+	if *cmd == "up" || *cmd == "once" || *cmd == "wake" {
+		if err := worker.ValidateWorkspaceSiblingConfigs(*ws, cfg); err != nil {
+			fail(err)
 		}
 	}
 
-	if err := worker.ValidateWorkspaceSiblingConfigs(*ws, cfg); err != nil {
-		fail(err)
-	}
 	svc, err := worker.NewService(*ws, cfg)
 	if err != nil {
 		fail(err)
