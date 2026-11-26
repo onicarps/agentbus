@@ -425,8 +425,24 @@ func TestEvent64323Ordinal021FailedCleanupKeepsPendingClaimRecoverable(t *testin
 							}
 							return err
 						}
+						cleanupCalled := false
 						if failure == "transient" {
 							special.token = func(func(*store.Transaction) error) error { return fmt.Errorf("injected cleanup error") }
+						} else {
+							realToken := special.token
+							special.token = func(work func(*store.Transaction) error) error {
+								cleanupCalled = true
+								return realToken(func(tx *store.Transaction) error {
+									var expiry string
+									if err := tx.QueryRow("SELECT expires_at FROM leases WHERE lease_id=?", token).Scan(&expiry); err != nil {
+										return err
+									}
+									if expiry != "2000-01-01T00:00:00Z" {
+										return fmt.Errorf("cleanup did not observe expired lease: %s", expiry)
+									}
+									return work(tx)
+								})
+							}
 						}
 						_, err := dispatchWithFence(a.cfg, fx.ws, ev, a.store, ord021Fence(fx, a, ev, token, fault), ord021OutcomeFence(a, ev, token), special)
 						ord021RequireCommitFailure(t, fault, err)
@@ -434,6 +450,9 @@ func TestEvent64323Ordinal021FailedCleanupKeepsPendingClaimRecoverable(t *testin
 							t.Fatalf("action ran without a durable start: %d", n)
 						}
 						p := fx.receipt("a", ev.EventID)
+						if failure == "expired" && (!cleanupCalled || p.InFlight != "" || p.ClaimPending) {
+							t.Fatalf("expired-token cleanup did not clear uncommitted claim: called=%t receipt=%+v", cleanupCalled, p)
+						}
 						if failure == "transient" && (p.InFlight != fx.key || p.ClaimPending != (phase == "claim")) {
 							t.Fatalf("failed cleanup lost claim: %+v", p)
 						}
@@ -651,4 +670,40 @@ func TestEvent64323Ordinal021SuccessfulDispatchCommitsClaimBeforeStartAndAction(
 			fx.assertSettled(s, ev)
 		})
 	}
+}
+
+// Check the production start marker from a separate connection at action entry.
+func TestEvent64323ProductionStartMarkerVisibleAtAction(t *testing.T) {
+	fx := newOrd021Fixture(t, "webhook")
+	s := fx.service("a", "")
+	ev := reviewEvent(t, s)
+	token := fx.acquire(s, ev)
+	observed := make(chan error, 1)
+	fx.setOnPost(func() {
+		p, err := loadWakeProgress(fx.ws, "a", ev.EventID)
+		if err != nil {
+			observed <- err
+			return
+		}
+		db, err := sql.Open("sqlite", filepath.Join(fx.ws, ".agentbus", "events.db"))
+		if err != nil {
+			observed <- err
+			return
+		}
+		defer db.Close()
+		var count int
+		err = db.QueryRow("SELECT count(*) FROM wake_claim_starts WHERE resource=? AND owner_id=? AND start_nonce=?", p.StartResource, "a", p.StartNonce).Scan(&count)
+		if err == nil && (p.ClaimPending || p.StartNonce == "" || p.StartResource == "" || count != 1) {
+			err = fmt.Errorf("started receipt or marker invalid: %+v count=%d", p, count)
+		}
+		observed <- err
+	})
+	_, err := dispatchWithFence(s.cfg, fx.ws, ev, s.store, ord021Fence(fx, s, ev, token, nil), ord021OutcomeFence(s, ev, token), leaseDispatchFences(s.leases, ev, s.cfg.WorkerID, s.cfg.Role, token))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-observed; err != nil {
+		t.Fatal(err)
+	}
+	fx.assertSettled(s, ev)
 }
