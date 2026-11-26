@@ -401,3 +401,58 @@ passed; milestone gate focused Python 78 passed (2074 deselected); uncached
 `go test -race -count=1 -timeout=180s ./...` clean with the Python bridge;
 `ruff check src tests experiments/inbox_shadow` and both diff whitespace
 checks clean. Full pytest and final CodeRabbit remain final-candidate work.
+
+### Milestone 1 scrutiny round 1 follow-up (coverage gaps on 1ba83c9)
+
+Round 1 scrutiny of 1ba83c9 found no production defect but three unexecuted
+contract clauses. This follow-up changes `tests/test_review_64323_p0.py` and
+this ledger only; `src/` is unchanged.
+
+- Evidence correction (ordinal 42): the 1ba83c9 worker handoff described the
+  ordinal 42 restore fixture as a "two-artifact signed event". That was
+  inaccurate. `_publish_artifact_event` published through `EventStore.publish`
+  without a configured workspace identity, so both ordinal 42 tests at 1ba83c9
+  exercised legacy unsigned events, and no 1ba83c9 test asserted an identity
+  envelope. The ledger notes above did not claim signing. No signed-path result
+  exists for 1ba83c9; the signed results below are new and belong to this
+  follow-up only.
+- VAL-ORD-042: `_publish_artifact_event` now calls
+  `bootstrap_workspace_identity`/`enroll_identity` before publishing and asserts
+  a non-null `identity_envelope`, `verification_status == "verified"` on both
+  the returned event and the stored row, and signed `artifact_digests` whose
+  SHA-256 values match both artifacts. `_interrupted_artifact_turn` asserts the
+  runner checkpoint recorded `identity_verified` and the signed envelope.
+  `::test_ord_042_restore_reconciles_artifact_bearing_checkpoint` (restore with
+  no adapter replay, event done) and
+  `::test_ord_042_changed_artifact_evidence_stays_rejected` (now also asserts
+  the archived checkpoint bytes are unaltered; adapter replays once) both run on
+  the signed path.
+- VAL-ORD-024: `::test_ord_024_advisory_methods_reject_go_wake_lock_namespace`
+  is parametrized `[slash]`/`[backslash]`. Each case seeds an expired Go
+  tombstone at the exact normalized key, calls `lock_acquire`, `lock_renew` and
+  `lock_release` with that row's lease ID/owner, and `lock_status`; each call
+  raises the wake-locks `ValueError`, and the full `leases` table snapshot is
+  unchanged.
+- VAL-ORD-055: new
+  `::test_ord_055_entry_vanishing_before_locked_reread_is_tolerated`. A stale
+  reader subprocess reads and rejects the corrupt entry, pauses before the
+  quarantine lock, a peer `read_mailbox` quarantines it, and no producer
+  republishes. Under the lock the reader observes only the quarantine file,
+  its locked reread hits the `FileNotFoundError` branch, and it returns 0
+  records with exit 0. The quarantine evidence keeps its bytes and still
+  validates against its digest name. The existing replacement test shares the
+  `_corrupt_mailbox`/`_start_stale_reader` helpers.
+
+Scoped checks for this follow-up (SQLite 3.51.3, `AGENTBUS_REQUIRE_GO_WORKER=1`,
+`AGENTBUS_WORKSPACE`/`PYTHONPATH` unset): `pytest -v tests/test_review_64323_p0.py`
+15 passed; services.yaml focused gate
+`-k 'review_direction_64297 or review_direction_64279 or review_64323'` 80 passed,
+2074 deselected; `ruff check src tests experiments/inbox_shadow` clean;
+`git diff --check` and `git diff --cached --check` clean. Temporary, reverted
+`src/` mutations confirmed each new assertion discriminates: removing the
+locked-reread `FileNotFoundError` guard fails the new ordinal 55 case (reader
+raises `FileNotFoundError`); matching the namespace without backslash
+normalization fails only `[backslash]`; disabling artifact hydration fails the
+signed restore case. The Go race suite was not rerun because no Go or
+production code changed. Full pytest and final CodeRabbit remain
+final-candidate work.

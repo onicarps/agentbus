@@ -23,7 +23,7 @@ import yaml
 
 from agentbus import task_inbox
 from agentbus import wake_mailbox
-from agentbus.leases import LeaseStore
+from agentbus.leases import LeaseStore, normalize_resource
 from agentbus.store import EventStore
 from agentbus.task_inbox import TaskInbox
 from agentbus.wake_mailbox import enqueue_wake, read_mailbox
@@ -65,19 +65,42 @@ def _python_lock_cli(workspace, *args):
     )
 
 
-def test_ord_024_advisory_methods_reject_go_wake_lock_namespace(tmp_path):
-    resource = str(tmp_path / ".agentbus/wake-locks/okf/handoff/17/hermes")
+@pytest.mark.parametrize("separator", ["slash", "backslash"])
+def test_ord_024_advisory_methods_reject_go_wake_lock_namespace(tmp_path, separator):
+    if separator == "slash":
+        resource = str(tmp_path / ".agentbus/wake-locks/okf/handoff/17/hermes")
+    else:
+        # Windows spelling inside the workspace; on POSIX the backslashes stay
+        # in one path component, so only the namespace guard can reject it.
+        resource = os.path.join(str(tmp_path), r".agentbus\wake-locks\okf\handoff\17\hermes")
     store = LeaseStore(tmp_path)
     try:
+        # An expired Go takeover tombstone at the exact normalized key: renew
+        # would extend it and release would delete it if either reached SQL.
+        stored = normalize_resource(tmp_path, resource)
+        expired = "2000-01-01T00:00:00Z"
+        store._conn.execute(
+            "INSERT INTO leases (lease_id, resource, owner_id, acquired_at, expires_at) "
+            "VALUES (?,?,?,?,?)",
+            ("go-lease", stored, "a", expired, expired),
+        )
+        store._conn.commit()
+
+        def snapshot():
+            return [tuple(row) for row in store._conn.execute(
+                "SELECT * FROM leases ORDER BY lease_id")]
+
+        before = snapshot()
         with pytest.raises(ValueError, match="wake-locks"):
             store.lock_acquire(resource, "tester", 60)
         with pytest.raises(ValueError, match="wake-locks"):
-            store.lock_renew(resource, "00000000-0000-0000-0000-000000000000", "tester", 60)
+            store.lock_renew(resource, "go-lease", "a", 60)
         with pytest.raises(ValueError, match="wake-locks"):
-            store.lock_release(resource, "00000000-0000-0000-0000-000000000000", "tester")
+            store.lock_release(resource, "go-lease", "a")
         with pytest.raises(ValueError, match="wake-locks"):
             store.lock_status(resource)
-        assert store._conn.execute("SELECT count(*) FROM leases").fetchone()[0] == 0
+        assert snapshot() == before
+        assert before[0][1] == stored and before[0][4] == expired
     finally:
         store.close()
 
@@ -350,10 +373,19 @@ def _interrupted_artifact_turn(tmp_path, cfg, monkeypatch, eid):
     assert [a["name"] for a in saved["wake"]["payload"]["artifacts"]] == [
         "second.diff", "first.txt",
     ]
+    # The checkpoint binds the runner's observation of the verified signed event.
+    assert saved["wake"]["identity_verified"] is True
+    assert saved["wake"]["raw"]["event"]["identity_envelope"]["signed"]["producer_id"] == "agy"
     return checkpoint
 
 
 def _publish_artifact_event(tmp_path):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+
+    # EventStore only auto-signs once a workspace identity is configured and
+    # the producer is enrolled; without this the fixture is legacy unsigned.
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, "agy", capabilities=("message",), topics=("okf/handoff",))
     with EventStore(tmp_path) as store:
         event, _ = store.publish(
             topic="okf/handoff", producer_id="agy", schema_version="1.0",
@@ -365,7 +397,22 @@ def _publish_artifact_event(tmp_path):
                 ],
             },
         )
-        return event.event_id
+        row = store._conn.execute(
+            "SELECT identity_envelope, verification_status FROM events WHERE event_id=?",
+            (event.event_id,),
+        ).fetchone()
+    assert event.identity_envelope is not None
+    assert event.verification_status == "verified"
+    signed_digests = {
+        d["name"]: d["sha256"] for d in event.identity_envelope["signed"]["artifact_digests"]
+    }
+    assert signed_digests == {
+        "second.diff": hashlib.sha256(b"diff-b").hexdigest(),
+        "first.txt": hashlib.sha256(b"body-a").hexdigest(),
+    }
+    assert row[0] is not None and json.loads(row[0]) == event.identity_envelope
+    assert row[1] == "verified"
+    return event.event_id
 
 
 def _snapshot_and_restore(tmp_path, monkeypatch):
@@ -405,6 +452,7 @@ def test_ord_042_changed_artifact_evidence_stays_rejected(tmp_path, monkeypatch)
     cfg = setup(tmp_path)
     eid = _publish_artifact_event(tmp_path)
     checkpoint = _interrupted_artifact_turn(tmp_path, cfg, monkeypatch, eid)
+    original = checkpoint.read_bytes()
     with EventStore(tmp_path) as store:
         store._conn.execute(
             "UPDATE artifacts SET content_blob='tampered' WHERE event_id=? AND name='first.txt'",
@@ -414,7 +462,8 @@ def test_ord_042_changed_artifact_evidence_stays_rejected(tmp_path, monkeypatch)
     _snapshot_and_restore(tmp_path, monkeypatch)
     assert not checkpoint.exists()
     archived = list((tmp_path / ".agentbus/quarantine").glob("runner-checkpoints-*/*/turn.json"))
-    assert archived, "changed evidence must stay quarantined, not vanish"
+    assert [p.read_bytes() for p in archived] == [original], (
+        "changed evidence must stay quarantined unaltered, not vanish")
     calls = []
 
     def replaying(*args, **kwargs):
@@ -454,7 +503,11 @@ if hasattr(wm, "_acquire_quarantine_lock"):
 
     def wrapped(path):
         pause()
-        return real_acquire(path)
+        fd = real_acquire(path)
+        # Directory state observed by the locked reread that follows.
+        listing = sorted(os.listdir(str(path) + ".d"))
+        print("locked:" + ",".join(listing))
+        return fd
 
     wm._acquire_quarantine_lock = wrapped
 else:
@@ -471,7 +524,7 @@ print(len(records))
 """
 
 
-def test_ord_055_locked_reread_never_quarantines_fresh_replacement(tmp_path):
+def _corrupt_mailbox(tmp_path):
     mailbox = tmp_path / "WAKE.json"
     directory = tmp_path / "WAKE.json.d"
     directory.mkdir()
@@ -480,6 +533,11 @@ def test_ord_055_locked_reread_never_quarantines_fresh_replacement(tmp_path):
     entry.write_bytes(corrupt)
     digest = hashlib.sha256(corrupt).hexdigest()
     destination = directory / f"{entry.name}.corrupt-{digest}"
+    return mailbox, directory, entry, destination, corrupt
+
+
+def _start_stale_reader(tmp_path, mailbox):
+    """Start a reader that has read and rejected the entry, paused before the lock."""
     ready, release = tmp_path / "reader-ready", tmp_path / "reader-release"
     env = {k: v for k, v in os.environ.items() if k not in ("AGENTBUS_WORKSPACE", "PYTHONPATH")}
     reader = subprocess.Popen(
@@ -495,6 +553,19 @@ def test_ord_055_locked_reread_never_quarantines_fresh_replacement(tmp_path):
             if time.monotonic() > deadline:
                 raise AssertionError("reader never reached its quarantine decision")
             time.sleep(0.01)
+    except BaseException:
+        release.write_text("go")
+        if reader.poll() is None:
+            reader.kill()
+        reader.communicate()
+        raise
+    return reader, release
+
+
+def test_ord_055_locked_reread_never_quarantines_fresh_replacement(tmp_path):
+    mailbox, directory, entry, destination, corrupt = _corrupt_mailbox(tmp_path)
+    reader, release = _start_stale_reader(tmp_path, mailbox)
+    try:
         # A peer runner quarantines the same corrupt bytes first.
         assert read_mailbox(mailbox) == []
         assert destination.read_bytes() == corrupt
@@ -516,6 +587,32 @@ def test_ord_055_locked_reread_never_quarantines_fresh_replacement(tmp_path):
     assert [r["event_id"] for r in read_mailbox(mailbox)] == [42]
     # The serializing mutex is stable and lives outside the .d directory.
     assert (tmp_path / "WAKE.json.quarantine.lock").exists()
+
+
+def test_ord_055_entry_vanishing_before_locked_reread_is_tolerated(tmp_path):
+    mailbox, directory, entry, destination, corrupt = _corrupt_mailbox(tmp_path)
+    reader, release = _start_stale_reader(tmp_path, mailbox)
+    try:
+        # The paused reader already read and rejected the corrupt bytes. A peer
+        # quarantines them before its locked reread, and no producer republishes.
+        assert read_mailbox(mailbox) == []
+        assert not entry.exists()
+        assert destination.read_bytes() == corrupt
+        release.write_text("go")
+        out, err = reader.communicate(timeout=30)
+    finally:
+        release.write_text("go")
+        if reader.poll() is None:
+            reader.kill()
+            reader.communicate()
+    assert reader.returncode == 0, err
+    # Under the lock the entry was already gone, so the reread hit
+    # FileNotFoundError; the reader returned cleanly with no records.
+    assert out.splitlines() == [f"locked:{destination.name}", "0"]
+    assert sorted(p.name for p in directory.iterdir()) == [destination.name]
+    assert destination.read_bytes() == corrupt
+    # Retained evidence still re-validates against its digest name.
+    assert read_mailbox(mailbox) == []
 
 
 def test_ord_055_peer_reader_blocks_on_quarantine_lock(tmp_path):
