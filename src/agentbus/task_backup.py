@@ -993,7 +993,59 @@ def _checkpoint_quarantine_dir(state: Path) -> Path:
     return directory
 
 
-def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection) -> None:
+def _completed_resume(workspace: Path, wait, journal: dict) -> bool:
+    """Find a bound completed turn; event IDs alone do not identify a wait."""
+    from agentbus.runner.loop import _wake_digest
+    from agentbus.runner.types import WakeEnvelope
+
+    state = workspace / ".agentbus"
+    workspace_id = (state / "workspace_id").read_text(encoding="utf-8").strip()
+    roots = set((state / "runs").glob("*"))
+    for registration in (state / "runner-checkpoint-roots").glob("*.json"):
+        entry = json.loads(registration.read_text(encoding="utf-8"))
+        root = Path(entry["path"])
+        if not root.is_absolute() or root.name != entry["runner_id"]:
+            raise ValueError("invalid runner checkpoint root registration")
+        roots.add(root)
+    candidates = [(p, None) for root in roots for p in root.glob("*/turn.json")]
+    archives = set((state / "quarantine").glob("runner-checkpoints-*"))
+    if journal.get("runner_checkpoint_archive"):
+        archives.add(Path(journal["runner_checkpoint_archive"]))
+    for archive in archives:
+        if archive.is_symlink() or not archive.resolve().is_relative_to(state / "quarantine"):
+            raise ValueError("invalid runner checkpoint archive")
+        manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+        for index, entry in enumerate(manifest["paths"]):
+            candidates.append((archive / str(index) / "turn.json", entry["sha256"]))
+    for path, digest in candidates:
+        if not path.exists():
+            continue
+        if path.is_symlink() or not path.resolve().is_relative_to(workspace):
+            raise ValueError("invalid runner checkpoint path")
+        if digest is not None and _digest(path) != digest:
+            raise ValueError("invalid archived runner checkpoint digest")
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            wake = WakeEnvelope(**saved["wake"])
+            result = saved["result"]
+            raw = wake.raw if isinstance(wake.raw, dict) else {}
+            payload = wake.payload if isinstance(wake.payload, dict) else {}
+            action = payload.get("action")
+            action = action if isinstance(action, dict) else {}
+            if (saved.get("workspace_id") == workspace_id
+                    and saved.get("runner_id") == wait.runner_id
+                    and type(wake.event_id) is int and wake.event_id == wait.resume_event_id
+                    and (raw.get("wait_id") == wait.wait_id or action.get("wait_id") == wait.wait_id)
+                    and saved.get("wake_digest") == _wake_digest(wake)
+                    and isinstance(result, dict) and isinstance(result.get("summary"), str)
+                    and result.get("status") in {"ok", "error", "suspended"}):
+                return True
+        except (KeyError, TypeError, ValueError, RecursionError):
+            continue
+    return False
+
+
+def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *, journal: dict) -> None:
     """Reopen resume records erased by restoring an older event snapshot."""
     from agentbus.runner.wait_store import WaitStore
     from agentbus.wake_mailbox import write_synced_json
@@ -1017,7 +1069,13 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection) -
                 exists = connection.execute(
                     "SELECT 1 FROM events WHERE event_id=?", (current.resume_event_id,)
                 ).fetchone()
-                if not exists:
+                completed = not exists and _completed_resume(workspace, current, journal)
+                if completed and current.status == "fulfilling":
+                    current.status = "timeout" if current.claim_resume_status == "timeout" else "fulfilled"
+                    current.resume_published = True
+                    current.intake_delivered = True
+                    changed = True
+                elif not exists and not completed:
                     current.status = "pending"
                     current.fulfilled_by = None
                     current.claim_resume_status = ""
@@ -1044,7 +1102,7 @@ def _reconcile_runner_checkpoints(workspace: Path, journal: dict) -> None:
     from agentbus.wake_mailbox import write_synced_json
 
     with closing(_connect(workspace / ".agentbus/events.db")) as connection:
-        _reconcile_restored_waits(workspace, connection)
+        _reconcile_restored_waits(workspace, connection, journal=journal)
     name = journal.get("runner_checkpoint_archive")
     if not name:
         return

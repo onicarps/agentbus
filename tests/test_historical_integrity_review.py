@@ -5,7 +5,7 @@ import json
 import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from dataclasses import replace
 
 import pytest
@@ -55,6 +55,8 @@ def test_concurrent_workspace_id_readers_share_published_identity(tmp_path, monk
         try:
             assert published.wait(10)
             reader = pool.submit(workspace_identity.ensure_workspace_id, tmp_path)
+            with pytest.raises(TimeoutError):
+                reader.result(timeout=0.3)
         finally:
             release.set()
         assert reader.result(timeout=10) == creator.result(timeout=10)

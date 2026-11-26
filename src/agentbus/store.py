@@ -660,8 +660,16 @@ class EventStore:
             checkpoint_hash = self._meta("checkpoint_hash") or GENESIS_HASH
             checkpoint_row = None
             expired_ids = []
+            ids = (row[0] for row in self._conn.execute("SELECT event_id FROM events ORDER BY event_id ASC"))
             with closing(self._conn.execute("SELECT * FROM events ORDER BY event_id ASC")) as rows:
-                for row in rows:
+                for event_id in ids:
+                    try:
+                        row = next(rows)
+                    except sqlite3.OperationalError as exc:
+                        if "Could not decode to UTF-8" not in str(exc):
+                            raise
+                        logging.getLogger(__name__).warning("Retention chain barrier at event %s: %s", event_id, exc)
+                        break
                     event_id = int(row["event_id"])
                     if row["timestamp"] >= cutoff_str or (pinned is not None and event_id >= pinned):
                         break
@@ -1901,9 +1909,15 @@ class EventStore:
         divergence: dict | None = None
 
         if legacy_checkpoint and not since_checkpoint:
-            anchor = self._conn.execute(
-                "SELECT * FROM events WHERE event_id = ?", (checkpoint_id,)
-            ).fetchone()
+            try:
+                anchor = self._conn.execute(
+                    "SELECT * FROM events WHERE event_id = ?", (checkpoint_id,)
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if "Could not decode to UTF-8" not in str(exc):
+                    raise
+                anchor = None
+                divergence = {"event_id": checkpoint_id, "reason": "malformed_text", "detail": str(exc)}
             if anchor is not None:
                 recomputed_anchor = event_digest(
                     GENESIS_HASH,
@@ -1917,10 +1931,22 @@ class EventStore:
                         "found": checkpoint_hash,
                     }
 
-        rows = self._conn.execute(
-            "SELECT * FROM events WHERE event_id > ? ORDER BY event_id ASC",
-            (checkpoint_id,),
-        ).fetchall()
+        ids = [int(row[0]) for row in self._conn.execute(
+            "SELECT event_id FROM events WHERE event_id > ? ORDER BY event_id ASC", (checkpoint_id,)
+        )]
+        rows = []
+        with closing(self._conn.execute(
+            "SELECT * FROM events WHERE event_id > ? ORDER BY event_id ASC", (checkpoint_id,)
+        )) as cursor:
+            for event_id in ids:
+                try:
+                    rows.append(next(cursor))
+                except sqlite3.OperationalError as exc:
+                    if "Could not decode to UTF-8" not in str(exc):
+                        raise
+                    if divergence is None:
+                        divergence = {"event_id": event_id, "reason": "malformed_text", "detail": str(exc)}
+                    break
         expected_prev = checkpoint_hash
         expected_id = checkpoint_id + 1
         gaps: list[dict[str, int]] = []

@@ -94,7 +94,7 @@ def test_inbox_terminal_quarantine_cannot_redrive(tmp_path):
         assert inbox.claim("codex", "worker") is None
 
 
-@pytest.mark.parametrize("barrier", ["none", "unexpired", "tampered", "missing", "unhashed", "malformed"])
+@pytest.mark.parametrize("barrier", ["none", "unexpired", "tampered", "missing", "unhashed", "malformed", "malformed_text"])
 def test_retention_follows_hash_links_across_valid_id_gaps(tmp_path, monkeypatch, barrier):
     with EventStore(tmp_path, auto_prune=False) as store:
         with monkeypatch.context() as patch:
@@ -111,6 +111,8 @@ def test_retention_follows_hash_links_across_valid_id_gaps(tmp_path, monkeypatch
             store._conn.execute("UPDATE events SET payload='{}' WHERE event_id=101")
         elif barrier == "malformed":
             store._conn.execute("UPDATE events SET payload=X'80' WHERE event_id=101")
+        elif barrier == "malformed_text":
+            store._conn.execute("UPDATE events SET payload=CAST(X'80' AS TEXT) WHERE event_id=101")
         elif barrier == "missing":
             store._conn.execute("DELETE FROM events WHERE event_id=101")
         elif barrier == "unhashed":
@@ -120,6 +122,9 @@ def test_retention_follows_hash_links_across_valid_id_gaps(tmp_path, monkeypatch
         assert int(store._meta("checkpoint_event_id")) == (102 if barrier == "none" else 1)
         if barrier == "none":
             assert store.verify_chain(since_checkpoint=True)["ok"]
+        if barrier == "malformed_text":
+            assert not store.verify_chain()["ok"]
+            publish(store, "after malformed row")
 
 
 @pytest.mark.parametrize("operation", ["reject", "timeout"])
@@ -495,3 +500,45 @@ def test_existing_capture_gains_terminal_retention_without_reinstall(tmp_path, m
         assert store.prune_expired() == 1
         assert tuple(store._conn.execute("SELECT * FROM inbox_outbox_terminal").fetchone()) == (event.event_id, "codex", "TIMEOUT_FAILED")
         assert not store._conn.in_transaction
+
+
+@pytest.mark.parametrize("archived", [False, True])
+@pytest.mark.parametrize("initial_status", ["fulfilled", "fulfilling"])
+@pytest.mark.parametrize("identity", ["raw", "action", "wrong_wait", "wrong_runner", "wrong_workspace", "wrong_event", "no_result"])
+def test_restored_wait_reopens_only_without_matching_completed_resume(tmp_path, archived, identity, initial_status):
+    from dataclasses import asdict
+
+    from agentbus.runner.loop import _wake_digest
+    from agentbus.runner.types import WakeEnvelope
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    workspace_id = ensure_workspace_id(tmp_path)
+    waits = WaitStore(tmp_path)
+    wait = WaitRegistration(
+        wait_id="wait1", runner_id="runner", producer_id="codex", chain_key="chain",
+        origin_event_id=1, suspended_at="", timeout_at="", reason="", predicate=WaitPredicate(),
+        status=initial_status, resume_event_id=42, resume_published=True, intake_delivered=True,
+    )
+    waits.save(wait)
+    action = {"wait_id": "wait1"} if identity == "action" else {}
+    raw = {"wait_id": "other" if identity == "wrong_wait" else "wait1"} if identity != "action" else {}
+    wake = WakeEnvelope(event_id=43 if identity == "wrong_event" else 42, topic="okf/handoff",
+                        from_agent="agy", to="codex", summary="resume", payload={"action": action},
+                        source="resume", raw=raw)
+    saved = {"workspace_id": "other" if identity == "wrong_workspace" else workspace_id,
+             "runner_id": "other" if identity == "wrong_runner" else "runner",
+             "wake": asdict(wake), "wake_digest": _wake_digest(wake),
+             "result": {} if identity == "no_result" else {"status": "ok", "summary": "done"}}
+    checkpoint = tmp_path / ".agentbus/runs/runner/42/turn.json"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text(json.dumps(saved))
+    journal = {}
+    if archived:
+        journal = task_backup._quarantine_runner_checkpoints(tmp_path, {"state": "INITIALIZED"})
+        (tmp_path / ".agentbus/restore_journal.json").unlink()
+    with EventStore(tmp_path, auto_prune=False) as store:
+        task_backup._reconcile_restored_waits(tmp_path, store._conn, journal=journal)
+    current = waits.load("wait1")
+    assert current.status == ("fulfilled" if identity in ("raw", "action") else "pending")
+    assert current.resume_event_id == (42 if identity in ("raw", "action") else None)
