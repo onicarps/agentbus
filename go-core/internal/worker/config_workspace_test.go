@@ -66,3 +66,17 @@ func TestSiblingConfigsLiteralDirectoryAndMailboxCollision(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMissingWakeDestinationCase(t *testing.T) {
+	ws := t.TempDir()
+	insensitive, err := directoryCaseInsensitive(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &Config{WorkerID: "a", OnTask: []OnTaskAction{{Write: &WriteAction{Path: "Missing/Wake"}}}}
+	b := &Config{WorkerID: "b", OnTask: []OnTaskAction{{Write: &WriteAction{Path: "missing/wake"}}}}
+	err = ValidateWorkspaceWorkerConfigs(ws, a, b)
+	if (err != nil) != insensitive {
+		t.Fatalf("case insensitive=%v, error=%v", insensitive, err)
+	}
+}

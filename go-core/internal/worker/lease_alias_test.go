@@ -104,4 +104,36 @@ func TestLeaseAliasInsideCanonicalMarkerIsRejectedAsAmbiguous(t *testing.T) {
 	if _, err := NewLeaseStore(s.store.DB(), ws); err == nil || !strings.Contains(err.Error(), "ambiguous") {
 		t.Fatalf("ambiguous lease accepted: %v", err)
 	}
+	if err := s.leases.reconcileLegacyResources(s.leases.resourcePath("topic", 42, "role")); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("targeted reconciliation accepted ambiguous lease: %v", err)
+	}
+}
+
+func TestTargetedLeaseReconciliation(t *testing.T) {
+	ws := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(ws, alias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	s := reviewService(t, ws, "owner", "wake", nil)
+	db := s.store.DB()
+	for _, id := range []int{42, 43} {
+		legacy := filepath.Join(alias, ".agentbus", "wake-locks", "topic", fmt.Sprint(id), "role")
+		if _, err := db.Exec(`INSERT INTO leases VALUES(?,?,?,?,?)`, fmt.Sprint(id), legacy, "owner", "2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.leases.reconcileLegacyResources(s.leases.resourcePath("topic", 42, "role")); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int{42, 43} {
+		path := s.leases.resourcePath("topic", int64(id), "role")
+		var n int
+		if err := db.QueryRow(`SELECT count(*) FROM leases WHERE resource=?`, path).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if (n == 1) != (id == 42) {
+			t.Fatalf("id=%d canonical count=%d", id, n)
+		}
+	}
 }

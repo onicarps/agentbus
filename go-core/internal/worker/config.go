@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -167,6 +169,35 @@ func loadConfigFile(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// directoryCaseInsensitive tests the filesystem containing a destination. A failure
+// to probe is an error: silently guessing could permit two workers to share a wake.
+func directoryCaseInsensitive(dir string) (bool, error) {
+	if runtime.GOOS == "windows" {
+		return true, nil
+	}
+	f, err := os.CreateTemp(dir, ".agentbus-case-probe-a")
+	if err != nil {
+		return false, err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if err := f.Close(); err != nil {
+		return false, err
+	}
+	original, err := os.Stat(name)
+	if err != nil {
+		return false, err
+	}
+	alternate, err := os.Stat(filepath.Join(dir, strings.ToUpper(filepath.Base(name))))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(original, alternate), nil
+}
+
 // ValidateWorkspaceWorkerConfigs rejects shared wake destinations across worker identities.
 func ValidateWorkspaceWorkerConfigs(workspace string, configs ...*Config) error {
 	type destination struct {
@@ -189,10 +220,25 @@ func ValidateWorkspaceWorkerConfigs(workspace string, configs ...*Config) error 
 			for {
 				resolved, err := filepath.EvalSymlinks(parent)
 				if err == nil {
+					info, statErr := os.Stat(resolved)
+					if statErr != nil {
+						return statErr
+					}
+					probeDir := resolved
+					if !info.IsDir() {
+						probeDir = filepath.Dir(resolved)
+					}
+					insensitive, probeErr := directoryCaseInsensitive(probeDir)
+					if probeErr != nil {
+						return fmt.Errorf("probe write.path %q: %w", path, probeErr)
+					}
 					for i := len(suffix) - 1; i >= 0; i-- {
 						resolved = filepath.Join(resolved, suffix[i])
 					}
 					path = resolved
+					if insensitive {
+						path = strings.ToLower(path)
+					}
 					break
 				}
 				if !os.IsNotExist(err) {

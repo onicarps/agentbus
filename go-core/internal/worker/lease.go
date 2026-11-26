@@ -22,6 +22,10 @@ type LeaseStore struct {
 }
 
 func NewLeaseStore(db *store.Database, workspace string) (*LeaseStore, error) {
+	return newLeaseStore(db, workspace, true)
+}
+
+func newLeaseStore(db *store.Database, workspace string, migrate bool) (*LeaseStore, error) {
 	path, err := filepath.Abs(workspace)
 	if err != nil {
 		return nil, err
@@ -73,8 +77,10 @@ CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at);
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	if err := ls.migrateLegacyResources(); err != nil {
-		return nil, err
+	if migrate {
+		if err := ls.migrateLegacyResources(); err != nil {
+			return nil, err
+		}
 	}
 	return ls, nil
 }
@@ -82,6 +88,10 @@ CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at);
 // Migrate aliases under one writer reservation. Retain old start markers:
 // durable receipts may still name their original resource.
 func (ls *LeaseStore) migrateLegacyResources() error {
+	return ls.reconcileLegacyResources("")
+}
+
+func (ls *LeaseStore) reconcileLegacyResources(target string) error {
 	tx, err := ls.db.Begin()
 	if err != nil {
 		return err
@@ -95,7 +105,11 @@ func (ls *LeaseStore) migrateLegacyResources() error {
 	}
 	marker := string(filepath.Separator) + filepath.Join(".agentbus", "wake-locks") + string(filepath.Separator)
 	var raw string
-	if err := tx.QueryRow(`SELECT json_group_array(resource) FROM (SELECT resource FROM leases UNION SELECT resource FROM wake_claim_starts) WHERE instr(resource, ?) > 0`, marker).Scan(&raw); err != nil {
+	suffix := ""
+	if target != "" {
+		suffix = strings.TrimPrefix(target, ls.workspace)
+	}
+	if err := tx.QueryRow(`SELECT json_group_array(resource) FROM (SELECT resource FROM leases UNION SELECT resource FROM wake_claim_starts) WHERE instr(resource, ?) > 0 AND (? = '' OR substr(resource, -length(?)) = ?)`, marker, suffix, suffix, suffix).Scan(&raw); err != nil {
 		return err
 	}
 	var resources []string
@@ -151,6 +165,9 @@ func (ls *LeaseStore) migrateLegacyResources() error {
 			continue
 		}
 		canonical := ls.workspace + resource[at:]
+		if target != "" && canonical != target {
+			continue
+		}
 		if canonical == resource {
 			continue
 		}

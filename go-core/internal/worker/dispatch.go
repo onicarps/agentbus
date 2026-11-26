@@ -73,13 +73,16 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 			return DispatchResult{}, &wakePersistenceError{fmt.Errorf("event store workspace does not match dispatch workspace")}
 		}
 	}
-	leases, err := NewLeaseStore(leaseEvents.DB(), workspace)
+	leases, err := newLeaseStore(leaseEvents.DB(), workspace, false)
 	if err != nil {
 		return DispatchResult{}, &wakePersistenceError{err}
 	}
 	role := cfg.Role
 	if role == "" {
 		role = cfg.WorkerID
+	}
+	if err := leases.reconcileLegacyResources(leases.resourcePath(ev.Topic, ev.EventID, role)); err != nil {
+		return DispatchResult{}, &wakePersistenceError{err}
 	}
 	ok, token, err := leases.TryAcquire(ev.Topic, ev.EventID, cfg.WorkerID, role, cfg.LeaseTTLSec, ev)
 	if err != nil {
