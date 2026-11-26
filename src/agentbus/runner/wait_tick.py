@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import os
-import stat
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -22,10 +19,10 @@ from agentbus.runner.wait_store import (
 )
 from agentbus.schemas import DEAD_LETTER_TOPIC
 from agentbus.store import EventStore
+from agentbus.wake_queue import append_resume_record
 from agentbus.wake_mailbox import (
     enqueue_wake,
     preserve_legacy_wake,
-    sync_directory,
     write_synced_json,
 )
 
@@ -140,37 +137,14 @@ def deliver_resume_intake(
 
 
 def _append_resume_queue(path: Path, record: dict[str, Any]) -> None:
-    """Deduplicate under a stable queue mutex, repeating durability on retry."""
-    from agentbus.restore_lock import _lock
-
-    fd = os.open(str(path) + ".resume.lock",
-                 os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("resume queue lock must be a private regular file")
-        _lock(fd, exclusive=True)
-        with path.open("a+", encoding="utf-8") as stream:
-            stream.seek(0)
-            contents = stream.read()
-            present = False
-            for line in contents.splitlines():
-                try:
-                    item = json.loads(line)
-                except ValueError:
-                    continue
-                if (isinstance(item, dict) and item.get("event_id") == record["event_id"]
-                        and item.get("target") == record["target"]):
-                    present = True
-            if not present:
-                if contents and not contents.endswith("\n"):
-                    stream.write("\n")
-                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        sync_directory(path.parent)
-    finally:
-        os.close(fd)
+    """Deduplicate under the shared queue mutex, repeating durability on retry."""
+    event_id = record["event_id"]
+    target = record["target"]
+    append_resume_record(
+        path,
+        record,
+        matches=lambda item: item.get("event_id") == event_id and item.get("target") == target,
+    )
 
 
 def _publish_resume(
@@ -372,15 +346,21 @@ def tick_waits(
 
     # 0) Crash recovery: finish in-flight claims (publish/intake/terminal).
     for wait in wait_store.list_waits(status="fulfilling"):
-        outcome = fulfill_wait(
-            workspace,
-            store,
-            wait_store,
-            wait,
-            fulfilled_by=int(wait.fulfilled_by or wait.origin_event_id or 0),
-            status=wait.claim_resume_status or "ok",
-            reason=wait.claim_reason or "resume incomplete claim",
-        )
+        try:
+            outcome = fulfill_wait(
+                workspace,
+                store,
+                wait_store,
+                wait,
+                fulfilled_by=int(wait.fulfilled_by or wait.origin_event_id or 0),
+                status=wait.claim_resume_status or "ok",
+                reason=wait.claim_reason or "resume incomplete claim",
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Isolate the failure: the claim stays retryable while healthy
+            # waits keep progressing. Direct fulfill_wait callers still raise.
+            log.warning("resume recovery failed wait=%s: %s", wait.wait_id, exc)
+            continue
         if outcome:
             results.append(outcome)
 
@@ -399,15 +379,19 @@ def tick_waits(
         except Exception as exc:  # noqa: BLE001
             log.warning("dead-letter publish failed wait=%s: %s", wait.wait_id, exc)
             fulfilled_by = 0
-        outcome = fulfill_wait(
-            workspace,
-            store,
-            wait_store,
-            wait,
-            fulfilled_by=fulfilled_by or wait.origin_event_id,
-            status="timeout",
-            reason=f"wait timeout at {wait.timeout_at}",
-        )
+        try:
+            outcome = fulfill_wait(
+                workspace,
+                store,
+                wait_store,
+                wait,
+                fulfilled_by=fulfilled_by or wait.origin_event_id,
+                status="timeout",
+                reason=f"wait timeout at {wait.timeout_at}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("timeout fulfillment failed wait=%s: %s", wait.wait_id, exc)
+            continue
         if outcome:
             results.append(outcome)
 
@@ -450,6 +434,7 @@ def tick_waits(
     # Stable order by event_id
     candidates.sort(key=lambda e: int(e.get("event_id") or 0))
 
+    cursor_blocked = False
     for wait in pending:
         if wait.is_terminal:
             continue
@@ -470,23 +455,32 @@ def tick_waits(
                 wait.predicate, ev, waiter_producer_id=wait.producer_id
             ):
                 continue
-            outcome = fulfill_wait(
-                workspace,
-                store,
-                wait_store,
-                wait,
-                fulfilled_by=eid,
-                status="ok",
-                reason=(
-                    f"predicate matched event_id={eid} "
-                    f"from={(ev.get('payload') or {}).get('from')}"
-                ),
-            )
-            if outcome:
-                results.append(outcome)
-            break  # one fulfillment per wait
+            try:
+                outcome = fulfill_wait(
+                    workspace,
+                    store,
+                    wait_store,
+                    wait,
+                    fulfilled_by=eid,
+                    status="ok",
+                    reason=(
+                        f"predicate matched event_id={eid} "
+                        f"from={(ev.get('payload') or {}).get('from')}"
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "wait fulfillment failed wait=%s event=%s: %s", wait.wait_id, eid, exc
+                )
+                # A pre-claim failure must not let the cursor advance past
+                # this wait's unclaimed matching event.
+                cursor_blocked = True
+            else:
+                if outcome:
+                    results.append(outcome)
+            break  # one fulfillment attempt per wait
 
-    if max_seen > cursor:
+    if max_seen > cursor and not cursor_blocked:
         wait_store.set_cursor(max_seen)
 
     return results

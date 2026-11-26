@@ -773,3 +773,113 @@ Scoped checks (SQLite 3.51.3, `AGENTBUS_WORKSPACE`/`PYTHONPATH` unset,
 - Ruff and `git diff --check` are clean.
 
 Full pytest and the final CodeRabbit review remain final-candidate work.
+
+### Milestone 3 P1 Python core: runner ordinals 28, 32, 36, 39 and 45
+
+Regressions: `tests/test_review_64323_regressions.py` (26 new cases).
+Rejected ordinal 37 (pre-adapter intent files) was not implemented; the
+at-least-once checkpoint semantics are unchanged.
+
+- **28** (`src/agentbus/runner/intake.py::load_done_ids`): strict mode frames
+  records on LF only (`prefix.split(b"\n")` after the existing unterminated
+  tail truncation), strips one optional CR and ASCII space/tab, and requires
+  an exact ASCII `^[0-9]+$` match inside the signed int64 range before
+  conversion. `splitlines()`/`strip()`/`int()` can no longer manufacture done
+  IDs from `\v`, `\f`, bare `\r`, `\x85`, U+2028, NBSP, Unicode digits, signs
+  or underscores. The quarantine-before-truncate repair and final fsync
+  barriers are unchanged. Lenient (`strict=False`) compatibility mode keeps
+  the old forgiving parse and never repairs.
+  - `test_ord_028_strict_done_accepts_lf_crlf_and_ascii_padding`: LF, CRLF and
+    space/tab-padded records parse to {1,2,3,4} with the file untouched.
+  - `test_ord_028_strict_done_rejects_non_lf_framing_and_int_edges[12 cases]`:
+    each payload raises `corrupt runner done ledger`.
+  - `test_ord_028_compatibility_mode_keeps_lenient_parsing` (control):
+    `b"42\x0b43\nnot-a-number\n7"` still yields {42,43,7} unrepaired.
+  - `test_ord_028_strict_done_quarantines_unterminated_tail`: `b"5\n6"` reads
+    {5}, truncates to `b"5\n"` and archives the exact original bytes.
+- **32** (`src/agentbus/runner/intake.py::read_file_intake`): a legacy-slot
+  quarantine `OSError`/`ValueError` is caught, logged as an error and leaves
+  the slot untouched; the already collected durable mailbox lanes are still
+  returned sorted. Write-side `preserve_legacy_wake` still raises.
+  - `test_ord_032_failed_legacy_quarantine_keeps_durable_mailbox_lanes[OSError,ValueError]`:
+    wakes [1, 2] returned from both durable lanes, failure logged, legacy
+    bytes unchanged.
+  - `test_ord_032_write_side_quarantine_failure_still_raises`: delivery-side
+    quarantine failure propagates, so intake is never falsely marked durable.
+- **36** (`src/agentbus/runner/wait_tick.py::tick_waits`): every phase
+  (crash-recovery, timeout, predicate match) wraps its `fulfill_wait` call in
+  `try/except Exception`, logs the wait_id and continues. A pre-claim phase-2
+  failure holds the durable cursor (`cursor_blocked`) so it cannot advance
+  past the unclaimed matching event. Direct `fulfill_wait` still raises.
+  - `test_ord_036_failed_recovery_leaves_healthy_waits_progressing`: direct
+    call raises; the failed claim keeps its persisted resume_event_id while
+    the healthy wait fulfills, and the next tick completes it with the same
+    resume_event_id.
+  - `test_ord_036_failed_timeout_leaves_later_timeouts_progressing`: the
+    later expired wait still reaches `timeout`; the failed one stays
+    `fulfilling` and completes on retry.
+  - `test_ord_036_failed_match_leaves_cursor_before_unclaimed_event`: an
+    injected claim failure leaves the wait `pending`, the cursor at 0, and
+    the healthy wait fulfilled; after the fault clears, the wait fulfills and
+    the cursor advances past the match.
+- **39** (new `src/agentbus/wake_queue.py`, used by
+  `wait_tick._append_resume_queue`): under the exclusive `.resume.lock` the
+  writer reads raw bytes, archives the exact damaged bytes via
+  `quarantine_legacy_wake` (`<queue>.invalid-<sha256>`), truncates to the last
+  complete LF and fsyncs before dedupe decoding each complete line
+  individually (invalid UTF-8/JSON complete lines are skipped, never fatal),
+  then appends and fsyncs file plus directory. Repair precedes the dedupe
+  early return. `iter_queue_envelopes` now reads binary and skips a damaged
+  complete line instead of failing the whole scan.
+  - `test_ord_039_torn_tail_quarantined_and_truncated_before_append`: a torn
+    multibyte tail is archived byte-exact and removed; the valid record, a
+    damaged complete line and the new record remain; `iter_queue_envelopes`
+    yields [1, 3].
+  - `test_ord_039_dedupe_hit_still_repairs_torn_tail`: a dedupe hit appends
+    nothing yet still leaves the queue newline-terminated with the archive.
+- **45** (`src/agentbus/wake_queue.py` shared by
+  `wait_tick._append_resume_queue` and
+  `wake_ingress.IngressStore.mark_and_enqueue`): both writers hold the
+  identical `<queue>.resume.lock` (regular-file checked, bounded contention
+  retry like the mailbox quarantine lock) across repair, dedupe, append and
+  fsync+directory sync. Ingress repairs before the seen check, appends
+  durably before committing `INSERT INTO seen` (IntegrityError on a lost race
+  reports dedupe after rollback), so a failed append never marks seen and a
+  retry finds the durable record without duplication. No file/SQLite
+  atomicity is claimed.
+  - `test_ord_045_ingress_and_wait_writers_share_resume_lock`: an actual HTTP
+    POST to a running `WakeIngressServer` repairs the torn tail on a seen
+    hit; while the test holds `.resume.lock`, both a live POST and a separate
+    `_append_resume_queue` subprocess stay blocked, then complete after
+    release with records [1, 42, 77] intact.
+  - `test_ord_045_concurrent_http_and_subprocess_writers_never_splice`: 15
+    concurrent HTTP POSTs plus a 15-append subprocess on one queue produce 30
+    parseable LF-terminated records with the exact id sets.
+  - `test_ord_045_failed_append_marks_nothing_seen_and_retry_finds_durable_record`:
+    with the queue path obstructed, the POST fails and seen stays unmarked;
+    after repair the retry enqueues once; a pre-queued record without a seen
+    row is not duplicated when its POST completes.
+
+Discrimination (temporary `git stash push -- src/`, restored byte-identical
+with `git stash pop`): 18 of the 26 new cases fail against pre-fix sources —
+all strict-reject framing cases, both ordinal 32 quarantine injections, all
+three ordinal 36 isolation cases, both ordinal 39 torn-tail cases, the
+shared-lock and failed-append ordinal 45 cases. The 8 controls (LF/CRLF
+acceptance, int64/nonpositive edges, lenient mode, tail quarantine, write-side
+raise, concurrency stress) already passed and guard the fix.
+
+Scoped checks (SQLite 3.51.3, `AGENTBUS_WORKSPACE`/`PYTHONPATH` unset,
+`AGENTBUS_REQUIRE_GO_WORKER=1`):
+- New ordinal cases: 26 passed (6.85s).
+- `test_review_64323_regressions.py`, `test_review_64323_p0.py`,
+  `test_wake_ingress.py`, `test_review_direction_64297.py`,
+  `test_review_direction_64279.py`, `test_candidate_review_64247.py`,
+  `test_async_suspend.py`, `test_busy_wait_breaker.py`: 205 passed.
+- `test_runner.py` + `test_durable_wakes.py`: 57 passed.
+- Milestone gate `-k 'review_direction_64297 or review_direction_64279 or
+  review_64323'`: 130 passed, 2074 deselected.
+- `ruff check src tests experiments/inbox_shadow` and both
+  `git diff --check` variants are clean.
+
+Full pytest, the uncached Go race suite (no Go changed) and the final
+CodeRabbit review remain final-candidate work.

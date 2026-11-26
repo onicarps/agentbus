@@ -25,6 +25,7 @@ from agentbus.identity import (
     verify_wake_capability,
 )
 from agentbus.store import EventStore
+from agentbus.wake_queue import append_resume_record, repair_resume_queue
 
 log = logging.getLogger("agentbus.wake_ingress")
 
@@ -74,17 +75,30 @@ class IngressStore:
     def mark_and_enqueue(self, event_id: int, record: dict[str, Any]) -> bool:
         """Return True if newly enqueued, False if deduped."""
         with self._lock:
+            # Repair any torn tail before the seen check so even a dedupe
+            # hit leaves the shared queue newline-terminated.
+            repair_resume_queue(self.queue_path)
             if self._conn.execute(
                 "SELECT 1 FROM seen WHERE event_id=?", (event_id,)
             ).fetchone():
                 return False
-            self._conn.execute(
-                "INSERT INTO seen(event_id, received_at) VALUES(?, ?)",
-                (event_id, _utc_now()),
+            # Durably append under the shared resume lock before committing
+            # seen: a failed append must not mark the event seen, and a
+            # retry finds the durable record instead of duplicating it.
+            append_resume_record(
+                self.queue_path,
+                record,
+                matches=lambda item: item.get("event_id") == event_id,
             )
-            self._conn.commit()
-            with self.queue_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            try:
+                self._conn.execute(
+                    "INSERT INTO seen(event_id, received_at) VALUES(?, ?)",
+                    (event_id, _utc_now()),
+                )
+                self._conn.commit()
+            except sqlite3.IntegrityError:
+                self._conn.rollback()
+                return False
             return True
 
     def queue_depth(self) -> int:

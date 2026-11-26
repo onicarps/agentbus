@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
@@ -15,44 +16,47 @@ from agentbus.wake_mailbox import ensure_directory, positive_int64, quarantine_l
 if TYPE_CHECKING:
     from agentbus.store import EventStore
 
+# int() also accepts Unicode digits/whitespace, signs and underscores; strict
+# ledger records are exactly the ASCII decimal IDs append_done_id writes.
+_STRICT_DONE_ID = re.compile(rb"[0-9]+")
+
 
 def load_done_ids(path: Path, *, strict: bool = False) -> set[int]:
     if not path.exists():
         return set()
     done: set[int] = set()
     body = path.read_bytes()
-    prefix = body
-    if strict and body and not body.endswith(b"\n"):
-        prefix = body[:body.rfind(b"\n") + 1]
-    contents = prefix.decode("utf-8")
-    for line in contents.splitlines():
-        line = line.strip()
+    if not strict:
+        for line in body.decode("utf-8").splitlines():
+            try:
+                done.add(int(line.strip()))
+            except ValueError:
+                continue
+        return done
+    prefix = body[:body.rfind(b"\n") + 1]
+    # Only LF frames records: splitlines()/strip() would also split or trim
+    # \v, \f, bare \r, \x85 and U+2028, manufacturing completed IDs.
+    for line in prefix.split(b"\n"):
+        line = line.removesuffix(b"\r").strip(b" \t")
         if not line:
             continue
-        try:
-            eid = int(line)
-            if strict and not 0 < eid <= 2**63 - 1:
-                raise ValueError("nonpositive event id")
-            done.add(eid)
-        except ValueError:
-            if strict:
-                raise ValueError(f"corrupt runner done ledger {path}") from None
-            continue
-    if strict:
-        if prefix != body:
-            # Preserve all observed bytes before discarding an uncommitted tail.
-            quarantine_legacy_wake(path, body)
-            with path.open("r+b") as stream:
-                stream.truncate(len(prefix))
-                stream.flush()
-                os.fsync(stream.fileno())
-            logging.getLogger("agentbus.runner").error("interrupted done tail retained separately: %s", path)
-        # A visible full line may follow a failed append sync. Never trust it
-        # until this observer has completed the same persistence barriers.
+        if not _STRICT_DONE_ID.fullmatch(line) or not 0 < int(line) <= 2**63 - 1:
+            raise ValueError(f"corrupt runner done ledger {path}")
+        done.add(int(line))
+    if prefix != body:
+        # Preserve all observed bytes before discarding an uncommitted tail.
+        quarantine_legacy_wake(path, body)
         with path.open("r+b") as stream:
+            stream.truncate(len(prefix))
+            stream.flush()
             os.fsync(stream.fileno())
-        ensure_directory(path.parent)
-        sync_directory(path.parent)
+        logging.getLogger("agentbus.runner").error("interrupted done tail retained separately: %s", path)
+    # A visible full line may follow a failed append sync. Never trust it
+    # until this observer has completed the same persistence barriers.
+    with path.open("r+b") as stream:
+        os.fsync(stream.fileno())
+    ensure_directory(path.parent)
+    sync_directory(path.parent)
     return done
 
 
@@ -156,9 +160,13 @@ def envelope_from_wake_file(data: dict[str, Any]) -> WakeEnvelope | None:
 def iter_queue_envelopes(queue_path: Path, done: set[int]) -> Iterator[WakeEnvelope]:
     if not queue_path.is_file():
         return
-    with queue_path.open(encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
+    with queue_path.open("rb") as fh:
+        for raw_line in fh:
+            # Decode per record: one damaged line must not hide later wakes.
+            try:
+                line = raw_line.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                continue
             if not line:
                 continue
             try:
@@ -217,9 +225,18 @@ def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
             if not isinstance(data, dict) or (legacy := envelope_from_wake_file(data)) is None:
                 raise ValueError(f"invalid legacy wake {path}")
         except (ValueError, UnicodeError, RecursionError):
-            quarantine_legacy_wake(path, body)
-            logging.getLogger("agentbus.runner").error("invalid legacy wake retained separately: %s", path)
             legacy = None
+            try:
+                quarantine_legacy_wake(path, body)
+            except (OSError, ValueError) as exc:
+                # The durable lanes are already collected; quarantine only
+                # retains evidence for the replaceable compatibility slot.
+                logging.getLogger("agentbus.runner").error(
+                    "invalid legacy wake left in place; quarantine failed: %s (%s: %s)",
+                    path, type(exc).__name__, exc,
+                )
+            else:
+                logging.getLogger("agentbus.runner").error("invalid legacy wake retained separately: %s", path)
         if legacy is not None and legacy.event_id in done:
             legacy = None
     if legacy is not None:

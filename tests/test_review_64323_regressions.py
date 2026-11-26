@@ -1,4 +1,6 @@
-"""Event 64323 P1 Python core regressions: ordinals 31, 41, 44, 53 and 56.
+"""Event 64323 P1 Python core regressions.
+
+Covers ordinals 31, 41, 44, 53, 56 and the runner ordinals 28, 32, 36, 39, 45.
 
 Authority: agy-candidate-2059b5f-coderabbit-105-triage-20261125.md.
 Development evidence only; no release or QA certification claims.
@@ -7,8 +9,15 @@ Development evidence only; no release or QA certification claims.
 from __future__ import annotations
 
 import errno
+import http.client
 import json
+import logging
 import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
@@ -18,10 +27,18 @@ import pytest
 
 from agentbus import restore_lock
 from agentbus import store as store_module
+from agentbus import wake_mailbox
 from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+from agentbus.runner import wait_tick
+from agentbus.runner.intake import iter_queue_envelopes, load_done_ids, read_file_intake
+from agentbus.runner.wait_store import WaitPredicate, WaitStore
 from agentbus.store import EventStore
 from agentbus.task_inbox import TaskInbox
 from agentbus.task_outbox import install_capture, route_pending
+from agentbus.wake_ingress import WakeIngressServer
+from agentbus.wake_mailbox import enqueue_wake, preserve_legacy_wake
+from agentbus.wake_queue import append_resume_record
+from test_durable_wakes import publish, setup
 
 
 posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX O_NOFOLLOW/flock semantics")
@@ -510,3 +527,437 @@ def test_ord_056_streamer_resolves_identity_only_after_stream_lock(tmp_path, mon
     assert [item["properties"]["distinct_id"].split(":")[1]
             for item in requests[0]["batch"]] == [trusted]
     assert not pid_path.exists()
+
+
+# --- ordinal 28: strict LF-framed done ledger -------------------------------
+
+
+def test_ord_028_strict_done_accepts_lf_crlf_and_ascii_padding(tmp_path):
+    path = tmp_path / "done.ids"
+    path.write_bytes(b"1\n2\r\n\t 3 \t\n\n4\r\n")
+    assert load_done_ids(path, strict=True) == {1, 2, 3, 4}
+    # Fully LF-framed input is trusted as-is; nothing is truncated.
+    assert path.read_bytes() == b"1\n2\r\n\t 3 \t\n\n4\r\n"
+
+
+@pytest.mark.parametrize("payload", [
+    b"42\x0b43\n",                  # vertical tab
+    b"42\x0c43\n",                  # form feed
+    b"42\r43\n",                    # bare carriage return
+    "42\u202843\n".encode(),  # Unicode line separator
+    b"42\xc2\x8543\n",              # NEXT LINE
+    b"\xc2\xa043\n",                # non-breaking space int() strips
+    "42\uff14\uff13\n".encode(),  # Unicode digits int() accepts
+    b" +43\n",                      # sign int() accepts
+    b"4_3\n",                       # underscore int() accepts
+    b"9223372036854775808\n",       # beyond signed int64
+    b"0\n",                         # nonpositive
+    b"-1\n",                        # negative
+])
+def test_ord_028_strict_done_rejects_non_lf_framing_and_int_edges(tmp_path, payload):
+    path = tmp_path / "done.ids"
+    path.write_bytes(payload)
+    with pytest.raises(ValueError, match="corrupt runner done ledger"):
+        load_done_ids(path, strict=True)
+
+
+def test_ord_028_compatibility_mode_keeps_lenient_parsing(tmp_path):
+    path = tmp_path / "done.ids"
+    path.write_bytes(b"42\x0b43\nnot-a-number\n7")
+    assert load_done_ids(path) == {42, 43, 7}
+    # Lenient mode never repairs or rejects; strict mode is the only writer.
+    assert path.read_bytes() == b"42\x0b43\nnot-a-number\n7"
+
+
+def test_ord_028_strict_done_quarantines_unterminated_tail(tmp_path):
+    path = tmp_path / "done.ids"
+    path.write_bytes(b"5\n6")
+    assert load_done_ids(path, strict=True) == {5}
+    assert path.read_bytes() == b"5\n"
+    archives = list(tmp_path.glob("done.ids.invalid-*"))
+    assert len(archives) == 1 and archives[0].read_bytes() == b"5\n6"
+
+
+# --- ordinal 32: legacy quarantine failure keeps durable lanes --------------
+
+
+@pytest.mark.parametrize("failure", [OSError, ValueError])
+def test_ord_032_failed_legacy_quarantine_keeps_durable_mailbox_lanes(
+    tmp_path, monkeypatch, caplog, failure
+):
+    path = tmp_path / "WAKE.json"
+    enqueue_wake(path, {"event_id": 1})
+    enqueue_wake(Path(str(path) + ".legacy"), {"event_id": 2})
+    path.write_bytes(b"{not-valid-json")
+
+    def broken(p, body):
+        raise failure("injected quarantine failure")
+
+    monkeypatch.setattr("agentbus.runner.intake.quarantine_legacy_wake", broken)
+    with caplog.at_level(logging.ERROR, logger="agentbus.runner"):
+        wakes = read_file_intake(path, set())
+    assert [w.event_id for w in wakes] == [1, 2]
+    assert "quarantine failed" in caplog.text
+    # The invalid slot is left untouched so a later read can retry quarantine.
+    assert path.read_bytes() == b"{not-valid-json"
+
+
+def test_ord_032_write_side_quarantine_failure_still_raises(tmp_path, monkeypatch):
+    path = tmp_path / "WAKE.json"
+    path.write_bytes(b"{not-valid-json")
+
+    def broken(p, body):
+        raise OSError("injected quarantine failure")
+
+    monkeypatch.setattr(wake_mailbox, "quarantine_legacy_wake", broken)
+    with pytest.raises(OSError, match="injected quarantine failure"):
+        preserve_legacy_wake(path)
+    assert path.read_bytes() == b"{not-valid-json"
+
+
+# --- ordinal 36: per-wait failure isolation in every tick phase -------------
+
+
+def _ord036_wait(tmp_path, waits, cfg, origin, *, wait_id, timeout_at=None):
+    wait = waits.create(
+        runner_id=cfg.runner_id, producer_id="hermes", chain_key=str(origin),
+        origin_event_id=origin, predicate=WaitPredicate(from_any=["agy"]),
+        reason="event 64323 development check", timeout_hours=4, wait_id=wait_id,
+        intake_hint={"mode": "webhook_queue", "runtime": "hermes"},
+    )
+    if timeout_at is not None:
+        wait.timeout_at = timeout_at
+        waits.save(wait)
+    return wait
+
+
+def _fail_delivery_for(monkeypatch, wait_id):
+    real_deliver = wait_tick.deliver_resume_intake
+
+    def faulty(workspace, wait, **kwargs):
+        if wait.wait_id == wait_id:
+            raise OSError("injected delivery failure")
+        return real_deliver(workspace, wait, **kwargs)
+
+    monkeypatch.setattr(wait_tick, "deliver_resume_intake", faulty)
+
+
+def test_ord_036_failed_recovery_leaves_healthy_waits_progressing(tmp_path, monkeypatch):
+    cfg = setup(tmp_path)
+    origin = publish(tmp_path, "origin")
+    waits = WaitStore(tmp_path)
+    wait_a = _ord036_wait(tmp_path, waits, cfg, origin, wait_id="wait-aaa")
+    wait_b = _ord036_wait(tmp_path, waits, cfg, origin, wait_id="wait-bbb")
+    _fail_delivery_for(monkeypatch, wait_a.wait_id)
+    with EventStore(tmp_path) as store:
+        # Direct fulfill_wait callers still see the delivery failure.
+        with pytest.raises(OSError, match="injected delivery failure"):
+            wait_tick.fulfill_wait(tmp_path, store, waits, wait_a,
+                                   fulfilled_by=origin, status="ok", reason="matched")
+        claimed = waits.load(wait_a.wait_id)
+        assert claimed.status == "fulfilling" and claimed.resume_published
+        assert claimed.resume_event_id is not None and not claimed.intake_delivered
+        publish(tmp_path, "healthy matcher")
+        results = wait_tick.tick_waits(tmp_path, store, waits=waits)
+        assert [r["wait_id"] for r in results] == [wait_b.wait_id]
+        assert waits.load(wait_b.wait_id).status == "fulfilled"
+        still = waits.load(wait_a.wait_id)
+        assert still.status == "fulfilling"
+        assert still.resume_event_id == claimed.resume_event_id
+    monkeypatch.undo()
+    with EventStore(tmp_path) as store:
+        retry = wait_tick.tick_waits(tmp_path, store, waits=waits)
+    # The failed claim stays retryable and reuses its durable resume event.
+    assert [r["wait_id"] for r in retry] == [wait_a.wait_id]
+    assert retry[0]["resume_event_id"] == claimed.resume_event_id
+    assert waits.load(wait_a.wait_id).status == "fulfilled"
+
+
+def test_ord_036_failed_timeout_leaves_later_timeouts_progressing(tmp_path, monkeypatch):
+    cfg = setup(tmp_path)
+    origin = publish(tmp_path, "origin")
+    waits = WaitStore(tmp_path)
+    wait_c = _ord036_wait(tmp_path, waits, cfg, origin,
+                          wait_id="wait-ccc", timeout_at="2000-01-01T00:00:00Z")
+    wait_d = _ord036_wait(tmp_path, waits, cfg, origin,
+                          wait_id="wait-ddd", timeout_at="2000-01-01T00:00:00Z")
+    _fail_delivery_for(monkeypatch, wait_c.wait_id)
+    with EventStore(tmp_path) as store:
+        results = wait_tick.tick_waits(tmp_path, store, waits=waits)
+        assert [r["wait_id"] for r in results] == [wait_d.wait_id]
+        assert results[0]["status"] == "timeout"
+        assert waits.load(wait_d.wait_id).status == "timeout"
+        failed = waits.load(wait_c.wait_id)
+        assert failed.status == "fulfilling" and failed.resume_event_id is not None
+    monkeypatch.undo()
+    with EventStore(tmp_path) as store:
+        retry = wait_tick.tick_waits(tmp_path, store, waits=waits)
+    assert [r["wait_id"] for r in retry] == [wait_c.wait_id]
+    assert waits.load(wait_c.wait_id).status == "timeout"
+
+
+def test_ord_036_failed_match_leaves_cursor_before_unclaimed_event(tmp_path, monkeypatch):
+    cfg = setup(tmp_path)
+    origin = publish(tmp_path, "origin")
+    waits = WaitStore(tmp_path)
+    wait_e = _ord036_wait(tmp_path, waits, cfg, origin, wait_id="wait-eee")
+    wait_f = _ord036_wait(tmp_path, waits, cfg, origin, wait_id="wait-fff")
+    match = publish(tmp_path, "shared matcher")
+    real_claim = WaitStore.claim_fulfillment
+
+    def faulty_claim(self, wait_id, **kwargs):
+        if wait_id == wait_e.wait_id:
+            raise OSError("injected claim failure")
+        return real_claim(self, wait_id, **kwargs)
+
+    monkeypatch.setattr(WaitStore, "claim_fulfillment", faulty_claim)
+    with EventStore(tmp_path) as store:
+        results = wait_tick.tick_waits(tmp_path, store, waits=waits)
+        assert [r["wait_id"] for r in results] == [wait_f.wait_id]
+        unclaimed = waits.load(wait_e.wait_id)
+        assert unclaimed.status == "pending" and unclaimed.resume_event_id is None
+        # The cursor cannot advance past the unclaimed matching event.
+        assert waits.get_cursor() == 0
+    monkeypatch.undo()
+    with EventStore(tmp_path) as store:
+        retry = wait_tick.tick_waits(tmp_path, store, waits=waits)
+    assert [r["wait_id"] for r in retry] == [wait_e.wait_id]
+    assert waits.load(wait_e.wait_id).status == "fulfilled"
+    assert waits.get_cursor() >= match
+
+
+# --- ordinal 39: torn UTF-8 queue tail recovery ------------------------------
+
+
+def _ord039_queue(tmp_path):
+    queue = tmp_path / ".agentbus" / "ingress" / "hermes_wake_queue.jsonl"
+    queue.parent.mkdir(parents=True, exist_ok=True)
+    return queue
+
+
+def test_ord_039_torn_tail_quarantined_and_truncated_before_append(tmp_path):
+    queue = _ord039_queue(tmp_path)
+    first = json.dumps({"event_id": 1, "target": "runner-a"}, ensure_ascii=False).encode()
+    raw = first + b"\n" + b"\xff\xfe not json\n" + b'{"event_id": 2, "summary": "caf\xc3'
+    queue.write_bytes(raw)
+    wait_tick._append_resume_queue(queue, {"event_id": 3, "target": "runner-a"})
+    repaired = queue.read_bytes()
+    assert repaired.endswith(b"\n")
+    archives = list(queue.parent.glob(queue.name + ".invalid-*"))
+    assert len(archives) == 1 and archives[0].read_bytes() == raw
+    lines = [ln for ln in repaired.split(b"\n") if ln]
+    # Complete damaged evidence stays in place; only the torn tail is removed.
+    assert len(lines) == 3
+    assert json.loads(lines[0])["event_id"] == 1
+    assert json.loads(lines[2])["event_id"] == 3
+    assert [e.event_id for e in iter_queue_envelopes(queue, set())] == [1, 3]
+
+
+def test_ord_039_dedupe_hit_still_repairs_torn_tail(tmp_path):
+    queue = _ord039_queue(tmp_path)
+    first = json.dumps({"event_id": 1, "target": "runner-a"}, ensure_ascii=False).encode()
+    raw = first + b"\n" + b'{"event_id": 9, "target": "runner-a"'
+    queue.write_bytes(raw)
+    wait_tick._append_resume_queue(queue, {"event_id": 1, "target": "runner-a"})
+    # Repair precedes the dedupe early return: no duplicate, tail removed.
+    assert queue.read_bytes() == first + b"\n"
+    archives = list(queue.parent.glob(queue.name + ".invalid-*"))
+    assert len(archives) == 1 and archives[0].read_bytes() == raw
+
+
+# --- ordinal 45: one shared resume lock for ingress and wait writers --------
+
+
+_WAIT_WRITER_BLOCKED = """
+import sys
+from pathlib import Path
+from agentbus.runner.wait_tick import _append_resume_queue
+queue, ready, done = (Path(p) for p in sys.argv[1:4])
+ready.write_text("ready")
+_append_resume_queue(queue, {"event_id": 77, "target": "subprocess-writer"})
+done.write_text("done")
+"""
+
+_WAIT_WRITER_MANY = """
+import sys
+from pathlib import Path
+from agentbus.runner.wait_tick import _append_resume_queue
+queue = Path(sys.argv[1])
+start, count = int(sys.argv[2]), int(sys.argv[3])
+for event_id in range(start, start + count):
+    _append_resume_queue(queue, {"event_id": event_id, "target": "subprocess-writer"})
+print("appended", count)
+"""
+
+
+def _ingress_server(workspace):
+    server = WakeIngressServer(
+        "127.0.0.1", 0, workspace=workspace, runtime="hermes", token=None, dev=True,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _stop_ingress(server, thread):
+    server.shutdown()
+    server.store.close()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+def _post_wake(port: int, body: dict, timeout: float = 15.0):
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/agentbus/wake",
+        data=data, method="POST", headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, json.loads(resp.read().decode())
+
+
+def _isolated_env():
+    return {k: v for k, v in os.environ.items()
+            if k not in ("AGENTBUS_WORKSPACE", "PYTHONPATH")}
+
+
+def test_ord_045_ingress_and_wait_writers_share_resume_lock(tmp_path):
+    server, thread = _ingress_server(tmp_path)
+    try:
+        queue = server.store.queue_path
+        port = server.server_address[1]
+        first = json.dumps({"event_id": 1, "runtime": "hermes"}, ensure_ascii=False).encode()
+        torn = first + b"\n" + b'{"event_id": 2, "summary": "caf\xc3'
+        queue.write_bytes(torn)
+        with server.store._lock:
+            server.store._conn.execute(
+                "INSERT INTO seen(event_id, received_at) VALUES(?, ?)",
+                (7, "2026-01-01T00:00:00Z"),
+            )
+            server.store._conn.commit()
+        # Repair precedes the seen hit: the deduped POST still fixes the tail.
+        status, body = _post_wake(port, {"event_id": 7, "topic": "okf/handoff", "payload": {}})
+        assert status == 200 and body["deduped"] is True
+        assert queue.read_bytes() == first + b"\n"
+        archives = list(queue.parent.glob(queue.name + ".invalid-*"))
+        assert len(archives) == 1 and archives[0].read_bytes() == torn
+
+        # Both writers block on the identical <queue>.resume.lock.
+        ready, done = tmp_path / "writer-ready", tmp_path / "writer-done"
+        writer = subprocess.Popen(
+            [sys.executable, "-c", _WAIT_WRITER_BLOCKED, str(queue), str(ready), str(done)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_isolated_env(),
+        )
+        lock_fd = os.open(str(queue) + ".resume.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        restore_lock._lock(lock_fd, exclusive=True)
+        posted: dict = {}
+
+        def post():
+            posted["resp"] = _post_wake(
+                port,
+                {"event_id": 42, "topic": "okf/handoff",
+                 "payload": {"from": "agy", "to": "hermes", "summary": "hello"}},
+            )
+
+        poster = threading.Thread(target=post, daemon=True)
+        try:
+            poster.start()
+            deadline = time.monotonic() + 30
+            while not ready.exists():
+                if writer.poll() is not None:
+                    out, err = writer.communicate()
+                    raise AssertionError(f"writer exited early: {out} {err}")
+                if time.monotonic() > deadline:
+                    raise AssertionError("writer never reached the queue append")
+                time.sleep(0.01)
+            time.sleep(0.5)
+            assert not done.exists() and writer.poll() is None
+            assert poster.is_alive() and "resp" not in posted
+        finally:
+            restore_lock._unlock(lock_fd)
+            os.close(lock_fd)
+        out, err = writer.communicate(timeout=30)
+        assert writer.returncode == 0, err
+        poster.join(timeout=30)
+        assert not poster.is_alive() and "resp" in posted
+        status, body = posted["resp"]
+        assert status == 200 and body["deduped"] is False
+        raw = queue.read_bytes()
+        assert raw.endswith(b"\n")
+        ids = [json.loads(ln)["event_id"] for ln in raw.split(b"\n") if ln]
+        assert ids[0] == 1 and sorted(ids) == [1, 42, 77]
+        assert server.store.seen(42)
+    finally:
+        _stop_ingress(server, thread)
+
+
+def test_ord_045_concurrent_http_and_subprocess_writers_never_splice(tmp_path):
+    server, thread = _ingress_server(tmp_path)
+    try:
+        queue = server.store.queue_path
+        port = server.server_address[1]
+        writer = subprocess.Popen(
+            [sys.executable, "-c", _WAIT_WRITER_MANY, str(queue), "200", "15"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_isolated_env(),
+        )
+        errors: list = []
+
+        def post(event_id):
+            try:
+                _post_wake(port, {"event_id": event_id, "topic": "okf/handoff",
+                                  "payload": {"from": "agy", "to": "hermes",
+                                              "summary": f"w{event_id}"}})
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        posters = [threading.Thread(target=post, args=(eid,), daemon=True)
+                   for eid in range(100, 115)]
+        for poster in posters:
+            poster.start()
+        out, err = writer.communicate(timeout=60)
+        for poster in posters:
+            poster.join(timeout=30)
+        assert writer.returncode == 0, err
+        assert not errors
+        raw = queue.read_bytes()
+        assert raw.endswith(b"\n")
+        lines = [ln for ln in raw.split(b"\n") if ln]
+        assert len(lines) == 30
+        ids = {json.loads(ln)["event_id"] for ln in lines}
+        assert ids == set(range(100, 115)) | set(range(200, 215))
+    finally:
+        _stop_ingress(server, thread)
+
+
+def test_ord_045_failed_append_marks_nothing_seen_and_retry_finds_durable_record(tmp_path):
+    server, thread = _ingress_server(tmp_path)
+    try:
+        queue = server.store.queue_path
+        port = server.server_address[1]
+        # A failed append (queue path obstructed) must not mark the event seen.
+        queue.mkdir()
+        with pytest.raises((OSError, http.client.HTTPException)):
+            _post_wake(port, {"event_id": 55, "topic": "okf/handoff", "payload": {}})
+        assert not server.store.seen(55)
+        queue.rmdir()
+        status, body = _post_wake(
+            port, {"event_id": 55, "topic": "okf/handoff",
+                   "payload": {"from": "agy", "to": "hermes", "summary": "retried"}})
+        assert status == 200 and body["deduped"] is False
+        assert server.store.seen(55)
+        records = [json.loads(ln) for ln in queue.read_bytes().split(b"\n") if ln]
+        assert [r["event_id"] for r in records] == [55]
+
+        # A durably queued record whose seen commit was lost is not duplicated.
+        append_resume_record(queue, {"event_id": 66, "runtime": "hermes"},
+                             matches=lambda item: item.get("event_id") == 66)
+        assert not server.store.seen(66)
+        status, body = _post_wake(
+            port, {"event_id": 66, "topic": "okf/handoff",
+                   "payload": {"from": "agy", "to": "hermes", "summary": "retry"}})
+        assert status == 200
+        assert server.store.seen(66)
+        records = [json.loads(ln) for ln in queue.read_bytes().split(b"\n") if ln]
+        assert [r["event_id"] for r in records] == [55, 66]
+    finally:
+        _stop_ingress(server, thread)
