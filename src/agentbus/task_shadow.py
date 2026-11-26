@@ -104,7 +104,7 @@ def verify_inbox_shadow_parity(
         or since_event_id < 0
     ):
         raise ValueError("since_event_id must be a nonnegative integer")
-    baseline = since_event_id if since_event_id is not None else 0
+    baseline = min(since_event_id, (1 << 63) - 1) if since_event_id is not None else 0
     routes: dict[str, set[str]] = {}
     for recipient, sender in events_conn.execute("SELECT recipient,sender FROM inbox_capture_routes"):
         routes.setdefault(sender, set()).add(recipient)

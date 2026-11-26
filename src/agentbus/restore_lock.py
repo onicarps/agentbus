@@ -38,6 +38,7 @@ def event_store_initialization_lock(workspace: Path):
     """Serialize cold PRAGMA transitions and migrations, never warm readers."""
     path = Path(workspace) / ".agentbus" / "events_init.lock"
     fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    acquired = False
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -52,6 +53,7 @@ def event_store_initialization_lock(workspace: Path):
         while True:
             try:
                 _lock(fd, exclusive=True)
+                acquired = True
                 break
             except OSError as exc:
                 if not _is_lock_contention(exc):
@@ -62,7 +64,11 @@ def event_store_initialization_lock(workspace: Path):
                 time.sleep(min(0.01, remaining))
         yield
     finally:
-        os.close(fd)
+        try:
+            if acquired:
+                _unlock(fd)
+        finally:
+            os.close(fd)
 
 
 def _lock(fd: int, *, exclusive: bool) -> None:

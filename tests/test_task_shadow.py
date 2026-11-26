@@ -232,6 +232,7 @@ def test_watermark_and_route_archetypes(tmp_path: Path, signed_handoff) -> None:
             assert verify_inbox_shadow_parity(store._conn, inbox).missing_capture == ((historical, "codex"),)
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=historical)).values())
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=approval)).values())
+            assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=1 << 80)).values())
             with pytest.raises(ValueError, match="since_event_id"):
                 verify_inbox_shadow_parity(store._conn, inbox, since_event_id=-1)
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 2

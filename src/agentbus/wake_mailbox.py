@@ -204,7 +204,9 @@ def _release_quarantine_lock(fd: int) -> None:
         os.close(fd)
 
 
-def read_mailbox(path: Path) -> list[dict[str, Any]]:
+def read_mailbox(
+    path: Path, *, skip_ids: set[int] | frozenset[int] | None = None,
+) -> list[dict[str, Any]]:
     directory = Path(str(path) + ".d")
     try:
         entries = sorted(directory.iterdir())
@@ -214,6 +216,9 @@ def read_mailbox(path: Path) -> list[dict[str, Any]]:
     for entry in entries:
         if entry.name.startswith(".wake-") and entry.name.endswith(".tmp"):
             continue  # Uncommitted files left by interrupted writers.
+        match = re.fullmatch(r"([0-9]{20})\.json", entry.name) if skip_ids else None
+        if match and int(match.group(1)) in skip_ids:
+            continue
         try:
             raw = entry.read_bytes()
         except FileNotFoundError:

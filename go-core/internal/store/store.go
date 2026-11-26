@@ -900,6 +900,10 @@ func (s *EventStore) Publish(ctx context.Context, req PublishRequest) (Event, bo
 			s.closeMu.Unlock()
 			return Event{}, false, ErrStoreClosed
 		}
+		if err := ctx.Err(); err != nil {
+			s.closeMu.Unlock()
+			return Event{}, false, err
+		}
 		select {
 		case s.writeCh <- req:
 			s.closeMu.Unlock()

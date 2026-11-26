@@ -199,12 +199,12 @@ def read_wake_file(path: Path, done: set[int]) -> WakeEnvelope | None:
 def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
     """Merge the durable mailbox and legacy slot without a high-water replay."""
     pending: dict[int, WakeEnvelope] = {}
-    for record in read_mailbox(path):
+    for record in read_mailbox(path, skip_ids=done):
         env = envelope_from_wake_file(record)
         if env is not None and env.event_id not in done:
             env.source = "wake_mailbox"
             pending.setdefault(env.event_id, env)
-    for record in read_mailbox(Path(str(path) + ".legacy")):
+    for record in read_mailbox(Path(str(path) + ".legacy"), skip_ids=done):
         env = envelope_from_wake_file(record)
         if env is not None and env.event_id not in done:
             env.source = "legacy_wake"
