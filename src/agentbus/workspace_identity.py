@@ -103,10 +103,18 @@ def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ValueError("reconciliation requires private regular state files")
         if pending.exists() or audit.exists():
-            journal = json.loads((pending if pending.exists() else audit).read_text(encoding="utf-8"))
-            if (journal.get("legacy_id") != expected_legacy_id
+            recovered = pending if pending.exists() else audit
+            journal = json.loads(recovered.read_text(encoding="utf-8"))
+            if (not isinstance(journal, dict) or journal.get("legacy_id") != expected_legacy_id
                     or journal.get("signed_id") != expected_signed_id):
                 raise ValueError("reconciliation journal identity mismatch")
+            _require_cursor_snapshot(journal.get("cursor_before"), expected_legacy_id)
+            if recovered == pending:
+                # The interrupted run may have published the journal without
+                # syncing it. Establish its durability before replaying any
+                # cursor/identity update that depends on it.
+                _fsync_file(pending)
+                _fsync_directory(state)
         else:
             if identity.read_text(encoding="utf-8").strip() != expected_legacy_id:
                 raise ValueError("expected legacy workspace identity does not match file")
@@ -142,6 +150,26 @@ def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
         if streamer_fd is not None:
             os.close(streamer_fd)
         release_restore_lock(fd)
+
+
+def _require_cursor_snapshot(raw: object, legacy_id: str) -> None:
+    if raw is None:
+        return
+    try:
+        snapshot = json.loads(raw) if isinstance(raw, str) else None
+    except json.JSONDecodeError:
+        snapshot = None
+    if not isinstance(snapshot, dict) or snapshot.get("workspace_id") != legacy_id:
+        raise ValueError("reconciliation journal cursor snapshot is invalid")
+
+
+def _fsync_file(path: Path) -> None:
+    flags = (os.O_RDWR if os.name == "nt" else os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _replace_workspace_id(path: Path, value: str) -> None:

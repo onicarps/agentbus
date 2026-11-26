@@ -665,3 +665,111 @@ Scoped checks (SQLite 3.51.3, `AGENTBUS_WORKSPACE`/`PYTHONPATH` unset):
 - Ruff, `gofmt` on the changed files and `git diff --check` are clean.
 
 Full pytest and the final CodeRabbit review remain final-candidate work.
+
+### Milestone 3 P1 Python core: ordinals 31, 41, 44, 53 and 56
+
+Regressions: `tests/test_review_64323_regressions.py` (24 cases).
+
+- **31** (`src/agentbus/restore_lock.py::_acquire`): with `O_NOFOLLOW`
+  available, an `ELOOP` (Linux) or `EMLINK` (BSD/macOS) rejection of
+  `restore.lock` raises `UnsafeRestoreLockError("restore lock must not be a
+  symlink")` from the original `OSError`. Other open errors propagate
+  unchanged.
+  - `test_ord_031_symlinked_restore_lock_is_unsafe_without_following[{real_eloop,simulated_emlink}-{False,True}]`:
+    a real symlink to an external file, for the shared and exclusive acquire
+    paths. `_lock` is never reached, the cause errno is ELOOP or EMLINK, the
+    open used `O_NOFOLLOW`, and the symlink and its target bytes are unchanged.
+  - `test_ord_031_unrelated_open_errors_keep_their_meaning[13,28,30]`:
+    EACCES, ENOSPC and EROFS keep their errno and are not reclassified.
+  - `test_ord_031_recovery_records_manual_intervention_for_symlinked_lock`:
+    `recover_interrupted_restore` writes the marker with reason
+    `unsafe restore lock` and error `restore lock must not be a symlink`, then
+    raises `DatabaseInconsistentError`. The events.db, inbox.db, journal and
+    symlink-target bytes are unchanged, and no `.rollback` directory exists.
+- **41** (`src/agentbus/store.py::prune_expired`): an unresolved SLA source
+  (`PUBLISHED`, `sla_cleared=0`, `sla_deadline` set) pins the retention prefix
+  whether or not inbox capture is installed.
+  - `test_ord_041_unresolved_sla_retry_intent_survives_unrelated_prune[{timeout,reply}-{False,True}]`:
+    a year-2000 SLA source whose dead-letter notice is rejected by a trigger
+    during `poll`. An unrelated publish and an explicit prune remove nothing,
+    and the source stays `("PUBLISHED", 0, "2000-01-01T00:01:00Z")` with no
+    dead-letter row. After a committed timeout or a causation reply, the
+    source is pruned and the unrelated event survives. The capture variant
+    routes first, so the outbox no longer pins the source.
+  - `tests/test_retention.py::test_prune_respects_connection_variable_limit`
+    previously pruned uncleared, published SLA rows without capture, which is
+    the old behavior. Its published rows now carry `sla_cleared=1`, so it still
+    tests chunking, checkpoint and counter accounting.
+- **44** (`src/agentbus/task_outbox.py::_route_pending_locked`): after the
+  missing-identity check, `_handoff_payload_matches_signature` requires the
+  retained `okf/handoff` payload to be a dict that equals
+  `identity_envelope.signed.payload` when `artifacts` is excluded. A mismatch
+  is quarantined as `signed_payload_mismatch` before any enqueue. The artifact
+  digest check still runs afterwards.
+  - `test_ord_044_router_quarantines_retained_payload_differing_from_signature[summary,added_key,removed_key]`:
+    the retained envelope is edited while `verification_status` and the
+    identity envelope/signature stay byte-identical. The result is
+    `QUARANTINED_DETACHED`, one audit row `signed_payload_mismatch` and an
+    OPEN quarantine. The only task_inbox row is the healthy event, as READY.
+    A second route pass adds no audit row.
+  - `[artifact_row-artifact_digest_mismatch]`: an untampered payload with a
+    tampered artifact row is still quarantined as `artifact_digest_mismatch`.
+  - `test_ord_044_untampered_signed_payload_with_hydrated_artifacts_routes`
+    (control): the retained payload has no `artifacts` and equals the signed
+    payload. Routing produces no audit rows, and the claimed task has the
+    hydrated artifacts in id order.
+- **53** (`src/agentbus/workspace_identity.py::reconcile_workspace_id`): a
+  recovered journal must be a dict with matching IDs and a `cursor_before`
+  that is `null` or a JSON object for the legacy ID. For a pending journal,
+  `_fsync_file(pending)` and then `_fsync_directory(state)` run before any
+  cursor or identity write. If either sync fails, the run aborts before
+  either file is touched.
+  - `test_ord_053_recovered_pending_journal_is_synced_before_replay`: the
+    pending journal is left visible after an interrupted directory sync.
+    Recorded order: pending fsync, then `.agentbus` sync, then the first
+    mutation (`posthog_cursor.json`). The replay completes with the trusted ID.
+  - `test_ord_053_failed_pending_barrier_leaves_state_unchanged_and_retryable[pending_file,directory]`:
+    after either sync fault, no write or identity step was recorded and the
+    identity, cursor and pending bytes are unchanged. A later interrupted
+    identity replace is still recoverable, and the final rerun completes.
+  - `test_ord_053_invalid_recovered_journal_is_rejected_before_mutation[foreign_cursor,cursor_not_object,journal_not_object]`:
+    raises `ValueError` and leaves the bytes unchanged.
+- **56** (`src/agentbus/posthog.py::run_stream`): `PostHogExporter` is built
+  inside `with StreamLock(workspace)`. The nonblocking contention refusal is
+  unchanged.
+  - `test_ord_056_streamer_resolves_identity_only_after_stream_lock`: while
+    another `StreamLock` holder runs, a second `run_stream` raises
+    "already running" before exporter construction, `workspace_id` or the
+    cursor `Cursor.load`, and the identity and cursor bytes are unchanged.
+    After the holder releases and the disposable legacy→signed
+    reconciliation finishes, a fresh `run_stream(once=True)` enters all three
+    while the lock is held (a probe `flock` is refused). It loads the
+    reconciled ID, and the cursor saves with that ID. Delivery used an
+    in-process fake send with the `dummy_posthog_key` placeholder, so nothing
+    went over the network.
+
+Discrimination: before any source change, the new file gave 17 failed and 7
+passed. All fault cases failed: raw ELOOP/EMLINK `OSError`, the source pruned
+without capture, tampered payloads routed, no pending sync before replay, and
+pre-lock identity resolution raising "identity mismatch". The controls passed
+(unrelated errno, capture-pinned SLA, artifact-row mismatch, hydrated
+artifacts).
+
+Scoped checks (SQLite 3.51.3, `AGENTBUS_WORKSPACE`/`PYTHONPATH` unset,
+`AGENTBUS_REQUIRE_GO_WORKER=1`):
+- New file: 24 passed.
+- 21 affected modules, including restore lock/backup/windows gate,
+  retention/SLA, outbox, identity, posthog and the 64297 directed tests:
+  732 passed, 3 skipped (native Windows and shadow-argument skips), 6 failed.
+  The 6 failures were the retention cases described above. After the
+  fixture update, `tests/test_retention.py` gave 9 passed.
+- `test_sla_cursor_consistency`, `test_durable_delivery_integrity`,
+  `test_identity_phase4`, `test_task_inbox`, `test_tui` and `test_retention`:
+  157 passed.
+- Focused gate `-k 'review_direction_64297 or review_direction_64279 or review_64323'`:
+  104 passed, 2074 deselected.
+- Rebuilt worker, then uncached `go test -race -count=1 -timeout=180s ./...`
+  with the Python bridge: every package ok.
+- Ruff and `git diff --check` are clean.
+
+Full pytest and the final CodeRabbit review remain final-candidate work.

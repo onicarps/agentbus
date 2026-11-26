@@ -797,18 +797,20 @@ class StreamLock:
 
 def run_stream(workspace: Path, config: PostHogConfig, *, once: bool = False) -> None:
     stop_event = threading.Event()
-    exporter = PostHogExporter(
-        workspace,
-        config,
-        sleep=stop_event.wait,
-        stopping=stop_event.is_set,
-    )
 
     def stop(_signum: int, _frame: Any) -> None:
         stop_event.set()
 
     previous: dict[int, Any] = {}
     with StreamLock(workspace):
+        # Identity reconciliation holds this lock; resolving the workspace ID
+        # or cursor before acquiring it could retain a superseded legacy ID.
+        exporter = PostHogExporter(
+            workspace,
+            config,
+            sleep=stop_event.wait,
+            stopping=stop_event.is_set,
+        )
         if not once:
             for signum in (signal.SIGINT, signal.SIGTERM):
                 previous[signum] = signal.signal(signum, stop)

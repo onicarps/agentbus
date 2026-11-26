@@ -667,13 +667,12 @@ class EventStore:
                     # is itself the durable record for a deferred expiry retry.
                     if row["status"] == STATUS_PENDING and row["pending_until"] is not None:
                         break
-                    # A captured delivery may already be acknowledged without
-                    # its unresolved SLA being materialized in the terminal ledger.
-                    # Keep the ordered source prefix until that outcome commits.
-                    if capture_version is not None and (
-                        row["status"] == STATUS_PUBLISHED and not row["sla_cleared"]
-                        and row["sla_deadline"] is not None
-                    ):
+                    # An unresolved SLA source is the durable retry intent for
+                    # its timeout notice (and, with capture, a delivery may be
+                    # acknowledged before the terminal ledger records it). Keep
+                    # the ordered prefix until a timeout or reply commits.
+                    if (row["status"] == STATUS_PUBLISHED and not row["sla_cleared"]
+                            and row["sla_deadline"] is not None):
                         break
                     if event_id == checkpoint_id and self._meta("checkpoint_legacy") == "1":
                         if event_digest(GENESIS_HASH, self._chain_body_from_row(row, prev_hash=GENESIS_HASH)) != checkpoint_hash:

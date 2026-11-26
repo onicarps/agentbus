@@ -96,7 +96,16 @@ def _acquire(workspace: Path, *, exclusive: bool) -> int:
     native_path = WindowsPath if sys.platform == "win32" else PosixPath
     directory = native_path(workspace) / ".agentbus"
     directory.mkdir(parents=True, exist_ok=True)
-    fd = os.open(directory / "restore.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(directory / "restore.lock", os.O_RDWR | os.O_CREAT | nofollow, 0o600)
+    except OSError as exc:
+        # O_NOFOLLOW rejects a final-component symlink with ELOOP (Linux) or
+        # EMLINK (BSD/macOS). Classify it like a hard-linked mutex so recovery
+        # records the manual-intervention marker instead of leaking the errno.
+        if nofollow and exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+            raise UnsafeRestoreLockError("restore lock must not be a symlink") from exc
+        raise
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

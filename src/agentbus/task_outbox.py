@@ -445,6 +445,21 @@ def _handoff_identity_missing(envelope: dict) -> bool:
     )
 
 
+def _handoff_payload_matches_signature(envelope: dict) -> bool:
+    """Bind a retained handoff payload to the payload its identity signed.
+
+    Artifacts are signed separately as digests and hydrated from the source
+    at routing time, so they are excluded here and checked by the artifact set.
+    """
+    if envelope.get("topic") != "okf/handoff":
+        return True
+    payload = envelope.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    signed = envelope["identity_envelope"]["signed"]
+    return signed.get("payload") == {key: value for key, value in payload.items() if key != "artifacts"}
+
+
 def _source_timed_out(connection: sqlite3.Connection, event_id: int, recipient: str) -> bool:
     return connection.execute(
         "SELECT 1 FROM events WHERE event_id=? AND status='TIMEOUT_FAILED' "
@@ -742,6 +757,10 @@ def _route_pending_locked(
             if _handoff_identity_missing(envelope):
                 _quarantine_delivery(connection, event_id, recipient, envelope_json,
                                      canonical, digest, "missing_verified_identity_envelope")
+                continue
+            if not _handoff_payload_matches_signature(envelope):
+                _quarantine_delivery(connection, event_id, recipient, envelope_json,
+                                     canonical, digest, "signed_payload_mismatch")
                 continue
             if not valid_artifacts:
                 _quarantine_delivery(connection, event_id, recipient, envelope_json,

@@ -49,11 +49,13 @@ def test_prune_expired_removes_old_events(tmp_path, cutover_legacy_events):
 def test_prune_respects_connection_variable_limit(tmp_path, variable_limit, count, cutover_legacy_events):
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         conn = store._conn
+        # Published SLA rows carry a committed reply (sla_cleared=1): an
+        # unresolved SLA source is a retry intent that pins the prefix.
         conn.executemany(
-            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,sla_deadline) "
-            "VALUES(?,'codex','2020-01-01T00:00:00Z','1.0','{}',?,?)",
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,sla_deadline,sla_cleared) "
+            "VALUES(?,'codex','2020-01-01T00:00:00Z','1.0','{}',?,?,?)",
             (("old." + str(n % 2), "PENDING_APPROVAL" if n % 2 else "PUBLISHED",
-              None if n % 2 else "2020-01-02T00:00:00Z") for n in range(count)),
+              None if n % 2 else "2020-01-02T00:00:00Z", 0 if n % 2 else 1) for n in range(count)),
         )
         store._rebuild_counters_locked()
         conn.commit()
