@@ -231,7 +231,13 @@ def test_timeout_priority_does_not_scan_unrelated_or_delivered_history(tmp_path,
                             (backlog + 4, body))
         store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (backlog + 4,))
         store._conn.commit()
-        assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1, limit=1) == 1
+        steps[0] = 0
+        store._conn.set_progress_handler(progress, 100)
+        try:
+            assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1, limit=1) == 1
+        finally:
+            store._conn.set_progress_handler(None, 0)
+        assert steps[0] < 100_000
         with TaskInbox(path) as inbox:
             assert inbox._conn.execute(
                 "SELECT status FROM task_inbox WHERE event_id=?", (backlog + 4,),

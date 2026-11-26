@@ -92,13 +92,18 @@ def test_webhook_resume_delivery_retries_until_queue_is_durable(tmp_path, monkey
         intake_hint={"mode": "webhook_queue", "runtime": "hermes"},
     )
     queue = tmp_path / ".agentbus/ingress/hermes_wake_queue.jsonl"
-    write = wait_tick.write_synced_json
-    deliver = wait_tick.deliver_resume_intake
+    from agentbus import wake_mailbox
 
-    def interrupted(path, data):
-        write(path, data)
-        if path.name == "WAKE.hermes.json":
+    sync = wake_mailbox.sync_directory
+    deliver = wait_tick.deliver_resume_intake
+    wake = tmp_path / ".agentbus/WAKE.hermes.json"
+    interrupted_once = []
+
+    def interrupted(path):
+        if path == wake.parent and wake.exists() and not interrupted_once:
+            interrupted_once.append(True)
             raise OSError("interrupted wake barrier")
+        return sync(path)
 
     def after_append(*args, **kwargs):
         deliver(*args, **kwargs)
@@ -107,7 +112,7 @@ def test_webhook_resume_delivery_retries_until_queue_is_durable(tmp_path, monkey
     with EventStore(tmp_path) as store:
         with monkeypatch.context() as patch:
             if failure == "wake_sync":
-                patch.setattr(wait_tick, "write_synced_json", interrupted)
+                patch.setattr(wake_mailbox, "sync_directory", interrupted)
             elif failure == "queue_append":
                 queue.parent.mkdir()
                 queue.mkdir()
@@ -286,6 +291,7 @@ def test_runner_recovers_matching_preupgrade_quarantined_checkpoint(tmp_path, mo
     monkeypatch.setattr(loop, "get_adapter", lambda *a, **kw: calls.append(True))
     assert loop.run_once(tmp_path, cfg)[0]["event_id"] == eid
     assert calls == []
+    assert eid in loop.load_done_ids(loop._done_path(tmp_path, cfg))
     assert (archive / "0/turn.json").read_bytes() == body
 
 
@@ -335,10 +341,10 @@ def test_workspace_identity_reconciliation_refuses_unverified_binding(tmp_path, 
     if conflict == "signature":
         policy = state / "identity/policy.json"
         body = json.loads(policy.read_text())
-        body["signed"]["workspace_id"] = str(uuid.uuid4())
+        body["signature"] = "A" + body["signature"][1:] if body["signature"][0] != "A" else "B" + body["signature"][1:]
         policy.write_text(json.dumps(body))
     before = {path: path.read_bytes() for path in (state / "workspace_id", state / "posthog_cursor.json")}
-    with pytest.raises((ValueError, RuntimeError)):
+    with pytest.raises((ValueError, RuntimeError), match="signature" if conflict == "signature" else None):
         reconcile_workspace_id(
             tmp_path, expected_legacy_id=legacy if conflict != "legacy_id" else str(uuid.uuid4()),
             expected_signed_id=trusted if conflict != "signed_id" else str(uuid.uuid4()),

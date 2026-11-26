@@ -120,7 +120,10 @@ def test_prune_chunks_keep_checkpoint_counters_artifacts_and_outbox_atomic(tmp_p
         assert store.prune_expired() == 13
         assert [row[0] for row in conn.execute("SELECT event_id FROM events")] == [14]
         assert [row[0] for row in conn.execute("SELECT event_id FROM artifacts")] == [14]
-        assert [row[0] for row in conn.execute("SELECT event_id FROM inbox_outbox WHERE envelope_json IS NOT NULL")] == [14]
+        outbox = [tuple(row) for row in conn.execute("SELECT event_id, state, envelope_digest, envelope_json FROM inbox_outbox ORDER BY event_id")]
+        assert outbox[:13] == [(i, "DELIVERED", "digest", None) for i in range(1, 14)]
+        assert outbox[13][:2] == (14, "PENDING") and outbox[13][3] is not None
+        assert len(outbox) == 14
         assert store.verify_chain(since_checkpoint=True)["ok"]
         assert store._meta("checkpoint_event_id") == "13"
         assert dict(conn.execute("SELECT name,value FROM counters"))["total_events"] == 1

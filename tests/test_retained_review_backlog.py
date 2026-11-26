@@ -162,11 +162,16 @@ def test_backup_rejects_missing_or_inconsistent_delivered_receipt(tmp_path, iden
         if damage == "digest":
             store._conn.execute("UPDATE inbox_outbox SET envelope_digest='incorrect'")
             store._conn.commit()
-        before = store.db_path.read_bytes()
+        def committed_rows():
+            with closing(sqlite3.connect(store.db_path)) as conn:
+                return {table: conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                        for table in ("events", "inbox_outbox", "inbox_outbox_audit")}
+
+        before = committed_rows()
         with pytest.raises(ValueError, match="receipt"):
             task_backup.backup_paired_databases(store.db_path, path, tmp_path / "backup")
         assert not (tmp_path / "backup").exists()
-        assert store.db_path.read_bytes() == before
+        assert committed_rows() == before
 
 
 @pytest.mark.parametrize("cleared", [False, True])

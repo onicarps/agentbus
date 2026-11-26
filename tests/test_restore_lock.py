@@ -320,9 +320,9 @@ def test_event_store_constructor_failure_releases_lock(tmp_path, monkeypatch, st
     }[stage]
     with monkeypatch.context() as patch:
         patch.setattr(target, name, interrupted)
-        with pytest.raises(RuntimeError, match="constructor interrupted"):
+        with pytest.raises(RuntimeError, match="constructor interrupted") as exc_info:
             EventStore(tmp_path, auto_prune=False)
-    __import__("gc").collect()
+    assert exc_info.traceback
     fd = acquire_exclusive_restore_lock(tmp_path)
     release_restore_lock(fd)
 

@@ -133,13 +133,15 @@ def test_completion_policies_retain_immutable_evidence_across_repeated_restores(
             assert row["owner"] is None and row["lease_until_ms"] is None
             assert row["fence"] > done["fence"]
             evidence = [dict(row) for row in inbox._conn.execute("SELECT * FROM task_restore_completions")]
-            assert any(json.loads(proof["detail_json"]) == {"task": done, "audit": audits} for proof in evidence)
+            expected_digest = next(proof["evidence_digest"] for proof in evidence
+                                   if json.loads(proof["detail_json"]) == {"task": done, "audit": audits})
             decision = inbox._conn.execute(
                 "SELECT actor,operation,detail_json FROM task_audit WHERE operation LIKE 'restore_%'"
             ).fetchone()
             assert decision["actor"] == "operator"
             detail = json.loads(decision["detail_json"])
             assert detail["reason"] == f"iteration {iteration}" and detail["exact_identity"]
+            assert expected_digest in detail["evidence"]
             assert set(detail["evidence"]) <= {proof["evidence_digest"] for proof in evidence}
             for table, predicate in [
                 ("task_restore_completions", "1"), ("task_audit", "operation LIKE 'restore_%'"),
@@ -533,6 +535,8 @@ def test_legacy_inbox_migration_retains_completion_evidence_and_protected_audit(
     task_backup.restore_paired_databases(tmp_path, path, backup, actor="op", reason="first restore")
     # Model a supported older schema version before the actual migration.
     with closing(sqlite3.connect(path)) as conn:
+        for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'task_*_audit_no_*'").fetchall():
+            conn.execute(f'DROP TRIGGER "{name}"')
         conn.execute(f"PRAGMA user_version={version}")
     with TaskInbox(path, workspace=tmp_path) as inbox:
         assert inbox.task_details(task_id)["status"] == "QUARANTINE"

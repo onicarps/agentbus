@@ -468,12 +468,32 @@ def test_non_dictionary_suspend_await_uses_defaults(tmp_path, monkeypatch, await
     monkeypatch.setattr(loop, "get_adapter", lambda *a, **k: Adapter())
     rows = loop.run_once(tmp_path, cfg)
     assert rows[0]["status"] == "suspended"
-    assert len(WaitStore(tmp_path).list_waits(status=None)) == 1
+    waits = WaitStore(tmp_path).list_waits(status=None)
+    assert len(waits) == 1
     assert loop.run_once(tmp_path, cfg) == []
+
+    baseline = tmp_path / "baseline"
+    baseline.mkdir()
+    baseline_cfg = setup(baseline)
+    baseline_eid = publish(baseline, "suspend without await")
+    enqueue_wake(wake_path(baseline), {"event_id": baseline_eid})
+
+    class BaselineAdapter:
+        def start_turn(self, wake, **kwargs):
+            return TurnResult(status="suspended", detail={})
+
+    monkeypatch.setattr(loop, "get_adapter", lambda *a, **k: BaselineAdapter())
+    assert loop.run_once(baseline, baseline_cfg)[0]["status"] == "suspended"
+    expected = WaitStore(baseline).list_waits(status=None)[0]
+    from datetime import datetime
+    def duration(wait):
+        return datetime.fromisoformat(wait.timeout_at.replace("Z", "+00:00")) - datetime.fromisoformat(wait.suspended_at.replace("Z", "+00:00"))
+    assert (waits[0].predicate, waits[0].reason, waits[0].intake_hint, duration(waits[0])) == (expected.predicate, expected.reason, expected.intake_hint, duration(expected))
 
 
 def test_overlapping_runner_process_refuses_before_loading_state(tmp_path, monkeypatch):
-    from test_durable_wakes import runner_process
+    import subprocess
+    import sys
 
     cfg = setup(tmp_path)
     eid = publish(tmp_path, "one exclusive turn")
@@ -482,7 +502,23 @@ def test_overlapping_runner_process_refuses_before_loading_state(tmp_path, monke
 
     class Adapter:
         def start_turn(self, wake, **kwargs):
-            competing = runner_process(tmp_path)
+            program = """
+import sys
+from pathlib import Path
+from agentbus.runner import loop
+from agentbus.runner.config import load_runner_config
+def tripwire(*args, **kwargs):
+    Path(sys.argv[2]).write_text("state loaded")
+    raise AssertionError("state loaded before lock")
+loop.load_done_ids = tripwire
+loop.ChainBudget.__init__ = tripwire
+loop.EventStore.__init__ = tripwire
+ws = Path(sys.argv[1])
+loop.run_once(ws, load_runner_config(ws / "runner.yaml"))
+"""
+            marker = tmp_path / "tripwire"
+            competing = subprocess.run([sys.executable, "-c", program, str(tmp_path), str(marker)], capture_output=True, text=True, timeout=30)
+            assert not marker.exists()
             assert competing.returncode != 0
             assert "BlockingIOError" in competing.stderr or "WinError" in competing.stderr
             observed.append(competing.returncode)

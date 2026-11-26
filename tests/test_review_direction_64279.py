@@ -84,7 +84,10 @@ def test_deep_json_is_quarantined_without_blocking(tmp_path, location):
     damaged = (Path(str(path) + ".d") / f"{eid + 1:020d}.json") if location == "mailbox" else path
     damaged.write_bytes(raw)
     if location == "resume":
+        (Path(str(path) + ".d") / f"{eid:020d}.json").unlink()
         deliver(tmp_path, wait_for())
+        assert [r["event_id"] for r in read_mailbox(path)] == [2]
+        assert json.loads(path.read_text())["event_id"] == 2
     else:
         assert [r["event_id"] for r in loop.run_once(tmp_path, cfg)] == [eid]
     suffix = ".corrupt-" if location == "mailbox" else ".invalid-"
@@ -155,23 +158,36 @@ def test_paired_restore_quarantines_custom_and_default_checkpoints(tmp_path, mon
 
 def test_sla_expiry_between_turns_is_escalated_before_adapter(tmp_path, monkeypatch):
     from agentbus.store import EventStore
+    from agentbus import store as store_module
     from agentbus.runner.config import runner_state_path
 
     cfg = setup(tmp_path)
     ids = [publish(tmp_path, f"turn {n}") for n in range(2)]
     for eid in ids:
         enqueue_wake(tmp_path / ".agentbus/WAKE.hermes.json", {"event_id": eid})
+    from datetime import datetime, timedelta, timezone
+    start = datetime.now(timezone.utc)
+    clock = [start]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    with EventStore(tmp_path, auto_prune=False) as store:
+        store._conn.execute(
+            "UPDATE events SET sla_timeout_minutes=1, sla_deadline=?, sla_cleared=0 WHERE event_id=?",
+            ((start + timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ"), ids[1]),
+        )
+        store._conn.commit()
+    monkeypatch.setattr(loop, "datetime", Clock)
+    monkeypatch.setattr(store_module, "datetime", Clock)
     seen = []
 
     class Adapter:
         def start_turn(self, wake, **kwargs):
             seen.append(wake.event_id)
-            with EventStore(tmp_path, auto_prune=False) as store:
-                store._conn.execute(
-                    "UPDATE events SET sla_timeout_minutes=1, sla_deadline='2000-01-01T00:00:00Z', "
-                    "sla_cleared=0 WHERE event_id=?", (ids[1],),
-                )
-                store._conn.commit()
+            clock[0] = start + timedelta(seconds=31)
             return TurnResult(summary="finished", suppress_ack=True)
 
     monkeypatch.setattr(loop, "get_adapter", lambda *a, **kw: Adapter())
@@ -278,7 +294,9 @@ def test_restore_rollback_returns_checkpoint_without_repeating_turn(tmp_path, mo
     assert checkpoint.read_bytes() == original
     calls = []
     monkeypatch.setattr(loop, "get_adapter", lambda *a, **kw: calls.append(True))
-    assert loop.run_once(tmp_path, cfg)[0]["event_id"] == eid
+    rows = loop.run_once(tmp_path, cfg)
+    assert rows[0]["event_id"] == eid and rows[0]["status"] == "processed"
+    assert eid in loop.load_done_ids(loop._done_path(tmp_path, cfg))
     assert calls == []
 
 

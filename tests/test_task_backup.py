@@ -987,11 +987,11 @@ def test_rollback_pair_checks_both_sources_before_replacement(tmp_path):
         with closing(sqlite3.connect(path)) as conn:
             conn.execute("CREATE TABLE marker (value TEXT)")
     old_inbox.write_bytes(b"corrupt")
-    before = events.read_bytes()
+    before = (events.read_bytes(), inbox.read_bytes())
     with pytest.raises(sqlite3.DatabaseError):
         _restore_rollback_pair(events, inbox, old_events, old_inbox,
                                digests={"events.db": _digest(old_events), "inbox.db": _digest(old_inbox)})
-    assert events.read_bytes() == before
+    assert (events.read_bytes(), inbox.read_bytes()) == before
 
 
 def test_restore_journal_transition_is_atomic_and_preserves_old_record(tmp_path, monkeypatch):

@@ -594,6 +594,14 @@ def test_resume_consumed_before_progress_retry_is_not_reexecuted(tmp_path, monke
                          status="ok", reason="matched")
     progress = waits.load(wait.wait_id)
     assert progress.resume_published and not progress.intake_delivered
+    from agentbus.runner import loop
+
+    class Adapter:
+        def start_turn(self, wake, **kwargs):
+            assert not waits.load(wait.wait_id).intake_delivered
+            return TurnResult(summary="finished", suppress_ack=True)
+
+    monkeypatch.setattr(loop, "get_adapter", lambda *a, **kw: Adapter())
     rows = run_once(tmp_path, cfg)
     executed = [r for r in rows if r["status"] == "processed"]
     assert [r["event_id"] for r in executed] == [progress.resume_event_id]

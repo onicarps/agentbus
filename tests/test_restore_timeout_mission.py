@@ -517,6 +517,9 @@ def test_delivered_timeout_page_does_not_scan_other_destinations(tmp_path, backl
         install_capture(store._conn, [("codex", "agy")])
         foreign = str((tmp_path / "other-inbox.db").resolve())
         digest = hashlib.sha256(b"{}").hexdigest()
+        path = tmp_path / "inbox.db"
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            inbox.enqueue(backlog + 1, "codex", {})
         store._conn.execute("BEGIN")
         store._conn.executemany(
             "INSERT INTO inbox_outbox VALUES(?,'codex','{}',?,'DELIVERED')",
@@ -532,6 +535,9 @@ def test_delivered_timeout_page_does_not_scan_other_destinations(tmp_path, backl
             "INSERT INTO inbox_outbox_terminal VALUES(?,'codex','TIMEOUT_FAILED')",
             ((n,) for n in range(1, backlog + 1)),
         )
+        store._conn.execute("INSERT INTO inbox_outbox VALUES(?,'codex','{}',?,'DELIVERED')", (backlog + 1, digest))
+        store._conn.execute("INSERT INTO inbox_outbox_destinations VALUES(?,'codex',?)", (backlog + 1, str(path.resolve())))
+        store._conn.execute("INSERT INTO inbox_outbox_terminal VALUES(?,'codex','TIMEOUT_FAILED')", (backlog + 1,))
         store._conn.commit()
         steps = [0]
         def progress():
@@ -547,3 +553,6 @@ def test_delivered_timeout_page_does_not_scan_other_destinations(tmp_path, backl
         print(f"foreign_delivered_timeouts={backlog} limit={limit} vm_steps={steps[0]} seconds={elapsed:.6f}")
         assert steps[0] < 100_000  # Existing routing-page gate, unchanged.
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox_timeout_delivered").fetchone()[0] == backlog
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox_timeout_delivered WHERE event_id=?", (backlog + 1,)).fetchone()[0] == 0
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            assert inbox._conn.execute("SELECT status FROM task_inbox WHERE event_id=?", (backlog + 1,)).fetchone()[0] == "CANCELLED"

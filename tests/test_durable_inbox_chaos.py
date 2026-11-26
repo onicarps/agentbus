@@ -149,12 +149,14 @@ def test_twelve_workers_claim_renew_complete_and_reopen(tmp_path):
 def test_actual_sqlite_locks_survive_security_checks_and_nested_open(tmp_path):
     path = tmp_path / ".agentbus" / "task_inbox.db"
     probe = """
-import fcntl, os, sys
+import errno, fcntl, os, sys
 fd = os.open(sys.argv[1], os.O_RDWR)
 try:
     fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, int(sys.argv[2]))
-except BlockingIOError:
-    sys.exit(73)
+except OSError as exc:
+    if exc.errno in (errno.EACCES, errno.EAGAIN):
+        sys.exit(73)
+    raise
 sys.exit(0)
 """
 

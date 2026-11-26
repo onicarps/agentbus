@@ -134,7 +134,11 @@ def test_poll_defers_sla_when_capture_makes_existing_memory_connection_unsafe(tm
 
 
 def test_committed_publish_survives_deferred_retention_refusal(store, monkeypatch):
+    called = []
     def refuse_prune(_self):
+        with sqlite3.connect(_self.db_path) as conn:
+            assert conn.execute("SELECT count(*) FROM events WHERE payload LIKE ?", ("%Already committed%",)).fetchone()[0] == 1
+        called.append(True)
         raise DurableJournalRequiredError("reopen EventStore")
 
     monkeypatch.setattr(EventStore, "prune_expired", refuse_prune)
@@ -143,6 +147,7 @@ def test_committed_publish_survives_deferred_retention_refusal(store, monkeypatc
         payload=_handoff("Already committed"),
     )
     assert not duplicate
+    assert called == [True]
     assert store.get_event(event.event_id).status == STATUS_PUBLISHED
 
 

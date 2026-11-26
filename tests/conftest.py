@@ -38,6 +38,8 @@ def sqlite_contention(monkeypatch):
     @contextmanager
     def contend(inbox, path, on_release=lambda: None):
         connection = inbox._conn
+        prev_timeout = connection.execute("PRAGMA busy_timeout").fetchone()[0]
+        connection.execute("PRAGMA busy_timeout = 10")
         blocked = threading.Event()
         errors = []
         lock = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
@@ -74,6 +76,7 @@ def sqlite_contention(monkeypatch):
             assert not thread.is_alive()
             lock.close()
             inbox._conn = connection
+            connection.execute(f"PRAGMA busy_timeout = {prev_timeout}")
             assert not errors, errors
         assert blocked.is_set()
 

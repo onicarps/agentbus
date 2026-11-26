@@ -527,6 +527,10 @@ def test_definite_adoption_cleanup_is_one_atomic_source_transaction(tmp_path, ta
 @pytest.mark.skipif(os.name != "posix", reason="abrupt exit exercises real POSIX crash sidecars")
 @pytest.mark.parametrize("journal", ["WAL", "DELETE"])
 def test_restore_mode_check_sees_recovered_committed_shadow_marker(tmp_path, journal):
+    from agentbus.sqlite_safety import sqlite_runtime_safe
+
+    if journal == "WAL" and not sqlite_runtime_safe():
+        pytest.skip("WAL restore requires a safe SQLite runtime")
     path = tmp_path / "inbox.db"
     with EventStore(tmp_path, auto_prune=False) as store:
         publish(store)

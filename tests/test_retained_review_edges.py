@@ -32,16 +32,20 @@ def test_claim_clock_error_rolls_back_scan_cancellations(tmp_path, monkeypatch):
         inbox.enqueue(1, "codex", {"expires_at_ms": 1000})
         inbox.enqueue(2, "codex", {})
         before = [tuple(r) for r in inbox._conn.execute("SELECT * FROM task_inbox")]
+        audit_before = [tuple(r) for r in inbox._conn.execute("SELECT * FROM task_audit")]
+        jumped = []
         clock = [1.0]
         monkeypatch.setattr(task_inbox.time, "time", lambda: clock[0])
         def jump(*args, **kwargs):
+            jumped.append(True)
             clock[0] += 1000
             return False, None
         monkeypatch.setattr(inbox, "_source_expiry", jump)
         with pytest.raises(ValueError, match="unhealthy"):
             inbox.claim("codex", "worker")
         assert [tuple(r) for r in inbox._conn.execute("SELECT * FROM task_inbox")] == before
-        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='claim'").fetchone()[0] == 0
+        assert jumped
+        assert [tuple(r) for r in inbox._conn.execute("SELECT * FROM task_audit")] == audit_before
         assert not inbox._conn.in_transaction
 
 
