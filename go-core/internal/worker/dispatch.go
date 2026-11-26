@@ -159,6 +159,13 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 			if key == "webhook" && progress.WebhookDeliveryKey == "" {
 				progress.WebhookDeliveryKey = webhookDeliveryKey(workspace, cfg, ev)
 			}
+			if key == "webhook" && len(progress.WebhookBody) == 0 {
+				body, err := json.Marshal(makeWakeFile(cfg, ev))
+				if err != nil {
+					return err
+				}
+				progress.WebhookBody = body
+			}
 			progress.InFlight, progress.ClaimPending = key, true
 			progress.Revision++
 			claimed = progress.Revision
@@ -260,7 +267,7 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 			return progress.Result, progress.execError()
 		}
 		res.WebhookAttempted = true
-		postErr := postWebhookWithRetry(cfg, ev, progress.WebhookDeliveryKey)
+		postErr := postWebhookWithRetry(cfg, ev, progress.WebhookDeliveryKey, progress.WebhookBody)
 		progress.InFlight = ""
 		if err := postErr; err != nil {
 			log.Printf("webhook failed after retries event_id=%d: %v", ev.EventID, err)
@@ -329,10 +336,10 @@ func webhookDeliveryKey(workspace string, cfg *Config, ev store.Event) string {
 	return fmt.Sprintf("agentbus:%x", sha256.Sum256(body))
 }
 
-func postWebhookWithRetry(cfg *Config, ev store.Event, deliveryKey string) error {
+func postWebhookWithRetry(cfg *Config, ev store.Event, deliveryKey string, body []byte) error {
 	var last error
 	for attempt := 1; attempt <= webhookMaxTries; attempt++ {
-		last = postWebhookOnce(cfg, ev, deliveryKey)
+		last = postWebhookOnce(cfg, ev, deliveryKey, body)
 		if last == nil {
 			return nil
 		}
@@ -443,14 +450,9 @@ func appendSpillover(workspace string, record map[string]any) error {
 	return nil
 }
 
-func postWebhookOnce(cfg *Config, ev store.Event, deliveryKey string) error {
-	wf := makeWakeFile(cfg, ev)
-	b, err := json.Marshal(wf)
-	if err != nil {
-		return err
-	}
+func postWebhookOnce(cfg *Config, ev store.Event, deliveryKey string, body []byte) error {
 	client := &http.Client{Timeout: webhookTimeout}
-	req, err := http.NewRequest("POST", cfg.WebhookUrl, bytes.NewReader(b))
+	req, err := http.NewRequest("POST", cfg.WebhookUrl, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

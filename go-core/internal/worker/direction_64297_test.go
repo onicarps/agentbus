@@ -71,10 +71,13 @@ func TestDirection64297LiveExecOutcomeRenewsCurrentToken(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX command fixture")
 	}
-	for _, command := range []string{"sleep 2; echo run >> effects", "sleep 2; echo run >> effects; exit 1"} {
+	for _, fixture := range []struct {
+		command string
+		wantOK  bool
+	}{{"sleep 2; echo run >> effects", true}, {"sleep 2; echo run >> effects; exit 1", false}} {
 		ws := t.TempDir()
 		s := reviewService(t, ws, "a", "wake", []OnTaskAction{
-			{Exec: &ExecAction{Command: []string{"/bin/sh", "-c", command}}},
+			{Exec: &ExecAction{Command: []string{"/bin/sh", "-c", fixture.command}}},
 			{Write: &WriteAction{Path: "wake"}},
 		})
 		s.cfg.LeaseTTLSec = 1
@@ -86,7 +89,7 @@ func TestDirection64297LiveExecOutcomeRenewsCurrentToken(t *testing.T) {
 		if err != nil || p.InFlight != "" || !p.Complete {
 			t.Fatalf("known outcome lost: %+v %v", p, err)
 		}
-		if !p.Executed["0"] && p.ExecError == "" {
+		if p.Executed["0"] != fixture.wantOK || (p.ExecError == "") != fixture.wantOK {
 			t.Fatal("outcome not recorded")
 		}
 		if _, err := s.Once(); err != nil {

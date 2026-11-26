@@ -32,6 +32,9 @@ func TestCaptureInstalledAtOpenBoundary(t *testing.T) {
 				t.Fatal(err)
 			}
 			path := initial.dbPath
+			if _, err := initial.db.Exec("UPDATE schema_version SET version=20; DROP INDEX idx_events_hash"); err != nil {
+				t.Fatal(err)
+			}
 			if err := initial.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -41,7 +44,7 @@ func TestCaptureInstalledAtOpenBoundary(t *testing.T) {
 			s, err := openWithDriverAndHook(workspace, probe, func(_ *EventStore) {
 				runPythonCapture(t, path, false)
 				probe.beforeExec = func(ctx context.Context, conn driver.Conn, query string) {
-					if strings.TrimSpace(query) != "ROLLBACK" {
+					if q := strings.ToUpper(strings.TrimSpace(query)); q != "ROLLBACK" && q != "BEGIN IMMEDIATE" && q != "COMMIT" {
 						writes++
 						assertDurableMigrationConnection(t, ctx, conn)
 					}
@@ -54,6 +57,14 @@ func TestCaptureInstalledAtOpenBoundary(t *testing.T) {
 			defer s.Close()
 			if writes == 0 {
 				t.Fatal("startup migration writes were not observed")
+			}
+			var version int
+			if err := s.db.QueryRow("SELECT version FROM schema_version").Scan(&version); err != nil || version != 21 {
+				t.Fatalf("migration version=%d err=%v", version, err)
+			}
+			var indexCount int
+			if err := s.db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_events_hash'").Scan(&indexCount); err != nil || indexCount != 1 {
+				t.Fatalf("migration index count=%d err=%v", indexCount, err)
 			}
 			var actual string
 			if err := s.db.QueryRow("PRAGMA journal_mode").Scan(&actual); err != nil || actual != "delete" {
@@ -458,7 +469,7 @@ INSERT INTO inbox_capture_meta VALUES(1,2); COMMIT;`); err != nil {
 				t.Fatalf("test did not retain %s: %s", mode, actual)
 			}
 			_, _, err = s.Publish(context.Background(), PublishRequest{Topic: "test", ProducerID: "codex", Payload: map[string]any{}})
-			if err == nil || !strings.Contains(err.Error(), "reopen") {
+			if err == nil || !strings.Contains(err.Error(), "retry Publish") {
 				t.Fatalf("unsafe writer was not rejected: %v", err)
 			}
 			var count int

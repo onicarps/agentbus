@@ -166,19 +166,129 @@ type resettingConn struct{ *trackedConn }
 type validatingConn struct{ *trackedConn }
 type resettingValidatingConn struct{ *trackedConn }
 
+// Advertise direct execution and query only when the underlying driver does.
+type execCap struct{ c *trackedConn }
+type queryCap struct{ c *trackedConn }
+
+func (c execCap) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	return c.c.execContext(ctx, q, args)
+}
+func (c queryCap) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	return c.c.queryContext(ctx, q, args)
+}
+
+type trackedConnExec struct {
+	*trackedConn
+	execCap
+}
+type trackedConnQuery struct {
+	*trackedConn
+	queryCap
+}
+type trackedConnBoth struct {
+	*trackedConn
+	execCap
+	queryCap
+}
+type resettingConnExec struct {
+	resettingConn
+	execCap
+}
+type resettingConnQuery struct {
+	resettingConn
+	queryCap
+}
+type resettingConnBoth struct {
+	resettingConn
+	execCap
+	queryCap
+}
+type validatingConnExec struct {
+	validatingConn
+	execCap
+}
+type validatingConnQuery struct {
+	validatingConn
+	queryCap
+}
+type validatingConnBoth struct {
+	validatingConn
+	execCap
+	queryCap
+}
+type resettingValidatingConnExec struct {
+	resettingValidatingConn
+	execCap
+}
+type resettingValidatingConnQuery struct {
+	resettingValidatingConn
+	queryCap
+}
+type resettingValidatingConnBoth struct {
+	resettingValidatingConn
+	execCap
+	queryCap
+}
+
 func wrapTrackedConn(conn driver.Conn, conns *connTracker) driver.Conn {
 	c := &trackedConn{conn: conn, conns: conns}
 	_, resets := conn.(driver.SessionResetter)
 	_, validates := conn.(driver.Validator)
+	_, execCtx := conn.(driver.ExecerContext)
+	_, execLegacy := conn.(driver.Execer)
+	_, queryCtx := conn.(driver.QueryerContext)
+	_, queryLegacy := conn.(driver.Queryer)
+	execs, queries := execCtx || execLegacy, queryCtx || queryLegacy
 	switch {
 	case resets && validates:
-		return resettingValidatingConn{c}
+		b := resettingValidatingConn{c}
+		switch {
+		case execs && queries:
+			return resettingValidatingConnBoth{b, execCap{c}, queryCap{c}}
+		case execs:
+			return resettingValidatingConnExec{b, execCap{c}}
+		case queries:
+			return resettingValidatingConnQuery{b, queryCap{c}}
+		default:
+			return b
+		}
 	case resets:
-		return resettingConn{c}
+		b := resettingConn{c}
+		switch {
+		case execs && queries:
+			return resettingConnBoth{b, execCap{c}, queryCap{c}}
+		case execs:
+			return resettingConnExec{b, execCap{c}}
+		case queries:
+			return resettingConnQuery{b, queryCap{c}}
+		default:
+			return b
+		}
 	case validates:
-		return validatingConn{c}
+		b := validatingConn{c}
+		switch {
+		case execs && queries:
+			return validatingConnBoth{b, execCap{c}, queryCap{c}}
+		case execs:
+			return validatingConnExec{b, execCap{c}}
+		case queries:
+			return validatingConnQuery{b, queryCap{c}}
+		default:
+			return b
+		}
+	default:
+		b := c
+		switch {
+		case execs && queries:
+			return trackedConnBoth{b, execCap{c}, queryCap{c}}
+		case execs:
+			return trackedConnExec{b, execCap{c}}
+		case queries:
+			return trackedConnQuery{b, queryCap{c}}
+		default:
+			return b
+		}
 	}
-	return c
 }
 
 func (c resettingConn) ResetSession(ctx context.Context) error {
@@ -281,7 +391,7 @@ func (c *trackedConn) PrepareContext(ctx context.Context, query string) (driver.
 	return stmt, err
 }
 
-func (c *trackedConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+func (c *trackedConn) execContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	if execer, ok := c.conn.(driver.ExecerContext); ok {
 		return execer.ExecContext(ctx, query, args)
 	}
@@ -299,7 +409,7 @@ func (c *trackedConn) ExecContext(ctx context.Context, query string, args []driv
 	return execer.Exec(query, values)
 }
 
-func (c *trackedConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+func (c *trackedConn) queryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if queryer, ok := c.conn.(driver.QueryerContext); ok {
 		return queryer.QueryContext(ctx, query, args)
 	}

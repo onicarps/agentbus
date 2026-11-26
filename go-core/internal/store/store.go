@@ -27,7 +27,7 @@ const (
 	genesisHash     = "0000000000000000000000000000000000000000000000000000000000000000"
 )
 
-var errCaptureRequiresDurableJournal = errors.New("inbox capture requires durable journaling; reopen this store before writing")
+var errCaptureRequiresDurableJournal = errors.New("inbox capture requires durable journaling; request was not written or replayed; retry Publish on this store or reopen to repair")
 
 // Event is one bus event row (parity subset with Python EventStore).
 type Event struct {
@@ -140,6 +140,11 @@ func openWithDriverAndHook(workspace string, drv driver.Driver, afterJournal fun
 		_ = db.Close()
 		conns.closeAndWait()
 	}
+	defer func() {
+		if !opened {
+			closeDB()
+		}
+	}()
 	// Single connection — all writes serialize through writer goroutine anyway.
 	db.SetMaxOpenConns(1)
 	if err := checkSQLiteRuntime(db); err != nil {
@@ -604,6 +609,7 @@ func (s *EventStore) ensureEventColumn(ctx context.Context, conn *sql.Conn, name
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var cid, notnull, pk int
 		var column, columnType string

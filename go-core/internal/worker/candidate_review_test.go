@@ -114,6 +114,12 @@ c.close()
 	if cur, _ := LoadCursor(s.cursorPath()); cur != ev.EventID {
 		t.Fatalf("first cursor=%d want=%d", cur, ev.EventID)
 	}
+	for id := int64(1); id <= 3; id++ {
+		_, err := os.Stat(filepath.Join(ws, "wake.d", fmt.Sprintf("%020d.json", id)))
+		if (id == 1 && err != nil) || (id > 1 && !os.IsNotExist(err)) {
+			t.Fatalf("first drain wake %d: %v", id, err)
+		}
+	}
 	if _, err := s.Once(); err != nil {
 		t.Fatal(err)
 	}

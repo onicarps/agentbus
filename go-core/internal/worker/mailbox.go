@@ -178,9 +178,15 @@ func preserveLegacyWake(path string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := wakeID(body); err != nil {
+	id, err := wakeID(body)
+	if err != nil {
 		// Keep the bytes, not a rename of a slot a peer might have replaced.
 		return writeWakeBytes(fmt.Sprintf("%s.invalid-%x", path, sha256.Sum256(body)), body)
+	}
+	if primary, err := os.ReadFile(filepath.Join(path+".d", fmt.Sprintf("%020d.json", id))); err == nil {
+		if primaryID, err := wakeID(primary); err == nil && primaryID == id {
+			return nil
+		}
 	}
 	if err := enqueueWake(path+".legacy", body); err != nil {
 		return err

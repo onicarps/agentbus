@@ -78,3 +78,38 @@ func TestMailboxPreservesLegacyBeforeReplacement(t *testing.T) {
 		t.Fatal("legacy body removed or modified")
 	}
 }
+
+func TestPreserveLegacySkipsOnlyValidPrimary(t *testing.T) {
+	for _, primary := range []string{"valid", "missing", "corrupt"} {
+		t.Run(primary, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "wake")
+			body := []byte(`{"event_id":1}`)
+			if err := os.WriteFile(path, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if primary != "missing" {
+				if err := enqueueWake(path, body); err != nil {
+					t.Fatal(err)
+				}
+				if primary == "corrupt" {
+					if err := os.WriteFile(filepath.Join(path+".d", "00000000000000000001.json"), []byte("bad"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := preserveLegacyWake(path); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(filepath.Join(path+".legacy.d", "00000000000000000001.json"))
+			if primary == "valid" {
+				if !os.IsNotExist(err) {
+					t.Fatalf("unexpected archive: %s %v", got, err)
+				}
+				return
+			}
+			if err != nil || string(got) != string(body) {
+				t.Fatalf("archive=%s err=%v", got, err)
+			}
+		})
+	}
+}

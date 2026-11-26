@@ -466,10 +466,8 @@ func TestEvent64323Ordinal013InProgressConnectAndQueuedOpenersCannotEscapeShutdo
 	go func() { closed <- s.Close() }()
 	go func() { closed <- s.Close() }()
 	event64323Eventually(t, 15*time.Second, "the connection pool to close", func() bool {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-		defer cancel()
-		err := s.db.PingContext(ctx)
-		return err != nil && strings.Contains(err.Error(), "database is closed")
+		_, closing := s.conns.event64323State()
+		return closing
 	})
 	for i := 0; i < waiters; i++ {
 		select {
@@ -529,19 +527,20 @@ func TestEvent64323Ordinal013StartupErrorWaitsForPhysicalClose(t *testing.T) {
 			close(physicalClose.release)
 		}
 	}()
-	opened := make(chan error, 1)
+	type openResult struct {
+		store *EventStore
+		err   error
+	}
+	opened := make(chan openResult, 1)
 	go func() {
 		s, err := openWithDriver(ws, d)
-		if s != nil {
-			_ = s.Close()
-		}
-		opened <- err
+		opened <- openResult{s, err}
 	}()
 	event64323Await(t, physicalClose.entered, 5*time.Second, "startup cleanup physical Close")
 	time.Sleep(300 * time.Millisecond)
 	select {
-	case err := <-opened:
-		t.Fatalf("failed Open returned before physical closure: %v", err)
+	case res := <-opened:
+		t.Fatalf("failed Open returned before physical closure: %v", res.err)
 	default:
 	}
 	if !event64323RestoreLocked(t, ws) {
@@ -550,9 +549,13 @@ func TestEvent64323Ordinal013StartupErrorWaitsForPhysicalClose(t *testing.T) {
 	close(physicalClose.release)
 	released = true
 	select {
-	case err := <-opened:
-		if err == nil || !strings.Contains(err.Error(), "invalid AGENTBUS_SQLITE_JOURNAL") {
-			t.Fatalf("Open error = %v", err)
+	case res := <-opened:
+		if res.store != nil {
+			t.Error("failed Open returned a store")
+			_ = res.store.Close()
+		}
+		if res.err == nil || !strings.Contains(res.err.Error(), "invalid AGENTBUS_SQLITE_JOURNAL") {
+			t.Fatalf("Open error = %v", res.err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("failed Open did not return after physical closure")

@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,7 +41,16 @@ func TestPublicDispatchConcurrentSingleExecution(t *testing.T) {
 func TestWebhookKeySurvivesWorkspaceIDCreation(t *testing.T) {
 	ws := t.TempDir()
 	var keys []string
+	var bodies [][]byte
+	var keysMu sync.Mutex
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keysMu.Lock()
+		defer keysMu.Unlock()
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		bodies = append(bodies, body)
 		keys = append(keys, r.Header.Get("Idempotency-Key"))
 		if len(keys) <= webhookMaxTries {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -61,8 +72,17 @@ func TestWebhookKeySurvivesWorkspaceIDCreation(t *testing.T) {
 	if _, err := Dispatch(s.cfg, ws, ev); err != nil {
 		t.Fatal(err)
 	}
+	keysMu.Lock()
+	keys = append([]string(nil), keys...)
+	bodies = append([][]byte(nil), bodies...)
+	keysMu.Unlock()
 	if len(keys) != webhookMaxTries+1 || keys[0] == "" {
 		t.Fatalf("keys: %v", keys)
+	}
+	for _, body := range bodies {
+		if !bytes.Equal(body, bodies[0]) {
+			t.Fatalf("webhook body changed: %q versus %q", body, bodies[0])
+		}
 	}
 	for _, key := range keys {
 		if key != keys[0] {

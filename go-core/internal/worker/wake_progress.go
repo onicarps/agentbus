@@ -11,6 +11,7 @@ import (
 // Progress records checkpoint observed action results, not external exactly-once
 // effects. A crash between exec and this receipt still needs reconciliation.
 type wakeProgress struct {
+	WebhookBody        json.RawMessage `json:"webhook_body,omitempty"`
 	WebhookDeliveryKey string          `json:"webhook_delivery_key,omitempty"`
 	Owner              string          `json:"owner"`
 	EventID            int64           `json:"event_id"`

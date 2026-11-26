@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -71,8 +72,9 @@ func TestEvent64323Ordinal013ConnectorPreservesInstalledSQLiteCapabilities(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer conn.Close()
 	err = conn.Raw(func(dc any) error {
-		if _, ok := dc.(resettingValidatingConn); !ok {
+		if _, ok := dc.(resettingValidatingConnBoth); !ok {
 			return fmt.Errorf("installed SQLite connection wrapped as %T", dc)
 		}
 		checks := map[string]bool{}
@@ -359,5 +361,60 @@ func TestEvent64323Ordinal013TrackerCountsPhysicalConnectionsOnce(t *testing.T) 
 	}
 	if opens != 2 {
 		t.Fatalf("driver Open called %d times, want 2 (rejected Connect must not open)", opens)
+	}
+}
+
+type prepareOnlyValue struct{ value string }
+type prepareOnlyDriver struct{}
+type prepareOnlyConn struct{}
+type prepareOnlyStmt struct{}
+type prepareOnlyRows struct{}
+
+func (prepareOnlyDriver) Open(string) (driver.Conn, error)  { return prepareOnlyConn{}, nil }
+func (prepareOnlyConn) Prepare(string) (driver.Stmt, error) { return prepareOnlyStmt{}, nil }
+func (prepareOnlyConn) Close() error                        { return nil }
+func (prepareOnlyConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
+func (prepareOnlyStmt) Close() error                        { return nil }
+func (prepareOnlyStmt) NumInput() int                       { return 1 }
+func (prepareOnlyStmt) CheckNamedValue(nv *driver.NamedValue) error {
+	if v, ok := nv.Value.(prepareOnlyValue); ok {
+		nv.Value = v.value
+		return nil
+	}
+	return driver.ErrSkip
+}
+func (prepareOnlyStmt) Exec(args []driver.Value) (driver.Result, error) {
+	if len(args) != 1 || args[0] != "accepted" {
+		return nil, fmt.Errorf("bad args: %v", args)
+	}
+	return driver.RowsAffected(1), nil
+}
+func (prepareOnlyStmt) Query(args []driver.Value) (driver.Rows, error) {
+	if _, err := (prepareOnlyStmt{}).Exec(args); err != nil {
+		return nil, err
+	}
+	return prepareOnlyRows{}, nil
+}
+func (prepareOnlyRows) Columns() []string         { return []string{"value"} }
+func (prepareOnlyRows) Close() error              { return nil }
+func (prepareOnlyRows) Next([]driver.Value) error { return io.EOF }
+
+func TestPrepareOnlyDriverUsesStatementNamedValueChecker(t *testing.T) {
+	tracker := newConnTracker()
+	connector, err := newTrackingConnector(prepareOnlyDriver{}, "", tracker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(connector)
+	defer func() { _ = db.Close(); tracker.closeAndWait() }()
+	if _, err := db.Exec("test", prepareOnlyValue{"accepted"}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.Query("test", prepareOnlyValue{"accepted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
