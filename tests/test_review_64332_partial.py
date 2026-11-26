@@ -17,7 +17,7 @@ def test_initialization_lock_unlocks_before_close_even_on_error(tmp_path, monkey
         original(fd)
 
     monkeypatch.setattr(restore_lock, "_unlock", record_unlock)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match=r"^inside$"):
         with restore_lock.event_store_initialization_lock(tmp_path):
             raise RuntimeError("inside")
     assert len(unlocked) == 1

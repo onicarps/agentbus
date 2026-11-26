@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -59,6 +60,7 @@ def _lease_row(db_path, resource):
 
 def _python_lock_cli(workspace, *args):
     env = {k: v for k, v in os.environ.items() if k not in ("AGENTBUS_WORKSPACE", "PYTHONPATH")}
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     return subprocess.run(
         [sys.executable, "-c", "from agentbus.cli import main; main()", *args],
         capture_output=True, text=True, timeout=60, env=env,
@@ -151,12 +153,13 @@ def test_ord_024_python_cli_ops_leave_go_fence_and_takeover_stays_blocked(tmp_pa
     config["worker_id"] = "a"
     config["on_task"] = [{"exec": {"command": [
         "/bin/sh", "-c",
-        f"while [ ! -f {barrier} ]; do sleep 0.05; done; echo run >> {tmp_path}/effects",
+        'while [ ! -f "$1" ]; do sleep 0.05; done; echo run >> "$2"',
+        "sh", str(barrier), str(tmp_path / "effects"),
     ]}}]
     worker_yaml.write_text(yaml.safe_dump(config))
     owner = subprocess.Popen(
         [str(go_worker_binary), "-workspace", str(tmp_path), "-cmd", "once"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
     )
     try:
         deadline = time.monotonic() + 30
@@ -210,7 +213,7 @@ def test_ord_024_python_cli_ops_leave_go_fence_and_takeover_stays_blocked(tmp_pa
         config["cursor_path"] = ".agentbus/b.cursor"
         config["state_path"] = ".agentbus/b.state.json"
         config["on_task"] = [{"exec": {"command": [
-            "/bin/sh", "-c", f"echo run-b >> {tmp_path}/effects",
+            "/bin/sh", "-c", 'echo run-b >> "$1"', "sh", str(tmp_path / "effects"),
         ]}}]
         worker_yaml.write_text(yaml.safe_dump(config))
         rival = subprocess.run(
@@ -221,7 +224,12 @@ def test_ord_024_python_cli_ops_leave_go_fence_and_takeover_stays_blocked(tmp_pa
         assert "takeover refused" in rival.stderr + rival.stdout
     finally:
         barrier.write_text("go")
-        out, err = owner.communicate(timeout=60)
+        try:
+            out, err = owner.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(owner.pid, signal.SIGKILL)
+            owner.communicate()
+            raise
     assert owner.returncode == 0, err
     assert (tmp_path / "effects").read_text() == "run\n"
 
@@ -544,6 +552,7 @@ def _start_stale_reader(tmp_path, mailbox):
     """Start a reader that has read and rejected the entry, paused before the lock."""
     ready, release = tmp_path / "reader-ready", tmp_path / "reader-release"
     env = {k: v for k, v in os.environ.items() if k not in ("AGENTBUS_WORKSPACE", "PYTHONPATH")}
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     reader = subprocess.Popen(
         [sys.executable, "-c", _STALE_READER, str(mailbox), str(ready), str(release)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
@@ -619,13 +628,21 @@ def test_ord_055_entry_vanishing_before_locked_reread_is_tolerated(tmp_path):
     assert read_mailbox(mailbox) == []
 
 
-def test_ord_055_peer_reader_blocks_on_quarantine_lock(tmp_path):
+def test_ord_055_peer_reader_blocks_on_quarantine_lock(tmp_path, monkeypatch):
     mailbox = tmp_path / "WAKE.json"
     directory = tmp_path / "WAKE.json.d"
     directory.mkdir()
     (directory / f"{3:020d}.json").write_bytes(b"junk")
     fd = wake_mailbox._acquire_quarantine_lock(mailbox)
     finished = threading.Event()
+    attempted = threading.Event()
+    acquire = wake_mailbox._acquire_quarantine_lock
+
+    def signal_attempt(path):
+        attempted.set()
+        return acquire(path)
+
+    monkeypatch.setattr(wake_mailbox, "_acquire_quarantine_lock", signal_attempt)
     outcome = {}
 
     def peer():
@@ -637,6 +654,7 @@ def test_ord_055_peer_reader_blocks_on_quarantine_lock(tmp_path):
     thread = threading.Thread(target=peer)
     thread.start()
     try:
+        assert attempted.wait(10), "peer did not attempt the mailbox lock"
         assert not finished.wait(0.5), "peer quarantine proceeded without the mailbox lock"
     finally:
         wake_mailbox._release_quarantine_lock(fd)

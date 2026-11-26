@@ -33,7 +33,13 @@ def test_status_distinguishes_cli_sqlite_runtime(monkeypatch):
 
 def test_shadow_syncs_published_directory(tmp_path):
     path = tmp_path / 'new' / 'shadow.db'
-    with patch.object(task_shadow, 'sync_directory', wraps=task_shadow.sync_directory) as sync:
+    original = task_shadow.sync_directory
+
+    def sync_published(*args, **kwargs):
+        assert path.exists()
+        return original(*args, **kwargs)
+
+    with patch.object(task_shadow, 'sync_directory', side_effect=sync_published) as sync:
         task_shadow.initialize_shadow(path)
         sync.assert_called_once_with(path.parent)
     assert path.exists()
@@ -45,10 +51,25 @@ def test_resume_dedupe_repeats_durability_barriers(tmp_path):
     path = tmp_path / 'queue.jsonl'
     record = {'event_id': 7}
     assert wake_queue.append_resume_record(path, record, matches=lambda item: item == record)
-    with patch.object(wake_queue.os, 'fsync', wraps=wake_queue.os.fsync) as fsync:
-        with patch.object(wake_queue, 'sync_directory', wraps=wake_queue.sync_directory) as sync:
+    target = path.stat()
+    original_fsync = wake_queue.os.fsync
+    original_sync = wake_queue.sync_directory
+    queue_synced = False
+
+    def record_fsync(fd):
+        nonlocal queue_synced
+        info = wake_queue.os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
+            queue_synced = True
+        return original_fsync(fd)
+
+    def sync_after_queue(directory):
+        assert queue_synced
+        return original_sync(directory)
+
+    with patch.object(wake_queue.os, 'fsync', side_effect=record_fsync):
+        with patch.object(wake_queue, 'sync_directory', side_effect=sync_after_queue) as sync:
             assert not wake_queue.append_resume_record(path, record, matches=lambda item: item == record)
-            assert fsync.called
             sync.assert_called_once_with(tmp_path)
 
 

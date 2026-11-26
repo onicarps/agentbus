@@ -1,5 +1,7 @@
 import errno
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -46,4 +48,9 @@ def test_doctor_does_not_block_on_fifo(tmp_path):
     state = tmp_path / ".agentbus"
     state.mkdir()
     os.mkfifo(state / "events.db")
-    check_sqlite_runtime(tmp_path)
+    subprocess.run(
+        [sys.executable, "-c",
+         ("from pathlib import Path; from agentbus.doctor import check_sqlite_runtime; "
+          "import sys; check_sqlite_runtime(Path(sys.argv[1]))"), str(tmp_path)],
+        check=True, timeout=10,
+    )

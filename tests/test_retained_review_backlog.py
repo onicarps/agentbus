@@ -112,7 +112,7 @@ def test_notice_rotation_survives_reopen_and_retains_retry_evidence(tmp_path, mo
             before = len(attempts)
             store._retry_expiry_notices()
             assert len(attempts) - before <= 100
-    assert 201 in attempts
+    assert set(attempts) == set(range(1, 202))
     with EventStore(tmp_path, auto_prune=False) as store:
         assert store._conn.execute("SELECT count(*) FROM hitl_expiry_notices").fetchone()[0] == 200
         assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 1
@@ -164,8 +164,12 @@ def test_backup_rejects_missing_or_inconsistent_delivered_receipt(tmp_path, iden
             store._conn.commit()
         def committed_rows():
             with closing(sqlite3.connect(store.db_path)) as conn:
-                return {table: conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
-                        for table in ("events", "inbox_outbox", "inbox_outbox_audit")}
+                tables = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+                return {table: conn.execute(
+                    'SELECT * FROM "' + table.replace('"', '""') + '" ORDER BY rowid'
+                ).fetchall() for (table,) in tables}
 
         before = committed_rows()
         with pytest.raises(ValueError, match="receipt"):

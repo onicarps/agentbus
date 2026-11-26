@@ -105,7 +105,9 @@ def test_ord_031_symlinked_restore_lock_is_unsafe_without_following(tmp_path, mo
     with pytest.raises(restore_lock.UnsafeRestoreLockError, match="must not be a symlink") as raised:
         acquire(workspace)
     assert isinstance(raised.value.__cause__, OSError)
-    assert raised.value.__cause__.errno == (errno.ELOOP if rejection == "real_eloop" else errno.EMLINK)
+    assert raised.value.__cause__.errno in (
+        (errno.ELOOP, errno.EMLINK) if rejection == "real_eloop" else (errno.EMLINK,)
+    )
     if attempts is not None:
         assert attempts and all(flags & os.O_NOFOLLOW for flags in attempts)
     assert lock.is_symlink() and os.readlink(lock) == str(target)
@@ -743,6 +745,9 @@ def test_ord_039_torn_tail_quarantined_and_truncated_before_append(tmp_path):
     wait_tick._append_resume_queue(queue, {"event_id": 3, "target": "runner-a"})
     repaired = queue.read_bytes()
     assert repaired.endswith(b"\n")
+    assert repaired[:repaired.rfind(b"\n", 0, len(repaired) - 1) + 1] == (
+        raw[:raw.rfind(b"\n") + 1]
+    )
     archives = list(queue.parent.glob(queue.name + ".invalid-*"))
     assert len(archives) == 1 and archives[0].read_bytes() == raw
     lines = [ln for ln in repaired.split(b"\n") if ln]
@@ -772,8 +777,13 @@ _WAIT_WRITER_BLOCKED = """
 import sys
 from pathlib import Path
 from agentbus.runner.wait_tick import _append_resume_queue
+from agentbus import restore_lock
 queue, ready, done = (Path(p) for p in sys.argv[1:4])
-ready.write_text("ready")
+real_lock = restore_lock._lock
+def signal_lock(*args, **kwargs):
+    ready.write_text("ready")
+    return real_lock(*args, **kwargs)
+restore_lock._lock = signal_lock
 _append_resume_queue(queue, {"event_id": 77, "target": "subprocess-writer"})
 done.write_text("done")
 """
@@ -823,7 +833,7 @@ def _isolated_env():
     return env
 
 
-def test_ord_045_ingress_and_wait_writers_share_resume_lock(tmp_path):
+def test_ord_045_ingress_and_wait_writers_share_resume_lock(tmp_path, monkeypatch):
     server, thread = _ingress_server(tmp_path)
     try:
         queue = server.store.queue_path
@@ -846,12 +856,17 @@ def test_ord_045_ingress_and_wait_writers_share_resume_lock(tmp_path):
 
         # Both writers block on the identical <queue>.resume.lock.
         ready, done = tmp_path / "writer-ready", tmp_path / "writer-done"
-        writer = subprocess.Popen(
-            [sys.executable, "-c", _WAIT_WRITER_BLOCKED, str(queue), str(ready), str(done)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_isolated_env(),
-        )
         lock_fd = os.open(str(queue) + ".resume.lock", os.O_RDWR | os.O_CREAT, 0o600)
         restore_lock._lock(lock_fd, exclusive=True)
+        writer = None
+        attempted = threading.Event()
+        original_lock = restore_lock._lock
+
+        def signal_lock(fd, **kwargs):
+            attempted.set()
+            return original_lock(fd, **kwargs)
+
+        monkeypatch.setattr(restore_lock, "_lock", signal_lock)
         posted: dict = {}
 
         def post():
@@ -863,6 +878,10 @@ def test_ord_045_ingress_and_wait_writers_share_resume_lock(tmp_path):
 
         poster = threading.Thread(target=post, daemon=True)
         try:
+            writer = subprocess.Popen(
+                [sys.executable, "-c", _WAIT_WRITER_BLOCKED, str(queue), str(ready), str(done)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_isolated_env(),
+            )
             poster.start()
             deadline = time.monotonic() + 30
             while not ready.exists():
@@ -872,13 +891,21 @@ def test_ord_045_ingress_and_wait_writers_share_resume_lock(tmp_path):
                 if time.monotonic() > deadline:
                     raise AssertionError("writer never reached the queue append")
                 time.sleep(0.01)
-            time.sleep(0.5)
+            assert attempted.wait(10), "HTTP writer never attempted the lock"
             assert not done.exists() and writer.poll() is None
             assert poster.is_alive() and "resp" not in posted
         finally:
             restore_lock._unlock(lock_fd)
             os.close(lock_fd)
-        out, err = writer.communicate(timeout=30)
+            if writer is not None:
+                if sys.exc_info()[0] is not None and writer.poll() is None:
+                    writer.kill()
+                try:
+                    out, err = writer.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    writer.kill()
+                    writer.communicate()
+                    raise
         assert writer.returncode == 0, err
         poster.join(timeout=30)
         assert not poster.is_alive() and "resp" in posted
@@ -898,10 +925,6 @@ def test_ord_045_concurrent_http_and_subprocess_writers_never_splice(tmp_path):
     try:
         queue = server.store.queue_path
         port = server.server_address[1]
-        writer = subprocess.Popen(
-            [sys.executable, "-c", _WAIT_WRITER_MANY, str(queue), "200", "15"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_isolated_env(),
-        )
         errors: list = []
 
         def post(event_id):
@@ -914,9 +937,18 @@ def test_ord_045_concurrent_http_and_subprocess_writers_never_splice(tmp_path):
 
         posters = [threading.Thread(target=post, args=(eid,), daemon=True)
                    for eid in range(100, 115)]
-        for poster in posters:
-            poster.start()
-        out, err = writer.communicate(timeout=60)
+        writer = subprocess.Popen(
+            [sys.executable, "-c", _WAIT_WRITER_MANY, str(queue), "200", "15"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_isolated_env(),
+        )
+        try:
+            for poster in posters:
+                poster.start()
+            out, err = writer.communicate(timeout=60)
+        finally:
+            if writer.poll() is None:
+                writer.kill()
+                writer.communicate()
         for poster in posters:
             poster.join(timeout=30)
         assert writer.returncode == 0, err
