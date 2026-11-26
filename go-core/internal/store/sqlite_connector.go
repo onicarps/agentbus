@@ -121,7 +121,7 @@ func (c *trackingConnector) Connect(ctx context.Context) (driver.Conn, error) {
 }
 
 // enableJournalInit is installed only after the durable migration completes.
-func (c *trackingConnector) enableJournalInit(requested string) {
+func (c *trackingConnector) enableJournalInit(requested, dir string) {
 	c.initMu.Lock()
 	defer c.initMu.Unlock()
 	c.initConn = func(ctx context.Context, conn driver.Conn) error {
@@ -143,6 +143,13 @@ func (c *trackingConnector) enableJournalInit(requested string) {
 				return nil, fmt.Errorf("unexpected journal query result")
 			}
 			return values[0], nil
+		}
+		if requested == "MEMORY" || requested == "OFF" {
+			unlock, err := acquireInitLock(dir)
+			if err != nil {
+				return err
+			}
+			defer unlock()
 		}
 		mode := requested
 		if mode == "MEMORY" || mode == "OFF" {

@@ -250,6 +250,21 @@ def install_capture(
         raise ValueError("broadcast recipients are not supported")
     if connection.in_transaction:
         raise ValueError("capture installation requires no active transaction")
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    from agentbus.restore_lock import event_store_initialization_lock
+
+    database = next((row[2] for row in connection.execute("PRAGMA database_list")
+                     if row[1] == "main"), "")
+    path = Path(database).resolve() if database else None
+    lock = (event_store_initialization_lock(path.parent.parent)
+            if path is not None and path.parent.name == ".agentbus" else nullcontext())
+    with lock:
+        _install_capture_locked(connection, items)
+
+
+def _install_capture_locked(connection: sqlite3.Connection, items: list[tuple[str, str]]) -> None:
     # A trigger is atomic with its source write, but NORMAL WAL commits need
     # not survive power loss. EXTRA also syncs DELETE-mode journal removal.
     mode = connection.execute("PRAGMA journal_mode").fetchone()[0].lower()

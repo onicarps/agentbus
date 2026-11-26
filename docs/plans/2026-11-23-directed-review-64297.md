@@ -883,3 +883,17 @@ Scoped checks (SQLite 3.51.3, `AGENTBUS_WORKSPACE`/`PYTHONPATH` unset,
 
 Full pytest, the uncached Go race suite (no Go changed) and the final
 CodeRabbit review remain final-candidate work.
+
+### Codex remediation checkpoints through 873e68a (2026-11-26)
+
+The continuation on `codex/remediate-02e41cf` contains the following local
+checkpoints after `02e41cf`: `5c43849`, `925d80f`, `84bf49d`, `141ad90`,
+`a09f42f`, `b37807c`, `fb3b294`, `07009fd`, `7d64e4e`, `57e38ff`,
+`a3e674d`, `5e284e9`, `7144192`, `807b0a3`, `baa0c7f`, `b0bd90b`,
+`acfd0b1`, `7cdc422`, `d11a0a9`, `41abdb8`, `b56d769`, `bec0d28`,
+`1d68e63`, `af121db`, and `873e68a`. Their commit messages and diffs are
+the source of record for the individual changes; this list does not certify
+release readiness. The present follow-up coordinates Python capture installation
+and Go unsafe journal initialization through `events_init.lock` and adds a
+cross-runtime contention regression. Full candidate verification and review
+remain separate release gates.

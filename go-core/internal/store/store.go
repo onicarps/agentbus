@@ -181,7 +181,7 @@ func openWithDriverAndHook(workspace string, drv driver.Driver, afterJournal fun
 		closeDB()
 		return nil, err
 	}
-	connector.enableJournalInit(journal)
+	connector.enableJournalInit(journal, dir)
 	s.wg.Add(1)
 	go s.writerLoop()
 	opened = true
@@ -268,15 +268,29 @@ func (s *EventStore) configureJournal(migrating bool, journal string) error {
 	if _, err := s.db.Exec(`PRAGMA synchronous = EXTRA`); err != nil {
 		return err
 	}
+	// Obtain the pool connection before the OS lock: a new physical connection
+	// can itself perform journal initialization under the same lock.
+	conn, err := s.db.Conn(context.Background())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if (journal == "MEMORY" || journal == "OFF") && s.dbPath != "" {
+		unlock, err := acquireInitLock(filepath.Dir(s.dbPath))
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	if journal == "MEMORY" || journal == "OFF" {
 		var capture int
-		if err := s.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'`).Scan(&capture); err != nil {
+		if err := conn.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'`).Scan(&capture); err != nil {
 			return err
 		}
 		if capture != 0 || migrating {
 			// Retain an existing durable mode, especially WAL with active
 			// readers. Forcing DELETE here would require an exclusive lock.
-			if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&journal); err != nil {
+			if err := conn.QueryRowContext(context.Background(), `PRAGMA journal_mode`).Scan(&journal); err != nil {
 				return err
 			}
 			journal = strings.ToUpper(journal)
@@ -286,7 +300,7 @@ func (s *EventStore) configureJournal(migrating bool, journal string) error {
 		}
 	}
 	var actual string
-	if err := s.db.QueryRow(fmt.Sprintf(`PRAGMA journal_mode = %s`, journal)).Scan(&actual); err != nil {
+	if err := conn.QueryRowContext(context.Background(), fmt.Sprintf(`PRAGMA journal_mode = %s`, journal)).Scan(&actual); err != nil {
 		return err
 	}
 	if !strings.EqualFold(actual, journal) {
