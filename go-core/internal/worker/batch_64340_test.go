@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,7 +10,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestPublicDispatchConcurrentSingleExecution(t *testing.T) {
@@ -88,5 +91,114 @@ func TestWebhookKeySurvivesWorkspaceIDCreation(t *testing.T) {
 		if key != keys[0] {
 			t.Fatalf("changed keys: %v", keys)
 		}
+	}
+}
+
+func TestWebhookUnsettledOnceTakeoverPreservesBody(t *testing.T) {
+	ws := t.TempDir()
+	var mu sync.Mutex
+	var bodies [][]byte
+	var keys []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		bodies = append(bodies, body)
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		n := len(bodies)
+		mu.Unlock()
+		if n <= webhookMaxTries {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+	a := reviewService(t, ws, "a", "unused", []OnTaskAction{})
+	a.cfg.WakeMode, a.cfg.WebhookUrl = "webhook", server.URL
+	ev := reviewEvent(t, a)
+	if _, err := a.store.DB().Exec(`CREATE TRIGGER reject_dead_letter BEFORE INSERT ON events WHEN NEW.topic='okf/dead-letter' BEGIN SELECT RAISE(ABORT, 'blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".agentbus/dead-letter"), []byte("blocked"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Once(); err == nil {
+		t.Fatal("unsettled delivery must hold cursor")
+	}
+	if cur, err := LoadCursor(a.cursorPath()); err != nil || cur != 0 {
+		t.Fatalf("owner cursor=%d err=%v", cur, err)
+	}
+	b := reviewService(t, ws, "b", "unused", []OnTaskAction{})
+	b.cfg.WakeMode, b.cfg.WebhookUrl = "webhook", server.URL
+	if _, err := b.Once(); err == nil {
+		t.Fatal("peer must wait for unsettled owner")
+	}
+	if cur, err := LoadCursor(b.cursorPath()); err != nil || cur != 0 {
+		t.Fatalf("peer cursor=%d err=%v", cur, err)
+	}
+	if _, err := a.store.DB().Exec("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Once(); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err := LoadCursor(b.cursorPath()); err != nil || cur != ev.EventID {
+		t.Fatalf("takeover cursor=%d err=%v", cur, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != webhookMaxTries+1 || keys[0] == "" {
+		t.Fatalf("requests=%d keys=%v", len(bodies), keys)
+	}
+	for i := range bodies {
+		if !bytes.Equal(bodies[i], bodies[0]) || keys[i] != keys[0] {
+			t.Fatalf("request %d changed body or key", i)
+		}
+	}
+}
+
+func TestPublicDispatchSharesServiceLease(t *testing.T) {
+	for _, withStore := range []bool{false, true} {
+		t.Run(fmt.Sprint(withStore), func(t *testing.T) {
+			ws := t.TempDir()
+			entered, release := make(chan struct{}, 1), make(chan struct{})
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				entered <- struct{}{}
+				<-release
+			}))
+			defer server.Close()
+			s := reviewService(t, ws, "a", "unused", []OnTaskAction{})
+			s.cfg.WakeMode, s.cfg.WebhookUrl = "webhook", server.URL
+			ev := reviewEvent(t, s)
+			done := make(chan error, 1)
+			go func() { _, err := s.Once(); done <- err }()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				close(release)
+				t.Fatal("service did not begin delivery")
+			}
+			cfg := *s.cfg
+			cfg.WorkerID = "b"
+			var err error
+			if withStore {
+				_, err = DispatchWithStore(&cfg, ws, ev, s.store)
+			} else {
+				_, err = Dispatch(&cfg, ws, ev)
+			}
+			close(release)
+			if serviceErr := <-done; serviceErr != nil {
+				t.Fatal(serviceErr)
+			}
+			if err == nil {
+				t.Fatal("public dispatch bypassed live service lease")
+			}
+			if n := requests.Load(); n != 1 {
+				t.Fatalf("webhook requests=%d", n)
+			}
+		})
 	}
 }

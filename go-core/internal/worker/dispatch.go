@@ -56,7 +56,42 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 		return DispatchResult{}, &wakePersistenceError{err}
 	}
 	defer unlock()
-	return dispatchWithFence(cfg, workspace, ev, es, func(work func() error) error { return work() })
+	leaseEvents := es
+	if leaseEvents == nil {
+		leaseEvents, err = store.Open(workspace)
+		if err != nil {
+			return DispatchResult{}, &wakePersistenceError{err}
+		}
+		defer leaseEvents.Close()
+	} else {
+		requested, requestedErr := os.Stat(workspace)
+		actual, actualErr := os.Stat(leaseEvents.Workspace())
+		if requestedErr != nil || actualErr != nil || !os.SameFile(requested, actual) {
+			return DispatchResult{}, &wakePersistenceError{fmt.Errorf("event store workspace does not match dispatch workspace")}
+		}
+	}
+	leases, err := NewLeaseStore(leaseEvents.DB(), workspace)
+	if err != nil {
+		return DispatchResult{}, &wakePersistenceError{err}
+	}
+	role := cfg.Role
+	if role == "" {
+		role = cfg.WorkerID
+	}
+	ok, token, err := leases.TryAcquire(ev.Topic, ev.EventID, cfg.WorkerID, role, cfg.LeaseTTLSec)
+	if err != nil {
+		return DispatchResult{}, &wakePersistenceError{err}
+	}
+	if !ok {
+		return DispatchResult{}, &wakePersistenceError{fmt.Errorf("wake lease busy event_id=%d", ev.EventID)}
+	}
+	fence := func(work func() error) error {
+		return leases.withLease(ev.Topic, ev.EventID, cfg.WorkerID, role, token, work)
+	}
+	outcome := func(work func() error) error {
+		return leases.withLeaseCommitOrRenew(ev.Topic, ev.EventID, cfg.WorkerID, role, token, cfg.LeaseTTLSec, work)
+	}
+	return dispatchWithFence(cfg, workspace, ev, es, fence, outcome)
 }
 
 func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.EventStore, fence func(func() error) error, outcomeFences ...func(func() error) error) (DispatchResult, error) {
