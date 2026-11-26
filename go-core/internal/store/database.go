@@ -71,6 +71,8 @@ func (r *Row) Scan(dest ...any) error {
 // Transaction is drained on Commit/Rollback and canceled after shutdown grace.
 type Transaction struct {
 	tx     *sql.Tx
+	ctx    context.Context
+	ended  *txCompletion
 	finish func()
 	done   chan struct{}
 	once   sync.Once
@@ -85,12 +87,19 @@ func (db *Database) BeginTx(parent context.Context, opts *sql.TxOptions) (*Trans
 	if err != nil {
 		return nil, err
 	}
+	ended := newTxCompletion()
+	ctx = context.WithValue(ctx, txCompletionKey{}, ended)
 	tx, err := db.store.db.BeginTx(ctx, opts)
 	if err != nil {
 		finish()
 		return nil, err
 	}
-	managed := &Transaction{tx: tx, finish: finish, done: make(chan struct{})}
+	if !ended.bound.Load() {
+		_ = tx.Rollback()
+		finish()
+		return nil, errors.New("managed transaction did not start on a tracked SQLite connection")
+	}
+	managed := &Transaction{tx: tx, ctx: ctx, ended: ended, finish: finish, done: make(chan struct{})}
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -109,21 +118,27 @@ func (tx *Transaction) finished() {
 }
 
 func (tx *Transaction) Commit() error {
-	err := tx.tx.Commit()
-	tx.finished()
-	return err
+	return tx.end(tx.tx.Commit())
 }
 
 func (tx *Transaction) Rollback() error {
-	err := tx.tx.Rollback()
+	return tx.end(tx.tx.Rollback())
+}
+
+// end retires the borrower only after the driver transaction has ended.
+// database/sql reports ErrTxDone or the context error as soon as its own
+// cancellation rollback claims the transaction, which can precede the driver
+// rollback itself.
+func (tx *Transaction) end(err error) error {
+	<-tx.ended.done
 	tx.finished()
 	return err
 }
 
 func (tx *Transaction) Exec(query string, args ...any) (sql.Result, error) {
-	return tx.tx.Exec(query, args...)
+	return tx.tx.ExecContext(tx.ctx, query, args...)
 }
 
 func (tx *Transaction) QueryRow(query string, args ...any) *sql.Row {
-	return tx.tx.QueryRow(query, args...)
+	return tx.tx.QueryRowContext(tx.ctx, query, args...)
 }

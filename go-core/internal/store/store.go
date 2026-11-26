@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,6 +76,7 @@ type PollResult struct {
 type EventStore struct {
 	db              *sql.DB
 	restoreLockFile *os.File
+	conns           *connTracker
 	dbPath          string
 	writeCh         chan PublishRequest
 	wg              sync.WaitGroup
@@ -93,6 +95,14 @@ type EventStore struct {
 
 // Open creates or opens events.db under workspace/.agentbus and starts the writer.
 func Open(workspace string) (*EventStore, error) {
+	drv, err := registeredSQLiteDriver()
+	if err != nil {
+		return nil, err
+	}
+	return openWithDriver(workspace, drv)
+}
+
+func openWithDriver(workspace string, drv driver.Driver) (*EventStore, error) {
 	ws, err := filepath.Abs(workspace)
 	if err != nil {
 		return nil, err
@@ -115,35 +125,43 @@ func Open(workspace string) (*EventStore, error) {
 		}
 	}()
 	dbPath := filepath.Join(dir, "events.db")
-	db, err := sql.Open("sqlite", eventStoreDSN(dbPath))
+	conns := newConnTracker()
+	connector, err := newTrackingConnector(drv, eventStoreDSN(dbPath), conns)
 	if err != nil {
 		return nil, err
+	}
+	db := sql.OpenDB(connector)
+	// The deferred restore unlock must follow physical closure.
+	closeDB := func() {
+		_ = db.Close()
+		conns.closeAndWait()
 	}
 	// Single connection — all writes serialize through writer goroutine anyway.
 	db.SetMaxOpenConns(1)
 	if err := checkSQLiteRuntime(db); err != nil {
-		_ = db.Close()
+		closeDB()
 		return nil, err
 	}
 
 	s := &EventStore{
 		db:              db,
 		restoreLockFile: lockFile,
+		conns:           conns,
 		dbPath:          dbPath,
 		writeCh:         make(chan PublishRequest, 256),
 		closed:          make(chan struct{}),
 	}
 	if err := s.configureJournal(true); err != nil {
-		_ = db.Close()
+		closeDB()
 		return nil, err
 	}
 	if err := s.initSchema(); err != nil {
-		_ = db.Close()
+		closeDB()
 		return nil, err
 	}
 	// Unsafe capture-free modes are applied only after migration committed.
 	if err := s.configurePRAGMAs(); err != nil {
-		_ = db.Close()
+		closeDB()
 		return nil, err
 	}
 	s.wg.Add(1)
@@ -1028,11 +1046,9 @@ func (s *EventStore) Close() error {
 		<-drained
 	}
 	s.closeErr = s.db.Close()
-	// database/sql may be completing its context-triggered rollback after a
-	// managed wrapper observes ErrTxDone. Retain exclusion through driver close.
-	for s.db.Stats().OpenConnections != 0 {
-		time.Sleep(time.Millisecond)
-	}
+	// sql.DB.Close leaves checked-out and still-opening connections to finish
+	// asynchronously. Retain restore exclusion until each is physically closed.
+	s.conns.closeAndWait()
 	if err := s.restoreLockFile.Close(); s.closeErr == nil {
 		s.closeErr = err
 	}

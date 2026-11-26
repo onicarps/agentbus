@@ -456,3 +456,126 @@ normalization fails only `[backslash]`; disabling artifact hydration fails the
 signed restore case. The Go race suite was not rerun because no Go or
 production code changed. Full pytest and final CodeRabbit remain
 final-candidate work.
+
+### Milestone 2 P1 Go core: ordinals 8, 9 and 13 Option 2 (jointly)
+
+Ordinal 13 Option 1 (bounded `OpenConnections` wait with a deadline restore
+unlock) remains Agy-rejected and was not implemented. Option 2 is implemented
+together with ordinals 8 and 9; there is no timeout anywhere between
+`sql.DB.Close` and the restore unlock.
+
+- Ordinal 13 Option 2 (physical connection barrier):
+  `go-core/internal/store/sqlite_connector.go` adds `trackingConnector`, opened
+  through `sql.OpenDB` in `openWithDriver` (`Open` passes the instance that
+  modernc.org/sqlite v1.46.2 registered, so registered functions, collations
+  and connection hooks still run; the DSN with its `_pragma` values is passed
+  unchanged; a driver implementing `DriverContext` would use its own
+  connector). `connTracker` counts each `Connect` from before the underlying
+  open until the wrapped connection's underlying `Close` returns, released once
+  via `sync.Once`. Once shutdown starts, new `Connect` calls are rejected
+  before reaching the driver, so an in-progress open cannot slip past
+  shutdown. `EventStore.Close` keeps admission rejection, writer/borrower
+  drain and the existing 5 s cancellation grace, then calls `sql.DB.Close`,
+  `connTracker.closeAndWait()` (no deadline), the restore unlock and
+  `close(closeDone)`. Concurrent callers still share `closeErr`. The
+  `Stats().OpenConnections` polling loop is removed. Every `Open` startup error
+  path now closes the pool and waits for physical closure before the deferred
+  restore unlock. The wrapped connection forwards `ConnBeginTx`,
+  `ConnPrepareContext`, `ExecerContext`, `QueryerContext`, `Pinger` and
+  `NamedValueChecker`, and reproduces database/sql's own fallback when the
+  driver lacks one (`ErrSkip`, the deprecated `Execer`/`Queryer`, and the
+  `Begin` isolation/read-only checks). `SessionResetter`/`Validator` are
+  exposed only if the driver has them, so database/sql's keep-on-rollback
+  decision does not change.
+- Ordinal 8 (managed transaction context): `Transaction` keeps the managed
+  context from `BeginTx`. `Exec` and `QueryRow` now call `ExecContext` and
+  `QueryRowContext` with that context, so parent or shutdown cancellation
+  interrupts the running SQLite statement.
+- Ordinal 9 (borrower retained until driver rollback): `BeginTx` attaches a
+  `txCompletion` that the tracked connection binds to the driver transaction.
+  Managed `Commit`/`Rollback` retire the borrower only once the driver
+  `Commit`/`Rollback` has returned (or the physical connection has closed). An
+  `ErrTxDone` or context error from database/sql's own cancellation rollback
+  is no longer taken as proof that the rollback finished. Normal pooled
+  commits and rollbacks signal as soon as the driver call returns and never
+  wait for a physical close.
+
+Regressions (`go-core/internal/store/`, deterministic gates in the test-only
+`event64323GatedSQLite` wrapper around the installed driver, plus real
+SQLite, restore.lock `flock` probes from a separate descriptor and the real
+`EventStore.Close`):
+- `event_64323_lifecycle_unix_test.go::TestEvent64323Ordinal008ParentCancellationReachesTransactionSQL/{Exec,QueryRowScan}`:
+  a recursive CTE of about 37 s is interrupted (`context canceled`) within
+  1 ms of parent cancellation.
+- `::TestEvent64323Ordinal008ShutdownCancellationReachesTransactionSQL/{Exec,QueryRowScan}`:
+  during the 4.5 s drain grace the statement keeps running, Close has not
+  returned and restore.lock is held. The statement is interrupted at about
+  5.0 s, Close returns nil, the lock is free and no physical connections
+  remain.
+- `::TestEvent64323Ordinal009CancellationRollbackRetainsBorrowerUntilDriverRollback`:
+  the driver rollback for the canceled transaction is blocked. Concurrent
+  managed `Commit` and `Rollback` and `Close` all stay pending, one borrower
+  stays registered and restore.lock stays held. After release, both return
+  `ErrTxDone`/`context.Canceled`, Close returns nil and on reopen the table
+  was rolled back.
+- `::TestEvent64323Ordinal009PooledTransactionsDoNotAwaitPhysicalClose`
+  (healthy-pooling control): with physical `Close` blocked, 10 rounds of
+  commit, explicit rollback and parent-cancel rollback all return promptly.
+  They reuse the single physical connection (no new opens or closes, live=1,
+  0 borrowers), and 10 committed rows sum to 45.
+- `::TestEvent64323Ordinal013DelayedPhysicalCloseHoldsRestoreLockBeyondGrace`:
+  physical `Close` is blocked for 5.5 s (longer than the grace). Three
+  concurrent Close callers stay pending with restore.lock held, then all
+  return nil after release, and the lock is free.
+- `::TestEvent64323Ordinal013InProgressConnectAndQueuedOpenersCannotEscapeShutdown`:
+  12 queued waiters and a discarded connection leave one database/sql opener
+  `Connect` blocked in the driver, with further opener requests buffered.
+  Through the grace, the cancellation of every queued waiter and the pool
+  close, both Close callers stay pending with restore.lock held and one
+  tracked connection. After release both return nil, the lock is free and
+  live=0, while database/sql still reported 11–12 `OpenConnections` (its
+  leaked opener count).
+- `::TestEvent64323Ordinal013StartupErrorWaitsForPhysicalClose`
+  (`AGENTBUS_SQLITE_JOURNAL=BOGUS`): with physical `Close` blocked, the
+  failed `Open` does not return and restore.lock stays held. After release
+  it returns the journal error, the lock is free and live=0.
+- `event_64323_connector_test.go::TestEvent64323Ordinal013ConnectorPreservesInstalledSQLiteCapabilities`:
+  a connection hook registered on modernc observes `busy_timeout=<configured>`
+  and `synchronous=3` at connection creation. The tracked connection
+  implements every optional interface listed above and stays the
+  resetter+validator variant.
+- `::TestEvent64323Ordinal013ConnectorFallbackMatchesDatabaseSQL/{minimal,execer,resetter,validator,both}`:
+  for drivers lacking optional interfaces, the observable results of
+  exec/prepare fallback, named-parameter errors, read-only and serializable
+  begin errors, begin/commit, ping, the reset/validator interface set and the
+  driver call log all match plain `sql.Open`.
+- `::TestEvent64323Ordinal013TrackerCountsPhysicalConnectionsOnce`: a failed
+  open is not counted, a repeated `Close` is released once, `Connect` during
+  shutdown returns `ErrStoreClosed` without calling the driver, and shutdown
+  waits for the last physical close.
+
+Discrimination (temporary source mutations, each reverted and checked
+byte-identical before commit): restoring background-context `Exec`/`QueryRow`
+fails all four ordinal 8 cases at about 38 s ("cancellation did not reach the
+SQLite statement"). Removing the driver-completion wait fails the ordinal 9
+borrower case ("Commit retired the borrower while the driver rollback was
+still running: sql: transaction has already been committed or rolled back").
+Reinstating `Stats().OpenConnections` polling makes Close hang after physical
+closure ("pool still reports 8 open"). Counting a connection only after a
+successful `Connect` lets Close return while the opener's `Connect` is still
+in progress. The idle-close, startup-error and pooling cases also pass
+against the old code; they guard the new barrier against regressions rather
+than reproduce the old bug.
+
+Scoped checks (SQLite 3.51.3, `AGENTBUS_WORKSPACE`/`PYTHONPATH` unset):
+services.yaml `test_go` (uncached `go test -race -count=1 -timeout=180s ./...`
+with `AGENTBUS_INBOX_TEST_PYTHON`) passed in every package. A verbose
+store/worker race run had 125 PASS lines, no SKIP or FAIL, and included
+`TestPythonInboxCaptureWithGoPublisher` and
+`TestPythonCaptureInstallFailureKeepsStartupAtomic/{MEMORY,OFF}`.
+`-race -count=3 -run 'TestEvent64323|TestDirection64297'` passed. After
+rebuilding `go-core/bin/agentbus-go-worker`, the focused Python gate passed
+80, 2074 deselected. `gofmt` and `go vet ./internal/store` reported nothing
+for the changed files, and both diff whitespace checks are clean. No Python
+changed, so Ruff was not rerun. Full pytest and the final CodeRabbit review
+remain final-candidate work.
