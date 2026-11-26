@@ -121,7 +121,7 @@ def enqueue_wake(path: Path, body: dict[str, Any]) -> None:
         try:
             os.link(temporary, destination)
         except FileExistsError:
-            if _event_id(json.loads(destination.read_text(encoding="utf-8"))) != eid:
+            if _event_id(json.loads(destination.read_text(encoding="utf-8"), parse_constant=reject_json_constant)) != eid:
                 raise ValueError(f"corrupt wake mailbox entry {destination}")
         sync_directory(directory)
     finally:
@@ -249,7 +249,8 @@ def read_mailbox(
                     continue
                 raw = entry.read_bytes()
                 if hashlib.sha256(raw).hexdigest() != quarantined[1]:
-                    raise ValueError(f"corrupt wake quarantine {entry}")
+                    log.error("damaged wake quarantine retained: %s", entry)
+                    continue
                 _sync_quarantine(entry)
                 ensure_directory(marker.parent)
                 write_synced_json(marker, state)
@@ -282,7 +283,8 @@ def read_mailbox(
                     # under a quarantine name derived from the stale read.
                     continue
                 if destination.exists() and destination.read_bytes() != raw:
-                    raise ValueError(f"conflicting wake quarantine {destination}")
+                    log.error("conflicting wake quarantine retained: %s", destination)
+                    continue
                 os.replace(entry, destination)
                 log.error(
                     "wake mailbox corruption quarantined: %s -> %s", entry, destination,
@@ -304,7 +306,7 @@ def read_mailbox(
 
 
 def _sync_quarantine(path: Path) -> None:
-    with path.open("rb") as stream:
+    with path.open("r+b" if os.name == "nt" else "rb") as stream:
         os.fsync(stream.fileno())
     sync_directory(path.parent)
 

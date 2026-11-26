@@ -300,8 +300,6 @@ def _validate_restore_preflight(
     if any((state / name).exists() or (state / name).is_symlink()
            for name in (".rollback.staging", ".rollback")):
         raise ValueError("rollback artifacts already exist; move or archive them before restore")
-    if (state / "events.db").is_symlink():
-        raise ValueError("events database must not be a symlink")
     events = (state / "events.db").resolve(strict=True)
     inbox = Path(inbox_path).resolve(strict=True)
     if not events.is_relative_to(workspace):
@@ -1016,7 +1014,10 @@ def _completed_resume(workspace: Path, wait, journal: dict) -> bool:
     for archive in archives:
         if archive.is_symlink() or not archive.resolve().is_relative_to(state / "quarantine"):
             raise ValueError("invalid runner checkpoint archive")
-        manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+        manifest_path = archive / "manifest.json"
+        if not manifest_path.exists() and not any(archive.iterdir()):
+            continue  # An interrupted archive allocation has no checkpoints yet.
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         for index, entry in enumerate(manifest["paths"]):
             candidates.append((archive / str(index) / "turn.json", entry["sha256"]))
     for path, digest in candidates:
@@ -1034,13 +1035,33 @@ def _completed_resume(workspace: Path, wait, journal: dict) -> bool:
             payload = wake.payload if isinstance(wake.payload, dict) else {}
             action = payload.get("action")
             action = action if isinstance(action, dict) else {}
+            resume = payload.get("resume")
+            resume = resume if isinstance(resume, dict) else {}
+            nested = raw.get("wake")
+            nested = nested if isinstance(nested, dict) else {}
+            nested_payload = nested.get("payload")
+            nested_payload = nested_payload if isinstance(nested_payload, dict) else {}
+            nested_resume = nested_payload.get("resume")
+            nested_resume = nested_resume if isinstance(nested_resume, dict) else {}
             if (saved.get("workspace_id") == workspace_id
                     and saved.get("runner_id") == wait.runner_id
                     and type(wake.event_id) is int and wake.event_id == wait.resume_event_id
-                    and (raw.get("wait_id") == wait.wait_id or action.get("wait_id") == wait.wait_id)
+                    and wait.wait_id in (raw.get("wait_id"), action.get("wait_id"), resume.get("wait_id"),
+                                         nested.get("wait_id"), nested_resume.get("wait_id"))
                     and saved.get("wake_digest") == _wake_digest(wake)
                     and isinstance(result, dict) and isinstance(result.get("summary"), str)
                     and result.get("status") in {"ok", "error", "suspended"}):
+                if result["status"] == "suspended":
+                    from agentbus.runner.wait_store import WaitStore
+
+                    detail = result.get("detail")
+                    await_data = detail.get("await") if isinstance(detail, dict) else None
+                    child_id = await_data.get("wait_id") if isinstance(await_data, dict) else None
+                    if not isinstance(child_id, str):
+                        continue
+                    child = WaitStore(workspace).load(child_id)
+                    if child is None or child.runner_id != wait.runner_id or child.origin_event_id != wake.event_id:
+                        continue
                 return True
         except (KeyError, TypeError, ValueError, RecursionError):
             continue
@@ -1068,9 +1089,23 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
                 continue
             changed = False
             if current.status in ("fulfilled", "timeout", "fulfilling") and current.resume_event_id is not None:
-                exists = connection.execute(
-                    "SELECT 1 FROM events WHERE event_id=?", (current.resume_event_id,)
+                row = connection.execute(
+                    "SELECT producer_id, payload FROM events WHERE event_id=?", (current.resume_event_id,)
                 ).fetchone()
+                exists = False
+                if row is not None:
+                    try:
+                        payload = json.loads(row[1])
+                        resume = payload.get("resume") if isinstance(payload, dict) else None
+                        exists = (row[0] == "agentbus" and payload.get("to") == current.producer_id
+                                  and isinstance(resume, dict)
+                                  and resume.get("wait_id") == current.wait_id
+                                  and resume.get("chain_key") == current.chain_key
+                                  and resume.get("origin_event_id") == current.origin_event_id
+                                  and (current.fulfilled_by is None
+                                       or resume.get("fulfilled_by") == current.fulfilled_by))
+                    except (TypeError, ValueError):
+                        pass
                 completed = not exists and _completed_resume(workspace, current, journal)
                 if completed and current.status == "fulfilling":
                     current.status = "timeout" if current.claim_resume_status == "timeout" else "fulfilled"
@@ -1339,8 +1374,6 @@ def recover_interrupted_restore(
                 raise ValueError("invalid restore journal")
         except (ValueError, UnicodeError) as exc:
             _mark_restore_corrupt(state, "invalid restore journal", None, [str(exc)])
-        if (state / "events.db").is_symlink():
-            _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events database is a symlink"])
         events = (state / "events.db").resolve()
         inbox = Path(journal["inbox_path"]).resolve()
         if not events.is_relative_to(workspace):

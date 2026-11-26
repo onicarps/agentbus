@@ -1552,17 +1552,21 @@ class EventStore:
     def poll(self, topic: str, since_id: int = 0, limit: int = 50) -> dict:
         self.expire_pending()
         self.expire_sla_breaches(_defer_notice_errors=True)
-        rows = self._conn.execute(
-            """
-            SELECT *, (sla_cleared=0 AND sla_deadline IS NOT NULL AND sla_deadline < ?) AS sla_expired
-            FROM events
-            WHERE topic = ? AND event_id > ? AND status = ?
-            ORDER BY event_id ASC
-            LIMIT ?
-            """,
-            (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-             topic, since_id, STATUS_PUBLISHED, limit + 1),
-        ).fetchall()
+        ids = [row[0] for row in self._conn.execute(
+            "SELECT event_id FROM events WHERE topic = ? AND event_id > ? AND status = ? "
+            "ORDER BY event_id ASC LIMIT ?", (topic, since_id, STATUS_PUBLISHED, limit + 1),
+        )]
+        has_more = len(ids) > limit
+        page_ids = ids[:limit]
+        rows = []
+        if page_ids:
+            placeholders = ",".join("?" for _ in page_ids)
+            rows = self._conn.execute(
+                f"SELECT *, (sla_cleared=0 AND sla_deadline IS NOT NULL AND sla_deadline < ?) "
+                f"AS sla_expired FROM events WHERE topic = ? AND status = ? "
+                f"AND event_id IN ({placeholders}) ORDER BY event_id ASC",
+                (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), topic, STATUS_PUBLISHED, *page_ids),
+            ).fetchall()
         authoritative = self._authoritative_events_from_rows(rows)
         visible_ids = {event.event_id for event in authoritative}
         # A failed timeout publication leaves a reversible visibility decision:
@@ -1574,9 +1578,8 @@ class EventStore:
             if row["sla_expired"] and row["event_id"] in visible_ids:
                 visibility_barrier = row["event_id"]
                 rows = rows[:index]
+                has_more = False
                 break
-        has_more = len(rows) > limit
-        rows = rows[:limit]
         page_ids = {row["event_id"] for row in rows}
         events = [event.to_dict() for event in authoritative if event.event_id in page_ids]
         # Advance past filtered tampered rows; otherwise protected consumers can
@@ -1905,6 +1908,13 @@ class EventStore:
         after it must be fully chained. Numeric ID gaps are diagnostic only:
         SQLite reservations and restore high-water marks can legitimately skip IDs.
         """
+        self._conn.execute("SAVEPOINT verify_chain_snapshot")
+        try:
+            return self._verify_chain_snapshot(since_checkpoint=since_checkpoint)
+        finally:
+            self._conn.execute("RELEASE SAVEPOINT verify_chain_snapshot")
+
+    def _verify_chain_snapshot(self, *, since_checkpoint: bool) -> dict:
         checkpoint_id = int(self._meta("checkpoint_event_id") or 0)
         checkpoint_hash = self._meta("checkpoint_hash") or GENESIS_HASH
         legacy_checkpoint = self._meta("checkpoint_legacy") == "1"

@@ -69,6 +69,9 @@ def _ensure_workspace_id_locked(workspace: Path, *, preferred: str | None) -> st
             if os.path.exists(name):
                 os.unlink(name)
             if marker.exists():
+                from agentbus.task_backup import _fsync_directory
+
+                _fsync_directory(state)
                 marker.unlink()
     try:
         fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))

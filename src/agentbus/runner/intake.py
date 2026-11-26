@@ -227,14 +227,15 @@ def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
             pending.setdefault(env.event_id, env)
     # Legacy-only audit-mode synthetic wakes retain their original compatibility.
     try:
-        if not stat.S_ISREG(path.lstat().st_mode):
+        if not stat.S_ISREG(path.stat().st_mode):
+            logging.getLogger("agentbus.runner").error("legacy wake is not a regular file: %s", path)
             return [pending[eid] for eid in sorted(pending)]
         body = path.read_bytes()
     except FileNotFoundError:
         legacy = None
     except OSError as exc:
         logging.getLogger("agentbus.runner").error(
-            "legacy wake is unreadable; durable mailbox retained: %s (%s)", path, type(exc).__name__,
+            "legacy wake is unreadable; durable mailbox retained: %s (%s: %s)", path, type(exc).__name__, exc,
         )
         legacy = None
     else:

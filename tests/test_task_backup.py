@@ -1682,7 +1682,8 @@ def test_restore_reconciles_erased_wait_resumes(tmp_path):
         waits.save(wait)
     waits.set_cursor(event.event_id + 10)
     task_backup._reconcile_runner_checkpoints(tmp_path, {})
-    assert waits.load("survives").status == "fulfilled"
+    # The surviving event is ordinary work, not this wait's resume.
+    assert waits.load("survives").status == "pending"
     recovered = waits.load("erased")
     assert recovered.status == "pending"
     assert recovered.resume_event_id is None and not recovered.resume_published and not recovered.intake_delivered

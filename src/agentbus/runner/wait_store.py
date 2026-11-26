@@ -615,7 +615,7 @@ class WaitStore:
         if wait.is_fulfilling:
             from agentbus.wake_mailbox import sync_directory
 
-            with path.open("rb") as stream:
+            with path.open("r+b") as stream:
                 os.fsync(stream.fileno())
             sync_directory(path.parent)
             return wait
