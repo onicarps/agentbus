@@ -794,8 +794,12 @@ from agentbus import restore_lock
 queue, ready, done = (Path(p) for p in sys.argv[1:4])
 real_lock = restore_lock._lock
 def signal_lock(*args, **kwargs):
-    ready.write_text("ready")
-    return real_lock(*args, **kwargs)
+    try:
+        return real_lock(*args, **kwargs)
+    except OSError as exc:
+        if restore_lock._is_lock_contention(exc):
+            ready.write_text("ready")
+        raise
 restore_lock._lock = signal_lock
 _append_resume_queue(queue, {"event_id": 77, "target": "subprocess-writer"})
 done.write_text("done")
@@ -876,8 +880,12 @@ def test_ord_045_ingress_and_wait_writers_share_resume_lock(tmp_path, monkeypatc
         original_lock = restore_lock._lock
 
         def signal_lock(fd, **kwargs):
-            attempted.set()
-            return original_lock(fd, **kwargs)
+            try:
+                return original_lock(fd, **kwargs)
+            except OSError as exc:
+                if restore_lock._is_lock_contention(exc):
+                    attempted.set()
+                raise
 
         monkeypatch.setattr(restore_lock, "_lock", signal_lock)
         posted: dict = {}

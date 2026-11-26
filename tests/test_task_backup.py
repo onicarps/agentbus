@@ -1663,3 +1663,27 @@ def test_swapped_recovery_rejects_changed_database_before_reconciliation(tmp_pat
         task_backup.recover_interrupted_restore(tmp_path, inbox_path)
     assert not called
     assert (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists()
+
+
+def test_restore_reconciles_erased_wait_resumes(tmp_path):
+    from agentbus import task_backup
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+    from agentbus.store import EventStore
+
+    with EventStore(tmp_path) as events:
+        event, _ = events.publish(topic="okf/handoff", producer_id="alice", schema_version="1.0", payload={"from": "alice", "to": "bob", "summary": "test"})
+    waits = WaitStore(tmp_path)
+    for name, resume_id in (("survives", event.event_id), ("erased", event.event_id + 10)):
+        wait = waits.create(runner_id="runner", producer_id="bob", chain_key="1", origin_event_id=event.event_id,
+                            predicate=WaitPredicate(), wait_id=name, scan_from_event_id=event.event_id + 10)
+        wait.status = "fulfilled"
+        wait.resume_event_id = resume_id
+        wait.resume_published = wait.intake_delivered = True
+        waits.save(wait)
+    waits.set_cursor(event.event_id + 10)
+    task_backup._reconcile_runner_checkpoints(tmp_path, {})
+    assert waits.load("survives").status == "fulfilled"
+    recovered = waits.load("erased")
+    assert recovered.status == "pending"
+    assert recovered.resume_event_id is None and not recovered.resume_published and not recovered.intake_delivered
+    assert recovered.scan_from_event_id == waits.get_cursor() == event.event_id

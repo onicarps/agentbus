@@ -38,39 +38,27 @@ def test_workspace_id_retry_requires_directory_sync(tmp_path, monkeypatch):
     sync(target.parent)
 
 
-def test_concurrent_workspace_id_reader_rejects_transient_link_then_syncs(tmp_path, monkeypatch):
-    linked, release = threading.Event(), threading.Event()
-    link = workspace_identity.os.link
-    sync = task_backup._fsync_directory
-    synced = []
+def test_concurrent_workspace_id_readers_share_published_identity(tmp_path, monkeypatch):
+    from agentbus import task_shadow
 
-    def pause_after_link(source, target):
-        link(source, target)
-        linked.set()
+    published, release = threading.Event(), threading.Event()
+    publish = task_shadow._publish_noreplace
+
+    def pause_after_publish(source, target):
+        publish(source, target)
+        published.set()
         assert release.wait(10)
 
-    def observe(directory):
-        sync(directory)
-        synced.append((threading.current_thread().name, directory))
-
-    monkeypatch.setattr(workspace_identity.os, "link", pause_after_link)
-    monkeypatch.setattr(task_backup, "_fsync_directory", observe)
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    monkeypatch.setattr(task_shadow, "_publish_noreplace", pause_after_publish)
+    with ThreadPoolExecutor(max_workers=2) as pool:
         creator = pool.submit(workspace_identity.ensure_workspace_id, tmp_path)
         try:
-            assert linked.wait(10)
-            # The published inode still has two names until its creator
-            # unlinks the temporary name; never trust a multi-link identity.
-            with pytest.raises(ValueError, match="private regular file"):
-                workspace_identity.ensure_workspace_id(tmp_path)
+            assert published.wait(10)
+            reader = pool.submit(workspace_identity.ensure_workspace_id, tmp_path)
         finally:
             release.set()
-        winner = creator.result(timeout=10)
-    assert workspace_identity.ensure_workspace_id(tmp_path) == winner
-    assert len(synced) == 4
-    assert synced[2][0] == synced[3][0] == threading.current_thread().name
-    assert synced[2][1] == tmp_path / ".agentbus"
-    assert synced[3][1] == tmp_path
+        assert reader.result(timeout=10) == creator.result(timeout=10)
+    assert (tmp_path / ".agentbus" / "workspace_id").stat().st_nlink == 1
 
 
 @pytest.mark.parametrize("active", [10, 2000])
@@ -358,3 +346,22 @@ def test_parity_accepts_post_delivery_source_timeout(tmp_path, signed_handoff):
             store._conn.execute("DELETE FROM events WHERE event_id=?", (event.event_id,))
             store._conn.execute("INSERT OR IGNORE INTO inbox_outbox_terminal(event_id,recipient,status) VALUES (?,?,'TIMEOUT_FAILED')", (event.event_id, "codex"))
             assert not verify_inbox_shadow_parity(store._conn, inbox._conn).state_divergence
+
+
+def test_workspace_id_fallback_and_permanent_hardlink_rejection(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    from agentbus import task_shadow
+
+    def unsupported(source, target):
+        raise OSError(errno.ENOTSUP, "unsupported")
+
+    monkeypatch.setattr(task_shadow, "_publish_noreplace", unsupported)
+    value = workspace_identity.ensure_workspace_id(tmp_path)
+    target = tmp_path / ".agentbus" / "workspace_id"
+    assert target.stat().st_nlink == 1
+    assert workspace_identity.ensure_workspace_id(tmp_path) == value
+    os.link(target, tmp_path / "extra-link")
+    with pytest.raises(ValueError, match="private regular file"):
+        workspace_identity.ensure_workspace_id(tmp_path)

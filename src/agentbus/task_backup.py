@@ -993,6 +993,45 @@ def _checkpoint_quarantine_dir(state: Path) -> Path:
     return directory
 
 
+def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection) -> None:
+    """Reopen resume records erased by restoring an older event snapshot."""
+    from agentbus.runner.wait_store import WaitStore
+    from agentbus.wake_mailbox import write_synced_json
+    from agentbus.wake_queue import _resume_lock
+
+    waits = WaitStore(workspace)
+    if not waits.waits_dir.is_dir():
+        return
+    latest = connection.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0]
+    for wait in waits.list_waits(status=None):
+        path = waits.path_for(wait.wait_id)
+        with _resume_lock(path, suffix=".lock"):
+            current = waits.load(wait.wait_id)
+            if current is None:
+                continue
+            changed = False
+            if current.status in ("fulfilled", "timeout", "fulfilling") and current.resume_event_id is not None:
+                exists = connection.execute(
+                    "SELECT 1 FROM events WHERE event_id=?", (current.resume_event_id,)
+                ).fetchone()
+                if not exists:
+                    current.status = "pending"
+                    current.fulfilled_by = None
+                    current.claim_resume_status = ""
+                    current.claim_reason = ""
+                    current.resume_event_id = None
+                    current.resume_published = False
+                    current.intake_delivered = False
+                    changed = True
+            if current.status == "pending" and current.scan_from_event_id > latest:
+                current.scan_from_event_id = latest
+                changed = True
+            if changed:
+                write_synced_json(path, current.to_dict())
+    if waits.get_cursor() > latest:
+        write_synced_json(waits.cursor_path, {"last_seen_event_id": latest})
+
+
 def _reconcile_runner_checkpoints(workspace: Path, journal: dict) -> None:
     """Project only exact restored event outcomes; keep the archive as evidence."""
     from agentbus.runner.intake import _payload_fields
@@ -1001,6 +1040,8 @@ def _reconcile_runner_checkpoints(workspace: Path, journal: dict) -> None:
     from agentbus.store import EventStore
     from agentbus.wake_mailbox import write_synced_json
 
+    with closing(_connect(workspace / ".agentbus/events.db")) as connection:
+        _reconcile_restored_waits(workspace, connection)
     name = journal.get("runner_checkpoint_archive")
     if not name:
         return

@@ -17,6 +17,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -65,27 +66,57 @@ def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
     if workspace is not None and not path.resolve().is_relative_to(Path(workspace).resolve()):
         raise ValueError("shadow inbox path is outside the selected workspace")
     ensure_directory(path.parent)
-    if path.exists() or path.is_symlink():
-        raise ValueError("shadow inbox path must not exist prior to initialization")
-    # Keep SQLite sidecars and the initialization lock private too. Closing
-    # before publication checkpoints the WAL. An atomic no-replace move leaves
-    # a usable single-link DB even if the process dies immediately afterward.
-    with tempfile.TemporaryDirectory(prefix=f".{path.name}.init-", dir=path.parent) as directory:
-        staged = Path(directory) / path.name
-        with TaskInbox(staged, workspace=workspace) as inbox:
-            def mark() -> None:
-                if inbox._conn.execute("SELECT 1 FROM task_inbox LIMIT 1").fetchone():
-                    raise ValueError("shadow initialization requires an empty inbox")
-                inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_shadow_mode (singleton INTEGER PRIMARY KEY CHECK(singleton=1))")
-                inbox._conn.execute("INSERT OR IGNORE INTO task_shadow_mode VALUES (1)")
-            inbox._write(mark)
-            inbox._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            inbox._conn.execute("PRAGMA journal_mode=DELETE")
-        try:
-            _publish_noreplace(staged, path)
+    from agentbus.wake_mailbox import write_synced_json
+    from agentbus.wake_queue import _resume_lock
+
+    marker = path.with_name(f".{path.name}.init.pending.json")
+    with _resume_lock(path, suffix=".init.lock"):
+        if path.exists() or path.is_symlink():
+            if not marker.is_file() or marker.is_symlink() or path.is_symlink():
+                raise ValueError("shadow inbox path must not exist prior to initialization")
+            try:
+                token = json.loads(marker.read_text(encoding="utf-8"))["token"]
+                info = path.stat()
+                if info.st_nlink != 1:
+                    raise ValueError("unsafe shadow inbox")
+                with sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True) as conn:
+                    row = conn.execute("SELECT token FROM task_shadow_initialization").fetchone()
+                if not isinstance(token, str) or row != (token,):
+                    raise ValueError("shadow initialization token mismatch")
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+                raise ValueError("shadow inbox path must not exist prior to initialization") from exc
             sync_directory(path.parent)
-        except FileExistsError as exc:
-            raise ValueError("shadow inbox path must not exist prior to initialization") from exc
+            marker.unlink()
+            sync_directory(path.parent)
+            return
+        if marker.exists() or marker.is_symlink():
+            marker.unlink()
+            sync_directory(path.parent)
+        token = uuid.uuid4().hex
+        with tempfile.TemporaryDirectory(prefix=f".{path.name}.init-", dir=path.parent) as directory:
+            staged = Path(directory) / path.name
+            with TaskInbox(staged, workspace=workspace) as inbox:
+                def mark() -> None:
+                    if inbox._conn.execute("SELECT 1 FROM task_inbox LIMIT 1").fetchone():
+                        raise ValueError("shadow initialization requires an empty inbox")
+                    inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_shadow_mode (singleton INTEGER PRIMARY KEY CHECK(singleton=1))")
+                    inbox._conn.execute("INSERT OR IGNORE INTO task_shadow_mode VALUES (1)")
+                    inbox._conn.execute("CREATE TABLE task_shadow_initialization (token TEXT NOT NULL)")
+                    inbox._conn.execute("INSERT INTO task_shadow_initialization VALUES (?)", (token,))
+                inbox._write(mark)
+                inbox._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                inbox._conn.execute("PRAGMA journal_mode=DELETE")
+            write_synced_json(marker, {"token": token})
+            try:
+                _publish_noreplace(staged, path)
+            except FileExistsError as exc:
+                marker.unlink()
+                sync_directory(path.parent)
+                raise ValueError("shadow inbox path must not exist prior to initialization") from exc
+            sync_directory(path.parent)
+            marker.unlink()
+            sync_directory(path.parent)
+
 
 
 def verify_inbox_shadow_parity(

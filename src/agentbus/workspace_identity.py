@@ -10,7 +10,17 @@ from pathlib import Path
 
 
 def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str:
+    from agentbus.wake_queue import _resume_lock
+
+    state = workspace / ".agentbus"
+    state.mkdir(parents=True, exist_ok=True)
+    with _resume_lock(state / "workspace_id", suffix=".init.lock"):
+        return _ensure_workspace_id_locked(workspace, preferred=preferred)
+
+
+def _ensure_workspace_id_locked(workspace: Path, *, preferred: str | None) -> str:
     from agentbus.identity import configured, load_trust_state
+    from agentbus.task_shadow import _publish_noreplace
 
     if preferred is not None:
         try:
@@ -38,11 +48,18 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
                 stream.flush()
                 os.fsync(stream.fileno())
             try:
-                os.link(name, target)
+                try:
+                    _publish_noreplace(Path(name), target)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOTSUP, errno.ENOSYS, errno.EINVAL):
+                        raise
+                    # Serialize observers around the fallback link and unlink.
+                    os.link(name, target)
             except FileExistsError:
                 pass
         finally:
-            os.unlink(name)
+            if os.path.exists(name):
+                os.unlink(name)
     try:
         fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as exc:

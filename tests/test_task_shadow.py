@@ -61,21 +61,15 @@ def test_shadow_publication_loses_race_without_overwriting_winner(tmp_path, monk
 
     path = tmp_path / "shadow.db"
     link = task_shadow._publish_noreplace
-    def racing_link(source, target):
-        initialize_shadow(path)
-        with TaskInbox(path) as winner:
-            winner.enqueue(1, "codex", {"winner": True})
-        return link(source, target)
-    # The winner runs with the original primitive, not the injected race.
     def publish(source, target):
-        monkeypatch.setattr(task_shadow, "_publish_noreplace", link)
-        return racing_link(source, target)
+        if target == path:
+            path.write_bytes(b"unrelated winner")
+        return link(source, target)
+
     monkeypatch.setattr(task_shadow, "_publish_noreplace", publish)
     with pytest.raises(ValueError, match="must not exist"):
         initialize_shadow(path)
-    with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("SELECT * FROM task_shadow_mode").fetchone()
-        assert json.loads(inbox._conn.execute("SELECT envelope_json FROM task_inbox WHERE event_id=1").fetchone()[0]) == {"winner": True}
+    assert path.read_bytes() == b"unrelated winner"
     assert path.stat().st_nlink == 1
     assert not list(tmp_path.glob(".shadow.db.init-*"))
 
@@ -95,7 +89,7 @@ def test_shadow_failure_removes_private_database_and_sidecars(tmp_path, monkeypa
     monkeypatch.setattr(task_shadow.TaskInbox, "_write", write)
     with pytest.raises(RuntimeError, match="initialization interrupted"):
         initialize_shadow(tmp_path / "shadow.db")
-    assert list(tmp_path.iterdir()) == []
+    assert [p.name for p in tmp_path.iterdir()] == ["shadow.db.init.lock"]
 
 
 def test_shadow_refuses_unsupported_atomic_publication_without_fallback(tmp_path, monkeypatch):
@@ -313,3 +307,25 @@ def test_shadow_matches_sqlite_json_and_whitespace(tmp_path: Path, signed_handof
             )] == expected
     finally:
         store.close()
+
+
+def test_shadow_recovers_failed_publication_directory_sync(tmp_path, monkeypatch):
+    from agentbus import task_shadow
+
+    path = tmp_path / "recover.db"
+    sync = task_shadow.sync_directory
+    calls = []
+
+    def interrupted(directory):
+        calls.append(directory)
+        if path.exists() and len(calls) == 1:
+            raise OSError("interrupted sync")
+        sync(directory)
+
+    monkeypatch.setattr(task_shadow, "sync_directory", interrupted)
+    with pytest.raises(OSError, match="interrupted sync"):
+        initialize_shadow(path)
+    assert path.exists()
+    initialize_shadow(path)
+    with pytest.raises(ValueError, match="must not exist"):
+        initialize_shadow(path)
