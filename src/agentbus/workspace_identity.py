@@ -1,6 +1,7 @@
 """Persistent workspace identifier shared by backup and identity bootstrap."""
 
 import os
+import errno
 import json
 import stat
 import tempfile
@@ -24,7 +25,7 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
     target = state / "workspace_id"
     if (state / "workspace_id_reconciliation.pending.json").exists():
         raise ValueError("workspace identity reconciliation interrupted; rerun doctor --reconcile-workspace-id")
-    if not target.exists():
+    if not target.exists() and not target.is_symlink():
         value = preferred if preferred is not None else trusted or str(uuid.uuid4())
         try:
             uuid.UUID(value)
@@ -42,7 +43,17 @@ def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str
                 pass
         finally:
             os.unlink(name)
-    value = target.read_text(encoding="utf-8").strip()
+    try:
+        fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise ValueError("workspace identity must be a private regular file") from exc
+        raise
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("workspace identity must be a private regular file")
+        value = stream.read().strip()
     try:
         uuid.UUID(value)
     except (ValueError, TypeError, AttributeError):
@@ -114,6 +125,8 @@ def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
                     raise ValueError("workspace identity changed during reconciliation")
                 if cursor_path.exists():
                     Cursor.load(cursor_path, expected_signed_id)
+                elif journal.get("cursor_before") is not None:
+                    raise ValueError("PostHog cursor disappeared during reconciliation")
                 _fsync_directory(state)
                 return {"workspace_id": expected_signed_id, "legacy_workspace_id": expected_legacy_id,
                         "cursor_preserved": True, "audit": str(audit)}

@@ -216,7 +216,8 @@ class EventStore:
 
         windows = _sqlite_windows_defaults()
         override = (os.environ.get("AGENTBUS_SQLITE_JOURNAL") or "").strip().upper()
-        if override in _JOURNAL_MODES:
+        explicit_journal = override in _JOURNAL_MODES
+        if explicit_journal:
             journal = override
         elif windows:
             journal = "MEMORY"
@@ -252,7 +253,10 @@ class EventStore:
             if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 raise
             actual = self._conn.execute("PRAGMA journal_mode").fetchone()[0]
-            if actual.lower() != "wal":
+            if not (isinstance(actual, str) and (
+                    actual.upper() == journal or
+                    (not explicit_journal and journal == "WAL"
+                     and actual.upper() in {"WAL", "DELETE", "TRUNCATE", "PERSIST"}))):
                 raise
         if not isinstance(actual, str) or actual.upper() not in _JOURNAL_MODES:
             raise RuntimeError(f"Invalid SQLite journal mode: {actual!r}")

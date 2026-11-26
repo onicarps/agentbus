@@ -38,7 +38,7 @@ def test_workspace_id_retry_requires_directory_sync(tmp_path, monkeypatch):
     sync(target.parent)
 
 
-def test_concurrent_workspace_id_reader_syncs_winning_link(tmp_path, monkeypatch):
+def test_concurrent_workspace_id_reader_rejects_transient_link_then_syncs(tmp_path, monkeypatch):
     linked, release = threading.Event(), threading.Event()
     link = workspace_identity.os.link
     sync = task_backup._fsync_directory
@@ -59,16 +59,16 @@ def test_concurrent_workspace_id_reader_syncs_winning_link(tmp_path, monkeypatch
         creator = pool.submit(workspace_identity.ensure_workspace_id, tmp_path)
         try:
             assert linked.wait(10)
-            winner = workspace_identity.ensure_workspace_id(tmp_path)
-            assert synced == [
-                (threading.current_thread().name, tmp_path / ".agentbus"),
-                (threading.current_thread().name, tmp_path),
-            ]
+            # The published inode still has two names until its creator
+            # unlinks the temporary name; never trust a multi-link identity.
+            with pytest.raises(ValueError, match="private regular file"):
+                workspace_identity.ensure_workspace_id(tmp_path)
         finally:
             release.set()
-        assert creator.result(timeout=10) == winner
+        winner = creator.result(timeout=10)
+    assert workspace_identity.ensure_workspace_id(tmp_path) == winner
     assert len(synced) == 4
-    assert synced[2][0] == synced[3][0]
+    assert synced[2][0] == synced[3][0] == threading.current_thread().name
     assert synced[2][1] == tmp_path / ".agentbus"
     assert synced[3][1] == tmp_path
 

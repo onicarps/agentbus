@@ -100,8 +100,12 @@ def deliver_resume_intake(
             paths.append(runtime_path)
     for path in paths:
         if hint.get("mode") == "wake_file":
-            preserve_legacy_wake(path)
             enqueue_wake(path, wake_body)
+            try:
+                preserve_legacy_wake(path)
+            except Exception:  # noqa: BLE001 — primary delivery must survive legacy errors
+                log.exception("legacy wake preservation failed for %s", path)
+                continue
         write_synced_json(path, wake_body)
 
     # Append queue record when runtime known (webhook_queue runners)
@@ -144,6 +148,7 @@ def _append_resume_queue(path: Path, record: dict[str, Any]) -> None:
         path,
         record,
         matches=lambda item: item.get("event_id") == event_id and item.get("target") == target,
+        indexed_identity=True,
     )
 
 

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 
 from agentbus.identity import configured as identity_configured, load_trust_state
 from agentbus.runner.types import WakeEnvelope
+from agentbus.wake_queue import _resume_lock
 from agentbus.wake_mailbox import ensure_directory, positive_int64, quarantine_legacy_wake, read_mailbox, reject_json_constant, sync_directory
 
 if TYPE_CHECKING:
@@ -22,6 +23,12 @@ _STRICT_DONE_ID = re.compile(rb"[0-9]+")
 
 
 def load_done_ids(path: Path, *, strict: bool = False) -> set[int]:
+    ensure_directory(path.parent)
+    with _resume_lock(path, suffix=".lock"):
+        return _load_done_ids_locked(path, strict=strict)
+
+
+def _load_done_ids_locked(path: Path, *, strict: bool) -> set[int]:
     if not path.exists():
         return set()
     done: set[int] = set()
@@ -62,11 +69,12 @@ def load_done_ids(path: Path, *, strict: bool = False) -> set[int]:
 
 def append_done_id(path: Path, event_id: int) -> None:
     ensure_directory(path.parent)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(f"{event_id}\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    sync_directory(path.parent)
+    with _resume_lock(path, suffix=".lock"):
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{event_id}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        sync_directory(path.parent)
 
 
 def _payload_fields(payload: dict[str, Any] | None) -> tuple[str, str, str]:

@@ -25,6 +25,7 @@ from agentbus.identity import (
     verify_wake_capability,
 )
 from agentbus.store import EventStore
+from agentbus.wake_mailbox import ensure_directory
 from agentbus.wake_queue import append_resume_record, repair_resume_queue
 
 log = logging.getLogger("agentbus.wake_ingress")
@@ -51,7 +52,7 @@ class IngressStore:
         self.workspace = workspace
         self.runtime = runtime
         self.dir = workspace / ".agentbus" / "ingress"
-        self.dir.mkdir(parents=True, exist_ok=True)
+        ensure_directory(self.dir)
         self.queue_path = self.dir / f"{runtime}_wake_queue.jsonl"
         self.db_path = self.dir / f"{runtime}_seen.db"
         self._lock = threading.Lock()
@@ -90,6 +91,7 @@ class IngressStore:
                 self.queue_path,
                 record,
                 matches=lambda item: item.get("event_id") == event_id and item.get("target") == target,
+                indexed_identity=True,
             )
             try:
                 self._conn.execute(
@@ -100,6 +102,9 @@ class IngressStore:
             except sqlite3.IntegrityError:
                 self._conn.rollback()
                 return False
+            except sqlite3.Error:
+                self._conn.rollback()
+                raise
             return appended
 
     def queue_depth(self) -> int:

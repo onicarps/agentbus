@@ -111,9 +111,9 @@ def test_resume_quarantines_malformed_legacy_then_delivers(tmp_path):
     assert b"{truncated" in [p.read_bytes() for p in wake_path(tmp_path).parent.glob("*.invalid-*")]
 
 
-def test_failed_legacy_quarantine_keeps_wait_fulfilling_until_durable_retry(tmp_path, monkeypatch):
+def test_failed_legacy_quarantine_does_not_block_durable_resume(tmp_path, monkeypatch):
     from agentbus.runner.wait_store import WaitStore
-    from agentbus.runner.wait_tick import fulfill_wait, tick_waits
+    from agentbus.runner.wait_tick import fulfill_wait
 
     cfg = setup(tmp_path)
     origin = publish(tmp_path, "origin")
@@ -130,15 +130,11 @@ def test_failed_legacy_quarantine_keeps_wait_fulfilling_until_durable_retry(tmp_
             raise OSError("quarantine storage unavailable")
         with monkeypatch.context() as patch:
             patch.setattr("agentbus.wake_mailbox.quarantine_legacy_wake", blocked)
-            with pytest.raises(OSError, match="quarantine storage"):
-                fulfill_wait(tmp_path, store, waits, wait, fulfilled_by=origin, status="ok", reason="matched")
-        progress = waits.load(wait.wait_id)
-        assert progress.status == "fulfilling" and progress.resume_published and not progress.intake_delivered
-        assert not Path(str(wake_path(tmp_path)) + ".d").exists()
-        tick_waits(tmp_path, store, waits=waits)
+            fulfill_wait(tmp_path, store, waits, wait, fulfilled_by=origin, status="ok", reason="matched")
         finished = waits.load(wait.wait_id)
         assert finished.status == "fulfilled" and finished.intake_delivered
-        assert finished.resume_event_id == progress.resume_event_id
+        assert wake_path(tmp_path).read_bytes() == b"{truncated"
+        assert (Path(str(wake_path(tmp_path)) + ".d") / f"{finished.resume_event_id:020d}.json").is_file()
     assert [r["event_id"] for r in loop.run_once(tmp_path, cfg)] == [finished.resume_event_id]
 
 

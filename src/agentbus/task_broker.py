@@ -88,9 +88,13 @@ class TaskBroker:
             return
         ids = [self._claims[token][1].task_id for token in tokens]
         placeholders = ",".join("?" for _ in ids)
-        active = {tuple(row) for row in self._inbox._conn.execute(
-            f"SELECT task_id,owner,fence FROM task_inbox WHERE status='CLAIMED' AND task_id IN ({placeholders})", ids,
-        )}
+        try:
+            active = {tuple(row) for row in self._inbox._conn.execute(
+                f"SELECT task_id,owner,fence FROM task_inbox WHERE status='CLAIMED' AND task_id IN ({placeholders})", ids,
+            )}
+        except BaseException:
+            self._eviction_queue.extendleft(reversed(tokens))
+            raise
         for token in tokens:
             claim = self._claims[token][1]
             if (claim.task_id, claim.owner, claim.fence) in active:

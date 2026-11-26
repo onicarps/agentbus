@@ -223,17 +223,36 @@ def read_mailbox(
         match = re.fullmatch(r"([0-9]{20})\.json", entry.name) if skip_ids else None
         if match and int(match.group(1)) in skip_ids:
             continue
+        quarantined = re.fullmatch(r".+\.corrupt-([0-9a-f]{64})", entry.name)
+        if quarantined:
+            fd = _acquire_quarantine_lock(path)
+            try:
+                try:
+                    info = entry.lstat()
+                except FileNotFoundError:
+                    continue
+                marker = _quarantine_marker(path, entry)
+                try:
+                    saved = json.loads(marker.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    saved = None
+                state = {"filename": entry.name, "sha256": quarantined[1],
+                         "size": info.st_size, "mtime_ns": info.st_mtime_ns}
+                if saved == state:
+                    continue
+                raw = entry.read_bytes()
+                if hashlib.sha256(raw).hexdigest() != quarantined[1]:
+                    raise ValueError(f"corrupt wake quarantine {entry}")
+                _sync_quarantine(entry)
+                ensure_directory(marker.parent)
+                write_synced_json(marker, state)
+            finally:
+                _release_quarantine_lock(fd)
+            continue
         try:
             raw = entry.read_bytes()
         except FileNotFoundError:
             continue  # A peer quarantined the entry after our directory listing.
-        quarantined = re.fullmatch(r".+\.corrupt-([0-9a-f]{64})", entry.name)
-        if quarantined:
-            if hashlib.sha256(raw).hexdigest() != quarantined[1]:
-                raise ValueError(f"corrupt wake quarantine {entry}")
-            # Complete barriers if the previous reader died after rename.
-            _sync_quarantine(entry)
-            continue
         try:
             data = json.loads(raw, parse_constant=reject_json_constant)
             if entry.name != f"{_event_id(data):020d}.json":
@@ -264,6 +283,12 @@ def read_mailbox(
                            "quarantine_path": str(destination)},
                 )
                 _sync_quarantine(destination)
+                info = destination.lstat()
+                marker = _quarantine_marker(path, destination)
+                ensure_directory(marker.parent)
+                write_synced_json(marker, {"filename": destination.name,
+                                  "sha256": hashlib.sha256(raw).hexdigest(),
+                                  "size": info.st_size, "mtime_ns": info.st_mtime_ns})
             finally:
                 _release_quarantine_lock(fd)
             continue
@@ -275,3 +300,8 @@ def _sync_quarantine(path: Path) -> None:
     with path.open("r+b") as stream:
         os.fsync(stream.fileno())
     sync_directory(path.parent)
+
+
+def _quarantine_marker(path: Path, entry: Path) -> Path:
+    directory = Path(str(path) + ".quarantine.synced")
+    return directory / (hashlib.sha256(entry.name.encode("utf-8")).hexdigest() + ".json")

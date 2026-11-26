@@ -517,7 +517,7 @@ def process_envelope(
 
     # A post-turn bookkeeping retry must not invoke the adapter again. This
     # checkpoint precedes ACK, budget and done-ledger writes, all retryable.
-    if result.status == "suspended":
+    if completed is None and result.status == "suspended":
         detail = dict(result.detail or {})
         adapter_await = detail.get("await")
         await_data = {
@@ -541,11 +541,7 @@ def process_envelope(
 
     if result.status == "suspended":
         # Register / load durable wait; never ERROR path.
-        await_data = load_await_drop(workspace, wake.event_id) or {}
-        if isinstance(result.detail, dict) and isinstance(
-            result.detail.get("await"), dict
-        ):
-            await_data = {**await_data, **result.detail["await"]}
+        await_data = result.detail.get("await", {}) if isinstance(result.detail, dict) else {}
         try:
             wait = register_wait_from_await_drop(
                 workspace,

@@ -36,7 +36,8 @@ def require_inbox_workspace(path: Path, workspace: Path) -> None:
 @contextmanager
 def event_store_initialization_lock(workspace: Path):
     """Serialize cold PRAGMA transitions and migrations, never warm readers."""
-    path = Path(workspace) / ".agentbus" / "events_init.lock"
+    native_path = WindowsPath if sys.platform == "win32" else PosixPath
+    path = native_path(workspace) / ".agentbus" / "events_init.lock"
     fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     acquired = False
     try:

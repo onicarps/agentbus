@@ -593,6 +593,17 @@ class WaitStore:
         the wait is terminal / missing. Concurrent timeout vs match ticks
         cannot both claim: only the first exclusive locker wins.
         """
+        from agentbus.wake_queue import _resume_lock
+
+        path = self.path_for(wait_id)
+        if not path.is_file():
+            return None
+        with _resume_lock(path, suffix=".lock"):
+            return self._claim_fulfillment_locked(wait_id, fulfilled_by=fulfilled_by,
+                                                  resume_status=resume_status, reason=reason)
+
+    def _claim_fulfillment_locked(self, wait_id: str, *, fulfilled_by: int,
+                                  resume_status: str, reason: str) -> WaitRegistration | None:
         path = self.path_for(wait_id)
         if not path.is_file():
             return None
@@ -655,7 +666,15 @@ class WaitStore:
 
     def save_progress(self, wait: WaitRegistration) -> WaitRegistration:
         """Persist outbox progress while status remains ``fulfilling``."""
-        self.save(wait)
+        from agentbus.wake_queue import _resume_lock
+
+        if wait.status != CLAIMING_STATUS:
+            raise ValueError("wait progress requires fulfilling status")
+        with _resume_lock(self.path_for(wait.wait_id), suffix=".lock"):
+            existing = self.load(wait.wait_id)
+            if existing is None or existing.is_terminal or existing.status != CLAIMING_STATUS:
+                raise ValueError("wait is no longer fulfilling")
+            self.save(wait)
         return wait
 
     def mark_terminal(
@@ -665,10 +684,16 @@ class WaitStore:
         status: str,
         fulfilled_by: int | None = None,
     ) -> WaitRegistration:
-        wait.status = status
-        if fulfilled_by is not None:
-            wait.fulfilled_by = int(fulfilled_by)
-        self.save(wait)
+        from agentbus.wake_queue import _resume_lock
+
+        with _resume_lock(self.path_for(wait.wait_id), suffix=".lock"):
+            existing = self.load(wait.wait_id)
+            if existing is not None and existing.is_terminal:
+                return existing
+            wait.status = status
+            if fulfilled_by is not None:
+                wait.fulfilled_by = int(fulfilled_by)
+            self.save(wait)
         return wait
 
     def is_expired(self, wait: WaitRegistration, *, now: datetime | None = None) -> bool:

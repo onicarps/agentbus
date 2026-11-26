@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import stat
 import time
 from contextlib import contextmanager
@@ -23,11 +24,11 @@ log = logging.getLogger("agentbus.runner.wait_tick")
 
 
 @contextmanager
-def _resume_lock(path: Path) -> Iterator[None]:
+def _resume_lock(path: Path, *, suffix: str = ".resume.lock") -> Iterator[None]:
     from agentbus.restore_lock import _is_lock_contention, _lock, _unlock
 
     fd = os.open(
-        str(path) + ".resume.lock",
+        str(path) + suffix,
         os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
         0o600,
     )
@@ -73,21 +74,85 @@ def _complete_records(raw: bytes) -> Iterator[dict[str, Any]]:
             yield item
 
 
-def _repair_locked(path: Path, stream) -> bytes:
+def _repair_locked(path: Path, stream) -> None:
     """Archive a torn/unterminated tail and truncate to the last complete LF."""
+    stream.seek(0, os.SEEK_END)
+    size = stream.tell()
+    if not size:
+        return
+    stream.seek(-1, os.SEEK_END)
+    if stream.read(1) == b"\n":
+        return
     stream.seek(0)
     raw = stream.read()
-    if not raw or raw.endswith(b"\n"):
-        return raw
     quarantine_legacy_wake(path, raw)
     complete = raw[: raw.rfind(b"\n") + 1]
-    stream.seek(0)
     stream.truncate(len(complete))
     stream.flush()
     os.fsync(stream.fileno())
     sync_directory(path.parent)
     log.error("torn resume queue tail retained separately: %s", path)
-    return complete
+
+
+def _index_key(event_id: Any, target: Any) -> str | None:
+    # The indexed callers use numeric event IDs and string/None targets. Keep
+    # Python's equality for integral numbers (including bool) during recovery.
+    if not isinstance(event_id, (int, float)) or isinstance(target, (dict, list)):
+        return None
+    if not (target is None or isinstance(target, str)):
+        return None
+    try:
+        if int(event_id) != event_id:
+            return None
+        return json.dumps([int(event_id), target], ensure_ascii=False, separators=(",", ":"))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _indexed_match(path: Path, stream, record: dict[str, Any], matches) -> bool:
+    """Index complete queue records, replaying bytes committed after the index.
+
+    Called only under the queue mutex. Queue data is synced before the SQLite
+    transaction advances its offset, making crash recovery replay-safe.
+    """
+    index_path = str(path) + ".resume-index.sqlite3"
+    conn = sqlite3.connect(index_path)
+    try:
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("CREATE TABLE IF NOT EXISTS records (key TEXT NOT NULL, body TEXT NOT NULL)")
+        conn.execute("CREATE INDEX IF NOT EXISTS records_key ON records(key)")
+        conn.execute("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, dev INTEGER, ino INTEGER, offset INTEGER, mtime INTEGER, ctime INTEGER)")
+        info = os.fstat(stream.fileno())
+        state = conn.execute("SELECT dev,ino,offset,mtime,ctime FROM state WHERE id=1").fetchone()
+        if (state is None or state[0] != info.st_dev or state[1] != info.st_ino
+                or state[2] > info.st_size or (state[2] == info.st_size
+                    and (state[3], state[4]) != (info.st_mtime_ns, info.st_ctime_ns))):
+            conn.execute("DELETE FROM records")
+            offset = 0
+        else:
+            offset = state[2]
+        stream.seek(offset)
+        for line in stream:
+            for item in _complete_records(line):
+                key = _index_key(item.get("event_id"), item.get("target"))
+                if key is not None:
+                    conn.execute("INSERT INTO records VALUES (?,?)", (key, json.dumps(item, ensure_ascii=False)))
+        # A visible queue record may have survived a failed writer fsync.
+        os.fsync(stream.fileno())
+        sync_directory(path.parent)
+        info = os.fstat(stream.fileno())
+        conn.execute("INSERT OR REPLACE INTO state VALUES (1,?,?,?,?,?)",
+                     (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        conn.commit()
+        sync_directory(path.parent)
+        key = _index_key(record.get("event_id"), record.get("target"))
+        if key is None:
+            stream.seek(0)
+            return any(matches(item) for item in _complete_records(stream.read()))
+        return any(matches(json.loads(row[0])) for row in conn.execute(
+            "SELECT body FROM records WHERE key=?", (key,)))
+    finally:
+        conn.close()
 
 
 def repair_resume_queue(path: Path) -> None:
@@ -104,6 +169,7 @@ def append_resume_record(
     record: dict[str, Any],
     *,
     matches: Callable[[dict[str, Any]], bool],
+    indexed_identity: bool = False,
 ) -> bool:
     """Repair, dedupe and durably append one JSONL record under the shared lock.
 
@@ -113,8 +179,13 @@ def append_resume_record(
     """
     with _resume_lock(path):
         with path.open("a+b") as stream:
-            raw = _repair_locked(path, stream)
-            if any(matches(item) for item in _complete_records(raw)):
+            _repair_locked(path, stream)
+            if indexed_identity:
+                found = _indexed_match(path, stream, record, matches)
+            else:
+                stream.seek(0)
+                found = any(matches(item) for item in _complete_records(stream.read()))
+            if found:
                 # A prior writer may have exposed the record before a sync error.
                 os.fsync(stream.fileno())
                 sync_directory(path.parent)
