@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -78,8 +80,10 @@ func (c dsnConnector) Driver() driver.Driver                        { return c.d
 // trackingConnector opens connections exactly as sql.Open would for drv and
 // reports each physical connection's lifetime to its tracker.
 type trackingConnector struct {
-	base  driver.Connector
-	conns *connTracker
+	base     driver.Connector
+	conns    *connTracker
+	initMu   sync.RWMutex
+	initConn func(context.Context, driver.Conn) error
 }
 
 func newTrackingConnector(drv driver.Driver, dsn string, conns *connTracker) (*trackingConnector, error) {
@@ -103,7 +107,69 @@ func (c *trackingConnector) Connect(ctx context.Context) (driver.Conn, error) {
 		c.conns.release()
 		return nil, err
 	}
+	c.initMu.RLock()
+	initConn := c.initConn
+	c.initMu.RUnlock()
+	if initConn != nil {
+		if err := initConn(ctx, conn); err != nil {
+			_ = conn.Close()
+			c.conns.release()
+			return nil, err
+		}
+	}
 	return wrapTrackedConn(conn, c.conns), nil
+}
+
+// enableJournalInit is installed only after the durable migration completes.
+func (c *trackingConnector) enableJournalInit(requested string) {
+	c.initMu.Lock()
+	defer c.initMu.Unlock()
+	c.initConn = func(ctx context.Context, conn driver.Conn) error {
+		queryer, ok := conn.(driver.QueryerContext)
+		if !ok {
+			return fmt.Errorf("SQLite connection cannot initialize journal mode")
+		}
+		query := func(q string) (driver.Value, error) {
+			rows, err := queryer.QueryContext(ctx, q, nil)
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			values := make([]driver.Value, len(rows.Columns()))
+			if err := rows.Next(values); err != nil {
+				return nil, err
+			}
+			if len(values) != 1 {
+				return nil, fmt.Errorf("unexpected journal query result")
+			}
+			return values[0], nil
+		}
+		mode := requested
+		if mode == "MEMORY" || mode == "OFF" {
+			capture, err := query("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'")
+			if err != nil {
+				return err
+			}
+			if capture != int64(0) {
+				current, err := query("PRAGMA journal_mode")
+				if err != nil {
+					return err
+				}
+				mode = strings.ToUpper(fmt.Sprint(current))
+				if mode == "MEMORY" || mode == "OFF" {
+					mode = "DELETE"
+				}
+			}
+		}
+		actual, err := query("PRAGMA journal_mode = " + mode)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(fmt.Sprint(actual), mode) {
+			return fmt.Errorf("SQLite journal mode %q does not match requested %s", actual, mode)
+		}
+		return nil
+	}
 }
 
 func (c *trackingConnector) Driver() driver.Driver { return c.base.Driver() }

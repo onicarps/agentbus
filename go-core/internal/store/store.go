@@ -176,6 +176,14 @@ func openWithDriverAndHook(workspace string, drv driver.Driver, afterJournal fun
 		closeDB()
 		return nil, err
 	}
+	journal := "WAL"
+	if runtime.GOOS == "windows" {
+		journal = "MEMORY"
+	}
+	if v := os.Getenv("AGENTBUS_SQLITE_JOURNAL"); v != "" {
+		journal = strings.ToUpper(strings.TrimSpace(v))
+	}
+	connector.enableJournalInit(journal)
 	s.wg.Add(1)
 	go s.writerLoop()
 	opened = true
