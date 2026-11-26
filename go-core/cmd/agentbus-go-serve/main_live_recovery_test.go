@@ -47,8 +47,10 @@ func TestServingProcessRecoversCaptureWithoutRestart(t *testing.T) {
 			}
 			defer func() {
 				_ = in.Close()
+				if err := command.Wait(); err != nil {
+					t.Errorf("server exit: %v; stderr: %s", err, stderr.String())
+				}
 				cancel()
-				_ = command.Wait()
 			}()
 			reader := bufio.NewReader(out)
 			call := func(id int, method string, params any) map[string]any {

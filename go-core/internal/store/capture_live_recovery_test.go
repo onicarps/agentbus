@@ -3,8 +3,12 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"modernc.org/sqlite"
 )
 
 func TestLiveCaptureRejectionRecoversForSubsequentPublish(t *testing.T) {
@@ -62,11 +66,12 @@ CREATE TRIGGER capture AFTER INSERT ON events BEGIN INSERT INTO captured VALUES(
 	}
 }
 
-func TestCaptureRecoveryContentionRetainsRejectionAndCanRetry(t *testing.T) {
+func TestCaptureRecoveryFailureRetainsRejectionAndCanRetry(t *testing.T) {
 	for _, mode := range []string{"MEMORY", "OFF"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("AGENTBUS_SQLITE_JOURNAL", mode)
-			s, err := Open(t.TempDir())
+			probe := &captureReadDriver{Driver: &sqlite.Driver{}}
+			s, err := openWithDriver(t.TempDir(), probe)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -84,17 +89,19 @@ func TestCaptureRecoveryContentionRetainsRejectionAndCanRetry(t *testing.T) {
 			if _, _, err := s.Publish(context.Background(), req); err == nil {
 				t.Fatal("unsafe initial publish accepted")
 			}
-			if _, err := s.db.Exec(`PRAGMA busy_timeout=10`); err != nil {
-				t.Fatal(err)
+			injected := errors.New("injected repair failure")
+			var once atomic.Bool
+			probe.queryError = func(query string) error {
+				if strings.EqualFold(query, "PRAGMA journal_mode=DELETE") && once.CompareAndSwap(false, true) {
+					return injected
+				}
+				return nil
 			}
-			if _, err := locker.Exec(`BEGIN IMMEDIATE`); err != nil {
-				t.Fatal(err)
+			if _, _, err := s.Publish(context.Background(), req); !errors.Is(err, injected) {
+				t.Fatalf("repair returned %v", err)
 			}
-			if _, _, err := s.Publish(context.Background(), req); err == nil || !strings.Contains(err.Error(), "SQLITE_BUSY") {
-				t.Fatalf("contended recovery returned unexpected error: %v", err)
-			}
-			if _, err := locker.Exec(`ROLLBACK`); err != nil {
-				t.Fatal(err)
+			if !once.Load() {
+				t.Fatal("repair failure was not injected")
 			}
 			var count int
 			if err := s.db.QueryRow(`SELECT count(*) FROM events`).Scan(&count); err != nil || count != 0 {

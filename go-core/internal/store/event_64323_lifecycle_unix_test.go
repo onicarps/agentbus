@@ -193,12 +193,18 @@ func TestEvent64323Ordinal008ShutdownCancellationReachesTransactionSQL(t *testin
 				if err == nil || !event64323Interrupted(err) {
 					t.Fatalf("statement was not interrupted by shutdown: %v", err)
 				}
-				t.Logf("interrupted %v after Close began: %v", time.Since(start), err)
+				if completion.at.Sub(start) < 4500*time.Millisecond {
+					t.Fatalf("statement ended inside drain grace: %v", err)
+				}
+				t.Logf("interrupted %v after Close began: %v", completion.at.Sub(start), err)
 			case <-time.After(8 * time.Second):
 				t.Fatal("shutdown cancellation did not reach the SQLite statement")
 			}
 			select {
 			case completion := <-closed:
+				if completion.at.Sub(start) < 4500*time.Millisecond {
+					t.Fatalf("Close returned inside drain grace: %v", completion.err)
+				}
 				err := completion.err
 				if err != nil {
 					t.Fatal(err)
@@ -226,7 +232,19 @@ func TestEvent64323Ordinal009CancellationRollbackRetainsBorrowerUntilDriverRollb
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	closed := make(chan error, 1)
+	closing := false
+	defer func() {
+		if !closing {
+			_ = s.Close()
+			return
+		}
+		select {
+		case <-closed:
+		case <-time.After(10 * time.Second):
+			t.Error("shutdown cleanup timed out")
+		}
+	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	tx, err := s.DB().BeginTx(ctx, nil)
@@ -250,7 +268,7 @@ func TestEvent64323Ordinal009CancellationRollbackRetainsBorrowerUntilDriverRollb
 	rolledBack := make(chan error, 1)
 	go func() { committed <- tx.Commit() }()
 	go func() { rolledBack <- tx.Rollback() }()
-	closed := make(chan error, 1)
+	closing = true
 	go func() { closed <- s.Close() }()
 	event64323Await(t, s.closed, time.Second, "shutdown start")
 	time.Sleep(300 * time.Millisecond)
@@ -260,6 +278,7 @@ func TestEvent64323Ordinal009CancellationRollbackRetainsBorrowerUntilDriverRollb
 	case err := <-rolledBack:
 		t.Fatalf("Rollback retired the borrower while the driver rollback was still running: %v", err)
 	case err := <-closed:
+		closing = false
 		t.Fatalf("Close returned while the driver rollback was still running: %v", err)
 	default:
 	}
@@ -287,6 +306,7 @@ func TestEvent64323Ordinal009CancellationRollbackRetainsBorrowerUntilDriverRollb
 	}
 	select {
 	case err := <-closed:
+		closing = false
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -468,10 +488,12 @@ func TestEvent64323Ordinal013InProgressConnectAndQueuedOpenersCannotEscapeShutdo
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = s.Close() })
 	tx, err := s.DB().Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = tx.Rollback() })
 	const waiters = 12
 	baseWaits := s.db.Stats().WaitCount
 	execs := make(chan error, waiters)

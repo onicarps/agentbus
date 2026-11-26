@@ -164,7 +164,7 @@ func (c *trackingConnector) enableJournalInit(requested, dir string) {
 			return values[0], nil
 		}
 		if requested == "MEMORY" || requested == "OFF" {
-			unlock, err := acquireInitLock(dir)
+			unlock, err := acquireInitLock(ctx, dir)
 			if err != nil {
 				return err
 			}

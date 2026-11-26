@@ -1,10 +1,13 @@
 package store
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBusyTimeoutIsInstalledBeforeFirstQuery(t *testing.T) {
@@ -69,5 +72,78 @@ func TestJournalModeSurvivesConnectionReplacement(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOpenRespectsInitializationLockAndCancellation(t *testing.T) {
+	t.Setenv("AGENTBUS_SQLITE_JOURNAL", "OFF")
+	t.Setenv("AGENTBUS_SQLITE_BUSY_TIMEOUT", "80")
+	ws := t.TempDir()
+	initial, err := Open(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(initial.dbPath)
+	if err := initial.Close(); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := acquireInitLock(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := acquireInitLock(ctx, dir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled lock: %v", err)
+	}
+	start := time.Now()
+	opened, err := Open(ws)
+	if err == nil {
+		opened.Close()
+		t.Fatal("Open succeeded with held initialization lock")
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("Open exceeded contention budget: %v", err)
+	}
+}
+
+func TestInitializationLockRetryAndContext(t *testing.T) {
+	t.Setenv("AGENTBUS_SQLITE_BUSY_TIMEOUT", "100")
+	dir := t.TempDir()
+	unlock, err := acquireInitLock(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = acquireInitLock(ctx, dir)
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("cancellation: %v", err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		release, err := acquireInitLock(context.Background(), dir)
+		if err == nil {
+			release()
+		}
+		result <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	unlock()
+	unlock = nil
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("lock retry did not complete")
 	}
 }

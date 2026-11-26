@@ -59,7 +59,25 @@ type Row struct {
 }
 
 func (db *Database) QueryRow(query string, args ...any) *Row {
-	return &Row{db: db, query: query, args: append([]any(nil), args...)}
+	copied := make([]any, len(args))
+	for i, arg := range args {
+		if named, ok := arg.(sql.NamedArg); ok {
+			named.Value = cloneRowArg(named.Value)
+			copied[i] = named
+		} else {
+			copied[i] = cloneRowArg(arg)
+		}
+	}
+	return &Row{db: db, query: query, args: copied}
+}
+
+func cloneRowArg(arg any) any {
+	if b, ok := arg.([]byte); ok && b != nil {
+		copyOfB := make([]byte, len(b))
+		copy(copyOfB, b)
+		return copyOfB
+	}
+	return arg
 }
 
 func (r *Row) Scan(dest ...any) error {

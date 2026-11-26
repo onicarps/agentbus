@@ -39,12 +39,14 @@ func TestStartupMigrationJournalIsDurableBeforeSchemaWrites(t *testing.T) {
 				observed = true
 				rows, err := conn.(driver.QueryerContext).QueryContext(ctx, "PRAGMA journal_mode", nil)
 				if err != nil {
-					t.Fatal(err)
+					t.Error(err)
+					return
 				}
 				defer rows.Close()
 				value := make([]driver.Value, 1)
 				if err := rows.Next(value); err != nil {
-					t.Fatal(err)
+					t.Error(err)
+					return
 				}
 				if value[0] == "off" || value[0] == "memory" {
 					t.Errorf("schema migration started in %v mode", value[0])

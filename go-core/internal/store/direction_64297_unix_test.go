@@ -60,8 +60,13 @@ func TestDirection64297CloseCancelsAbandonedTransactionAndRejectsNewWork(t *test
 	if elapsed := time.Since(start); elapsed < 4*time.Second {
 		t.Fatal("transaction was not given its drain grace")
 	}
-	if err := <-published; err != nil && !errors.Is(err, ErrStoreClosed) {
-		t.Fatal(err)
+	select {
+	case err := <-published:
+		if err != nil && !errors.Is(err, ErrStoreClosed) {
+			t.Fatal(err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("publish did not finish")
 	}
 	if err := tx.Commit(); err == nil {
 		t.Fatal("abandoned transaction could commit after unlock")
@@ -119,8 +124,13 @@ func TestDirection64297CloseDrainsBorrowedTransactionBeforeUnlock(t *testing.T) 
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("shutdown did not finish")
 	}
 	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		t.Fatal(err)

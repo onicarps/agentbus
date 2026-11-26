@@ -173,6 +173,7 @@ BEGIN SELECT RAISE(ABORT,'injected migration abort'); END`); err != nil {
 				defer reader.Close()
 				reader.SetMaxOpenConns(1)
 				probe.afterRead = func() {
+					probe.afterRead = nil
 					captureChecks++
 					runPythonCapture(t, path, true)
 					if failure == "commit" {

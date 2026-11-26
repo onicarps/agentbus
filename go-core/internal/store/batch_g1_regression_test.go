@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -25,6 +27,47 @@ func TestLazyRowCopiesArgumentsAndScansOnce(t *testing.T) {
 	}
 	if err := row.Scan(&n); err == nil {
 		t.Fatal("second scan succeeded")
+	}
+}
+
+func TestLazyRowCopiesByteArguments(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, named := range []bool{false, true} {
+		for _, original := range [][]byte{nil, {}, {1, 2}} {
+			var arg any = original
+			query := "SELECT ?"
+			if named {
+				arg = sql.Named("v", original)
+				query = "SELECT :v"
+			}
+			row := s.DB().QueryRow(query, arg)
+			if len(original) > 0 {
+				original[0] = 9
+			}
+			var got any
+			if err := row.Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if original == nil {
+				if got != nil {
+					t.Fatalf("nil became %#v", got)
+				}
+				continue
+			}
+			b, ok := got.([]byte)
+			if !ok || !bytes.Equal(b, append([]byte{}, func() []byte {
+				if len(original) > 0 {
+					return []byte{1, 2}
+				}
+				return nil
+			}()...)) {
+				t.Fatalf("got %#v", got)
+			}
+		}
 	}
 }
 
@@ -109,10 +152,20 @@ func TestJournalInitializerFallsBackToPrepare(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			connector.enableJournalInit("DELETE", dir)
+			connector.enableJournalInit("WAL", dir)
 			conn, err := connector.Connect(context.Background())
 			if err != nil {
 				t.Fatal(err)
+			}
+			probe, err := sql.Open("sqlite", filepath.Join(dir, "events.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mode string
+			err = probe.QueryRow("PRAGMA journal_mode").Scan(&mode)
+			_ = probe.Close()
+			if err != nil || mode != "wal" {
+				t.Fatalf("journal mode = %q: %v", mode, err)
 			}
 			if err := conn.Close(); err != nil {
 				t.Fatal(err)

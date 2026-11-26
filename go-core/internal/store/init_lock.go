@@ -1,13 +1,14 @@
 package store
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"time"
 )
 
 // acquireInitLock coordinates the journal check and transition with Python.
-func acquireInitLock(dir string) (func(), error) {
+func acquireInitLock(ctx context.Context, dir string) (func(), error) {
 	f, err := openInitLock(dir)
 	if err != nil {
 		return nil, err
@@ -21,6 +22,10 @@ func acquireInitLock(dir string) (func(), error) {
 	}
 	deadline := time.Now().Add(time.Duration(budget) * time.Millisecond)
 	for {
+		if err := ctx.Err(); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 		err = tryInitLock(f)
 		if err == nil {
 			return func() { unlockInitLock(f); _ = f.Close() }, nil
@@ -34,13 +39,19 @@ func acquireInitLock(dir string) (func(), error) {
 			_ = f.Close()
 			return nil, fmt.Errorf("event store initialization lock deadline exceeded: %w", err)
 		}
+		if remaining > 2*time.Millisecond {
+			remaining /= 2
+		}
 		if remaining > 10*time.Millisecond {
 			remaining = 10 * time.Millisecond
 		}
-		time.Sleep(remaining)
-		if time.Until(deadline) <= 0 {
+		timer := time.NewTimer(remaining)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
 			_ = f.Close()
-			return nil, fmt.Errorf("event store initialization lock deadline exceeded: %w", err)
+			return nil, ctx.Err()
+		case <-timer.C:
 		}
 	}
 }

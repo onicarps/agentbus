@@ -101,6 +101,9 @@ print('installed', flush=True)
 				}
 				t.Fatalf("%v: %s", handshakeErr, stderr.String())
 			}
+			if scanner == nil {
+				t.Fatal("initialization hook did not run")
+			}
 			if !scanner.Scan() || scanner.Text() != "installed" {
 				_ = cmd.Wait()
 				t.Fatalf("installer did not finish: %s", stderr.String())

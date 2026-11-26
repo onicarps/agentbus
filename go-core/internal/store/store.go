@@ -285,7 +285,7 @@ func (s *EventStore) configureJournal(migrating bool, journal string) error {
 	}
 	defer conn.Close()
 	if (journal == "MEMORY" || journal == "OFF") && s.dbPath != "" {
-		unlock, err := acquireInitLock(filepath.Dir(s.dbPath))
+		unlock, err := acquireInitLock(context.Background(), filepath.Dir(s.dbPath))
 		if err != nil {
 			return err
 		}

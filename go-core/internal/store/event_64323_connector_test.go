@@ -62,11 +62,7 @@ func TestEvent64323Ordinal013ConnectorPreservesInstalledSQLiteCapabilities(t *te
 	defer s.Close()
 	event64323HookMu.Lock()
 	var hooked []string
-	for dsn, observations := range event64323HookPragmas {
-		if strings.Contains(dsn, ws) {
-			hooked = append(hooked, observations...)
-		}
-	}
+	hooked = append(hooked, event64323HookPragmas[eventStoreDSN(s.dbPath)]...)
 	event64323HookMu.Unlock()
 	want := fmt.Sprintf("busy_timeout=%d,synchronous=3", sqliteBusyTimeout())
 	if len(hooked) == 0 || hooked[0] != want {
@@ -340,6 +336,7 @@ func TestEvent64323Ordinal013TrackerCountsPhysicalConnectionsOnce(t *testing.T) 
 		t.Fatalf("repeated Close of one connection left %d tracked, want 1", open)
 	}
 	waited := make(chan struct{})
+	t.Cleanup(func() { _ = second.Close(); <-waited })
 	go func() {
 		conns.closeAndWait()
 		close(waited)
