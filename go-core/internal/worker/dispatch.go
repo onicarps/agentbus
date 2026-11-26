@@ -51,6 +51,11 @@ func Dispatch(cfg *Config, workspace string, ev store.Event) (DispatchResult, er
 
 // DispatchWithStore is Dispatch plus optional EventStore for dead-letter escalate.
 func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.EventStore) (DispatchResult, error) {
+	unlock, err := lockPublicDispatch(workspace, cfg.WorkerID, ev.EventID)
+	if err != nil {
+		return DispatchResult{}, &wakePersistenceError{err}
+	}
+	defer unlock()
 	return dispatchWithFence(cfg, workspace, ev, es, func(work func() error) error { return work() })
 }
 
@@ -150,6 +155,9 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 					return saveWakeProgress(workspace, progress)
 				}
 				return nil
+			}
+			if key == "webhook" && progress.WebhookDeliveryKey == "" {
+				progress.WebhookDeliveryKey = webhookDeliveryKey(workspace, cfg, ev)
 			}
 			progress.InFlight, progress.ClaimPending = key, true
 			progress.Revision++
@@ -252,7 +260,7 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 			return progress.Result, progress.execError()
 		}
 		res.WebhookAttempted = true
-		postErr := postWebhookWithRetry(cfg, ev, webhookDeliveryKey(workspace, cfg, ev))
+		postErr := postWebhookWithRetry(cfg, ev, progress.WebhookDeliveryKey)
 		progress.InFlight = ""
 		if err := postErr; err != nil {
 			log.Printf("webhook failed after retries event_id=%d: %v", ev.EventID, err)

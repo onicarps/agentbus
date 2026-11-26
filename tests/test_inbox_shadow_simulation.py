@@ -283,3 +283,24 @@ def test_split_outbox_acknowledges_only_one_recipient(tmp_path: Path) -> None:
         assert conn.execute("SELECT recipient,status FROM outbox ORDER BY recipient").fetchall() == [
             ("alice", "ACKNOWLEDGED"), ("bob", "PENDING"),
         ]
+
+
+def test_replay_snapshot_detects_value_changes_under_existing_keys(tmp_path: Path) -> None:
+    from experiments.inbox_shadow.simulate import state_snapshot
+
+    fixture = _sim(tmp_path, "split_store")
+    run_simulation(fixture)
+    before = state_snapshot(fixture)
+    with sqlite3.connect(fixture.shadow_db) as conn:
+        conn.execute("UPDATE shadow_events SET checkpoint = 'changed'")
+    after_shadow = state_snapshot(fixture)
+    assert before["shadow_keys"] == after_shadow["shadow_keys"]
+    assert before != after_shadow
+    with sqlite3.connect(fixture.source_db) as conn:
+        conn.execute("UPDATE outbox SET attempts = attempts + 1")
+        conn.execute("UPDATE events SET topic = 'changed'")
+    after_source = state_snapshot(fixture)
+    assert after_source["outbox_by_key"] == after_shadow["outbox_by_key"]
+    assert after_source["event_ids"] == after_shadow["event_ids"]
+    assert after_source["outbox_values"] != after_shadow["outbox_values"]
+    assert after_source["event_values"] != after_shadow["event_values"]

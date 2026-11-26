@@ -525,7 +525,9 @@ envelope published with `status=TIMEOUT_FAILED`). Controls retain their
 backpressure bypass. A pending work handoff whose source is now
 `TIMEOUT_FAILED` bypasses backpressure only as a terminal delivery: its inbox
 envelope receives `status` and `sla_status` set to `TIMEOUT_FAILED`, and its task
-is `CANCELLED`, never ordinary READY work. Payload and signed identity fields
+is `CANCELLED`, never ordinary READY work. On retry after a lost source ACK,
+QUARANTINE, CLAIMED and DONE tasks retain their state as described below.
+Payload and signed identity fields
 are unchanged. The final source status check holds a writer reservation through
 inbox commit and source ACK. This governs pending delivery, not retroactive
 revocation of work already acknowledged as delivered before its SLA expired.

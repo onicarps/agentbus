@@ -515,6 +515,7 @@ def run_transition_probe(
         "applied_at_page": None,
         "pages_after_approval": 0,
     }
+    ahead: dict[str, Any] = {"event_id": None, "applied": False}
     writer = sqlite3.connect(f"file:{quote(str(source_db), safe='/:')}?mode=rw", uri=True, timeout=5.0)
     writer.row_factory = sqlite3.Row
     writer.execute("PRAGMA busy_timeout = 5000")
@@ -530,6 +531,21 @@ def run_transition_probe(
             "WHERE event_id = ? AND status = ?",
             (STATUS_PUBLISHED, transition_event_id, STATUS_PENDING),
         ).rowcount
+        # Change an eligible row beyond this page while the original read
+        # transaction is open; only a refreshed snapshot could see the change.
+        for row in writer.execute(
+            "SELECT event_id, topic, status, payload FROM events "
+            "WHERE event_id > ? AND event_id <= ? ORDER BY event_id",
+            (page_ids[-1], config.end_id),
+        ).fetchall():
+            if classify_event(topic=row["topic"], status=row["status"],
+                              payload_text=row["payload"], config=config) is None:
+                ahead["event_id"] = int(row["event_id"])
+                ahead["applied"] = writer.execute(
+                    "UPDATE events SET status = ? WHERE event_id = ? AND status = ?",
+                    (STATUS_REJECTED, ahead["event_id"], STATUS_PUBLISHED),
+                ).rowcount == 1
+                break
         writer.commit()
         approval["applied"] = updated == 1
         if approval["applied"]:
@@ -550,6 +566,11 @@ def run_transition_probe(
     return {
         "event_id": transition_event_id,
         "approval": approval,
+        "unscanned_transition": {
+            **ahead,
+            "first_includes_event": ahead["event_id"] in first.candidate_ids,
+            "later_includes_event": ahead["event_id"] in later.candidate_ids,
+        },
         "first_snapshot": {
             "complete": first.complete,
             "candidate_ids": sorted(first.candidate_ids),
@@ -611,6 +632,9 @@ def run_observer_experiment(
         and transition["later_snapshot"]["includes_event"]
         == bool(manifest["expected_transition_later_snapshot"])
         and transition["first_snapshot"]["excluded_reason_count"] == 1
+        and transition["unscanned_transition"]["applied"]
+        and transition["unscanned_transition"]["first_includes_event"]
+        and not transition["unscanned_transition"]["later_includes_event"]
         and transition["approval"]["applied"]
         and transition["approval"]["pages_after_approval"] >= 1
         and transition["first_snapshot"]["complete"]

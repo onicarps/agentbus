@@ -11,18 +11,19 @@ import (
 // Progress records checkpoint observed action results, not external exactly-once
 // effects. A crash between exec and this receipt still needs reconciliation.
 type wakeProgress struct {
-	Owner          string          `json:"owner"`
-	EventID        int64           `json:"event_id"`
-	Revision       uint64          `json:"revision,omitempty"`
-	Actions        string          `json:"actions"`
-	Executed       map[string]bool `json:"executed"`
-	InFlight       string          `json:"in_flight,omitempty"`
-	ClaimPending   bool            `json:"claim_pending,omitempty"`
-	ExecError      string          `json:"exec_error"`
-	Paths          []string        `json:"paths"`
-	FilesPersisted bool            `json:"files_persisted"`
-	Complete       bool            `json:"complete"`
-	Result         DispatchResult  `json:"result"`
+	WebhookDeliveryKey string          `json:"webhook_delivery_key,omitempty"`
+	Owner              string          `json:"owner"`
+	EventID            int64           `json:"event_id"`
+	Revision           uint64          `json:"revision,omitempty"`
+	Actions            string          `json:"actions"`
+	Executed           map[string]bool `json:"executed"`
+	InFlight           string          `json:"in_flight,omitempty"`
+	ClaimPending       bool            `json:"claim_pending,omitempty"`
+	ExecError          string          `json:"exec_error"`
+	Paths              []string        `json:"paths"`
+	FilesPersisted     bool            `json:"files_persisted"`
+	Complete           bool            `json:"complete"`
+	Result             DispatchResult  `json:"result"`
 }
 
 func wakeProgressPath(workspace, owner string, eventID int64) string {

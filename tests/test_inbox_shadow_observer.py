@@ -135,6 +135,9 @@ def test_pending_to_published_after_snapshot_is_unobserved_then_visible(tmp_path
     assert probe["first_snapshot"]["excluded_reason_count"] == 1
     assert probe["later_snapshot"]["includes_event"] is True
     assert probe["result"] == "unobserved_in_first_snapshot"
+    assert probe["unscanned_transition"]["applied"]
+    assert probe["unscanned_transition"]["first_includes_event"]
+    assert not probe["unscanned_transition"]["later_includes_event"]
 
     conn = sqlite3.connect(fixture.source_db)
     try:

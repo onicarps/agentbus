@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -207,16 +208,18 @@ func fileWakesPersisted(cfg *Config, workspace string, eventID int64) bool {
 			return false
 		}
 		snapshot := ResolvePath(workspace, action.Write.Path)
-		body, err = os.ReadFile(snapshot)
+		f, err := os.OpenFile(snapshot, os.O_RDWR, 0)
 		if err != nil {
+			return false
+		}
+		body, err = io.ReadAll(f)
+		if err != nil {
+			f.Close()
 			return false
 		}
 		snapshotID, err := wakeID(body)
 		if err != nil || snapshotID < eventID {
-			return false
-		}
-		f, err := os.OpenFile(snapshot, os.O_RDWR, 0)
-		if err != nil {
+			f.Close()
 			return false
 		}
 		err = f.Sync()

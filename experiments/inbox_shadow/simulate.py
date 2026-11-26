@@ -225,10 +225,27 @@ def state_snapshot(fixture: SimulationFixture) -> dict[str, Any]:
     events = _source_events(fixture.source_db)
     snapshot: dict[str, Any] = {
         "event_ids": sorted(events),
+        "event_values": events,
         "shadow_keys": sorted(_shadow_keys(fixture.shadow_db)),
         "duplicate_shadow_keys": sorted(_duplicate_shadow_keys(fixture.shadow_db)),
     }
+    conn = _read_only(fixture.shadow_db)
+    try:
+        snapshot["shadow_values"] = [tuple(row) for row in conn.execute(
+            "SELECT event_id, recipient, status, reason, checkpoint, observed_at "
+            "FROM shadow_events ORDER BY event_id, recipient"
+        )]
+    finally:
+        conn.close()
     if fixture.mode == "split_store":
+        conn = _read_only(fixture.source_db)
+        try:
+            snapshot["outbox_values"] = [tuple(row) for row in conn.execute(
+                "SELECT event_id, recipient, status, attempts, created_at, acknowledged_at "
+                "FROM outbox ORDER BY event_id, recipient"
+            )]
+        finally:
+            conn.close()
         snapshot["outbox_by_key"] = dict(sorted(_outbox_rows(fixture.source_db).items()))
     return snapshot
 
