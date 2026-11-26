@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -93,7 +94,8 @@ func TestServingProcessRecoversCaptureWithoutRestart(t *testing.T) {
 				t.Fatal("server did not initialize")
 			}
 			path := filepath.Join(workspace, ".agentbus", "events.db")
-			installer, err := sql.Open("sqlite", path)
+			dsn := (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+			installer, err := sql.Open("sqlite", dsn)
 			if err != nil {
 				t.Fatal(err)
 			}

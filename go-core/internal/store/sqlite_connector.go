@@ -130,6 +130,10 @@ func (c *trackingConnector) enableJournalInit(requested, dir string) {
 			var err error
 			if queryer, ok := conn.(driver.QueryerContext); ok {
 				rows, err = queryer.QueryContext(ctx, q, nil)
+			} else if queryer, ok := conn.(driver.Queryer); ok {
+				if err = ctx.Err(); err == nil {
+					rows, err = queryer.Query(q, nil)
+				}
 			} else {
 				err = driver.ErrSkip
 			}
@@ -216,6 +220,7 @@ type txCompletion struct {
 	once  sync.Once
 	done  chan struct{}
 	bound atomic.Bool
+	bad   atomic.Bool
 }
 
 func newTxCompletion() *txCompletion { return &txCompletion{done: make(chan struct{})} }
@@ -230,12 +235,18 @@ type completingTx struct {
 
 func (t *completingTx) Commit() error {
 	err := t.tx.Commit()
+	if errors.Is(err, driver.ErrBadConn) {
+		t.done.bad.Store(true)
+	}
 	t.conn.endTx(t.done)
 	return err
 }
 
 func (t *completingTx) Rollback() error {
 	err := t.tx.Rollback()
+	if errors.Is(err, driver.ErrBadConn) {
+		t.done.bad.Store(true)
+	}
 	t.conn.endTx(t.done)
 	return err
 }

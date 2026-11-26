@@ -44,7 +44,8 @@ func TestCaptureInstalledAtOpenBoundary(t *testing.T) {
 			s, err := openWithDriverAndHook(workspace, probe, func(_ *EventStore) {
 				runPythonCapture(t, path, false)
 				probe.beforeExec = func(ctx context.Context, conn driver.Conn, query string) {
-					if q := strings.ToUpper(strings.TrimSpace(query)); q != "ROLLBACK" && q != "BEGIN IMMEDIATE" && q != "COMMIT" {
+					q := strings.ToUpper(strings.TrimSpace(query))
+					if strings.HasPrefix(q, "CREATE ") || strings.HasPrefix(q, "ALTER ") || strings.HasPrefix(q, "INSERT ") || strings.HasPrefix(q, "UPDATE ") || strings.HasPrefix(q, "DELETE ") {
 						writes++
 						assertDurableMigrationConnection(t, ctx, conn)
 					}
@@ -103,12 +104,7 @@ INSERT INTO identity_key_high_water VALUES('key','2026-11-21');`); err != nil {
 					t.Fatal(err)
 				}
 				probe := &captureReadDriver{Driver: &sqlite.Driver{}}
-				name := fmt.Sprintf("capture-migration-%d", captureDriverID.Add(1))
-				sql.Register(name, probe)
-				db, err := sql.Open(name, path)
-				if err != nil {
-					t.Fatal(err)
-				}
+				db := openCaptureDB(probe, path)
 				defer db.Close()
 				db.SetMaxOpenConns(1)
 				stale := &EventStore{db: db}
@@ -127,7 +123,7 @@ INSERT INTO identity_key_high_water VALUES('key','2026-11-21');`); err != nil {
 				if _, err := db.Exec(`PRAGMA busy_timeout=0`); err != nil {
 					t.Fatal(err)
 				}
-				fixture, err := sql.Open("sqlite", path)
+				fixture, err := sql.Open("sqlite", eventStoreDSN(path))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -329,12 +325,7 @@ func TestPythonCaptureInstallFailureKeepsStartupAtomic(t *testing.T) {
 				t.Fatal(err)
 			}
 			probe := &captureReadDriver{Driver: &sqlite.Driver{}}
-			name := fmt.Sprintf("failed-capture-%d", captureDriverID.Add(1))
-			sql.Register(name, probe)
-			db, err := sql.Open(name, path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			db := openCaptureDB(probe, path)
 			defer db.Close()
 			db.SetMaxOpenConns(1)
 			stale := &EventStore{db: db}

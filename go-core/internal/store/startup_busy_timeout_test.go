@@ -103,9 +103,19 @@ func TestOpenRespectsInitializationLockAndCancellation(t *testing.T) {
 		opened.Close()
 		t.Fatal("Open succeeded with held initialization lock")
 	}
+	if !strings.Contains(err.Error(), "initialization lock deadline exceeded") {
+		t.Fatalf("unexpected Open failure under held init lock: %v", err)
+	}
 	if time.Since(start) > time.Second {
 		t.Fatalf("Open exceeded contention budget: %v", err)
 	}
+	unlock()
+	unlock = nil
+	reopened, err := Open(ws)
+	if err != nil {
+		t.Fatalf("Open failed after releasing init lock: %v", err)
+	}
+	_ = reopened.Close()
 }
 
 func TestInitializationLockRetryAndContext(t *testing.T) {
@@ -127,6 +137,14 @@ func TestInitializationLockRetryAndContext(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 500*time.Millisecond {
 		t.Fatalf("cancellation: %v", err)
 	}
+	contended := make(chan struct{}, 1)
+	onInitLockContention = func() {
+		select {
+		case contended <- struct{}{}:
+		default:
+		}
+	}
+	defer func() { onInitLockContention = nil }()
 	result := make(chan error, 1)
 	go func() {
 		release, err := acquireInitLock(context.Background(), dir)
@@ -135,7 +153,11 @@ func TestInitializationLockRetryAndContext(t *testing.T) {
 		}
 		result <- err
 	}()
-	time.Sleep(15 * time.Millisecond)
+	select {
+	case <-contended:
+	case <-time.After(time.Second):
+		t.Fatal("contender did not observe init lock contention")
+	}
 	unlock()
 	unlock = nil
 	select {

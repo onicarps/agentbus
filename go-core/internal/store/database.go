@@ -4,7 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
+	"reflect"
+	"runtime"
 	"sync"
 )
 
@@ -72,12 +73,36 @@ func (db *Database) QueryRow(query string, args ...any) *Row {
 }
 
 func cloneRowArg(arg any) any {
+	return cloneRowArgDepth(arg, 0)
+}
+
+func cloneRowArgDepth(arg any, depth int) any {
+	if arg == nil || depth > 16 {
+		return arg
+	}
 	if b, ok := arg.([]byte); ok && b != nil {
 		copyOfB := make([]byte, len(b))
 		copy(copyOfB, b)
 		return copyOfB
 	}
-	return arg
+	rv := reflect.ValueOf(arg)
+	if rv.Kind() != reflect.Pointer {
+		return arg
+	}
+	if rv.IsNil() {
+		return nil
+	}
+	elem := rv.Elem()
+	cloned := cloneRowArgDepth(elem.Interface(), depth+1)
+	copyPtr := reflect.New(elem.Type())
+	if cloned != nil {
+		if cv := reflect.ValueOf(cloned); cv.Type().AssignableTo(elem.Type()) {
+			copyPtr.Elem().Set(cv)
+			return copyPtr.Interface()
+		}
+	}
+	copyPtr.Elem().Set(elem)
+	return copyPtr.Interface()
 }
 
 func (r *Row) Scan(dest ...any) error {
@@ -155,7 +180,17 @@ func (db *Database) BeginTx(parent context.Context, opts *sql.TxOptions) (*Trans
 func (tx *Transaction) finished() {
 	tx.once.Do(func() {
 		close(tx.done)
-		_ = tx.conn.Close()
+		if tx.ended.bad.Load() {
+			// database/sql's closemuRUnlockCondReleaseConn discards the
+			// underlying connection after Commit/Rollback returns driver.ErrBadConn.
+			// Calling Close here first would mark the *sql.Conn done with err=nil
+			// and return the broken connection to the pool.
+			for !errors.Is(tx.conn.Raw(func(any) error { return nil }), sql.ErrConnDone) {
+				runtime.Gosched()
+			}
+		} else {
+			_ = tx.conn.Close()
+		}
 		tx.finish()
 	})
 }
@@ -203,7 +238,7 @@ func (tx *Transaction) RequireDurableCapture() error {
 	if err := tx.QueryRow(`PRAGMA synchronous`).Scan(&synchronous); err != nil {
 		return err
 	}
-	if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") || synchronous < 2 {
+	if !captureJournalDurable(journal, synchronous) {
 		tx.store.captureRecoveryNeeded.Store(true)
 		return errCaptureRequiresDurableJournal
 	}

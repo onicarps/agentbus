@@ -4,16 +4,31 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"fmt"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"modernc.org/sqlite"
 )
 
-var captureDriverID atomic.Uint64
+type captureConnector struct {
+	drv driver.Driver
+	dsn string
+}
+
+func (c captureConnector) Connect(context.Context) (driver.Conn, error) {
+	return c.drv.Open(c.dsn)
+}
+
+func (c captureConnector) Driver() driver.Driver { return c.drv }
+
+func openCaptureDB(drv driver.Driver, path string) *sql.DB {
+	dsn := path
+	if path != ":memory:" {
+		dsn = eventStoreDSN(path)
+	}
+	return sql.OpenDB(captureConnector{drv: drv, dsn: dsn})
+}
 
 // Observe migration boundaries and inject query errors without replacing
 // SQLite's real locking or writes.
@@ -90,12 +105,7 @@ func TestStartupCaptureCheckHoldsWriterReservation(t *testing.T) {
 			}
 			path := filepath.Join(workspace, ".agentbus", "events.db")
 			instrumented := &captureReadDriver{Driver: &sqlite.Driver{}}
-			name := fmt.Sprintf("capture-read-%d", captureDriverID.Add(1))
-			sql.Register(name, instrumented)
-			db, err := sql.Open(name, path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			db := openCaptureDB(instrumented, path)
 			defer db.Close()
 			db.SetMaxOpenConns(1)
 			stale := &EventStore{db: db}
@@ -103,7 +113,7 @@ func TestStartupCaptureCheckHoldsWriterReservation(t *testing.T) {
 			if err := stale.configurePRAGMAs(); err != nil {
 				t.Fatal(err)
 			}
-			installer, err := sql.Open("sqlite", path)
+			installer, err := sql.Open("sqlite", eventStoreDSN(path))
 			if err != nil {
 				t.Fatal(err)
 			}

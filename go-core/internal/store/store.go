@@ -669,6 +669,16 @@ func (s *EventStore) ensureEventColumn(ctx context.Context, conn *sql.Conn, name
 	return err
 }
 
+func captureJournalDurable(journal string, synchronous int) bool {
+	if strings.EqualFold(journal, "WAL") {
+		return synchronous >= 2
+	}
+	if strings.EqualFold(journal, "DELETE") || strings.EqualFold(journal, "TRUNCATE") || strings.EqualFold(journal, "PERSIST") {
+		return synchronous >= 3
+	}
+	return false
+}
+
 // The caller must hold BEGIN IMMEDIATE until all guarded writes complete.
 func requireDurableCapture(ctx context.Context, conn *sql.Conn) error {
 	var capture int
@@ -686,7 +696,7 @@ func requireDurableCapture(ctx context.Context, conn *sql.Conn) error {
 	if err := conn.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&synchronous); err != nil {
 		return err
 	}
-	if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") || synchronous < 2 {
+	if !captureJournalDurable(journal, synchronous) {
 		return errCaptureRequiresDurableJournal
 	}
 	return nil

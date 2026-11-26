@@ -488,7 +488,15 @@ func TestEvent64323Ordinal013InProgressConnectAndQueuedOpenersCannotEscapeShutdo
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
+	t.Cleanup(func() {
+		done := make(chan struct{})
+		go func() { _ = s.Close(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("cleanup Close timed out")
+		}
+	})
 	tx, err := s.DB().Begin()
 	if err != nil {
 		t.Fatal(err)

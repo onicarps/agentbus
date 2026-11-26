@@ -27,6 +27,12 @@ func init() {
 			case d.statements <- "stepping":
 			default:
 			}
+			d.mu.Lock()
+			ctx := d.longCtx
+			d.mu.Unlock()
+			if ctx != nil {
+				<-ctx.Done()
+			}
 		}
 		return int64(1), nil
 	})
@@ -62,6 +68,7 @@ type event64323GatedSQLite struct {
 	openGate     *event64323Gate
 	closeGate    *event64323Gate
 	rollbackGate *event64323Gate
+	longCtx      context.Context
 	statements   chan string
 	invalid      atomic.Bool
 	opened       atomic.Int64
@@ -138,10 +145,28 @@ func (c *event64323GatedConn) instrument(query string) string {
 	}
 	return query
 }
+func (c *event64323GatedConn) withLongCtx(ctx context.Context, query string) func() {
+	if !strings.Contains(query, "event64323-long") {
+		return func() {}
+	}
+	c.owner.mu.Lock()
+	c.owner.longCtx = ctx
+	c.owner.mu.Unlock()
+	return func() {
+		c.owner.mu.Lock()
+		if c.owner.longCtx == ctx {
+			c.owner.longCtx = nil
+		}
+		c.owner.mu.Unlock()
+	}
+}
+
 func (c *event64323GatedConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	defer c.withLongCtx(ctx, query)()
 	return c.event64323FullConn.ExecContext(ctx, c.instrument(query), args)
 }
 func (c *event64323GatedConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	defer c.withLongCtx(ctx, query)()
 	return c.event64323FullConn.QueryContext(ctx, c.instrument(query), args)
 }
 

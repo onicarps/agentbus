@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -21,12 +20,7 @@ func TestStartupMigrationJournalIsDurableBeforeSchemaWrites(t *testing.T) {
 		t.Run(requested, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "events.db")
 			probe := &captureReadDriver{Driver: &sqlite.Driver{}}
-			name := fmt.Sprintf("journal-probe-%d", captureDriverID.Add(1))
-			sql.Register(name, probe)
-			db, err := sql.Open(name, path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			db := openCaptureDB(probe, path)
 			defer db.Close()
 			db.SetMaxOpenConns(1)
 			store := &EventStore{db: db}
@@ -80,18 +74,13 @@ func TestStartupJournalSwitchFailureCannotWriteSchema(t *testing.T) {
 					t.Fatal(err)
 				}
 				probe := &captureReadDriver{Driver: &sqlite.Driver{}}
-				name := fmt.Sprintf("journal-failure-%d", captureDriverID.Add(1))
-				sql.Register(name, probe)
 				openPath := path
 				if failure == "unchanged" {
 					// A real in-memory SQLite database cannot select DELETE:
 					// the pragma returns its unchanged OFF/MEMORY mode.
 					openPath = ":memory:"
 				}
-				db, err := sql.Open(name, openPath)
-				if err != nil {
-					t.Fatal(err)
-				}
+				db := openCaptureDB(probe, openPath)
 				defer db.Close()
 				db.SetMaxOpenConns(1)
 				if failure == "unchanged" {
@@ -118,7 +107,7 @@ INSERT INTO schema_version VALUES('event_store',20)`); err != nil {
 						return nil
 					}
 				}
-				blocker, err := sql.Open("sqlite", path)
+				blocker, err := sql.Open("sqlite", eventStoreDSN(path))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -183,7 +172,7 @@ func TestStartupMigrationRollsBackWithOffRequested(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "events.db")
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", eventStoreDSN(path))
 	if err != nil {
 		t.Fatal(err)
 	}

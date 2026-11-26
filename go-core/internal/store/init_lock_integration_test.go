@@ -3,7 +3,6 @@ package store
 import (
 	"bufio"
 	"context"
-	"database/sql"
 	"database/sql/driver"
 	"fmt"
 	"os"
@@ -36,12 +35,7 @@ func TestCaptureInstallerSerializesUnsafeJournalInit(t *testing.T) {
 			}
 			dbPath := filepath.Join(ws, ".agentbus", "events.db")
 			instrumented := &captureReadDriver{Driver: &sqlite.Driver{}}
-			name := fmt.Sprintf("init-lock-%d", captureDriverID.Add(1))
-			sql.Register(name, instrumented)
-			db, err := sql.Open(name, dbPath)
-			if err != nil {
-				t.Fatal(err)
-			}
+			db := openCaptureDB(instrumented, dbPath)
 			defer db.Close()
 			db.SetMaxOpenConns(1)
 			s := &EventStore{db: db, dbPath: dbPath}

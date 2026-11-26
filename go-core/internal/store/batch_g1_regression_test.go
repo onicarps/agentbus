@@ -157,7 +157,7 @@ func TestJournalInitializerFallsBackToPrepare(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			probe, err := sql.Open("sqlite", filepath.Join(dir, "events.db"))
+			probe, err := sql.Open("sqlite", eventStoreDSN(filepath.Join(dir, "events.db")))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -172,5 +172,83 @@ func TestJournalInitializerFallsBackToPrepare(t *testing.T) {
 			}
 			tracker.closeAndWait()
 		})
+	}
+}
+
+func TestDatabaseQueryRowSnapshotsPointers(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	val := 41
+	row := s.DB().QueryRow("SELECT ?, :named", &val, sql.Named("named", &val))
+	val = 99
+	var gotPlain, gotNamed int
+	if err := row.Scan(&gotPlain, &gotNamed); err != nil {
+		t.Fatal(err)
+	}
+	if gotPlain != 41 || gotNamed != 41 {
+		t.Fatalf("got (%d, %d), want (41, 41) from QueryRow snapshot", gotPlain, gotNamed)
+	}
+}
+
+type legacyQueryerDriver struct{ base driver.Driver }
+type legacyQueryerConn struct {
+	driver.Conn
+	q driver.Queryer
+}
+
+func (d legacyQueryerDriver) Open(name string) (driver.Conn, error) {
+	c, err := d.base.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	q, ok := c.(driver.Queryer)
+	if !ok {
+		_ = c.Close()
+		return nil, errors.New("base conn does not implement driver.Queryer")
+	}
+	return legacyQueryerConn{Conn: batchG1PrepareConn{c}, q: q}, nil
+}
+
+func (c legacyQueryerConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unexpected Prepare when driver.Queryer is implemented")
+}
+
+func (c legacyQueryerConn) Query(q string, args []driver.Value) (driver.Rows, error) {
+	return c.q.Query(q, args)
+}
+
+func TestJournalInitializerTriesLegacyQueryerBeforePrepare(t *testing.T) {
+	base, err := registeredSQLiteDriver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	tracker := newConnTracker()
+	connector, err := newTrackingConnector(legacyQueryerDriver{base: base}, eventStoreDSN(filepath.Join(dir, "events.db")), tracker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connector.enableJournalInit("WAL", dir)
+	conn, err := connector.Connect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	tracker.closeAndWait()
+}
+
+func TestCaptureGuardRequiresExtraInDeleteMode(t *testing.T) {
+	if !captureJournalDurable("WAL", 2) {
+		t.Fatal("WAL + FULL must satisfy durable capture")
+	}
+	if captureJournalDurable("DELETE", 2) {
+		t.Fatal("DELETE + FULL must NOT satisfy durable capture without EXTRA")
+	}
+	if !captureJournalDurable("DELETE", 3) {
+		t.Fatal("DELETE + EXTRA must satisfy durable capture")
 	}
 }

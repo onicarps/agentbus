@@ -336,7 +336,14 @@ func TestEvent64323Ordinal013TrackerCountsPhysicalConnectionsOnce(t *testing.T) 
 		t.Fatalf("repeated Close of one connection left %d tracked, want 1", open)
 	}
 	waited := make(chan struct{})
-	t.Cleanup(func() { _ = second.Close(); <-waited })
+	t.Cleanup(func() {
+		_ = second.Close()
+		select {
+		case <-waited:
+		case <-time.After(5 * time.Second):
+			t.Error("cleanup shutdown wait timed out")
+		}
+	})
 	go func() {
 		conns.closeAndWait()
 		close(waited)
@@ -418,5 +425,83 @@ func TestPrepareOnlyDriverUsesStatementNamedValueChecker(t *testing.T) {
 	}
 	if err := rows.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type badRollbackDriver struct {
+	base      driver.Driver
+	rollbacks atomic.Int64
+	closes    atomic.Int64
+}
+type badRollbackConn struct {
+	event64323FullConn
+	owner *badRollbackDriver
+}
+type badRollbackTx struct {
+	driver.Tx
+	owner *badRollbackDriver
+}
+
+func (d *badRollbackDriver) Open(name string) (driver.Conn, error) {
+	c, err := d.base.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &badRollbackConn{event64323FullConn: c.(event64323FullConn), owner: d}, nil
+}
+func (c *badRollbackConn) Close() error {
+	c.owner.closes.Add(1)
+	return c.event64323FullConn.Close()
+}
+func (c *badRollbackConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	tx, err := c.event64323FullConn.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &badRollbackTx{Tx: tx, owner: c.owner}, nil
+}
+func (t *badRollbackTx) Rollback() error {
+	t.owner.rollbacks.Add(1)
+	_ = t.Tx.Rollback()
+	return driver.ErrBadConn
+}
+
+func TestBadRollbackDiscardsConnectionFromPool(t *testing.T) {
+	t.Parallel()
+	base, err := registeredSQLiteDriver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cancelFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%v", cancelFirst), func(t *testing.T) {
+			t.Parallel()
+			drv := &badRollbackDriver{base: base}
+			s, err := openWithDriver(t.TempDir(), drv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if cancelFirst {
+				ctx, cancel := context.WithCancel(context.Background())
+				tx, err := s.DB().BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cancel()
+				_ = tx.Rollback()
+			} else {
+				tx, err := s.DB().Begin()
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = tx.Rollback()
+				if !errors.Is(err, driver.ErrBadConn) {
+					t.Fatalf("got %v, want ErrBadConn", err)
+				}
+			}
+			event64323Eventually(t, 5*time.Second, "bad connection discard", func() bool {
+				return drv.rollbacks.Load() == 1 && drv.closes.Load() >= 1
+			})
+		})
 	}
 }

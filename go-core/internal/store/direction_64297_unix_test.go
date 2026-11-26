@@ -18,6 +18,7 @@ func TestDirection64297CloseCancelsAbandonedTransactionAndRejectsNewWork(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = s.Close() })
 	tx, err := s.DB().Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -91,11 +92,12 @@ func TestDirection64297CloseDrainsBorrowedTransactionBeforeUnlock(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = s.Close() })
 	tx, err := s.DB().Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
+	t.Cleanup(func() { _ = tx.Rollback() })
 	if _, err := tx.Exec("CREATE TABLE borrowed_tx(value INTEGER)"); err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+var onInitLockContention func()
+
 // acquireInitLock coordinates the journal check and transition with Python.
 func acquireInitLock(ctx context.Context, dir string) (func(), error) {
 	f, err := openInitLock(dir)
@@ -21,10 +23,15 @@ func acquireInitLock(ctx context.Context, dir string) (func(), error) {
 		}
 	}
 	deadline := time.Now().Add(time.Duration(budget) * time.Millisecond)
-	for {
+	var lastErr error
+	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			_ = f.Close()
 			return nil, err
+		}
+		if attempt > 0 && time.Until(deadline) <= 0 {
+			_ = f.Close()
+			return nil, fmt.Errorf("event store initialization lock deadline exceeded: %w", lastErr)
 		}
 		err = tryInitLock(f)
 		if err == nil {
@@ -33,6 +40,10 @@ func acquireInitLock(ctx context.Context, dir string) (func(), error) {
 		if !initLockContended(err) {
 			_ = f.Close()
 			return nil, err
+		}
+		lastErr = err
+		if onInitLockContention != nil {
+			onInitLockContention()
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
