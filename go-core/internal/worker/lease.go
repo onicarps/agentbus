@@ -43,7 +43,12 @@ func NewLeaseStore(db *store.Database, workspace string) (*LeaseStore, error) {
 			return nil, fmt.Errorf("worker leases require durable journaling, got %s", journal)
 		}
 	}
-	_, err = db.Exec(`
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`
 CREATE TABLE IF NOT EXISTS leases (
   lease_id TEXT PRIMARY KEY,
   resource TEXT NOT NULL UNIQUE,
@@ -58,6 +63,12 @@ CREATE INDEX IF NOT EXISTS idx_leases_resource ON leases(resource);
 CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at);
 `)
 	if err != nil {
+		return nil, err
+	}
+	if err := tx.RequireDurableCapture(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	if err := ls.migrateLegacyResources(); err != nil {
@@ -75,6 +86,9 @@ func (ls *LeaseStore) migrateLegacyResources() error {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`UPDATE leases SET owner_id=owner_id WHERE 0`); err != nil {
+		return err
+	}
+	if err := tx.RequireDurableCapture(); err != nil {
 		return err
 	}
 	var raw string
@@ -154,6 +168,9 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 	// Reserve the writer before reading. Expired rows carry the displaced
 	// identity and must survive until its execution receipt is reconciled.
 	if _, err := tx.Exec(`UPDATE leases SET owner_id=owner_id WHERE resource=?`, res); err != nil {
+		return false, "", err
+	}
+	if err := tx.RequireDurableCapture(); err != nil {
 		return false, "", err
 	}
 	now := time.Now().UTC()
@@ -298,6 +315,9 @@ func (ls *LeaseStore) withLeaseSpecial(topic string, eventID int64, owner, role,
 	if err != nil {
 		return &wakePersistenceError{err}
 	}
+	if err := tx.RequireDurableCapture(); err != nil {
+		return &wakePersistenceError{err}
+	}
 	n, err := result.RowsAffected()
 	if err != nil {
 		return &wakePersistenceError{err}
@@ -360,6 +380,9 @@ func (ls *LeaseStore) withLeaseMode(topic string, eventID int64, owner, role, le
 	if err != nil {
 		return &wakePersistenceError{err}
 	}
+	if err := tx.RequireDurableCapture(); err != nil {
+		return &wakePersistenceError{err}
+	}
 	count, err := result.RowsAffected()
 	if err != nil {
 		return &wakePersistenceError{err}
@@ -399,8 +422,19 @@ func (ls *LeaseStore) withLeaseMode(topic string, eventID int64, owner, role, le
 // against crash-between-dispatch-and-cursor (factory-droid CR).
 func (ls *LeaseStore) Release(topic string, eventID int64, owner, role, leaseID string) {
 	res := ls.resourcePath(topic, eventID, role)
-	_, _ = ls.db.Exec(
-		`DELETE FROM leases WHERE resource = ? AND lease_id = ? AND owner_id = ?`,
-		res, leaseID, owner,
-	)
+	tx, err := ls.db.Begin()
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE leases SET owner_id=owner_id WHERE resource=?`, res); err != nil {
+		return
+	}
+	if err := tx.RequireDurableCapture(); err != nil {
+		return
+	}
+	if _, err := tx.Exec(`DELETE FROM leases WHERE resource = ? AND lease_id = ? AND owner_id = ?`, res, leaseID, owner); err != nil {
+		return
+	}
+	_ = tx.Commit()
 }

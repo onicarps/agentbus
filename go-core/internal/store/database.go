@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"sync"
 )
 
@@ -141,4 +142,22 @@ func (tx *Transaction) Exec(query string, args ...any) (sql.Result, error) {
 
 func (tx *Transaction) QueryRow(query string, args ...any) *sql.Row {
 	return tx.tx.QueryRowContext(tx.ctx, query, args...)
+}
+
+// RequireDurableCapture must follow a writer reservation and precede writes.
+func (tx *Transaction) RequireDurableCapture() error {
+	var journal string
+	if err := tx.QueryRow(`PRAGMA journal_mode`).Scan(&journal); err != nil {
+		return err
+	}
+	if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") {
+		var count int
+		if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'`).Scan(&count); err != nil {
+			return err
+		}
+		if count != 0 {
+			return errCaptureRequiresDurableJournal
+		}
+	}
+	return nil
 }
