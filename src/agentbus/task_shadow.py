@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agentbus.task_inbox import TaskInbox
+from agentbus.wake_mailbox import ensure_directory, sync_directory
 
 
 @dataclass(frozen=True)
@@ -63,7 +64,7 @@ def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
     path = Path(path)
     if workspace is not None and not path.resolve().is_relative_to(Path(workspace).resolve()):
         raise ValueError("shadow inbox path is outside the selected workspace")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_directory(path.parent)
     if path.exists() or path.is_symlink():
         raise ValueError("shadow inbox path must not exist prior to initialization")
     # Keep SQLite sidecars and the initialization lock private too. Closing
@@ -82,6 +83,7 @@ def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
             inbox._conn.execute("PRAGMA journal_mode=DELETE")
         try:
             _publish_noreplace(staged, path)
+            sync_directory(path.parent)
         except FileExistsError as exc:
             raise ValueError("shadow inbox path must not exist prior to initialization") from exc
 

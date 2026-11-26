@@ -115,6 +115,9 @@ def append_resume_record(
         with path.open("a+b") as stream:
             raw = _repair_locked(path, stream)
             if any(matches(item) for item in _complete_records(raw)):
+                # A prior writer may have exposed the record before a sync error.
+                os.fsync(stream.fileno())
+                sync_directory(path.parent)
                 return False
             stream.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
             stream.flush()

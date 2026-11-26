@@ -8,6 +8,7 @@ or against untrusted code in the broker process. Sessions do not survive restart
 from __future__ import annotations
 
 import secrets
+from collections import deque
 from dataclasses import dataclass
 
 from agentbus.task_inbox import Claim, TaskInbox
@@ -26,6 +27,8 @@ class TaskBroker:
         self._inbox = inbox
         self._sessions: dict[str, str] = {}
         self._claims: dict[str, tuple[str, Claim]] = {}
+        self._task_tokens: dict[int, str] = {}
+        self._eviction_queue: deque[str] = deque()
 
     def open_session(self, principal: str) -> str:
         """Open a session for an identity authenticated by the embedding app."""
@@ -37,7 +40,9 @@ class TaskBroker:
 
     def close_session(self, session: str) -> None:
         self._sessions.pop(session, None)
-        self._claims = {token: entry for token, entry in self._claims.items() if entry[0] != session}
+        for token, entry in list(self._claims.items()):
+            if entry[0] == session:
+                self._remove_claim(token)
 
     def claim(
         self, session: str, recipient: str, worker_id: str, *,
@@ -56,31 +61,42 @@ class TaskBroker:
             return None
         # A newly acquired fence supersedes every old session's capability for
         # this task. Do not use the original lease deadline: renew may extend it.
-        self._claims = {
-            token: entry for token, entry in self._claims.items()
-            if entry[1].task_id != claim.task_id
-        }
+        previous = self._task_tokens.get(claim.task_id)
+        if previous is not None:
+            self._remove_claim(previous)
         token = secrets.token_urlsafe(32)
         claim = self._inbox._deliver_claim(claim)
         if claim is None:
             return None
         self._claims[token] = (session, claim)
+        self._task_tokens[claim.task_id] = token
+        self._eviction_queue.append(token)
         return BrokerClaim(claim, token)
 
+    def _remove_claim(self, token: str) -> None:
+        entry = self._claims.pop(token, None)
+        if entry is not None and self._task_tokens.get(entry[1].task_id) == token:
+            del self._task_tokens[entry[1].task_id]
+
     def _evict_inactive_claims(self) -> None:
-        if not self._claims:
+        tokens = []
+        for _ in range(min(64, len(self._eviction_queue))):
+            token = self._eviction_queue.popleft()
+            if token in self._claims:
+                tokens.append(token)
+        if not tokens:
             return
-        # The claimed-only index keeps this independent of completed history.
-        # Read current owner/fence, not the original (possibly renewed) deadline.
-        active = {
-            tuple(row) for row in self._inbox._conn.execute(
-                "SELECT task_id,owner,fence FROM task_inbox WHERE status='CLAIMED'"
-            )
-        }
-        self._claims = {
-            token: entry for token, entry in self._claims.items()
-            if (entry[1].task_id, entry[1].owner, entry[1].fence) in active
-        }
+        ids = [self._claims[token][1].task_id for token in tokens]
+        placeholders = ",".join("?" for _ in ids)
+        active = {tuple(row) for row in self._inbox._conn.execute(
+            f"SELECT task_id,owner,fence FROM task_inbox WHERE status='CLAIMED' AND task_id IN ({placeholders})", ids,
+        )}
+        for token in tokens:
+            claim = self._claims[token][1]
+            if (claim.task_id, claim.owner, claim.fence) in active:
+                self._eviction_queue.append(token)
+            else:
+                self._remove_claim(token)
 
     def _authorize(self, session: str, capability: BrokerClaim) -> Claim:
         if session not in self._sessions or self._claims.get(capability.claim_token) != (session, capability.claim):
@@ -94,7 +110,7 @@ class TaskBroker:
             (claim.task_id,),
         ).fetchone()
         if row is None or tuple(row) != (claim.owner, claim.fence):
-            self._claims.pop(capability.claim_token, None)
+            self._remove_claim(capability.claim_token)
             raise PermissionError("invalid session or claim capability")
         return claim
 
@@ -102,11 +118,11 @@ class TaskBroker:
         claim = self._authorize(session, capability)
         result = self._inbox.renew(claim, lease_ms=lease_ms)
         if not result:
-            self._claims.pop(capability.claim_token, None)
+            self._remove_claim(capability.claim_token)
         return result
 
     def complete(self, session: str, capability: BrokerClaim) -> bool:
         claim = self._authorize(session, capability)
         result = self._inbox.complete(claim)
-        self._claims.pop(capability.claim_token, None)
+        self._remove_claim(capability.claim_token)
         return result

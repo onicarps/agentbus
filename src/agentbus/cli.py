@@ -1037,7 +1037,13 @@ def status(workspace: str, producer_id: str | None, retention_days: int) -> None
         from agentbus.sqlite_safety import sqlite_runtime_safe
 
         report = store.status(producer_id=pid or None)
-        report["sqlite_runtime"] = {"version": sqlite3.sqlite_version, "safe": sqlite_runtime_safe()}
+        from agentbus.store import EventStore as LocalEventStore
+
+        probe = {"version": sqlite3.sqlite_version, "safe": sqlite_runtime_safe()}
+        if isinstance(store, LocalEventStore):
+            report["sqlite_runtime"] = probe
+        else:
+            report["cli_sqlite_runtime"] = {**probe, "scope": "cli"}
         click.echo(json.dumps(report))
     finally:
         store.close()

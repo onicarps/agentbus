@@ -109,6 +109,14 @@ def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
                     or journal.get("signed_id") != expected_signed_id):
                 raise ValueError("reconciliation journal identity mismatch")
             _require_cursor_snapshot(journal.get("cursor_before"), expected_legacy_id)
+            if recovered == audit:
+                if identity.read_text(encoding="utf-8").strip() != expected_signed_id:
+                    raise ValueError("workspace identity changed during reconciliation")
+                if cursor_path.exists():
+                    Cursor.load(cursor_path, expected_signed_id)
+                _fsync_directory(state)
+                return {"workspace_id": expected_signed_id, "legacy_workspace_id": expected_legacy_id,
+                        "cursor_preserved": True, "audit": str(audit)}
             if recovered == pending:
                 # The interrupted run may have published the journal without
                 # syncing it. Establish its durability before replaying any

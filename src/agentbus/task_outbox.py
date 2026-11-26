@@ -894,6 +894,14 @@ def _validate_quarantine_body(
     return envelope
 
 
+def _require_durable_source_journaling(connection: sqlite3.Connection, operation: str) -> None:
+    mode = connection.execute("PRAGMA journal_mode").fetchone()[0].lower()
+    require_safe_sqlite(journal_mode=mode)
+    if mode in {"memory", "off"}:
+        raise ValueError(f"{operation} requires durable source journaling; reopen the source")
+    connection.execute("PRAGMA synchronous=EXTRA")
+
+
 def redrive_quarantined(
     connection: sqlite3.Connection,
     event_id: int,
@@ -907,6 +915,7 @@ def redrive_quarantined(
         raise ValueError("redrive requires no active source transaction")
     if not actor or not reason or len(reason) > 500:
         raise ValueError("actor and a bounded reason are required")
+    _require_durable_source_journaling(connection, "redrive")
     connection.execute("BEGIN IMMEDIATE")
     try:
         row = connection.execute(
@@ -956,6 +965,7 @@ def discard_quarantined(
         raise ValueError("discard requires no active source transaction")
     if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
         raise ValueError("actor and a bounded reason are required")
+    _require_durable_source_journaling(connection, "discard")
     connection.execute("BEGIN IMMEDIATE")
     try:
         cursor = connection.execute(
@@ -995,13 +1005,7 @@ def adopt_quarantined(
         raise ValueError("actor and a bounded reason are required")
     workspace = _validate_source_workspace(connection, workspace)
     inbox_path = Path(inbox_path).resolve(strict=True)
-    mode = connection.execute("PRAGMA journal_mode").fetchone()[0].lower()
-    require_safe_sqlite(journal_mode=mode)
-    if mode in {"memory", "off"}:
-        raise ValueError("adoption requires durable source journaling; reopen the source")
-    # The ADOPTING token must survive any crash that preserves its inbox
-    # receipt. Raw SQLite callers need the same durability as the router.
-    connection.execute("PRAGMA synchronous=EXTRA")
+    _require_durable_source_journaling(connection, "adoption")
     # Opening can reject an invalid database before any receipt is possible.
     # Do not persist a reservation until that validation has succeeded.
     with TaskInbox(inbox_path, workspace=workspace) as inbox:
@@ -1075,10 +1079,13 @@ def _adopt_open_inbox(
     connection.execute("BEGIN IMMEDIATE")
     try:
         reservation = connection.execute(
-            "SELECT token FROM inbox_outbox_adoption WHERE event_id=? AND recipient=? AND state='ADOPTING'",
+            "SELECT token,state FROM inbox_outbox_adoption WHERE event_id=? AND recipient=?",
             (event_id, recipient),
         ).fetchone()
-        if reservation is None or reservation[0] != token:
+        if reservation is not None and reservation[0] == token and reservation[1] == "ADOPTED":
+            _commit(connection)
+            return False
+        if reservation is None or reservation[0] != token or reservation[1] != "ADOPTING":
             raise ValueError("adoption reservation changed")
         topic = envelope.get("topic", "")
         control = (isinstance(topic, str) and (

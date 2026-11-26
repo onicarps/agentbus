@@ -429,3 +429,31 @@ def test_backup_rechecks_runtime_if_journal_changes_after_preflight(tmp_path, mo
     assert switched
     assert not (tmp_path / "backup").exists()
     assert not list(tmp_path.glob(".agentbus-backup-*"))
+
+
+def test_concurrent_same_adoption_is_idempotent(tmp_path, signed_handoff, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    path, event_id, _ = conflicting_pair(tmp_path)
+    barrier = threading.Barrier(2)
+    original_commit = task_outbox._commit
+    local = threading.local()
+
+    def pause_after_reservation(conn):
+        original_commit(conn)
+        if not getattr(local, 'paused', False):
+            row = conn.execute('SELECT state FROM inbox_outbox_adoption WHERE event_id=?', (event_id,)).fetchone()
+            if row and row[0] == 'ADOPTING':
+                local.paused = True
+                barrier.wait(timeout=20)
+
+    monkeypatch.setattr(task_outbox, '_commit', pause_after_reservation)
+
+    def run():
+        with EventStore(tmp_path, auto_prune=False) as store:
+            return adopt(store, path, event_id)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(run) for _ in range(2)]
+        assert sorted(f.result(timeout=30) for f in futures) == [False, True]

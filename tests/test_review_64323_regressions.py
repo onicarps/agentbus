@@ -817,8 +817,10 @@ def _post_wake(port: int, body: dict, timeout: float = 15.0):
 
 
 def _isolated_env():
-    return {k: v for k, v in os.environ.items()
-            if k not in ("AGENTBUS_WORKSPACE", "PYTHONPATH")}
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("AGENTBUS_WORKSPACE", "PYTHONPATH")}
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    return env
 
 
 def test_ord_045_ingress_and_wait_writers_share_resume_lock(tmp_path):
@@ -961,3 +963,15 @@ def test_ord_045_failed_append_marks_nothing_seen_and_retry_finds_durable_record
         assert [r["event_id"] for r in records] == [55, 66]
     finally:
         _stop_ingress(server, thread)
+
+
+def test_completed_identity_reconciliation_accepts_advanced_cursor(tmp_path):
+    from agentbus.posthog import Cursor
+    from agentbus.workspace_identity import reconcile_workspace_id
+
+    trusted, legacy, _, cursor_path = _legacy_workspace(tmp_path)
+    reconcile_workspace_id(tmp_path, expected_legacy_id=legacy, expected_signed_id=trusted)
+    Cursor(workspace_id=trusted, last_event_id=999, delivered_events_total=100).save(cursor_path)
+    before = cursor_path.read_bytes()
+    reconcile_workspace_id(tmp_path, expected_legacy_id=legacy, expected_signed_id=trusted)
+    assert cursor_path.read_bytes() == before
