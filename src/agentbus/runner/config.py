@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
 from typing import Any
 
 import yaml
@@ -21,6 +22,12 @@ SUPPORTED_ADAPTERS = frozenset(
         "freebuff",
     }
 )
+
+
+def validate_runtime(runtime: str) -> str:
+    if not isinstance(runtime, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", runtime) is None:
+        raise ValueError("invalid intake.runtime")
+    return runtime
 
 
 @dataclass
@@ -89,6 +96,8 @@ def load_runner_config(path: Path) -> RunnerConfig:
     if mode not in {"webhook_queue", "wake_file"}:
         raise ValueError("intake.mode must be webhook_queue or wake_file")
     runtime = intake_raw.get("runtime")
+    if runtime is not None:
+        runtime = validate_runtime(runtime)
     if mode == "webhook_queue" and not runtime and not intake_raw.get("queue_path"):
         raise ValueError("intake.runtime or intake.queue_path required for webhook_queue")
 
@@ -140,10 +149,12 @@ def load_runner_config(path: Path) -> RunnerConfig:
 
 
 def default_queue_path(workspace: Path, runtime: str) -> Path:
+    validate_runtime(runtime)
     return workspace / ".agentbus" / "ingress" / f"{runtime}_wake_queue.jsonl"
 
 
 def default_done_path(workspace: Path, runtime: str) -> Path:
+    validate_runtime(runtime)
     return workspace / ".agentbus" / "ingress" / f"{runtime}_wake_done.ids"
 
 

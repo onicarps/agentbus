@@ -101,7 +101,7 @@ class IngressStore:
                 self._conn.commit()
             except sqlite3.IntegrityError:
                 self._conn.rollback()
-                return False
+                return appended
             except sqlite3.Error:
                 self._conn.rollback()
                 raise

@@ -936,6 +936,8 @@ def _quarantine_runner_checkpoints(workspace: Path, journal: dict) -> dict:
         return journal
     archive = Path(tempfile.mkdtemp(prefix="runner-checkpoints-", dir=_checkpoint_quarantine_dir(state)))
     ensure_directory(archive)
+    for index, checkpoint in enumerate(checkpoints):
+        write_synced_json(archive / f"owner-{index}.json", {"path": str(checkpoint)})
     write_synced_json(archive / "manifest.json", {
         "paths": [{"path": str(p), "sha256": _digest(p)} for p in checkpoints],
     })

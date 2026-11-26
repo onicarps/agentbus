@@ -370,6 +370,14 @@ def _recover_archived_checkpoint(
             # unrelated archive must not stop every future turn.
             for source in manifest.parent.glob("*/turn.json"):
                 try:
+                    owner_path = manifest.parent / f"owner-{source.parent.name}.json"
+                    if owner_path.is_file() and not owner_path.is_symlink():
+                        owner = json.loads(owner_path.read_text(encoding="utf-8"))
+                        owned = Path(owner["path"])
+                        if (owned.is_absolute() and owned.name == "turn.json"
+                                and owned.resolve().is_relative_to(workspace.resolve())
+                                and owned != checkpoint):
+                            continue
                     if source.is_symlink() or not source.resolve().is_relative_to(workspace):
                         raise ValueError("unsafe archived runner checkpoint")
                     saved = json.loads(source.read_text(encoding="utf-8"))
@@ -857,11 +865,11 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
                 keys = (f"runner-ack:{cfg.runner_id}:{wake.event_id}",
                         suspend_ack_idempotency_key(cfg.runner_id, wake.event_id))
                 exists = store._conn.execute(
-                    "SELECT 1 FROM events WHERE producer_id=? AND "
+                    "SELECT * FROM events WHERE producer_id=? AND "
                     "(scoped_idempotency_key IN (?, ?) OR idempotency_key IN (?, ?)) LIMIT 1",
                     (cfg.producer_id, *keys, *keys),
                 ).fetchone()
-                if exists:
+                if exists and store._authoritative_event_from_row(exists) is not None:
                     marker.unlink()
                     sync_directory(marker.parent)
                     continue

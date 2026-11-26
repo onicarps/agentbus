@@ -128,7 +128,7 @@ def _indexed_match(path: Path, stream, record: dict[str, Any], matches) -> bool:
     fd = os.open(index_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600):
             raise ValueError("resume index must be a private regular file")
     finally:
         os.close(fd)

@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from agentbus.runner.config import default_queue_path
+from agentbus.runner.config import default_queue_path, validate_runtime
 from agentbus.runner.wait_store import (
     WaitRegistration,
     WaitStore,
@@ -43,6 +43,8 @@ def _confine_to_workspace(workspace: Path, rel: str | None, default_rel: str) ->
         resolved.relative_to(root)
     except ValueError:
         resolved = (root / default_rel).resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError("default intake path escapes workspace")
     return resolved
 
 
@@ -70,7 +72,9 @@ def deliver_resume_intake(
 ) -> None:
     """Write wake file and/or queue so the waiting runner can pick up the resume."""
     hint = wait.intake_hint or {}
-    producer = wait.producer_id
+    producer = validate_runtime(wait.producer_id)
+    if hint.get("runtime") is not None:
+        validate_runtime(hint["runtime"])
     wake_body = {
         "event_id": resume_event_id,
         "topic": "okf/handoff",
@@ -423,28 +427,38 @@ def tick_waits(
     cursor_ceiling: int | None = None
     poll_failed = False
     for topic in scan_topics:
-        try:
-            polled = store.poll(topic, since_id=since, limit=500)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("poll %s failed during wait tick: %s", topic, exc)
-            poll_failed = True
-            continue
-        barrier = polled.get("visibility_barrier")
-        if barrier is not None:
-            ceiling = int(barrier) - 1
-            cursor_ceiling = ceiling if cursor_ceiling is None else min(cursor_ceiling, ceiling)
-        if polled.get("has_more"):
-            ceiling = int(polled.get("latest_id", since))
-            cursor_ceiling = ceiling if cursor_ceiling is None else min(cursor_ceiling, ceiling)
-        for raw in polled.get("events") or []:
-            ev = _event_as_dict(raw)
+        page_since = since
+        while True:
             try:
-                eid = int(ev.get("event_id") or 0)
-            except (TypeError, ValueError):
-                continue
-            if eid > max_seen:
-                max_seen = eid
-            candidates.append(ev)
+                polled = store.poll(topic, since_id=page_since, limit=500)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("poll %s failed during wait tick: %s", topic, exc)
+                poll_failed = True
+                break
+            barrier = polled.get("visibility_barrier")
+            if barrier is not None:
+                ceiling = int(barrier) - 1
+                cursor_ceiling = ceiling if cursor_ceiling is None else min(cursor_ceiling, ceiling)
+            for raw in polled.get("events") or []:
+                ev = _event_as_dict(raw)
+                try:
+                    eid = int(ev.get("event_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if eid > max_seen:
+                    max_seen = eid
+                candidates.append(ev)
+            if barrier is not None or not polled.get("has_more"):
+                break
+            next_since = int(polled.get("latest_id", page_since))
+            if next_since <= page_since:
+                log.warning("poll %s returned a non-advancing page", topic)
+                poll_failed = True
+                break
+            page_since = next_since
+
+    if cursor_ceiling is not None:
+        candidates = [ev for ev in candidates if int(ev.get("event_id") or 0) <= cursor_ceiling]
 
     # Stable order by event_id
     candidates.sort(key=lambda e: int(e.get("event_id") or 0))
