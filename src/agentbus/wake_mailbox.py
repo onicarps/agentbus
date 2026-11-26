@@ -115,7 +115,7 @@ def enqueue_wake(path: Path, body: dict[str, Any]) -> None:
     temporary = Path(name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(body, fh, ensure_ascii=False)
+            json.dump(body, fh, ensure_ascii=False, allow_nan=False)
             fh.flush()
             os.fsync(fh.fileno())
         try:
@@ -136,7 +136,7 @@ def preserve_legacy_wake(path: Path) -> None:
     try:
         body = json.loads(raw)
         _event_id(body)
-        json.dumps(body, ensure_ascii=False).encode("utf-8")
+        json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, TypeError, OverflowError, UnicodeError, RecursionError):
         quarantine_legacy_wake(path, raw)
         return
@@ -152,7 +152,7 @@ def write_synced_json(path: Path, body: dict[str, Any]) -> None:
     temporary = Path(name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(body, fh, ensure_ascii=False)
+            json.dump(body, fh, ensure_ascii=False, allow_nan=False)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(temporary, path)
@@ -304,7 +304,7 @@ def read_mailbox(
 
 
 def _sync_quarantine(path: Path) -> None:
-    with path.open("r+b") as stream:
+    with path.open("rb") as stream:
         os.fsync(stream.fileno())
     sync_directory(path.parent)
 

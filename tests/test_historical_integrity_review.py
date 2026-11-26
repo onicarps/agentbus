@@ -365,3 +365,45 @@ def test_workspace_id_fallback_and_permanent_hardlink_rejection(tmp_path, monkey
     os.link(target, tmp_path / "extra-link")
     with pytest.raises(ValueError, match="private regular file"):
         workspace_identity.ensure_workspace_id(tmp_path)
+
+
+def test_workspace_id_recovers_interrupted_fallback_link(tmp_path):
+    import os
+
+    value = workspace_identity.ensure_workspace_id(tmp_path)
+    target = tmp_path / ".agentbus" / "workspace_id"
+    alias = target.parent / ".workspace-id-interrupted"
+    os.link(target, alias)
+    info = alias.stat()
+    marker = target.parent / ".workspace-id-link.pending.json"
+    marker.write_text(json.dumps({"name": alias.name, "dev": info.st_dev, "ino": info.st_ino}))
+    marker.chmod(0o600)
+    assert workspace_identity.ensure_workspace_id(tmp_path) == value
+    assert not alias.exists()
+    assert target.stat().st_nlink == 1
+
+
+def test_damaged_archive_manifest_isolated_by_checkpoint_identity(tmp_path):
+    from dataclasses import asdict
+
+    from agentbus.runner.loop import _recover_archived_checkpoint, _wake_digest
+    from agentbus.runner.types import WakeEnvelope
+
+    wake = WakeEnvelope(9, "topic", "a", "b", "summary", {}, "resume")
+    archive = tmp_path / ".agentbus/quarantine/runner-checkpoints-example"
+    entry = archive / "0/turn.json"
+    entry.parent.mkdir(parents=True)
+    (archive / "manifest.json").write_text("{")
+    checkpoint = tmp_path / ".agentbus/runs/runner/9/turn.json"
+    body = {"runner_id": "other", "workspace_id": "workspace", "wake_digest": _wake_digest(wake),
+            "wake": asdict(wake), "result": {"status": "ok", "summary": "done"},
+            "scan_from_event_id": 0}
+    entry.write_text(json.dumps(body))
+    _recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "runner")
+    body["runner_id"] = "runner"
+    entry.write_text(json.dumps(body))
+    with pytest.raises(ValueError, match="matching checkpoint"):
+        _recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "runner")
+    entry.write_text("{")
+    with pytest.raises(ValueError, match="unreadable archived"):
+        _recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "runner")

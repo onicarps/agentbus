@@ -79,7 +79,7 @@ def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
                 info = path.stat()
                 if info.st_nlink != 1:
                     raise ValueError("unsafe shadow inbox")
-                with sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True) as conn:
+                with sqlite3.connect(f"{Path(os.path.abspath(path)).as_uri()}?mode=ro&immutable=1", uri=True) as conn:
                     row = conn.execute("SELECT token FROM task_shadow_initialization").fetchone()
                 if not isinstance(token, str) or row != (token,):
                     raise ValueError("shadow initialization token mismatch")

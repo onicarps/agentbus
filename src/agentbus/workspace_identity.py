@@ -35,6 +35,9 @@ def _ensure_workspace_id_locked(workspace: Path, *, preferred: str | None) -> st
     target = state / "workspace_id"
     if (state / "workspace_id_reconciliation.pending.json").exists():
         raise ValueError("workspace identity reconciliation interrupted; rerun doctor --reconcile-workspace-id")
+    marker = state / ".workspace-id-link.pending.json"
+    if marker.exists() or marker.is_symlink():
+        _recover_workspace_id_link(target, marker)
     if not target.exists() and not target.is_symlink():
         value = preferred if preferred is not None else trusted or str(uuid.uuid4())
         try:
@@ -53,13 +56,20 @@ def _ensure_workspace_id_locked(workspace: Path, *, preferred: str | None) -> st
                 except OSError as exc:
                     if exc.errno not in (errno.ENOTSUP, errno.ENOSYS, errno.EINVAL):
                         raise
-                    # Serialize observers around the fallback link and unlink.
+                    # Record the exact staging inode before publishing its link.
+                    from agentbus.wake_mailbox import write_synced_json
+
+                    info = os.stat(name, follow_symlinks=False)
+                    write_synced_json(marker, {"name": Path(name).name,
+                                               "dev": info.st_dev, "ino": info.st_ino})
                     os.link(name, target)
             except FileExistsError:
                 pass
         finally:
             if os.path.exists(name):
                 os.unlink(name)
+            if marker.exists():
+                marker.unlink()
     try:
         fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as exc:
@@ -95,6 +105,37 @@ def _ensure_workspace_id_locked(workspace: Path, *, preferred: str | None) -> st
     _fsync_directory(workspace)
     return value
 
+
+
+def _recover_workspace_id_link(target: Path, marker: Path) -> None:
+    from agentbus.task_backup import _fsync_directory
+
+    info = marker.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ValueError("unsafe workspace identity staging record")
+    try:
+        record = json.loads(marker.read_text(encoding="utf-8"))
+        name, dev, ino = record["name"], record["dev"], record["ino"]
+        if (not isinstance(name, str) or not name.startswith(".workspace-id-")
+                or Path(name).name != name or type(dev) is not int or type(ino) is not int):
+            raise ValueError("invalid staging record")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError("invalid workspace identity staging record") from exc
+    alias = target.parent / name
+    for path in (target, alias):
+        if path.exists() or path.is_symlink():
+            saved = path.lstat()
+            if not stat.S_ISREG(saved.st_mode) or (saved.st_dev, saved.st_ino) != (dev, ino):
+                raise ValueError("workspace identity staging inode mismatch")
+    if target.exists() and target.stat().st_nlink != (2 if alias.exists() else 1):
+        raise ValueError("workspace identity has unrelated hard links")
+    if alias.exists():
+        if alias.stat().st_nlink != (2 if target.exists() else 1):
+            raise ValueError("workspace identity staging has unrelated hard links")
+        alias.unlink()
+        _fsync_directory(target.parent)
+    marker.unlink()
+    _fsync_directory(target.parent)
 
 def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
                            expected_signed_id: str) -> dict:

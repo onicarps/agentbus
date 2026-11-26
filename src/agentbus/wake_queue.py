@@ -113,7 +113,7 @@ def _index_key(event_id: Any, target: Any) -> str | None:
     try:
         if int(event_id) != event_id:
             return None
-        return json.dumps([int(event_id), target], ensure_ascii=False, separators=(",", ":"))
+        return json.dumps([int(event_id), target], ensure_ascii=True, separators=(",", ":"))
     except (ValueError, OverflowError):
         return None
 
@@ -125,9 +125,21 @@ def _indexed_match(path: Path, stream, record: dict[str, Any], matches) -> bool:
     transaction advances its offset, making crash recovery replay-safe.
     """
     index_path = str(path) + ".resume-index.sqlite3"
+    fd = os.open(index_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("resume index must be a private regular file")
+    finally:
+        os.close(fd)
     conn = sqlite3.connect(index_path)
     try:
         conn.execute("PRAGMA synchronous=FULL")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version != 1:
+            conn.execute("DROP TABLE IF EXISTS records")
+            conn.execute("DROP TABLE IF EXISTS state")
+            conn.execute("PRAGMA user_version=1")
         conn.execute("CREATE TABLE IF NOT EXISTS records (key TEXT NOT NULL, body TEXT NOT NULL)")
         conn.execute("CREATE INDEX IF NOT EXISTS records_key ON records(key)")
         conn.execute("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, dev INTEGER, ino INTEGER, offset INTEGER, mtime INTEGER, ctime INTEGER)")

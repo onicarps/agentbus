@@ -359,8 +359,39 @@ def _recover_archived_checkpoint(
 ) -> None:
     """Recover matching pre-upgrade quarantine evidence before any new turn."""
     matches = []
-    for manifest in sorted((workspace / ".agentbus/quarantine").glob("runner-checkpoints-*/manifest.json")):
-        archive = json.loads(manifest.read_text(encoding="utf-8"))
+    for directory in sorted((workspace / ".agentbus/quarantine").glob("runner-checkpoints-*")):
+        manifest = directory / "manifest.json"
+        try:
+            archive = json.loads(manifest.read_text(encoding="utf-8"))
+            if not isinstance(archive, dict) or not isinstance(archive.get("paths"), list):
+                raise ValueError("malformed archive manifest")
+        except (OSError, ValueError, UnicodeError):
+            # A damaged manifest cannot authenticate a matching outcome, but an
+            # unrelated archive must not stop every future turn.
+            for source in manifest.parent.glob("*/turn.json"):
+                try:
+                    if source.is_symlink() or not source.resolve().is_relative_to(workspace):
+                        raise ValueError("unsafe archived runner checkpoint")
+                    saved = json.loads(source.read_text(encoding="utf-8"))
+                    if not isinstance(saved, dict) or not all(
+                        isinstance(saved.get(key), str)
+                        for key in ("runner_id", "workspace_id", "wake_digest")
+                    ):
+                        raise ValueError("malformed archived runner checkpoint")
+                    result = saved.get("result")
+                    if (not isinstance(result, dict)
+                            or result.get("status") not in {"ok", "error", "suspended"}
+                            or not isinstance(result.get("summary"), str)
+                            or type(saved.get("scan_from_event_id")) is not int
+                            or _wake_digest(WakeEnvelope(**saved["wake"])) != saved["wake_digest"]):
+                        raise ValueError("invalid archived runner checkpoint")
+                except (OSError, ValueError, UnicodeError, TypeError, KeyError) as exc:
+                    raise ValueError("unreadable archived runner checkpoint") from exc
+                if (saved["runner_id"], saved["workspace_id"], saved["wake_digest"]) == (
+                    runner_id, workspace_id, _wake_digest(wake)
+                ):
+                    raise ValueError("matching checkpoint has damaged archive manifest")
+            continue
         for index, entry in enumerate(archive["paths"]):
             if Path(entry["path"]) != checkpoint:
                 continue
