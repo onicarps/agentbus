@@ -242,7 +242,7 @@ class EventStore:
         self._conn.execute("PRAGMA synchronous = EXTRA")
         # Capture is persistent, but synchronous is connection-local. Every
         # reopened writer must durably commit the source event and its outbox.
-        if journal in {"MEMORY", "OFF"} and self._has_durable_backlog():
+        if journal in {"MEMORY", "OFF"} and EventStore._has_durable_backlog(self):
             journal = "DELETE"
         self._conn.execute("PRAGMA foreign_keys = ON")
         if journal == "WAL":
@@ -254,7 +254,7 @@ class EventStore:
                 raise
             actual = self._conn.execute("PRAGMA journal_mode").fetchone()[0]
             if not (isinstance(actual, str) and (
-                    actual.upper() == journal or
+                    actual.upper() in {journal, "WAL"} or
                     (not explicit_journal and journal == "WAL"
                      and actual.upper() in {"WAL", "DELETE", "TRUNCATE", "PERSIST"}))):
                 raise

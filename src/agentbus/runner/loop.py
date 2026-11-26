@@ -154,7 +154,7 @@ def _parse_iso_utc(ts: str) -> datetime | None:
 def wake_received_at(wake: WakeEnvelope) -> datetime | None:
     """Best-effort event time from queue/wake payload (for max_event_age_hours)."""
     raw = wake.raw or {}
-    authoritative = raw.get("event")
+    authoritative = _event_headers(wake)
     if isinstance(authoritative, dict):
         received = authoritative.get("timestamp")
         if isinstance(received, str):

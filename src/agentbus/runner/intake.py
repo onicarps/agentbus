@@ -44,7 +44,7 @@ def _load_done_ids_locked(path: Path, *, strict: bool) -> set[int]:
     # Only LF frames records: splitlines()/strip() would also split or trim
     # \v, \f, bare \r, \x85 and U+2028, manufacturing completed IDs.
     for line in prefix.split(b"\n"):
-        line = line.removesuffix(b"\r").strip(b" \t")
+        line = line.removesuffix(b"\r")
         if not line:
             continue
         if not _STRICT_DONE_ID.fullmatch(line) or not 0 < int(line) <= 2**63 - 1:
@@ -212,7 +212,14 @@ def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
         if env is not None and env.event_id not in done:
             env.source = "wake_mailbox"
             pending.setdefault(env.event_id, env)
-    for record in read_mailbox(Path(str(path) + ".legacy"), skip_ids=done):
+    try:
+        legacy_records = read_mailbox(Path(str(path) + ".legacy"), skip_ids=done)
+    except OSError as exc:
+        logging.getLogger("agentbus.runner").error(
+            "legacy wake mailbox is unreadable: %s (%s)", path, type(exc).__name__,
+        )
+        legacy_records = []
+    for record in legacy_records:
         env = envelope_from_wake_file(record)
         if env is not None and env.event_id not in done:
             env.source = "legacy_wake"

@@ -1027,14 +1027,14 @@ def adopt_quarantined(
     if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
         raise ValueError("actor and a bounded reason are required")
     workspace = _validate_source_workspace(connection, workspace)
-    inbox_path = Path(inbox_path).resolve(strict=True)
+    inbox_path = Path(inbox_path)
     _require_durable_source_journaling(connection, "adoption")
     # Opening can reject an invalid database before any receipt is possible.
     # Do not persist a reservation until that validation has succeeded.
     with TaskInbox(inbox_path, workspace=workspace) as inbox:
         _require_operational_inbox(inbox)
         return _adopt_open_inbox(connection, event_id, recipient, inbox=inbox,
-                                inbox_path=inbox_path, actor=actor, reason=reason)
+                                inbox_path=inbox.path, actor=actor, reason=reason)
 
 
 def _adopt_open_inbox(

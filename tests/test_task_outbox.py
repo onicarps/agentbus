@@ -1,5 +1,6 @@
 import json
 import hashlib
+import os
 import sqlite3
 from contextlib import closing
 from datetime import UTC
@@ -1391,6 +1392,12 @@ def test_adopt_quarantined_replaces_unclaimed_content_and_audits(tmp_path: Path)
             task_id = inbox.enqueue(event.event_id, "codex", {"wrong": True})
         with pytest.raises(InboxConflict):
             route_pending(store._conn, workspace=tmp_path, inbox_path=path)
+        if os.name != "nt":
+            alias = tmp_path / "inbox-link.db"
+            alias.symlink_to(path)
+            with pytest.raises(ValueError, match="regular file"):
+                adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path,
+                                  inbox_path=alias, actor="operator", reason="accept source")
         assert adopt_quarantined(store._conn, event.event_id, "codex", workspace=tmp_path, inbox_path=path, actor="operator", reason="accept source")
         with TaskInbox(path) as inbox:
             task = inbox.task_details(task_id)

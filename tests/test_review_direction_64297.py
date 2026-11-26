@@ -55,6 +55,35 @@ def test_legacy_slot_read_error_retains_both_mailbox_lanes(tmp_path, caplog):
     assert "legacy wake" in caplog.text
 
 
+def test_legacy_mailbox_read_error_keeps_primary(tmp_path, monkeypatch, caplog):
+    from agentbus.runner import intake
+
+    path = tmp_path / "WAKE.json"
+    enqueue_wake(path, {"event_id": 1})
+    original = intake.read_mailbox
+
+    def read(candidate, **kwargs):
+        if str(candidate).endswith(".legacy"):
+            raise OSError("unavailable")
+        return original(candidate, **kwargs)
+
+    monkeypatch.setattr(intake, "read_mailbox", read)
+    assert [wake.event_id for wake in read_file_intake(path, set())] == [1]
+    assert "legacy wake mailbox is unreadable" in caplog.text
+
+
+def test_synthetic_event_timestamp_is_not_authoritative():
+    from agentbus.runner.types import WakeEnvelope
+
+    wake = WakeEnvelope(1, "test", "a", "b", "test", {}, "wake_file", raw={
+        "event": {"timestamp": "2000-01-01T00:00:00Z"},
+        "woken_at": "2026-01-01T00:00:00Z",
+    })
+    assert loop.wake_received_at(wake).year == 2026
+    wake.source = "wake_file:store"
+    assert loop.wake_received_at(wake).year == 2000
+
+
 @pytest.mark.parametrize("entry", ["poll", "review_pending"])
 def test_expiry_cursor_reopen_error_does_not_break_reads(tmp_path, monkeypatch, entry):
     from test_sla_cursor_consistency import capture

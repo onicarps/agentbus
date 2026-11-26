@@ -83,11 +83,20 @@ def _repair_locked(path: Path, stream) -> None:
     stream.seek(-1, os.SEEK_END)
     if stream.read(1) == b"\n":
         return
-    stream.seek(0)
-    raw = stream.read()
-    quarantine_legacy_wake(path, raw)
-    complete = raw[: raw.rfind(b"\n") + 1]
-    stream.truncate(len(complete))
+    end = size
+    boundary = 0
+    while end:
+        start = max(0, end - 65536)
+        stream.seek(start)
+        chunk = stream.read(end - start)
+        newline = chunk.rfind(b"\n")
+        if newline >= 0:
+            boundary = start + newline + 1
+            break
+        end = start
+    stream.seek(boundary)
+    quarantine_legacy_wake(path, stream.read())
+    stream.truncate(boundary)
     stream.flush()
     os.fsync(stream.fileno())
     sync_directory(path.parent)
@@ -136,7 +145,7 @@ def _indexed_match(path: Path, stream, record: dict[str, Any], matches) -> bool:
             for item in _complete_records(line):
                 key = _index_key(item.get("event_id"), item.get("target"))
                 if key is not None:
-                    conn.execute("INSERT INTO records VALUES (?,?)", (key, json.dumps(item, ensure_ascii=False)))
+                    conn.execute("INSERT INTO records VALUES (?,?)", (key, json.dumps(item, ensure_ascii=True)))
         # A visible queue record may have survived a failed writer fsync.
         os.fsync(stream.fileno())
         sync_directory(path.parent)

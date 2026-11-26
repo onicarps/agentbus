@@ -534,12 +534,12 @@ def test_ord_056_streamer_resolves_identity_only_after_stream_lock(tmp_path, mon
 # --- ordinal 28: strict LF-framed done ledger -------------------------------
 
 
-def test_ord_028_strict_done_accepts_lf_crlf_and_ascii_padding(tmp_path):
+def test_ord_028_strict_done_accepts_lf_and_crlf(tmp_path):
     path = tmp_path / "done.ids"
-    path.write_bytes(b"1\n2\r\n\t 3 \t\n\n4\r\n")
+    path.write_bytes(b"1\n2\r\n3\n\n4\r\n")
     assert load_done_ids(path, strict=True) == {1, 2, 3, 4}
     # Fully LF-framed input is trusted as-is; nothing is truncated.
-    assert path.read_bytes() == b"1\n2\r\n\t 3 \t\n\n4\r\n"
+    assert path.read_bytes() == b"1\n2\r\n3\n\n4\r\n"
 
 
 @pytest.mark.parametrize("payload", [
@@ -551,6 +551,8 @@ def test_ord_028_strict_done_accepts_lf_crlf_and_ascii_padding(tmp_path):
     b"\xc2\xa043\n",                # non-breaking space int() strips
     "42\uff14\uff13\n".encode(),  # Unicode digits int() accepts
     b" +43\n",                      # sign int() accepts
+    b" 42\n",                       # leading ASCII whitespace
+    b"42\t\n",                      # trailing ASCII whitespace
     b"4_3\n",                       # underscore int() accepts
     b"9223372036854775808\n",       # beyond signed int64
     b"0\n",                         # nonpositive
@@ -749,7 +751,7 @@ def test_ord_039_torn_tail_quarantined_and_truncated_before_append(tmp_path):
         raw[:raw.rfind(b"\n") + 1]
     )
     archives = list(queue.parent.glob(queue.name + ".invalid-*"))
-    assert len(archives) == 1 and archives[0].read_bytes() == raw
+    assert len(archives) == 1 and archives[0].read_bytes() == raw[raw.rfind(b"\n") + 1:]
     lines = [ln for ln in repaired.split(b"\n") if ln]
     # Complete damaged evidence stays in place; only the torn tail is removed.
     assert len(lines) == 3
@@ -767,7 +769,18 @@ def test_ord_039_dedupe_hit_still_repairs_torn_tail(tmp_path):
     # Repair precedes the dedupe early return: no duplicate, tail removed.
     assert queue.read_bytes() == first + b"\n"
     archives = list(queue.parent.glob(queue.name + ".invalid-*"))
-    assert len(archives) == 1 and archives[0].read_bytes() == raw
+    assert len(archives) == 1 and archives[0].read_bytes() == raw[raw.rfind(b"\n") + 1:]
+
+
+def test_queue_repairs_large_tail_and_indexes_escaped_surrogate(tmp_path):
+    queue = _ord039_queue(tmp_path)
+    prefix = b'{"event_id": 1, "target": "runner-a", "summary": "\\ud800"}\n'
+    tail = b"x" * 70000
+    queue.write_bytes(prefix + tail)
+    wait_tick._append_resume_queue(queue, {"event_id": 1, "target": "runner-a"})
+    assert queue.read_bytes() == prefix
+    archives = list(queue.parent.glob(queue.name + ".invalid-*"))
+    assert len(archives) == 1 and archives[0].read_bytes() == tail
 
 
 # --- ordinal 45: one shared resume lock for ingress and wait writers --------
@@ -852,7 +865,7 @@ def test_ord_045_ingress_and_wait_writers_share_resume_lock(tmp_path, monkeypatc
         assert status == 200 and body["deduped"] is True
         assert queue.read_bytes() == first + b"\n"
         archives = list(queue.parent.glob(queue.name + ".invalid-*"))
-        assert len(archives) == 1 and archives[0].read_bytes() == torn
+        assert len(archives) == 1 and archives[0].read_bytes() == torn[torn.rfind(b"\n") + 1:]
 
         # Both writers block on the identical <queue>.resume.lock.
         ready, done = tmp_path / "writer-ready", tmp_path / "writer-done"
