@@ -421,9 +421,18 @@ def process_envelope(
         completed = json.loads(checkpoint.read_text(encoding="utf-8"))
     except FileNotFoundError:
         completed = None
+    else:
+        if not isinstance(completed, dict):
+            raise ValueError("malformed runner completion checkpoint")
     if resume_only and completed is None:
         return {"event_id": wake.event_id, "status": "pending_checkpoint"}
     if completed is not None:
+        result_data = completed.get("result")
+        if (not isinstance(result_data, dict)
+                or not isinstance(result_data.get("summary"), str)
+                or result_data.get("status") not in {"ok", "error", "suspended"}
+                or type(completed.get("scan_from_event_id")) is not int):
+            raise ValueError("malformed runner completion checkpoint")
         saved_wake = completed.get("wake", {})
         if (completed.get("runner_id") != cfg.runner_id
                 or completed.get("workspace_id") != workspace_id
@@ -555,6 +564,9 @@ def process_envelope(
                 scan_from_event_id=scan_from_event_id,
             )
             wait_id = wait.wait_id
+        except OSError:
+            log.exception("transient wait registration error event_id=%s", wake.event_id)
+            raise
         except Exception as exc:  # noqa: BLE001
             log.exception("wait registration failed event_id=%s", wake.event_id)
             result = TurnResult(
@@ -849,7 +861,7 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
                     marker = replay_markers[candidate.event_id]
                     marker.unlink()
                     sync_directory(marker.parent)
-            except ValueError:
+            except (ValueError, TypeError, KeyError):
                 log.exception("invalid runner candidate event_id=%s", candidate.event_id)
         # Wait plane: resolve timeouts + fulfillments (lost-wakeup safe)
         wait_results = tick_waits(workspace, store)

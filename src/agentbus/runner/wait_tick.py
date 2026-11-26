@@ -291,7 +291,7 @@ def fulfill_wait(
         )
         current.resume_event_id = int(event.event_id)
         current.resume_published = True
-        waits.save_progress(current)
+        current = waits.save_progress(current)
 
     # 2) Deliver intake, then record progress. Neither legacy markers nor a
     # visible compatibility wake prove that a webhook queue append committed.
@@ -313,7 +313,7 @@ def fulfill_wait(
             causation_id=chain_causation,
         )
         current.intake_delivered = True
-        waits.save_progress(current)
+        current = waits.save_progress(current)
 
     # 3) Terminal — no further ticks will claim this wait.
     waits.mark_terminal(

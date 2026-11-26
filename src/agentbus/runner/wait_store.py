@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agentbus.runner.types import WakeEnvelope
+from agentbus.wake_mailbox import write_synced_json
 
 log = logging.getLogger("agentbus.runner.wait_store")
 
@@ -608,61 +609,22 @@ class WaitStore:
         if not path.is_file():
             return None
 
-        try:
-            import fcntl
-        except ImportError:  # pragma: no cover - non-POSIX fallback
-            fcntl = None  # type: ignore[assignment]
-
-        with path.open("r+", encoding="utf-8") as fh:
-            if fcntl is not None:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                raw = fh.read()
-                try:
-                    data = json.loads(raw)
-                except json.JSONDecodeError:
-                    return None
-                if not isinstance(data, dict):
-                    return None
-                try:
-                    wait = WaitRegistration.from_dict(data)
-                except (TypeError, ValueError, KeyError):
-                    return None
-
-                if wait.is_terminal:
-                    return None
-
-                if wait.is_fulfilling:
-                    # Crash recovery: return existing claim so caller can finish
-                    # publish/intake from persisted progress fields.
-                    return wait
-
-                if wait.status != "pending":
-                    return None
-
-                wait.status = CLAIMING_STATUS
-                wait.fulfilled_by = int(fulfilled_by)
-                wait.claim_resume_status = (
-                    resume_status if resume_status in ("ok", "timeout") else "ok"
-                )
-                wait.claim_reason = reason
-                wait.resume_published = False
-                wait.intake_delivered = False
-                wait.resume_event_id = None
-
-                text = json.dumps(wait.to_dict(), indent=2, ensure_ascii=False) + "\n"
-                fh.seek(0)
-                fh.truncate()
-                fh.write(text)
-                fh.flush()
-                os.fsync(fh.fileno())
-                return wait
-            finally:
-                if fcntl is not None:
-                    try:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                    except OSError:
-                        pass
+        wait = self.load(wait_id)
+        if wait is None or wait.is_terminal:
+            return None
+        if wait.is_fulfilling:
+            return wait
+        if wait.status != "pending":
+            return None
+        wait.status = CLAIMING_STATUS
+        wait.fulfilled_by = int(fulfilled_by)
+        wait.claim_resume_status = resume_status if resume_status in ("ok", "timeout") else "ok"
+        wait.claim_reason = reason
+        wait.resume_published = False
+        wait.intake_delivered = False
+        wait.resume_event_id = None
+        write_synced_json(path, wait.to_dict())
+        return wait
 
     def save_progress(self, wait: WaitRegistration) -> WaitRegistration:
         """Persist outbox progress while status remains ``fulfilling``."""
@@ -674,8 +636,19 @@ class WaitStore:
             existing = self.load(wait.wait_id)
             if existing is None or existing.is_terminal or existing.status != CLAIMING_STATUS:
                 raise ValueError("wait is no longer fulfilling")
-            self.save(wait)
-        return wait
+            for field_name in ("fulfilled_by", "claim_resume_status", "resume_event_id"):
+                old, new = getattr(existing, field_name), getattr(wait, field_name)
+                if old is not None and new is not None and old != new:
+                    raise ValueError(f"conflicting wait {field_name}")
+                if old is None and new is not None:
+                    setattr(existing, field_name, new)
+            if existing.claim_reason and wait.claim_reason and existing.claim_reason != wait.claim_reason:
+                raise ValueError("conflicting wait claim_reason")
+            existing.claim_reason = existing.claim_reason or wait.claim_reason
+            existing.resume_published |= wait.resume_published
+            existing.intake_delivered |= wait.intake_delivered
+            write_synced_json(self.path_for(wait.wait_id), existing.to_dict())
+        return existing
 
     def mark_terminal(
         self,

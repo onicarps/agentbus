@@ -69,9 +69,6 @@ class ChainBudget:
         key = str(event_id) if event_id is not None else None
         if key in self._charged and self._charged[key] != chain_key:
             raise ValueError("runner completion chain mismatch")
-        if (duplicate_ack and key is not None and key not in self._charged
-                and self._counts.get(chain_key, 0) > Counter(self._charged.values())[chain_key]):
-            self._charged[key] = chain_key
         if key is None or key not in self._charged:
             self._counts[chain_key] = self._counts.get(chain_key, 0) + 1
             if key is not None:

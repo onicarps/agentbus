@@ -3,6 +3,9 @@
 This module does not route events or enforce multi-user authorization. Callers
 must not use it as an execution source until the event/outbox and cutover paths
 are implemented and reviewed.
+
+Lease expiry permits recovery but does not itself revoke a claim: completion
+remains valid until requeue, quarantine, or another transition changes its fence.
 """
 
 from __future__ import annotations
@@ -703,6 +706,7 @@ class TaskInbox:
         *,
         now_ms: int | None = None,
         lease_ms: int = 60_000,
+        _deliver: bool = True,
     ) -> Claim | None:
         if (
             not isinstance(recipient, str)
@@ -792,7 +796,7 @@ class TaskInbox:
             return Claim(**dict(row), inbox_path=str(self.path)) if row is not None else None
 
         claim = self._write(operation)
-        return self._deliver_claim(claim, now_ms=now_ms)
+        return self._deliver_claim(claim, now_ms=now_ms) if _deliver else claim
 
     def _deliver_claim(self, claim: Claim | None, *, now_ms: int | None = None) -> Claim | None:
         """Validate or retire an undelivered grant at its final handoff boundary."""
@@ -998,6 +1002,7 @@ class TaskInbox:
         return self._write(operation)
 
     def complete(self, claim: Claim, *, now_ms: int | None = None) -> bool:
+        """Accept late completion until this fenced generation is revoked."""
         if claim.inbox_path != str(self.path):
             return False
         def operation() -> bool:

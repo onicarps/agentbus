@@ -56,18 +56,16 @@ class TaskBroker:
         # A distinct owner prevents workers using the same label from sharing a lease.
         owner = f"{worker_id}:{secrets.token_urlsafe(16)}"
         self._evict_inactive_claims()
-        claim = self._inbox.claim(recipient, owner, lease_ms=lease_ms)
+        claim = self._inbox.claim(recipient, owner, lease_ms=lease_ms, _deliver=False)
         if claim is None:
             return None
-        # A newly acquired fence supersedes every old session's capability for
-        # this task. Do not use the original lease deadline: renew may extend it.
+        claim = self._inbox._deliver_claim(claim)
+        if claim is None:
+            return None
         previous = self._task_tokens.get(claim.task_id)
         if previous is not None:
             self._remove_claim(previous)
         token = secrets.token_urlsafe(32)
-        claim = self._inbox._deliver_claim(claim)
-        if claim is None:
-            return None
         self._claims[token] = (session, claim)
         self._task_tokens[claim.task_id] = token
         self._eviction_queue.append(token)
