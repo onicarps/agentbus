@@ -63,6 +63,8 @@ def test_shadow_publication_loses_race_without_overwriting_winner(tmp_path, monk
     link = task_shadow._publish_noreplace
     def racing_link(source, target):
         initialize_shadow(path)
+        with TaskInbox(path) as winner:
+            winner.enqueue(1, "codex", {"winner": True})
         return link(source, target)
     # The winner runs with the original primitive, not the injected race.
     def publish(source, target):
@@ -73,6 +75,7 @@ def test_shadow_publication_loses_race_without_overwriting_winner(tmp_path, monk
         initialize_shadow(path)
     with TaskInbox(path) as inbox:
         assert inbox._conn.execute("SELECT * FROM task_shadow_mode").fetchone()
+        assert json.loads(inbox._conn.execute("SELECT envelope_json FROM task_inbox WHERE event_id=1").fetchone()[0]) == {"winner": True}
     assert path.stat().st_nlink == 1
     assert not list(tmp_path.glob(".shadow.db.init-*"))
 
@@ -167,10 +170,11 @@ def test_shadow_detects_missing_capture(tmp_path: Path) -> None:
             "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) VALUES(?,?,?,?,?,?,?)",
             ("okf/handoff", "agy", "2026-01-01", "1.0", json.dumps({"from": "agy", "to": "codex", "summary": "work"}), "PUBLISHED", "verified"),
         )
+        event_id = store._conn.execute("SELECT MAX(event_id) FROM events").fetchone()[0]
         store._conn.execute("DELETE FROM inbox_outbox")
         store._conn.commit()
         with closing(sqlite3.connect(path)) as inbox:
-            assert verify_inbox_shadow_parity(store._conn, inbox).missing_capture
+            assert verify_inbox_shadow_parity(store._conn, inbox).missing_capture == ((event_id, "codex"),)
     finally:
         store.close()
 

@@ -207,6 +207,8 @@ def test_worker_log_marker_fails_verification(tmp_path: Path) -> None:
     checks = {check["name"]: check["ok"] for check in result["verification"]["checks"]}
     assert checks["synthetic_payload_markers_absent_from_worker_logs"] is False
     assert result["verification"]["ok"] is False
+    assert marker not in json.dumps(result)
+    assert "SHADOW_SYNTHETIC_PAYLOAD_MARKER_" not in json.dumps(result)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a POSIX script")

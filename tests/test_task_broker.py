@@ -155,10 +155,12 @@ def test_completion_samples_after_contended_write_lock(tmp_path, monkeypatch, ca
                 return getattr(connection, name)
 
             def execute(self, sql, *args):
+                if sql.startswith("PRAGMA busy_timeout") and not blocked.is_set():
+                    sql = "PRAGMA busy_timeout = 10"
                 try:
                     return connection.execute(sql, *args)
                 except sqlite3.OperationalError as exc:
-                    if sql == "BEGIN IMMEDIATE" and exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                    if sql == "BEGIN IMMEDIATE" and exc.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY:
                         blocked.set()
                     raise
 

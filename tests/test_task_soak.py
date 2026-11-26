@@ -15,12 +15,12 @@ from agentbus.task_inbox import TaskInbox
 from agentbus.task_outbox import install_capture, route_pending
 
 
-def _insert(store: EventStore, number: int) -> None:
-    store.publish(
+def _insert(store: EventStore, number: int) -> int:
+    return store.publish(
         topic="okf/handoff", producer_id="agy", schema_version="1.0",
         payload={"from": "agy", "to": "codex", "summary": f"task {number}"},
         skip_rbac=True, skip_intercept=True,
-    )
+    )[0].event_id
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires SIGKILL")
@@ -101,8 +101,7 @@ def test_burst_drains_without_losing_keys(tmp_path: Path, signed_handoff) -> Non
     inbox_path = tmp_path / "inbox.db"
     try:
         install_capture(store._conn, [("codex", "agy")])
-        for number in range(40):
-            _insert(store, number)
+        expected = {(_insert(store, number), "codex") for number in range(40)}
         delivered = 0
         now = 0
         for cycle in range(10):
@@ -123,7 +122,7 @@ def test_burst_drains_without_losing_keys(tmp_path: Path, signed_handoff) -> Non
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox WHERE state!='DELIVERED'").fetchone()[0] == 0
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox_backpressure").fetchone()[0] == 0
         with closing(sqlite3.connect(inbox_path)) as inbox:
-            assert inbox.execute("SELECT count(*), count(DISTINCT event_id) FROM task_inbox WHERE status='DONE'").fetchone() == (40, 40)
+            assert set(inbox.execute("SELECT event_id, recipient FROM task_inbox WHERE status='DONE'")) == expected
     finally:
         store.close()
 

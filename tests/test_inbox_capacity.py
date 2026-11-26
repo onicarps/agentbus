@@ -1,6 +1,7 @@
 """Capacity work must depend on the configured limit, not retained history."""
 
 import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -110,12 +111,41 @@ def test_concurrent_capacity_reservations_do_not_overfill(tmp_path):
     with TaskInbox(path):
         pass
 
+    barrier = threading.Barrier(8, timeout=10)
+    held, attempted, guard, chosen = threading.Event(), threading.Event(), threading.Lock(), []
+
     def deliver(event_id):
         with TaskInbox(path) as inbox:
+            connection, original_write = inbox._conn, inbox._write
+
+            class Observe:
+                def __getattr__(self, name):
+                    return getattr(connection, name)
+
+                def execute(self, sql, *args):
+                    if sql == "BEGIN IMMEDIATE" and held.is_set():
+                        attempted.set()
+                    return connection.execute(sql, *args)
+
+            inbox._conn = Observe()
+            def write(operation):
+                def hold_reservation():
+                    with guard:
+                        first = not chosen
+                        if first:
+                            chosen.append(True)
+                    if first:
+                        held.set()
+                        assert attempted.wait(10), "no competing admission attempted"
+                    return operation()
+                return original_write(hold_reservation)
+            inbox._write = write
+            barrier.wait()
             return inbox.enqueue(event_id, "codex", {}, max_depth=1)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(deliver, range(1, 9)))
+    assert held.is_set() and attempted.is_set()
     assert sum(task_id is not None for task_id in results) == 1
     with TaskInbox(path) as inbox:
         assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 1

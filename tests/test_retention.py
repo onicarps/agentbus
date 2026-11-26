@@ -61,7 +61,8 @@ def test_prune_respects_connection_variable_limit(tmp_path, variable_limit, coun
         conn.commit()
         cutover_legacy_events(store)
         conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, variable_limit)
-        assert conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) == variable_limit
+        if conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) < variable_limit:
+            pytest.skip("SQLite build clamps the requested variable limit")
         assert store.prune_expired() == count
         assert not conn.in_transaction
         assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0

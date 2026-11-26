@@ -330,6 +330,7 @@ def test_staged_files_are_synced_through_nontruncating_writable_handles(tmp_path
 @pytest.mark.parametrize("point", [
     "_preserve_live_event_state", "_preserve_live_inbox_sequence", "_prepare_restored_inbox_transaction",
 ])
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_restore_staged_sync_error_preserves_live_pair_and_recovery(tmp_path, monkeypatch, point):
     from agentbus import task_backup
 

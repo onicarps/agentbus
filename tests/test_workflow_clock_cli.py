@@ -1,5 +1,6 @@
 """Exercise mission 64112 protections through the real task CLI."""
 
+import json
 import os
 import sqlite3
 import subprocess
@@ -145,4 +146,8 @@ raise RuntimeError("crash hook not reached")
             assert inbox._conn.execute("SELECT high_water_ms FROM task_clock").fetchone()[0] == before_water
         else:
             assert audits[0][0] == "operator"
+            sample = tuple(inbox._conn.execute("SELECT * FROM task_clock_sample").fetchone())
+            detail = json.loads(audits[0][1])
+            assert sample[4] == before_sample[4] + 1 == detail["recovery_generation"]
+            assert inbox._conn.execute("SELECT high_water_ms FROM task_clock").fetchone()[0] == detail["new_high_water_ms"]
             assert inbox.claim("codex", "overlapping worker") is None

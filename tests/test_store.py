@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from agentbus.schemas import validate_payload
+from agentbus.sqlite_safety import sqlite_runtime_safe
 from agentbus.store import EventStore
 
 
@@ -116,6 +117,7 @@ def test_invalid_payload_rejected():
         validate_payload("okf/handoff", {"from": "grok"})
 
 
+@pytest.mark.skipif(not sqlite_runtime_safe(), reason="WAL requires a safe SQLite runtime")
 def test_existing_wal_remains_usable_when_switch_is_locked(tmp_path, monkeypatch, caplog):
     from agentbus.store import EventStore
 

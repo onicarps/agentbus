@@ -118,6 +118,7 @@ def test_dead_letter_bypass_migrates_legacy_control_index(tmp_path):
         store._conn.execute("INSERT INTO inbox_outbox_backpressure VALUES(1,'codex','BACKPRESSURE_PAUSED')")
         store._conn.commit()
         assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1, limit=1) == 1
+        assert store._conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='inbox_outbox_control_pending_v2'").fetchone()
         assert dict(store._conn.execute("SELECT event_id,state FROM inbox_outbox")) == {
             1: "PENDING", 2: "DELIVERED",
         }

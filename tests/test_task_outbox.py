@@ -503,10 +503,17 @@ def test_router_holds_restore_lock_across_raw_source_snapshot_and_ack(tmp_path, 
     initialized = []
     original = TaskInbox.__init__
 
+    def assert_restore_locked():
+        fd = None
+        try:
+            with pytest.raises(OSError):
+                fd = acquire_exclusive_restore_lock(tmp_path)
+        finally:
+            if fd is not None:
+                release_restore_lock(fd)
+
     def open_inbox(self, *args, **kwargs):
-        with pytest.raises(OSError):
-            fd = acquire_exclusive_restore_lock(tmp_path)
-            release_restore_lock(fd)
+        assert_restore_locked()
         initialized.append(True)
         original(self, *args, **kwargs)
 
@@ -519,9 +526,7 @@ def test_router_holds_restore_lock_across_raw_source_snapshot_and_ack(tmp_path, 
 
             def execute(self, sql, *args):
                 if sql == "BEGIN" or sql.startswith("UPDATE inbox_outbox SET state='DELIVERED'"):
-                    with pytest.raises(OSError):
-                        fd = acquire_exclusive_restore_lock(tmp_path)
-                        release_restore_lock(fd)
+                    assert_restore_locked()
                     observed.append(sql)
                 return raw.execute(sql, *args)
 

@@ -196,6 +196,7 @@ def test_process_death_during_rejection_never_commits_half_a_workflow(tmp_path, 
         event, _ = store.publish(topic="test", producer_id="codex", schema_version="1.0",
                                  payload={}, status=STATUS_PENDING, skip_rbac=True, skip_intercept=True)
         before = [tuple(row) for row in store._conn.execute("SELECT * FROM events")]
+        before_counters = [tuple(row) for row in store._conn.execute("SELECT * FROM counters ORDER BY name")]
     program = """
 import os, sys
 from pathlib import Path
@@ -217,6 +218,7 @@ raise RuntimeError("crash hook not reached")
     assert child.returncode == 73, child.stderr.decode()
     with EventStore(tmp_path, auto_prune=False) as store:
         assert [tuple(row) for row in store._conn.execute("SELECT * FROM events")] == before
+        assert [tuple(row) for row in store._conn.execute("SELECT * FROM counters ORDER BY name")] == before_counters
         assert store._conn.execute("PRAGMA integrity_check").fetchall()[0][0] == "ok"
 
 
@@ -231,18 +233,21 @@ def test_cross_workspace_does_not_import_an_unrelated_clock_guard(tmp_path, monk
     with EventStore(source, auto_prune=False) as store, TaskInbox(source / "inbox.db", workspace=source) as inbox:
         inbox.recover_clock(actor="source", reason="foreign generation")
         snapshot = task_backup.backup_paired_databases(store.db_path, inbox.path, source / "backup")
+    expected_sample = []
     with EventStore(destination, auto_prune=False), TaskInbox(path, workspace=destination) as inbox:
         if guard != "none":
             value[0] = 1010.0
             inbox.recover_clock(actor="destination", reason="destination correction")
             inbox._conn.execute("DROP TABLE " + ("task_clock_sample" if guard == "watermark_only" else "task_clock"))
+            if guard == "sample_only":
+                expected_sample = [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_clock_sample")]
     task_backup.restore_paired_databases(destination, path, snapshot, actor="op", reason="foreign import",
                                          allow_cross_workspace_restore=True)
     with closing(sqlite3.connect(path)) as conn:
         names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         sample = conn.execute("SELECT * FROM task_clock_sample").fetchall() if "task_clock_sample" in names else []
         water = conn.execute("SELECT high_water_ms FROM task_clock").fetchall() if "task_clock" in names else []
-        assert bool(sample) is (guard == "sample_only")
+        assert sample == expected_sample
         assert water == ([(1_010_000,)] if guard == "watermark_only" else [])
 
 

@@ -2,6 +2,7 @@ import json
 import inspect
 import os
 import sqlite3
+import sys
 from contextlib import closing
 
 from click.testing import CliRunner
@@ -130,16 +131,18 @@ def test_restore_cli_installs_snapshot_and_reports_generation(tmp_path):
 def test_restore_cli_recovery_and_argument_validation(tmp_path):
     runner = _runner()
     prefix = ["task", "restore", "--workspace", str(tmp_path)]
-    result = runner.invoke(main, prefix + ["--recover"])
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout) == {"recovered": False}
+    if sys.platform != "win32":
+        result = runner.invoke(main, prefix + ["--recover"])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {"recovered": False}
     assert runner.invoke(main, prefix).exit_code == 2
     assert runner.invoke(main, prefix + ["--recover", str(tmp_path)]).exit_code == 2
     assert runner.invoke(main, prefix + ["--recover", "--keep-previous"]).exit_code == 2
-    (tmp_path / ".agentbus" / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").touch()
-    result = runner.invoke(main, prefix + ["--recover"])
-    assert result.exit_code != 0
-    assert "manual intervention" in result.stderr
+    if sys.platform != "win32":
+        (tmp_path / ".agentbus" / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").touch()
+        result = runner.invoke(main, prefix + ["--recover"])
+        assert result.exit_code != 0
+        assert "manual intervention" in result.stderr
 
 
 def test_task_cli_inspection_and_audited_redrive(tmp_path):

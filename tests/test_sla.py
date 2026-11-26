@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -115,8 +116,9 @@ def test_poll_defers_sla_when_capture_makes_existing_memory_connection_unsafe(tm
             payload=_handoff("Expired work"), sla_timeout_minutes=1,
         )
         _backdate_sla_deadline(store, event.event_id, "2020-01-01T00:00:00Z")
-        with sqlite3.connect(store.db_path) as other:
+        with closing(sqlite3.connect(store.db_path)) as other:
             task_outbox.install_capture(other, [("hermes", "grok")])
+            other.commit()
         assert store._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "memory"
         assert store.poll("unrelated", since_id=0)["events"] == []
         assert store.review_pending() == []

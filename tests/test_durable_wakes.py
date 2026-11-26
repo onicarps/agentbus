@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -188,8 +189,41 @@ def test_worker_crash_before_cursor_then_runner_restart(tmp_path, worker_binary,
 def test_concurrent_workers_keep_every_record(tmp_path, worker_binary, iteration):
     cfg = setup(tmp_path)
     ids = [publish(tmp_path, f"arrival {i}") for i in range(6)]
+    ready, release = tmp_path / "ready", tmp_path / "release"
+    worker_path = tmp_path / ".agentbus/worker.yaml"
+    worker = yaml.safe_load(worker_path.read_text())
+    hook = """import pathlib, sys, time
+ready, release = map(pathlib.Path, sys.argv[1:])
+ready.touch()
+deadline = time.monotonic() + 15
+while not release.exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+if not release.exists():
+    raise SystemExit('release timed out')
+"""
+    worker["on_task"].insert(0, {"exec": {"command": [sys.executable, "-c", hook, str(ready), str(release)]}})
+    worker_path.write_text(yaml.safe_dump(worker))
     with ThreadPoolExecutor(max_workers=3) as pool:
-        results = list(pool.map(lambda _: dispatch(worker_binary, tmp_path, check=False), range(3)))
+        first = pool.submit(dispatch, worker_binary, tmp_path, check=False)
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline and not first.done():
+                time.sleep(0.01)
+            assert ready.exists(), "first worker did not enter the hook"
+            def contend(number):
+                contender = {**worker, "worker_id": f"contender-{number}"}
+                config = tmp_path / f"contender-{number}.yaml"
+                config.write_text(yaml.safe_dump(contender))
+                return subprocess.run(
+                    [str(worker_binary), "-workspace", str(tmp_path), "-config", str(config), "-cmd", "once"],
+                    capture_output=True, text=True, check=False, timeout=20,
+                )
+            contenders = [pool.submit(contend, number) for number in range(2)]
+            results = [future.result(timeout=10) for future in contenders]
+            assert any("wake lease busy" in r.stderr for r in results), [(r.returncode, r.stdout, r.stderr) for r in results]
+        finally:
+            release.touch()
+        results.append(first.result(timeout=20))
     assert any(r.returncode == 0 for r in results), [r.stderr for r in results]
     assert all(r.returncode == 0 or "wake lease busy" in r.stderr for r in results), [
         (r.returncode, r.stderr) for r in results
@@ -346,6 +380,14 @@ def test_readonly_mailbox_holds_cursor(tmp_path, worker_binary):
     mailbox = tmp_path / ".agentbus/WAKE.hermes.json.d"
     mailbox.mkdir(mode=0o500)
     try:
+        probe = mailbox / "permission-probe"
+        try:
+            probe.touch()
+        except PermissionError:
+            pass
+        else:
+            probe.unlink()
+            pytest.skip("effective privileges bypass 0500 directory permissions")
         result = dispatch(worker_binary, tmp_path, check=False)
         assert result.returncode != 0 and "permission denied" in result.stderr
         assert not (tmp_path / ".agentbus/test.cursor").exists()

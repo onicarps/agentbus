@@ -21,7 +21,8 @@ def test_windows_pragma_memory_and_busy_timeout(tmp_path):
 
 
 def test_posix_pragma_wal(tmp_path):
-    with mock.patch("agentbus.store._sqlite_windows_defaults", return_value=False):
+    with mock.patch("agentbus.store._sqlite_windows_defaults", return_value=False), \
+         mock.patch("agentbus.sqlite_safety.sqlite_runtime_safe", return_value=True):
         store = EventStore(tmp_path)
         try:
             mode = store._conn.execute("PRAGMA journal_mode").fetchone()[0]

@@ -21,7 +21,7 @@ from agentbus.task_outbox import (
 pytestmark = pytest.mark.skipif(sys.version_info < (3, 12), reason="native autocommit added in 3.12")
 
 
-@pytest.mark.parametrize("decision", ["redrive", "discard", "adopt", "interrupted_adopt"])
+@pytest.mark.parametrize("decision", ["redrive", "discard", "interrupted_discard", "adopt", "interrupted_adopt"])
 def test_raw_autocommit_conflict_recovery_is_committed_and_unlocked(tmp_path, decision):
     inbox_path = tmp_path / "inbox.db"
     bootstrap_workspace_identity(tmp_path)
@@ -44,9 +44,20 @@ def test_raw_autocommit_conflict_recovery_is_committed_and_unlocked(tmp_path, de
         if decision == "redrive":
             assert redrive_quarantined(raw, event_id, "codex", **options)
             expected = "PENDING"
-        elif decision == "discard":
+        elif decision in ("discard", "interrupted_discard"):
+            if decision == "interrupted_discard":
+                raw.execute("CREATE TRIGGER interrupt_discard BEFORE INSERT ON inbox_outbox_audit "
+                            "WHEN NEW.operation='discard' BEGIN SELECT RAISE(ABORT,'interrupted discard'); END")
+                with pytest.raises(sqlite3.IntegrityError, match="interrupted discard"):
+                    discard_quarantined(raw, event_id, "codex", **options)
+                with closing(sqlite3.connect(source, timeout=0)) as other:
+                    assert other.execute("SELECT resolution FROM inbox_outbox_quarantine").fetchone() == ("OPEN",)
+                    other.execute("BEGIN IMMEDIATE")
+                    other.rollback()
+                raw.execute("DROP TRIGGER interrupt_discard")
             assert discard_quarantined(raw, event_id, "codex", **options)
             assert raw.execute("SELECT resolution FROM inbox_outbox_quarantine").fetchone() == ("DISCARDED",)
+            assert raw.execute("SELECT count(*) FROM inbox_outbox_audit WHERE operation='discard'").fetchone()[0] == 1
             expected = "QUARANTINED_DETACHED"
         else:
             if decision == "interrupted_adopt":
