@@ -283,10 +283,11 @@ connection = sqlite3.connect(sys.argv[1], timeout=0)
 try:
     install_capture(connection, [("codex", "agy")])
 except sqlite3.OperationalError as error:
-    assert sys.argv[2] == "true", error
-    assert error.sqlite_errorcode & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED), error
+    if sys.argv[2] != "true" or error.sqlite_errorcode & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        raise AssertionError("unexpected installation error") from error
 else:
-    assert sys.argv[2] == "false", "installer acquired startup's writer reservation"
+    if sys.argv[2] != "false":
+        raise AssertionError("installer acquired startup's writer reservation")
 finally:
     connection.close()
 `, fmt.Sprint(expectLocked))
@@ -354,14 +355,16 @@ connection.set_authorizer(authorize)
 try:
     install_capture(connection, [("codex", "agy")])
 except sqlite3.DatabaseError as error:
-    assert error.sqlite_errorcode == sqlite3.SQLITE_AUTH, error
+    if error.sqlite_errorcode != sqlite3.SQLITE_AUTH:
+        raise AssertionError("unexpected installation error") from error
 else:
     raise AssertionError("capture installation did not hit denied DDL")
 finally:
     connection.set_authorizer(None)
-assert denied
-assert not connection.in_transaction
-assert connection.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE 'inbox_%'").fetchone()[0] == 0
+if not denied or connection.in_transaction:
+    raise AssertionError("failed installation did not roll back")
+if connection.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE 'inbox_%'").fetchone()[0] != 0:
+    raise AssertionError("failed installation left inbox schema")
 connection.close()
 `)
 			if after := schemaSnapshot(t, db); !reflect.DeepEqual(before, after) {
@@ -478,6 +481,12 @@ INSERT INTO inbox_capture_meta VALUES(1,2); COMMIT;`); err != nil {
 			}
 			if count != 0 {
 				t.Fatalf("unsafe write committed %d events", count)
+			}
+			if _, _, err := s.Publish(context.Background(), PublishRequest{Topic: "test", ProducerID: "codex", Payload: map[string]any{}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.db.QueryRow(`SELECT count(*) FROM events`).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("same-store retry count=%d, err=%v", count, err)
 			}
 			if err := s.Close(); err != nil {
 				t.Fatal(err)

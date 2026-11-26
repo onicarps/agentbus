@@ -55,10 +55,11 @@ type PublishRequest struct {
 	IdempotencyKey *string
 	TraceID        *string
 	ParentSpanID   *string
-	Result         chan PublishResult
+	// Result is retained for source compatibility; Publish uses an internal channel.
+	Result chan PublishResult
 }
 
-// PublishResult is returned on PublishRequest.Result.
+// PublishResult carries the writer result to Publish.
 type PublishResult struct {
 	Event     Event
 	Duplicate bool
@@ -151,6 +152,10 @@ func openWithDriverAndHook(workspace string, drv driver.Driver, afterJournal fun
 		closeDB()
 		return nil, err
 	}
+	journal, err := sqliteJournalMode()
+	if err != nil {
+		return nil, err
+	}
 
 	s := &EventStore{
 		db:              db,
@@ -160,7 +165,7 @@ func openWithDriverAndHook(workspace string, drv driver.Driver, afterJournal fun
 		writeCh:         make(chan PublishRequest, 256),
 		closed:          make(chan struct{}),
 	}
-	if err := s.configureJournal(true); err != nil {
+	if err := s.configureJournal(true, journal); err != nil {
 		closeDB()
 		return nil, err
 	}
@@ -172,16 +177,9 @@ func openWithDriverAndHook(workspace string, drv driver.Driver, afterJournal fun
 		return nil, err
 	}
 	// Unsafe capture-free modes are applied only after migration committed.
-	if err := s.configurePRAGMAs(); err != nil {
+	if err := s.configureJournal(false, journal); err != nil {
 		closeDB()
 		return nil, err
-	}
-	journal := "WAL"
-	if runtime.GOOS == "windows" {
-		journal = "MEMORY"
-	}
-	if v := os.Getenv("AGENTBUS_SQLITE_JOURNAL"); v != "" {
-		journal = strings.ToUpper(strings.TrimSpace(v))
 	}
 	connector.enableJournalInit(journal)
 	s.wg.Add(1)
@@ -238,11 +236,7 @@ func safeSQLiteVersion(version string) bool {
 		(minor == 50 && patch >= 7) || (minor == 44 && patch >= 6)
 }
 
-func (s *EventStore) configurePRAGMAs() error {
-	return s.configureJournal(false)
-}
-
-func (s *EventStore) configureJournal(migrating bool) error {
+func sqliteJournalMode() (string, error) {
 	journal := "WAL"
 	if runtime.GOOS == "windows" {
 		journal = "MEMORY"
@@ -253,8 +247,20 @@ func (s *EventStore) configureJournal(migrating bool) error {
 	switch journal {
 	case "WAL", "MEMORY", "DELETE", "TRUNCATE", "PERSIST", "OFF":
 	default:
-		return fmt.Errorf("invalid AGENTBUS_SQLITE_JOURNAL value %q", journal)
+		return "", fmt.Errorf("invalid AGENTBUS_SQLITE_JOURNAL value %q", journal)
 	}
+	return journal, nil
+}
+
+func (s *EventStore) configurePRAGMAs() error {
+	journal, err := sqliteJournalMode()
+	if err != nil {
+		return err
+	}
+	return s.configureJournal(false, journal)
+}
+
+func (s *EventStore) configureJournal(migrating bool, journal string) error {
 	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA busy_timeout = %d`, sqliteBusyTimeout())); err != nil {
 		return err
 	}
@@ -912,9 +918,8 @@ FROM events WHERE producer_id = ? AND (
 
 // Publish enqueues a write on the single-writer loop and waits for the result.
 func (s *EventStore) Publish(ctx context.Context, req PublishRequest) (Event, bool, error) {
-	if req.Result == nil {
-		req.Result = make(chan PublishResult, 1)
-	}
+	// The writer owns this buffered channel so a canceled caller cannot block it.
+	req.Result = make(chan PublishResult, 1)
 	for {
 		s.closeMu.Lock()
 		if s.closedB {

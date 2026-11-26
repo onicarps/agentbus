@@ -65,7 +65,18 @@ func TestEvent64323Ordinal008ParentCancellationReachesTransactionSQL(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer s.Close()
+			defer func() {
+				done := make(chan error, 1)
+				go func() { done <- s.Close() }()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Errorf("cleanup Close: %v", err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Error("cleanup Close exceeded deadline")
+				}
+			}()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			tx, err := s.DB().BeginTx(ctx, nil)
