@@ -233,7 +233,7 @@ func (s *Service) drain() (int, error) {
 		if role == "" {
 			role = s.cfg.WorkerID
 		}
-		ok, leaseID, err := s.leases.TryAcquire(ev.Topic, ev.EventID, s.cfg.WorkerID, role, s.cfg.LeaseTTLSec)
+		ok, leaseID, err := s.leases.TryAcquire(ev.Topic, ev.EventID, s.cfg.WorkerID, role, s.cfg.LeaseTTLSec, ev)
 		if err != nil {
 			return matched, err
 		}
@@ -241,7 +241,7 @@ func (s *Service) drain() (int, error) {
 			// A lease is not a persistence receipt. Its owner may have
 			// crashed before publishing the mailbox record.
 			owner, err := s.leases.Owner(ev.Topic, ev.EventID, role)
-			if err != nil || !ownerWakesPersisted(s.workspace, owner, ev.EventID) {
+			if err != nil || !ownerWakesPersisted(s.workspace, owner, ev.EventID, ev) {
 				return matched, fmt.Errorf("wake lease busy event_id=%d; cursor held", ev.EventID)
 			}
 			// Same-role peer owns it — advance so we do not stall.

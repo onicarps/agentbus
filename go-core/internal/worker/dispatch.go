@@ -80,7 +80,7 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 	if role == "" {
 		role = cfg.WorkerID
 	}
-	ok, token, err := leases.TryAcquire(ev.Topic, ev.EventID, cfg.WorkerID, role, cfg.LeaseTTLSec)
+	ok, token, err := leases.TryAcquire(ev.Topic, ev.EventID, cfg.WorkerID, role, cfg.LeaseTTLSec, ev)
 	if err != nil {
 		return DispatchResult{}, &wakePersistenceError{err}
 	}

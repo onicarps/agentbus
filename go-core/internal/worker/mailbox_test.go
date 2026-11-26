@@ -129,6 +129,31 @@ func TestMailboxRejectsDifferentWorkspace(t *testing.T) {
 	}
 }
 
+func TestOwnerWakeReceiptRequiresMatchingEvent(t *testing.T) {
+	ws := t.TempDir()
+	cfg := DefaultConfig()
+	cfg.WorkerID = "owner"
+	path := filepath.Join(ws, "wake")
+	ev := store.Event{EventID: 7, Topic: "topic", Payload: map[string]any{"value": "first"}}
+	if err := writeWake(cfg, ws, path, ev); err != nil {
+		t.Fatal(err)
+	}
+	p := &wakeProgress{Owner: "owner", EventID: 7, Executed: map[string]bool{}, Paths: []string{path}, FilesPersisted: true, Complete: true}
+	if err := saveWakeProgress(ws, p); err != nil {
+		t.Fatal(err)
+	}
+	if !ownerWakesPersisted(ws, "owner", ev.EventID, ev) {
+		t.Fatal("matching receipt rejected")
+	}
+	ev.Payload = map[string]any{"value": "different"}
+	if ownerWakesPersisted(ws, "owner", ev.EventID, ev) {
+		t.Fatal("conflicting receipt accepted")
+	}
+	if ownerWakesPersisted(ws, "owner", ev.EventID) {
+		t.Fatal("receipt accepted without event content")
+	}
+}
+
 func TestMailboxPreservesLegacyBeforeReplacement(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "WAKE.agent.json")
 	if err := os.WriteFile(path, []byte(`{"event_id":1}`), 0o600); err != nil {

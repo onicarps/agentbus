@@ -2,6 +2,7 @@ package worker
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -19,7 +20,15 @@ type LeaseStore struct {
 }
 
 func NewLeaseStore(db *store.Database, workspace string) (*LeaseStore, error) {
-	ls := &LeaseStore{db: db, workspace: workspace}
+	path, err := filepath.Abs(workspace)
+	if err != nil {
+		return nil, err
+	}
+	path, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
+	ls := &LeaseStore{db: db, workspace: path}
 	// The worker also writes leases, not only events. Keep this connection
 	// durable before Python can install capture during its lifetime.
 	var journal string
@@ -34,7 +43,7 @@ func NewLeaseStore(db *store.Database, workspace string) (*LeaseStore, error) {
 			return nil, fmt.Errorf("worker leases require durable journaling, got %s", journal)
 		}
 	}
-	_, err := db.Exec(`
+	_, err = db.Exec(`
 CREATE TABLE IF NOT EXISTS leases (
   lease_id TEXT PRIMARY KEY,
   resource TEXT NOT NULL UNIQUE,
@@ -48,7 +57,67 @@ CREATE TABLE IF NOT EXISTS wake_claim_starts (
 CREATE INDEX IF NOT EXISTS idx_leases_resource ON leases(resource);
 CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at);
 `)
-	return ls, err
+	if err != nil {
+		return nil, err
+	}
+	if err := ls.migrateLegacyResources(); err != nil {
+		return nil, err
+	}
+	return ls, nil
+}
+
+// Migrate aliases under one writer reservation. Retain old start markers:
+// durable receipts may still name their original resource.
+func (ls *LeaseStore) migrateLegacyResources() error {
+	tx, err := ls.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE leases SET owner_id=owner_id WHERE 0`); err != nil {
+		return err
+	}
+	var raw string
+	if err := tx.QueryRow(`SELECT json_group_array(resource) FROM (SELECT resource FROM leases UNION SELECT resource FROM wake_claim_starts)`).Scan(&raw); err != nil {
+		return err
+	}
+	var resources []string
+	if err := json.Unmarshal([]byte(raw), &resources); err != nil {
+		return err
+	}
+	marker := string(filepath.Separator) + filepath.Join(".agentbus", "wake-locks") + string(filepath.Separator)
+	for _, resource := range resources {
+		at := strings.Index(resource, marker)
+		if at < 0 {
+			continue
+		}
+		oldWorkspace := resource[:at]
+		resolved, err := filepath.EvalSymlinks(oldWorkspace)
+		if err != nil {
+			return fmt.Errorf("cannot resolve legacy wake lease workspace %q: %w", oldWorkspace, err)
+		}
+		if resolved != ls.workspace || oldWorkspace == ls.workspace {
+			continue
+		}
+		canonical := ls.workspace + resource[at:]
+		var oldCount, newCount int
+		if err := tx.QueryRow(`SELECT count(*) FROM leases WHERE resource=?`, resource).Scan(&oldCount); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(`SELECT count(*) FROM leases WHERE resource=?`, canonical).Scan(&newCount); err != nil {
+			return err
+		}
+		if oldCount != 0 && newCount != 0 {
+			return fmt.Errorf("conflicting legacy and canonical wake leases for %s", canonical)
+		}
+		if _, err := tx.Exec(`UPDATE leases SET resource=? WHERE resource=?`, canonical, resource); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO wake_claim_starts(resource,owner_id,start_nonce,committed_at) SELECT ?,owner_id,start_nonce,committed_at FROM wake_claim_starts WHERE resource=?`, canonical, resource); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (ls *LeaseStore) Owner(topic string, eventID int64, role string) (string, error) {
@@ -72,7 +141,7 @@ func fmtUTC(t time.Time) string {
 }
 
 // TryAcquire returns true if this owner holds the lease for the event+role.
-func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string, ttlSec int) (bool, string, error) {
+func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string, ttlSec int, events ...store.Event) (bool, string, error) {
 	if ttlSec <= 0 {
 		ttlSec = 300
 	}
@@ -113,10 +182,13 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 					"takeover refused: displaced owner %s has unsettled in-flight exec action %s for event_id=%d; operator reconciliation required",
 					curOwner, displaced.InFlight, eventID)}
 			}
-			if ownerWakesPersisted(ls.workspace, curOwner, eventID) {
+			if ownerWakesPersisted(ls.workspace, curOwner, eventID, events...) {
 				// Its complete receipt proves delivery using its own paths;
 				// the successor's configuration is irrelevant to settled work.
 				return false, leaseID, nil
+			}
+			if displaced.Complete && displaced.FilesPersisted {
+				return false, "", &wakePersistenceError{fmt.Errorf("completed wake receipt does not match event_id=%d; reconciliation required", eventID)}
 			}
 			unusedClaim := displaced.ClaimPending && !displaced.Result.WebhookAttempted && displaced.ExecError == ""
 			for _, executed := range displaced.Executed {

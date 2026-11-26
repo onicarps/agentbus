@@ -161,46 +161,55 @@ func TestWebhookUnsettledOnceTakeoverPreservesBody(t *testing.T) {
 
 func TestPublicDispatchSharesServiceLease(t *testing.T) {
 	for _, withStore := range []bool{false, true} {
-		t.Run(fmt.Sprint(withStore), func(t *testing.T) {
-			ws := t.TempDir()
-			entered, release := make(chan struct{}, 1), make(chan struct{})
-			var requests atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if requests.Add(1) == 1 {
-					entered <- struct{}{}
-					<-release
+		for _, alias := range []bool{false, true} {
+			t.Run(fmt.Sprintf("store=%t/alias=%t", withStore, alias), func(t *testing.T) {
+				ws := t.TempDir()
+				dispatchWS := ws
+				if alias {
+					dispatchWS = filepath.Join(t.TempDir(), "workspace-link")
+					if err := os.Symlink(ws, dispatchWS); err != nil {
+						t.Skipf("symlink unavailable: %v", err)
+					}
 				}
-			}))
-			defer server.Close()
-			s := reviewService(t, ws, "a", "unused", []OnTaskAction{})
-			s.cfg.WakeMode, s.cfg.WebhookUrl = "webhook", server.URL
-			ev := reviewEvent(t, s)
-			done := make(chan error, 1)
-			go func() { _, err := s.Once(); done <- err }()
-			select {
-			case <-entered:
-			case <-time.After(5 * time.Second):
+				entered, release := make(chan struct{}, 1), make(chan struct{})
+				var requests atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if requests.Add(1) == 1 {
+						entered <- struct{}{}
+						<-release
+					}
+				}))
+				defer server.Close()
+				s := reviewService(t, ws, "a", "unused", []OnTaskAction{})
+				s.cfg.WakeMode, s.cfg.WebhookUrl = "webhook", server.URL
+				ev := reviewEvent(t, s)
+				done := make(chan error, 1)
+				go func() { _, err := s.Once(); done <- err }()
+				select {
+				case <-entered:
+				case <-time.After(5 * time.Second):
+					close(release)
+					t.Fatal("service did not begin delivery")
+				}
+				cfg := *s.cfg
+				cfg.WorkerID = "b"
+				var err error
+				if withStore {
+					_, err = DispatchWithStore(&cfg, dispatchWS, ev, s.store)
+				} else {
+					_, err = Dispatch(&cfg, dispatchWS, ev)
+				}
 				close(release)
-				t.Fatal("service did not begin delivery")
-			}
-			cfg := *s.cfg
-			cfg.WorkerID = "b"
-			var err error
-			if withStore {
-				_, err = DispatchWithStore(&cfg, ws, ev, s.store)
-			} else {
-				_, err = Dispatch(&cfg, ws, ev)
-			}
-			close(release)
-			if serviceErr := <-done; serviceErr != nil {
-				t.Fatal(serviceErr)
-			}
-			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("wake lease busy event_id=%d", ev.EventID)) {
-				t.Fatalf("public dispatch must report busy lease, got %v", err)
-			}
-			if n := requests.Load(); n != 1 {
-				t.Fatalf("webhook requests=%d", n)
-			}
-		})
+				if serviceErr := <-done; serviceErr != nil {
+					t.Fatal(serviceErr)
+				}
+				if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("wake lease busy event_id=%d", ev.EventID)) {
+					t.Fatalf("public dispatch must report busy lease, got %v", err)
+				}
+				if n := requests.Load(); n != 1 {
+					t.Fatalf("webhook requests=%d", n)
+				}
+			})
+		}
 	}
 }

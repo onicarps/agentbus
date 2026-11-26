@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/onicarps/agentbus-go/internal/store"
 )
 
 // Progress records checkpoint observed action results, not external exactly-once
@@ -73,7 +75,7 @@ func (p *wakeProgress) deliverySettled() bool {
 		(p.FilesPersisted && len(p.Paths) > 0)
 }
 
-func ownerWakesPersisted(workspace, owner string, eventID int64) bool {
+func ownerWakesPersisted(workspace, owner string, eventID int64, events ...store.Event) bool {
 	p, err := loadWakeProgress(workspace, owner, eventID)
 	if err != nil {
 		return false
@@ -89,9 +91,21 @@ func ownerWakesPersisted(workspace, owner string, eventID int64) bool {
 	if !p.FilesPersisted {
 		return false
 	}
+	if len(events) != 1 || events[0].EventID != eventID {
+		return false
+	}
 	cfg := &Config{WorkerID: owner}
 	for _, path := range p.Paths {
 		cfg.OnTask = append(cfg.OnTask, OnTaskAction{Write: &WriteAction{Path: path}})
 	}
-	return fileWakesPersisted(cfg, workspace, eventID, nil)
+	wake := makeWakeFile(cfg, events[0])
+	wake.Workspace, err = wakeWorkspace(workspace)
+	if err != nil {
+		return false
+	}
+	body, err := json.Marshal(wake)
+	if err != nil {
+		return false
+	}
+	return fileWakesPersisted(cfg, workspace, eventID, body)
 }
