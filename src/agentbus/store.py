@@ -676,15 +676,19 @@ class EventStore:
                     if (row["status"] == STATUS_PUBLISHED and not row["sla_cleared"]
                             and row["sla_deadline"] is not None):
                         break
-                    if event_id == checkpoint_id and self._meta("checkpoint_legacy") == "1":
-                        if event_digest(GENESIS_HASH, self._chain_body_from_row(row, prev_hash=GENESIS_HASH)) != checkpoint_hash:
-                            break
-                    if event_id > checkpoint_id:
-                        if (row["prev_hash"] != checkpoint_hash or row["hash"] is None
-                                or event_digest(checkpoint_hash, self._chain_body_from_row(row)) != row["hash"]):
-                            break
-                        checkpoint_row = row
-                        checkpoint_hash = row["hash"]
+                    try:
+                        if event_id == checkpoint_id and self._meta("checkpoint_legacy") == "1":
+                            if event_digest(GENESIS_HASH, self._chain_body_from_row(row, prev_hash=GENESIS_HASH)) != checkpoint_hash:
+                                break
+                        if event_id > checkpoint_id:
+                            if (row["prev_hash"] != checkpoint_hash or row["hash"] is None
+                                    or event_digest(checkpoint_hash, self._chain_body_from_row(row)) != row["hash"]):
+                                break
+                            checkpoint_row = row
+                            checkpoint_hash = row["hash"]
+                    except ValueError as exc:
+                        logging.getLogger(__name__).warning("Retention chain barrier at event %s: %s", event_id, exc)
+                        break
                     expired_ids.append(event_id)
             if not expired_ids:
                 self._conn.commit()
@@ -1409,7 +1413,7 @@ class EventStore:
         # Prune is best-effort; lock on prune must not fail a successful insert.
         try:
             self.prune_expired()
-        except (sqlite3.OperationalError, sqlite3.IntegrityError, DurableJournalRequiredError) as exc:
+        except (sqlite3.OperationalError, sqlite3.IntegrityError, DurableJournalRequiredError, ValueError) as exc:
             logging.getLogger(__name__).warning("Post-commit retention deferred: %s", exc)
         row = self._conn.execute(
             "SELECT * FROM events WHERE event_id = ?", (event_id,)

@@ -478,3 +478,63 @@ def test_lost_claim_releases_capability(tmp_path, monkeypatch, operation):
         assert result is False
         with pytest.raises(PermissionError):
             broker.complete(session, claim)
+
+
+def test_broker_race_before_delivery_does_not_count_crashes(tmp_path, monkeypatch):
+    from agentbus import task_inbox
+
+    wall, continuity = [1000.0], [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: continuity[0])
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox, TaskInbox(path) as peer:
+        inbox.enqueue(1, "alice", {})
+        broker = TaskBroker(inbox)
+        session = broker.open_session("alice")
+        deliver = inbox._deliver_claim
+
+        def expire_before_handoff(claim, **kwargs):
+            wall[0] += 0.011
+            continuity[0] += 0.011
+            expired = peer.list_expired(now_ms=int(wall[0] * 1000))[0]
+            assert peer.requeue_expired(expired, now_ms=int(wall[0] * 1000), actor="operator")
+            return deliver(claim, **kwargs)
+
+        monkeypatch.setattr(inbox, "_deliver_claim", expire_before_handoff)
+        assert broker.claim(session, "alice", "worker", lease_ms=10) is None
+        row = inbox._conn.execute(
+            "SELECT status,consecutive_crashes,consecutive_unknown FROM task_inbox"
+        ).fetchone()
+        assert tuple(row) == ("READY", 0, 0)
+        assert not broker._claims
+
+
+def test_broker_returns_committed_delivery_even_after_concurrent_requeue(tmp_path, monkeypatch):
+    from agentbus import task_inbox
+
+    wall, continuity = [1000.0], [500.0]
+    monkeypatch.setattr(task_inbox.time, "time", lambda: wall[0])
+    monkeypatch.setattr(task_inbox, "_continuity_time", lambda: continuity[0])
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox, TaskInbox(path) as peer:
+        inbox.enqueue(1, "alice", {})
+        broker = TaskBroker(inbox)
+        session = broker.open_session("alice")
+        write = inbox._write
+        calls = 0
+
+        def race_after_mark(operation):
+            nonlocal calls
+            result = write(operation)
+            calls += 1
+            if calls == 2:
+                wall[0] += 0.011
+                continuity[0] += 0.011
+                expired = peer.list_expired(now_ms=int(wall[0] * 1000))[0]
+                assert peer.requeue_expired(expired, now_ms=int(wall[0] * 1000), actor="operator")
+            return result
+
+        monkeypatch.setattr(inbox, "_write", race_after_mark)
+        capability = broker.claim(session, "alice", "worker", lease_ms=10)
+        assert capability is not None
+        assert capability.claim.lease_until_ms == 1000010

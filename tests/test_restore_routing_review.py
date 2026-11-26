@@ -94,7 +94,7 @@ def test_inbox_terminal_quarantine_cannot_redrive(tmp_path):
         assert inbox.claim("codex", "worker") is None
 
 
-@pytest.mark.parametrize("barrier", ["none", "unexpired", "tampered", "missing", "unhashed"])
+@pytest.mark.parametrize("barrier", ["none", "unexpired", "tampered", "missing", "unhashed", "malformed"])
 def test_retention_follows_hash_links_across_valid_id_gaps(tmp_path, monkeypatch, barrier):
     with EventStore(tmp_path, auto_prune=False) as store:
         with monkeypatch.context() as patch:
@@ -109,6 +109,8 @@ def test_retention_follows_hash_links_across_valid_id_gaps(tmp_path, monkeypatch
             store._conn.execute("UPDATE events SET timestamp='2999-01-01T00:00:00Z' WHERE event_id=101")
         elif barrier == "tampered":
             store._conn.execute("UPDATE events SET payload='{}' WHERE event_id=101")
+        elif barrier == "malformed":
+            store._conn.execute("UPDATE events SET payload=X'80' WHERE event_id=101")
         elif barrier == "missing":
             store._conn.execute("DELETE FROM events WHERE event_id=101")
         elif barrier == "unhashed":

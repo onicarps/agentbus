@@ -1303,6 +1303,17 @@ def recover_interrupted_restore(
                 _restore_rollback_pair(events, inbox, rollback / "events.db", rollback / "inbox.db",
                                        digests=digests)
                 journal = _advance_restore_journal(state, journal, "CLEANUP")
+        if journal["state"] == "SWAPPED":
+            try:
+                expected = journal.get("staged_digests")
+                if not isinstance(expected, list) or len(expected) != 2:
+                    raise ValueError("missing role-bound staged digests")
+                for live, digest in zip((events, inbox), expected, strict=True):
+                    _check_standalone_database(live)
+                    if _digest(live) != digest:
+                        raise ValueError(f"staged digest mismatch for {live.name}")
+            except (OSError, ValueError, sqlite3.DatabaseError) as exc:
+                _mark_restore_corrupt(state, "invalid swapped database", journal, [str(exc)])
         if journal.get("recovering_rollback"):
             _restore_runner_checkpoints(workspace, journal)
         else:

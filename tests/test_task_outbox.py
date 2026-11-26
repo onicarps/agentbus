@@ -1957,3 +1957,24 @@ def test_v1_migration_rebuilds_all_timeout_triggers(tmp_path):
         sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='inbox_timeout_pending_capture'").fetchone()[0]
         assert "inbox_outbox_v1" not in sql
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='inbox_timeout_pending_delete'").fetchone()
+
+
+def test_detached_retained_timeout_bypasses_blocked_recipient(tmp_path):
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        with TaskInbox(path) as inbox:
+            inbox.enqueue(100, "codex", {})
+        body = json.dumps({"topic": "test/queue", "payload": {}})
+        store._conn.executemany(
+            "INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,'codex',?)",
+            [(1, body), (2, body)],
+        )
+        store._conn.execute(
+            "INSERT INTO inbox_outbox_terminal(event_id,recipient,status) VALUES(2,'codex','TIMEOUT_FAILED')"
+        )
+        store._conn.commit()
+        assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1, limit=10) == 1
+        with TaskInbox(path) as inbox:
+            assert inbox._conn.execute("SELECT status FROM task_inbox WHERE event_id=2").fetchone()[0] == "CANCELLED"
+        assert store._conn.execute("SELECT state FROM inbox_outbox WHERE event_id=1").fetchone()[0] == "PENDING"

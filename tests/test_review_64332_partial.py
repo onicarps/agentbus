@@ -41,3 +41,12 @@ def test_done_mailbox_entries_are_not_read_or_deleted(tmp_path, monkeypatch):
     assert [r["event_id"] for r in read_mailbox(path, skip_ids={1})] == [2]
     assert [r.event_id for r in read_file_intake(path, {1})] == [2]
     assert done_file.exists()
+
+
+def test_mailbox_skips_nonregular_entries_and_continues(tmp_path):
+    path = tmp_path / "wake.json"
+    enqueue_wake(path, {"event_id": 3})
+    directory = tmp_path / "wake.json.d"
+    (directory / "00000000000000000001.json").mkdir()
+    (directory / "00000000000000000002.json").symlink_to(directory / "00000000000000000003.json")
+    assert [record["event_id"] for record in read_mailbox(path)] == [3]

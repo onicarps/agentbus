@@ -824,17 +824,7 @@ class TaskInbox:
                 return marked[0] if marked else None
             lease = self._write(mark_delivered)
             if lease is not None:
-                # The durable marker commit can itself consume the lease.
-                row = self._conn.execute(
-                    "SELECT status,owner,fence,lease_until_ms,"
-                    "(SELECT high_water_ms FROM task_clock WHERE id=1) "
-                    "FROM task_inbox WHERE task_id=?", (claim.task_id,),
-                ).fetchone()
-                now = int(time.time() * 1000) if now_ms is None else now_ms
-                if row is None or tuple(row[:3]) != ("CLAIMED", claim.owner, claim.fence):
-                    return None
-                if row[3] > max(now, row[4]):
-                    return replace(claim, lease_until_ms=row[3])
+                return replace(claim, lease_until_ms=lease)
 
         def retire_undelivered() -> None:
             current = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)

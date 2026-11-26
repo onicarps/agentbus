@@ -12,6 +12,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import time
 from typing import Any
@@ -222,6 +223,12 @@ def read_mailbox(
             continue  # Uncommitted files left by interrupted writers.
         match = re.fullmatch(r"([0-9]{20})\.json", entry.name) if skip_ids else None
         if match and int(match.group(1)) in skip_ids:
+            continue
+        try:
+            if not stat.S_ISREG(entry.lstat().st_mode):
+                log.warning("Skipping non-regular wake mailbox entry %s", entry)
+                continue
+        except FileNotFoundError:
             continue
         quarantined = re.fullmatch(r".+\.corrupt-([0-9a-f]{64})", entry.name)
         if quarantined:

@@ -1631,3 +1631,35 @@ def test_backup_rejects_mixed_pending_outbox_ahead_of_events(tmp_path):
         assert not (tmp_path / "backup").exists()
     finally:
         store.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
+@pytest.mark.parametrize("role", ["events", "inbox"])
+def test_swapped_recovery_rejects_changed_database_before_reconciliation(tmp_path, monkeypatch, role):
+    from agentbus import task_backup
+    from agentbus.restore_lock import DatabaseInconsistentError
+
+    inbox_path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        store.publish(topic="test", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
+        with TaskInbox(inbox_path, workspace=tmp_path):
+            pass
+        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+    with monkeypatch.context() as patch:
+        def interrupted(*args):
+            raise OSError("interrupted before reconciliation")
+        patch.setattr(task_backup, "_reconcile_runner_checkpoints", interrupted)
+        with pytest.raises(OSError, match="before reconciliation"):
+            task_backup.restore_paired_databases(tmp_path, inbox_path, backup, actor="op", reason="test")
+    state = tmp_path / ".agentbus"
+    assert json.loads((state / "restore_journal.json").read_text())["state"] == "SWAPPED"
+    target = state / "events.db" if role == "events" else inbox_path
+    with closing(sqlite3.connect(target)) as connection:
+        connection.execute("CREATE TABLE changed_after_swap (id INTEGER)")
+        connection.commit()
+    called = []
+    monkeypatch.setattr(task_backup, "_reconcile_runner_checkpoints", lambda *args: called.append(True))
+    with pytest.raises(DatabaseInconsistentError):
+        task_backup.recover_interrupted_restore(tmp_path, inbox_path)
+    assert not called
+    assert (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists()

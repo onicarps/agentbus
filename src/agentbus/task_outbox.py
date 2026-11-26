@@ -620,7 +620,9 @@ def _recipient_candidates(
         (recipient,),
     ).fetchone()
     cutoff = paused[0] if paused else None
-    columns = "o.event_id,o.recipient,o.envelope_json,e.status "
+    columns = ("o.event_id,o.recipient,o.envelope_json,e.status,"
+               "EXISTS(SELECT 1 FROM inbox_outbox_timeout_pending t2 "
+               "WHERE t2.event_id=o.event_id AND t2.recipient=o.recipient) ")
     with ExitStack() as stack:
         def query(sql, parameters):
             return stack.enter_context(closing(connection.execute(sql, parameters)))
@@ -729,7 +731,7 @@ def _route_pending_locked(
         last_recipient = row[0] if row else ""
         rows = _pending_page(connection, last_recipient, limit)
         prepared = []
-        for event_id, recipient, envelope_json, event_status, paused in rows:
+        for event_id, recipient, envelope_json, event_status, retained_timeout, paused in rows:
             envelope = json.loads(envelope_json)
             artifact_rows = connection.execute(
                 "SELECT type,name,content_blob FROM artifacts WHERE event_id=? ORDER BY id",
@@ -747,7 +749,7 @@ def _route_pending_locked(
                 envelope["payload"]["artifacts"] = artifacts
             elif valid_artifacts:
                 envelope["payload"].pop("artifacts", None)
-            prepared.append((event_id, recipient, envelope_json, envelope, event_status, paused, valid_artifacts))
+            prepared.append((event_id, recipient, envelope_json, envelope, event_status, retained_timeout, paused, valid_artifacts))
         _commit(connection)
     except BaseException:
         _rollback(connection)
@@ -760,13 +762,13 @@ def _route_pending_locked(
         _require_operational_inbox(inbox)
         destination = inbox.path
         _reconcile_delivered_timeouts(connection, inbox, limit)
-        for event_id, recipient, envelope_json, envelope, event_status, paused, valid_artifacts in prepared:
+        for event_id, recipient, envelope_json, envelope, event_status, retained_timeout, paused, valid_artifacts in prepared:
             last_recipient = recipient
             topic = envelope.get("topic", "")
             control = (isinstance(topic, str) and (
                 topic.startswith("sys/") or topic in ("okf/approval", "okf/dead-letter")
             )) or envelope.get("status") == "TIMEOUT_FAILED"
-            exempt = control or event_status == "TIMEOUT_FAILED"
+            exempt = control or retained_timeout or event_status == "TIMEOUT_FAILED"
             if recipient in blocked_recipients and not exempt:
                 continue
             canonical = json.dumps(
