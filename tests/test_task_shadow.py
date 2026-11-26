@@ -329,3 +329,36 @@ def test_shadow_recovers_failed_publication_directory_sync(tmp_path, monkeypatch
     initialize_shadow(path)
     with pytest.raises(ValueError, match="must not exist"):
         initialize_shadow(path)
+
+
+def test_shadow_recovers_final_sync_with_receipt_and_rejects_other_database(tmp_path, monkeypatch):
+    from agentbus import task_shadow
+
+    path = tmp_path / "recover.db"
+    marker = tmp_path / ".recover.db.init.pending.json"
+    receipt = tmp_path / ".recover.db.init.receipt.json"
+    sync = task_shadow.sync_directory
+    failed = False
+
+    def interrupted(directory):
+        nonlocal failed
+        if path.exists() and receipt.exists() and not marker.exists() and not failed:
+            failed = True
+            raise OSError("final sync interrupted")
+        sync(directory)
+
+    monkeypatch.setattr(task_shadow, "sync_directory", interrupted)
+    with pytest.raises(OSError, match="final sync interrupted"):
+        initialize_shadow(path)
+    assert failed and receipt.is_file() and not marker.exists()
+    original = path.read_bytes()
+    path.unlink()
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE unrelated (id INTEGER)")
+    with pytest.raises(ValueError, match="must not exist"):
+        initialize_shadow(path)
+    path.write_bytes(original)
+    initialize_shadow(path)
+    assert not receipt.exists()
+    with pytest.raises(ValueError, match="must not exist"):
+        initialize_shadow(path)

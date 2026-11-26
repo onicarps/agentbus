@@ -70,12 +70,27 @@ def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
     from agentbus.wake_queue import _resume_lock
 
     marker = path.with_name(f".{path.name}.init.pending.json")
+    receipt = path.with_name(f".{path.name}.init.receipt.json")
+
+    def finish() -> None:
+        if marker.exists():
+            if receipt.exists() or receipt.is_symlink():
+                if receipt.is_symlink() or not os.path.samefile(marker, receipt):
+                    raise ValueError("shadow initialization receipt mismatch")
+            else:
+                os.link(marker, receipt, follow_symlinks=False)
+                sync_directory(path.parent)
+            marker.unlink()
+        sync_directory(path.parent)
+        receipt.unlink()
+
     with _resume_lock(path, suffix=".init.lock"):
         if path.exists() or path.is_symlink():
-            if not marker.is_file() or marker.is_symlink() or path.is_symlink():
+            evidence = marker if marker.exists() or marker.is_symlink() else receipt
+            if not evidence.is_file() or evidence.is_symlink() or path.is_symlink():
                 raise ValueError("shadow inbox path must not exist prior to initialization")
             try:
-                token = json.loads(marker.read_text(encoding="utf-8"))["token"]
+                token = json.loads(evidence.read_text(encoding="utf-8"))["token"]
                 info = path.stat()
                 if info.st_nlink != 1:
                     raise ValueError("unsafe shadow inbox")
@@ -86,12 +101,12 @@ def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
             except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
                 raise ValueError("shadow inbox path must not exist prior to initialization") from exc
             sync_directory(path.parent)
-            marker.unlink()
-            sync_directory(path.parent)
+            finish()
             return
-        if marker.exists() or marker.is_symlink():
-            marker.unlink()
-            sync_directory(path.parent)
+        for stale in (marker, receipt):
+            if stale.exists() or stale.is_symlink():
+                stale.unlink()
+                sync_directory(path.parent)
         token = uuid.uuid4().hex
         with tempfile.TemporaryDirectory(prefix=f".{path.name}.init-", dir=path.parent) as directory:
             staged = Path(directory) / path.name
@@ -114,8 +129,7 @@ def initialize_shadow(path: Path, *, workspace: Path | None = None) -> None:
                 sync_directory(path.parent)
                 raise ValueError("shadow inbox path must not exist prior to initialization") from exc
             sync_directory(path.parent)
-            marker.unlink()
-            sync_directory(path.parent)
+            finish()
 
 
 

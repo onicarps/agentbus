@@ -1028,3 +1028,35 @@ def test_completed_identity_reconciliation_accepts_advanced_cursor(tmp_path):
     before = cursor_path.read_bytes()
     reconcile_workspace_id(tmp_path, expected_legacy_id=legacy, expected_signed_id=trusted)
     assert cursor_path.read_bytes() == before
+
+
+def test_paginated_wait_claim_failure_keeps_cursor_for_retry(tmp_path, monkeypatch):
+    cfg = setup(tmp_path)
+    origin = publish(tmp_path, "origin")
+    waits = WaitStore(tmp_path)
+    wait = _ord036_wait(tmp_path, waits, cfg, origin, wait_id="wait-paged")
+    publish(tmp_path, "first page")
+    publish(tmp_path, "second page")
+    real_claim = WaitStore.claim_fulfillment
+    pages = []
+    with EventStore(tmp_path) as store:
+        real_poll = store.poll
+
+        def small_page(topic, **kwargs):
+            kwargs["limit"] = 1
+            page = real_poll(topic, **kwargs)
+            pages.append(page)
+            return page
+
+        def fail_claim(self, wait_id, **kwargs):
+            raise OSError("claim failed")
+
+        monkeypatch.setattr(store, "poll", small_page)
+        monkeypatch.setattr(WaitStore, "claim_fulfillment", fail_claim)
+        assert wait_tick.tick_waits(tmp_path, store, waits=waits) == []
+        assert len(pages) >= 2 and pages[0]["has_more"]
+        assert waits.get_cursor() == 0 and waits.load(wait.wait_id).status == "pending"
+        monkeypatch.setattr(WaitStore, "claim_fulfillment", real_claim)
+        result = wait_tick.tick_waits(tmp_path, store, waits=waits)
+        assert [entry["wait_id"] for entry in result] == [wait.wait_id]
+        assert waits.load(wait.wait_id).status == "fulfilled"

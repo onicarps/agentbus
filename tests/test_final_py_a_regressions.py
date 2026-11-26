@@ -132,3 +132,29 @@ def test_doctor_rejects_explicit_unsafe_wal_for_nonwal_database(tmp_path, monkey
     monkeypatch.delenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", raising=False)
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
     assert check_sqlite_runtime(tmp_path).status == "FAIL"
+
+
+def test_corrupt_archives_are_isolated_by_recorded_owner_path(tmp_path):
+    import json
+
+    import pytest
+
+    from agentbus.runner.loop import _recover_archived_checkpoint
+    from agentbus.runner.types import WakeEnvelope
+
+    archive = tmp_path / ".agentbus/quarantine/runner-checkpoints-damaged"
+    (archive / "0").mkdir(parents=True)
+    (archive / "manifest.json").write_text("{")
+    (archive / "0/turn.json").write_text("{")
+    checkpoint = tmp_path / ".agentbus/runners/one/turn.json"
+    other = tmp_path / ".agentbus/runners/two/turn.json"
+    owner = archive / "owner-0.json"
+    owner.write_text(json.dumps({"path": str(other)}))
+    wake = WakeEnvelope(42, "okf/handoff", "agy", "codex", "work", {}, "wake_file")
+    _recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "one")
+    owner.write_text(json.dumps({"path": str(checkpoint)}))
+    with pytest.raises(ValueError, match="unreadable archived"):
+        _recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "one")
+    owner.write_text("{")
+    with pytest.raises(ValueError, match="unreadable archived"):
+        _recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "one")

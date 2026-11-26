@@ -191,7 +191,8 @@ def test_budget_post_replace_sync_error_does_not_rerun_turn(tmp_path, monkeypatc
     monkeypatch.setattr("agentbus.runner.budget.write_synced_json", write)
     if mode == "suspend_registration_error":
         monkeypatch.setattr(loop, "register_wait_from_await_drop", failed_registration)
-    loop.run_once(tmp_path, cfg)
+    with pytest.raises(OSError, match="after budget replacement"):
+        loop.run_once(tmp_path, cfg)
     assert json.loads(budget_path.read_text())["chains"][str(eid)] == 1
     if mode == "suspend_registration_error":
         monkeypatch.setattr(loop, "register_wait_from_await_drop", register)
@@ -391,9 +392,9 @@ def test_completion_sync_is_retried_before_done_line_is_trusted(tmp_path, monkey
 
     monkeypatch.setattr(loop, "get_adapter", lambda *a, **k: Adapter())
     monkeypatch.setattr(intake.os, "fsync", interrupted)
-    loop.run_once(tmp_path, cfg)
-    with pytest.raises(OSError, match="completion sync"):
-        loop.run_once(tmp_path, cfg)
+    for _ in range(2):
+        with pytest.raises(OSError, match="completion sync"):
+            loop.run_once(tmp_path, cfg)
     assert done_path.read_text() == f"{eid}\n"
     assert len(barriers) == 2 and calls == [eid]
     blocked[0] = False
