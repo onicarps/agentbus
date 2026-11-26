@@ -163,15 +163,19 @@ def create_private_root(*, base: Path | None = None, prefix: str = "agentbus-inb
         base = Path(tempfile.gettempdir()).resolve(strict=True)
         _assert_native_path(base)
         root = Path(tempfile.mkdtemp(prefix=prefix, dir=str(base)))
-    root = root.resolve()
-    _assert_native_path(root)
-    os.chmod(root, 0o700)
-    assert_private_dir(root)
-    token = secrets.token_hex(32)
-    write_manifest(root / _OWNER_FILE, {"token": token})
-    info = root.stat()
-    _OWNED_ROOTS[root] = (info.st_dev, info.st_ino, token)
-    return root
+    try:
+        root = root.resolve()
+        _assert_native_path(root)
+        os.chmod(root, 0o700)
+        assert_private_dir(root)
+        token = secrets.token_hex(32)
+        write_manifest(root / _OWNER_FILE, {"token": token})
+        info = root.stat()
+        _OWNED_ROOTS[root] = (info.st_dev, info.st_ino, token)
+        return root
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
 
 
 def cleanup_owned_root(root: Path) -> None:

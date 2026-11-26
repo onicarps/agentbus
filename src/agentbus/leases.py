@@ -311,9 +311,9 @@ class LeaseStore:
     def lock_release(self, resource: str, lease_id: str, owner_id: str) -> dict:
         validate_owner_id(owner_id)
         path = require_advisory_resource(normalize_resource(self.workspace, resource))
-        self._purge_expired()
         self._begin_write()
         try:
+            self._delete_expired(_utc_now())
             row = self._conn.execute(
                 "SELECT * FROM leases WHERE resource = ? AND lease_id = ?",
                 (path, lease_id),

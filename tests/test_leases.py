@@ -135,3 +135,20 @@ def test_same_owner_reacquire_returns_existing(ws, leases):
     second = leases.lock_acquire(resource, "hermes", 300)
     assert second["acquired"] is True
     assert second["lease_id"] == first["lease_id"]
+
+def test_release_purges_after_acquiring_writer(ws, leases, monkeypatch):
+    from agentbus import leases as module
+
+    now = [datetime(2026, 11, 20, tzinfo=timezone.utc)]
+    monkeypatch.setattr(module, "_utc_now", lambda: now[0])
+    resource = str(ws / "expiry.txt")
+    (ws / "expiry.txt").write_text("x")
+    lease = leases.lock_acquire(resource, "hermes", ttl_seconds=1)
+    begin = leases._begin_write
+
+    def delayed_begin():
+        begin()
+        now[0] += timedelta(seconds=2)
+
+    monkeypatch.setattr(leases, "_begin_write", delayed_begin)
+    assert leases.lock_release(resource, lease["lease_id"], "grok")["released"]

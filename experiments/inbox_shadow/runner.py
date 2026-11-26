@@ -34,7 +34,10 @@ def _now() -> str:
 
 
 def _log(step: str) -> None:
-    print(f"[inbox-shadow] {step}", file=sys.stderr, flush=True)
+    try:
+        print(f"[inbox-shadow] {step}", file=sys.stderr, flush=True)
+    except OSError:
+        pass
 
 
 def _error(code: str, scope: str) -> dict[str, str]:

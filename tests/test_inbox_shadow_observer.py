@@ -336,3 +336,17 @@ def test_symlinked_source_is_rejected(tmp_path: Path) -> None:
     alias.symlink_to(fixture.source_db)
     with pytest.raises(FixtureSafetyError):
         observe_snapshot(alias, _config(), fixture_root=fixture.root)
+
+
+def test_duplicate_event_id_schema_is_incomplete(tmp_path: Path) -> None:
+    root = create_private_root(base=tmp_path)
+    db = root / "duplicates.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE events(event_id INTEGER, topic TEXT, status TEXT, payload TEXT)")
+    conn.executemany("INSERT INTO events VALUES (1, 'okf/handoff', 'PUBLISHED', '{}')", [(), ()])
+    conn.commit()
+    conn.close()
+    db.chmod(0o600)
+    result = observe_snapshot(db, _config(page_size=1), fixture_root=root)
+    assert not result.complete
+    assert result.errors == [{"code": "malformed_schema"}]

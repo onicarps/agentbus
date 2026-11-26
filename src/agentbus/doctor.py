@@ -9,6 +9,7 @@ import os
 import platform
 import shutil
 import sqlite3
+import stat
 import struct
 import sys
 import tempfile
@@ -96,15 +97,31 @@ def check_sqlite_runtime(workspace: Path | None = None) -> DiagnosticCheck:
 
     safe = sqlite_runtime_safe()
     override = os.getenv("AGENTBUS_ALLOW_UNSAFE_SQLITE") == "1"
+    from agentbus.store import _sqlite_windows_defaults
+
     journal = None
+    empty = workspace is None
     if workspace is not None:
         try:
-            with (workspace / ".agentbus" / "events.db").open("rb") as stream:
-                header = stream.read(20)
-            if len(header) == 20:
-                journal = "WAL" if header[18:20] == b"\x02\x02" else "non-WAL"
+            fd = os.open(workspace / ".agentbus" / "events.db", os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+            try:
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode):
+                    empty = info.st_size == 0
+                    header = os.read(fd, 20)
+                    if len(header) == 20:
+                        journal = "WAL" if header[18:20] == b"\x02\x02" else "non-WAL"
+            finally:
+                os.close(fd)
+        except FileNotFoundError:
+            empty = True
         except OSError:
             pass
+    if empty:
+        configured = os.getenv("AGENTBUS_SQLITE_JOURNAL", "").strip().upper()
+        mode = (configured if configured in {"WAL", "MEMORY", "DELETE", "TRUNCATE", "PERSIST", "OFF"}
+                else "MEMORY" if _sqlite_windows_defaults() else "WAL" if safe else "DELETE")
+        journal = "WAL" if mode == "WAL" else "non-WAL"
     status = "OK" if safe else "WARN" if override or journal == "non-WAL" else "FAIL"
     message = f"SQLite {sqlite3.sqlite_version}: {'safe' if safe else 'vulnerable'}"
     if not safe and journal == "non-WAL":

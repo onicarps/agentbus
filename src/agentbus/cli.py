@@ -1119,16 +1119,14 @@ def resolve_workspace_from_inbox(inbox_path: Path) -> Path:
 
 
 def _task_error(exc: Exception) -> click.ClickException:
-    import errno
-
-    from agentbus.restore_lock import DatabaseInconsistentError, DatabaseLockedError
+    from agentbus.restore_lock import DatabaseInconsistentError, DatabaseLockedError, _is_lock_contention
 
     if isinstance(exc, DatabaseInconsistentError):
         return click.ClickException(f"{exc} Manual recovery is required; inspect the restore journal and recover the database pair.")
     if isinstance(exc, TimeoutError):
         return click.ClickException("Inbox operation timed out due to lock contention; please retry.")
-    if isinstance(exc, DatabaseLockedError) or (isinstance(exc, OSError) and exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)):
-        return click.ClickException("Database restore is currently in progress; please retry shortly.")
+    if isinstance(exc, DatabaseLockedError) or (isinstance(exc, OSError) and _is_lock_contention(exc)):
+        return click.ClickException("Database lock is held by a live workspace store or service, or another restore; stop workspace services or wait for the other restore before retrying.")
     return click.ClickException(str(exc))
 
 

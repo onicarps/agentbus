@@ -312,11 +312,12 @@ def observe_snapshot(
         captured_max = int(
             conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0]
         )
-        columns = {
-            str(row["name"])
-            for row in conn.execute("PRAGMA table_info(events)").fetchall()
-        }
-        if not set(REQUIRED_COLUMNS).issubset(columns):
+        columns = conn.execute("PRAGMA table_info(events)").fetchall()
+        event_id = [row for row in columns if row["name"] == "event_id"]
+        if (not set(REQUIRED_COLUMNS).issubset({str(row["name"]) for row in columns})
+                or len(event_id) != 1 or str(event_id[0]["type"]).upper() != "INTEGER"
+                or int(event_id[0]["pk"]) != 1
+                or any(int(row["pk"]) > 0 for row in columns if row["name"] != "event_id")):
             return _incomplete(
                 config,
                 "malformed_schema",
