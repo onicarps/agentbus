@@ -17,6 +17,7 @@ type wakeProgress struct {
 	Actions        string          `json:"actions"`
 	Executed       map[string]bool `json:"executed"`
 	InFlight       string          `json:"in_flight,omitempty"`
+	ClaimPending   bool            `json:"claim_pending,omitempty"`
 	ExecError      string          `json:"exec_error"`
 	Paths          []string        `json:"paths"`
 	FilesPersisted bool            `json:"files_persisted"`

@@ -164,7 +164,11 @@ def test_ord_024_python_cli_ops_leave_go_fence_and_takeover_stays_blocked(tmp_pa
         while time.monotonic() < deadline:
             inflight = ""
             try:
-                inflight = json.loads(progress.read_text()).get("in_flight", "")
+                receipt = json.loads(progress.read_text())
+                # A pending claim has not started its exec and is recoverable;
+                # only a started claim is the protected in-flight state.
+                if not receipt.get("claim_pending", False):
+                    inflight = receipt.get("in_flight", "")
             except (OSError, json.JSONDecodeError):
                 pass
             row = _lease_row(db_path, resource)

@@ -579,3 +579,89 @@ rebuilding `go-core/bin/agentbus-go-worker`, the focused Python gate passed
 for the changed files, and both diff whitespace checks are clean. No Python
 changed, so Ruff was not rerun. Full pytest and the final CodeRabbit review
 remain final-candidate work.
+
+### Milestone 2 P1 Go core: ordinal 21 (claim commit before side effects)
+
+Implements the triage's Option B, which includes Option A's exact-revision
+cleanup, in `go-core/internal/worker/dispatch.go`, `lease.go` and
+`wake_progress.go`. There is no receipt schema break: the new
+`claim_pending` field is `omitempty`.
+
+- The claim is written inside the lease transaction as `in_flight=<key>`,
+  `claim_pending=true`, revision R. A second fenced transaction marks it
+  started (`claim_pending` cleared, `WebhookAttempted` set for the webhook)
+  at R+1, and that transaction requires the exact revision R, key and pending
+  state. The exec or POST runs only after this second commit succeeds.
+- If either lease commit fails, nothing external has run. A fenced `release`
+  clears only the exact revision this dispatcher wrote (pending R, or started
+  R+1 with the prior `WebhookAttempted` restored) and leaves any other
+  revision untouched. The dispatcher then returns the retryable
+  `wakePersistenceError`. If the release is refused or fails, the receipt
+  stays at pending R, which is recoverable, and the action is still not run.
+- Fenced recovery: a same-owner claim that finds a pending receipt recovers it
+  and logs `wake_claim_pending_recovered`. A same-owner `TryAcquire` on an
+  expired lease issues a fresh token for a pending receipt, and a takeover
+  accepts a displaced pending receipt and clears it in the successor's copy.
+  A live pending owner cannot start after any of these, because its start
+  transaction checks the revision, owner, token and expiry.
+- A started receipt (`in_flight` set, `claim_pending` false) is still
+  fail-closed: same-owner retry reports "uncertain outcome" and takeover
+  reports "takeover refused".
+
+Regressions: `go-core/internal/worker/event_64323_claim_test.go`. Each
+fault is a real SQLITE_BUSY `tx.Commit` failure: an independent connection
+holds a SHARED lock with `AGENTBUS_SQLITE_JOURNAL=DELETE` and a 200 ms busy
+timeout. The exec family uses a real `/bin/sh` exec, and the webhook family
+uses a real httptest POST.
+- `TestEvent64323Ordinal021FailedLeaseCommitBeforeActionCleansClaim/{exec,webhook}/{claim,start}`:
+  0 effects, receipt cleared at exactly revision+1 with `WebhookAttempted`
+  false. A retry through `Service.Once` produces exactly 1 effect, the
+  cursor advances and a settled replay produces no second effect.
+- `::TestEvent64323Ordinal021CleanupPreservesSuccessorRevision/{exec,webhook}`:
+  a same-identity successor recovers the failed pending claim and is held
+  after its own claim commit. The failed dispatcher's cleanup leaves the
+  successor's receipt byte-identical and 0 effects. Once released, the
+  successor alone produces 1 effect.
+- `::TestEvent64323Ordinal021FailedCleanupKeepsPendingClaimRecoverable/{exec,webhook}/{same-owner,takeover}`:
+  the lease expires before cleanup, so cleanup is refused. The pending
+  receipt stays at the exact revision and 0 effects run. Same-owner recovery
+  (new token) or a different-owner takeover then produces exactly 1 effect.
+- `::TestEvent64323Ordinal021StartedActionStaysFenced/{exec,webhook}`: the
+  started action obstructs its own outcome receipt. Same-owner retry and
+  expired-lease takeover are both refused, effects stay at 1 and the
+  receipt is unchanged.
+- `::TestEvent64323Ordinal021SuccessfulDispatchCommitsClaimBeforeStartAndAction/{exec,webhook}`
+  (control): the recorded order is pending commit, then started commit, then
+  exactly one action. The action observed the started receipt, and for the
+  webhook it observed `WebhookAttempted` already durable.
+- `tests/test_review_64323_p0.py::test_ord_024_python_cli_ops_leave_go_fence_and_takeover_stays_blocked`
+  now waits for a started (not pending) in-flight claim before it expires the
+  lease, because a pending claim is legitimately recoverable.
+
+Discrimination (temporary source mutations, each restored and checked
+byte-identical before commit):
+- Pre-fix `dispatch.go`/`lease.go`: the `start`-phase cases inject the
+  original single claim-commit failure and leave `InFlight` stranded
+  (`InFlight:0`, `InFlight:webhook` with `WebhookAttempted:true`). The
+  ordering control fails because the action follows the first commit.
+- Removing the claim cleanup fails both `claim` cases (pending stranded).
+- Matching cleanup without the revision fails both successor cases (receipt
+  erased).
+- Treating pending as uncertain fails the successor cases and both same-owner
+  recovery cases.
+- Removing the started-marker revert fails both `start` cases.
+
+Scoped checks (SQLite 3.51.3, `AGENTBUS_WORKSPACE`/`PYTHONPATH` unset):
+- `go test -race -count=1 ./internal/worker -run '^TestEvent64323Ordinal021' -v`:
+  16 subtests passed.
+- `-race -count=3` over the ordinal 21, 64297, 64279 and review worker tests
+  passed.
+- The services.yaml `test` sequence passed: worker rebuild, focused Python
+  gate (80 passed, 2074 deselected) and uncached
+  `go test -race -count=1 -timeout=180s ./...` with the Python bridge (every
+  package ok).
+- `tests/test_durable_wakes.py`, `tests/test_review_64323_p0.py` and
+  `tests/test_factory_mcp_validation.py`: 65 passed.
+- Ruff, `gofmt` on the changed files and `git diff --check` are clean.
+
+Full pytest and the final CodeRabbit review remain final-candidate work.

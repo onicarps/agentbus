@@ -102,7 +102,7 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 			if err != nil {
 				return false, "", &wakePersistenceError{err}
 			}
-			if displaced.InFlight != "" {
+			if displaced.InFlight != "" && !displaced.ClaimPending {
 				return false, "", &wakePersistenceError{fmt.Errorf(
 					"takeover refused: displaced owner %s has unsettled in-flight exec action %s for event_id=%d; operator reconciliation required",
 					curOwner, displaced.InFlight, eventID)}
@@ -117,7 +117,7 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 				if err != nil {
 					return false, "", &wakePersistenceError{err}
 				}
-				if own.InFlight != "" || (own.Actions != "" && own.Actions != displaced.Actions) {
+				if (own.InFlight != "" && !own.ClaimPending) || (own.Actions != "" && own.Actions != displaced.Actions) {
 					return false, "", &wakePersistenceError{fmt.Errorf("takeover receipt conflict event_id=%d; reconciliation required", eventID)}
 				}
 				for key, executed := range own.Executed {
@@ -126,6 +126,11 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 					}
 				}
 				displaced.Owner = owner
+				if displaced.ClaimPending {
+					// The displaced claim never started; its lease is now
+					// replaced, so its owner can no longer mark it started.
+					displaced.InFlight, displaced.ClaimPending = "", false
+				}
 				if err := saveWakeProgress(ls.workspace, displaced); err != nil {
 					return false, "", &wakePersistenceError{err}
 				}
@@ -135,9 +140,10 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 			if err != nil {
 				return false, "", &wakePersistenceError{err}
 			}
-			if current.InFlight != "" {
+			if current.InFlight != "" && !current.ClaimPending {
 				// A live executor may still record a definitive outcome with
-				// this token. A retry cannot replace its execution claim.
+				// this token. A retry cannot replace its execution claim. A
+				// pending claim has not started, so a fresh token is safe.
 				return true, leaseID, nil
 			}
 		}

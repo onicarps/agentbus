@@ -96,36 +96,106 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 	persist := func() error {
 		return persistWith(fence)
 	}
-	claim := func(key string) (bool, error) {
-		execute := false
+	// release clears this dispatcher's own unstarted claim. Only the exact
+	// revision it wrote is eligible, so a successor's receipt is never erased.
+	release := func(key string, revision uint64, pending, attempted bool) {
 		err := fence(func() error {
 			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
 			if err != nil {
 				return err
 			}
-			if current.InFlight != "" {
+			if current.Revision != revision || current.InFlight != key || current.ClaimPending != pending {
+				return nil
+			}
+			current.InFlight, current.ClaimPending = "", false
+			if !pending && key == "webhook" {
+				current.Result.WebhookAttempted = attempted
+			}
+			current.Revision++
+			return saveWakeProgress(workspace, current)
+		})
+		if err != nil {
+			log.Printf("wake_claim_release_failed event_id=%d action=%s revision=%d: %v", ev.EventID, key, revision, err)
+		}
+	}
+	// A claim is first written as ClaimPending inside the lease transaction.
+	// Only after that commit succeeds does a second fenced transaction mark
+	// it started, and the action runs only after that commit too. A pending
+	// receipt therefore proves the action never started and stays
+	// recoverable, while a started one remains fail-closed.
+	claim := func(key string) (bool, error) {
+		var claimed uint64
+		err := fence(func() error {
+			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
+			if err != nil {
+				return err
+			}
+			if current.InFlight != "" && !current.ClaimPending {
 				return &wakePersistenceError{fmt.Errorf("action %s has an uncertain outcome; reconcile event_id=%d", current.InFlight, ev.EventID)}
 			}
 			if current.Actions != "" && current.Actions != digest {
 				return &wakePersistenceError{fmt.Errorf("wake action configuration changed; reconcile event_id=%d", ev.EventID)}
 			}
+			recovered := current.ClaimPending
+			if recovered {
+				log.Printf("wake_claim_pending_recovered event_id=%d action=%s revision=%d", ev.EventID, current.InFlight, current.Revision)
+				current.InFlight, current.ClaimPending = "", false
+			}
 			progress = current
 			progress.Actions = digest
 			if (key != "webhook" && (progress.Executed[key] || progress.ExecError != "")) ||
 				(key == "webhook" && (progress.Result.WebhookOK || progress.Result.DeadLetterOK)) {
+				if recovered {
+					progress.Revision++
+					return saveWakeProgress(workspace, progress)
+				}
 				return nil
 			}
-			progress.InFlight = key
-			if key == "webhook" {
-				progress.Result.WebhookAttempted = true
-			}
+			progress.InFlight, progress.ClaimPending = key, true
 			progress.Revision++
-			execute = true
+			claimed = progress.Revision
 			return saveWakeProgress(workspace, progress)
 		})
-		return execute, err
+		if err != nil {
+			if claimed != 0 {
+				release(key, claimed, true, false)
+			}
+			return false, err
+		}
+		if claimed == 0 {
+			return false, nil
+		}
+		var started uint64
+		attempted := false
+		err = fence(func() error {
+			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
+			if err != nil {
+				return err
+			}
+			if current.Revision != claimed || current.InFlight != key || !current.ClaimPending {
+				return &wakePersistenceError{fmt.Errorf("wake claim displaced event_id=%d; retry with fresh state", ev.EventID)}
+			}
+			attempted = current.Result.WebhookAttempted
+			current.ClaimPending = false
+			if key == "webhook" {
+				current.Result.WebhookAttempted = true
+			}
+			current.Revision++
+			started = current.Revision
+			progress = current
+			return saveWakeProgress(workspace, progress)
+		})
+		if err != nil {
+			if started != 0 {
+				// The started marker may be durable, but its lease commit
+				// failed before the action, so it is still provably unstarted.
+				release(key, started, false, attempted)
+			}
+			return false, err
+		}
+		return true, nil
 	}
-	if progress.InFlight != "" {
+	if progress.InFlight != "" && !progress.ClaimPending {
 		return res, &wakePersistenceError{fmt.Errorf("exec action %s has an uncertain outcome; reconcile event_id=%d", progress.InFlight, ev.EventID)}
 	}
 	if progress.Complete && progress.deliverySettled() && fileWakesPersisted(cfg, workspace, ev.EventID) {
