@@ -1048,3 +1048,26 @@ def test_v4_upgrade_preserves_existing_claim_as_delivered(tmp_path):
         assert tuple(inbox._conn.execute(
             "SELECT status,consecutive_crashes,consecutive_unknown FROM task_inbox"
         ).fetchone()) == ("READY", 1, 1)
+
+
+def test_claim_cancels_expired_backlog_in_bounded_transactions(tmp_path, monkeypatch):
+    from agentbus.task_inbox import TaskInbox
+
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        for event_id in range(1, 131):
+            inbox.enqueue(event_id, "alice", {"expires_at_ms": 1})
+        inbox.enqueue(131, "alice", {})
+        original = inbox._write
+        batches = []
+
+        def track(operation):
+            result = original(operation)
+            batches.append(inbox._conn.execute(
+                "SELECT count(*) FROM task_inbox WHERE status='CANCELLED'"
+            ).fetchone()[0])
+            return result
+
+        monkeypatch.setattr(inbox, "_write", track)
+        claim = inbox.claim("alice", "worker", now_ms=1000, _deliver=False)
+        assert claim.event_id == 131
+        assert batches == [64, 128, 130]

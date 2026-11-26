@@ -59,13 +59,13 @@ class TaskBroker:
         claim = self._inbox.claim(recipient, owner, lease_ms=lease_ms, _deliver=False)
         if claim is None:
             return None
+        token = secrets.token_urlsafe(32)
         claim = self._inbox._deliver_claim(claim)
         if claim is None:
             return None
         previous = self._task_tokens.get(claim.task_id)
         if previous is not None:
             self._remove_claim(previous)
-        token = secrets.token_urlsafe(32)
         self._claims[token] = (session, claim)
         self._task_tokens[claim.task_id] = token
         self._eviction_queue.append(token)
@@ -120,7 +120,12 @@ class TaskBroker:
         claim = self._authorize(session, capability)
         result = self._inbox.renew(claim, lease_ms=lease_ms)
         if not result:
-            self._remove_claim(capability.claim_token)
+            row = self._inbox._conn.execute(
+                "SELECT owner,fence FROM task_inbox WHERE task_id=? AND status='CLAIMED'",
+                (claim.task_id,),
+            ).fetchone()
+            if row is None or tuple(row) != (claim.owner, claim.fence):
+                self._remove_claim(capability.claim_token)
         return result
 
     def complete(self, session: str, capability: BrokerClaim) -> bool:

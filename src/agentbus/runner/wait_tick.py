@@ -420,12 +420,22 @@ def tick_waits(
 
     candidates: list[dict[str, Any]] = []
     max_seen = cursor
+    cursor_ceiling: int | None = None
+    poll_failed = False
     for topic in scan_topics:
         try:
             polled = store.poll(topic, since_id=since, limit=500)
         except Exception as exc:  # noqa: BLE001
             log.warning("poll %s failed during wait tick: %s", topic, exc)
+            poll_failed = True
             continue
+        barrier = polled.get("visibility_barrier")
+        if barrier is not None:
+            ceiling = int(barrier) - 1
+            cursor_ceiling = ceiling if cursor_ceiling is None else min(cursor_ceiling, ceiling)
+        if polled.get("has_more"):
+            ceiling = int(polled.get("latest_id", since))
+            cursor_ceiling = ceiling if cursor_ceiling is None else min(cursor_ceiling, ceiling)
         for raw in polled.get("events") or []:
             ev = _event_as_dict(raw)
             try:
@@ -485,7 +495,9 @@ def tick_waits(
                     results.append(outcome)
             break  # one fulfillment attempt per wait
 
-    if max_seen > cursor and not cursor_blocked:
+    if cursor_ceiling is not None:
+        max_seen = min(max_seen, cursor_ceiling)
+    if max_seen > cursor and not cursor_blocked and not poll_failed:
         wait_store.set_cursor(max_seen)
 
     return results

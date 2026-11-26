@@ -613,6 +613,11 @@ class WaitStore:
         if wait is None or wait.is_terminal:
             return None
         if wait.is_fulfilling:
+            from agentbus.wake_mailbox import sync_directory
+
+            with path.open("rb") as stream:
+                os.fsync(stream.fileno())
+            sync_directory(path.parent)
             return wait
         if wait.status != "pending":
             return None

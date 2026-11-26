@@ -861,8 +861,8 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
                     marker = replay_markers[candidate.event_id]
                     marker.unlink()
                     sync_directory(marker.parent)
-            except (ValueError, TypeError, KeyError):
-                log.exception("invalid runner candidate event_id=%s", candidate.event_id)
+            except (ValueError, TypeError, KeyError, OSError):
+                log.exception("invalid or unavailable runner candidate event_id=%s", candidate.event_id)
         # Wait plane: resolve timeouts + fulfillments (lost-wakeup safe)
         wait_results = tick_waits(workspace, store)
         for wr in wait_results:

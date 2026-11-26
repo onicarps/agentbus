@@ -1559,8 +1559,10 @@ class EventStore:
         # a later reply may clear this SLA. Hold the ordered page at that row,
         # rather than advancing a consumer past work that can reappear. Do not
         # advertise a drainable next page at the barrier; retry on the next poll.
+        visibility_barrier = None
         for index, row in enumerate(rows):
             if row["sla_expired"] and row["event_id"] in visible_ids:
+                visibility_barrier = row["event_id"]
                 rows = rows[:index]
                 break
         has_more = len(rows) > limit
@@ -1570,7 +1572,8 @@ class EventStore:
         # Advance past filtered tampered rows; otherwise protected consumers can
         # be pinned forever on the same invalid database record.
         latest_id = rows[-1]["event_id"] if rows else since_id
-        return {"events": events, "latest_id": latest_id, "has_more": has_more}
+        return {"events": events, "latest_id": latest_id, "has_more": has_more,
+                "visibility_barrier": visibility_barrier}
 
     def poll_all(self, since_id: int = 0, limit: int = 50) -> dict:
         """Read published events across topics in global event-id order.

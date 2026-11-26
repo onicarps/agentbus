@@ -1004,7 +1004,10 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection) -
         return
     latest = connection.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0]
     for wait in waits.list_waits(status=None):
-        path = waits.path_for(wait.wait_id)
+        try:
+            path = waits.path_for(wait.wait_id)
+        except ValueError:
+            continue
         with _resume_lock(path, suffix=".lock"):
             current = waits.load(wait.wait_id)
             if current is None:

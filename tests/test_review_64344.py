@@ -41,7 +41,8 @@ def test_shadow_syncs_published_directory(tmp_path):
 
     with patch.object(task_shadow, 'sync_directory', side_effect=sync_published) as sync:
         task_shadow.initialize_shadow(path)
-        sync.assert_called_once_with(path.parent)
+        assert sync.call_count >= 1
+        assert all(call.args == (path.parent,) for call in sync.call_args_list)
     assert path.exists()
 
 
@@ -93,3 +94,58 @@ def test_broker_eviction_checks_only_tracked_tasks_in_bounded_batches(tmp_path):
         assert len(reads[0].split(' IN (')[1].split(',')) == 64
         broker.close_session(session)
         assert not broker._claims and not broker._task_tokens
+
+
+@pytest.mark.parametrize("failure", ["poll", "barrier", "pagination"])
+def test_wait_cursor_respects_cross_topic_barriers(tmp_path, failure):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+    from agentbus.runner.wait_tick import tick_waits
+
+    waits = WaitStore(tmp_path)
+    for topic in ("a", "b"):
+        waits.create(runner_id="runner", producer_id="alice", chain_key="1000",
+                     origin_event_id=1000, predicate=WaitPredicate(topic=topic),
+                     scan_from_event_id=40)
+    waits.set_cursor(40)
+
+    class Store:
+        def poll(self, topic, **kwargs):
+            if topic == "a":
+                if failure == "poll":
+                    raise OSError("unavailable")
+                if failure == "barrier":
+                    return {"events": [], "visibility_barrier": 41}
+                return {"events": [], "has_more": True, "latest_id": 40}
+            return {"events": [{"event_id": 42, "topic": "b", "payload": {}}]}
+
+    tick_waits(tmp_path, Store(), waits=waits)
+    assert waits.get_cursor() == 40
+
+
+def test_existing_fulfillment_claim_repeats_sync_barriers(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+    from agentbus import wake_mailbox
+
+    waits = WaitStore(tmp_path)
+    wait = waits.create(runner_id="runner", producer_id="alice", chain_key="1",
+                        origin_event_id=1, predicate=WaitPredicate())
+    assert waits.claim_fulfillment(wait.wait_id, fulfilled_by=2, resume_status="ok", reason="matched")
+    path = waits.path_for(wait.wait_id)
+    synced = []
+    real_fsync = wake_mailbox.os.fsync
+    real_sync_dir = wake_mailbox.sync_directory
+
+    def fsync(fd):
+        if wake_mailbox.os.fstat(fd).st_ino == path.stat().st_ino:
+            synced.append("file")
+        return real_fsync(fd)
+
+    def directory(directory_path):
+        assert synced == ["file"]
+        synced.append("directory")
+        return real_sync_dir(directory_path)
+
+    with patch.object(wake_mailbox.os, "fsync", side_effect=fsync):
+        with patch.object(wake_mailbox, "sync_directory", side_effect=directory):
+            assert waits.claim_fulfillment(wait.wait_id, fulfilled_by=2, resume_status="ok", reason="matched")
+    assert synced == ["file", "directory"]

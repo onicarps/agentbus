@@ -723,7 +723,10 @@ class TaskInbox:
         ):
             raise ValueError("recipient, owner, and positive lease are required")
 
-        def operation() -> Claim | None:
+        batch_limit = object()
+
+        def operation() -> Claim | None | object:
+            cancelled = 0
             if self._conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_shadow_mode'"
             ).fetchone():
@@ -777,6 +780,9 @@ class TaskInbox:
                 self._conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE task_id=?",
                                    (candidate["task_id"],))
                 self._audit(candidate["task_id"], now, owner, "claim_timeout_cancelled", {})
+                cancelled += 1
+                if cancelled >= 64:
+                    return batch_limit
             row = self._conn.execute(
                 """
                 UPDATE task_inbox SET status='CLAIMED', owner=?, lease_until_ms=?,
@@ -795,7 +801,10 @@ class TaskInbox:
                 )
             return Claim(**dict(row), inbox_path=str(self.path)) if row is not None else None
 
-        claim = self._write(operation)
+        while True:
+            claim = self._write(operation)
+            if claim is not batch_limit:
+                break
         return self._deliver_claim(claim, now_ms=now_ms) if _deliver else claim
 
     def _deliver_claim(self, claim: Claim | None, *, now_ms: int | None = None) -> Claim | None:

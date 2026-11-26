@@ -162,7 +162,7 @@ def test_budget_post_replace_sync_error_does_not_rerun_turn(tmp_path, monkeypatc
 
     def failed_registration(*args, **kwargs):
         registrations.append(True)
-        raise OSError("wait registration unavailable")
+        raise ValueError("wait registration unavailable")
 
     def write(path, body):
         if path == budget_path and fail[0]:
@@ -191,8 +191,7 @@ def test_budget_post_replace_sync_error_does_not_rerun_turn(tmp_path, monkeypatc
     monkeypatch.setattr("agentbus.runner.budget.write_synced_json", write)
     if mode == "suspend_registration_error":
         monkeypatch.setattr(loop, "register_wait_from_await_drop", failed_registration)
-    with pytest.raises(OSError, match="after budget replacement"):
-        loop.run_once(tmp_path, cfg)
+    loop.run_once(tmp_path, cfg)
     assert json.loads(budget_path.read_text())["chains"][str(eid)] == 1
     if mode == "suspend_registration_error":
         monkeypatch.setattr(loop, "register_wait_from_await_drop", register)
@@ -392,9 +391,9 @@ def test_completion_sync_is_retried_before_done_line_is_trusted(tmp_path, monkey
 
     monkeypatch.setattr(loop, "get_adapter", lambda *a, **k: Adapter())
     monkeypatch.setattr(intake.os, "fsync", interrupted)
-    for _ in range(2):
-        with pytest.raises(OSError, match="completion sync"):
-            loop.run_once(tmp_path, cfg)
+    loop.run_once(tmp_path, cfg)
+    with pytest.raises(OSError, match="completion sync"):
+        loop.run_once(tmp_path, cfg)
     assert done_path.read_text() == f"{eid}\n"
     assert len(barriers) == 2 and calls == [eid]
     blocked[0] = False
@@ -574,3 +573,37 @@ def test_inconsistent_charge_ledger_refuses_without_rewriting(tmp_path):
     with pytest.raises(ValueError, match="inconsistent runner charged-event"):
         ChainBudget(path, 10, strict=True)
     assert path.read_text() == body
+
+
+def test_transient_registration_error_does_not_block_later_candidate(tmp_path, monkeypatch):
+    cfg = setup(tmp_path)
+    ids = [publish(tmp_path, f"turn {n}") for n in range(2)]
+    for event_id in ids:
+        enqueue_wake(wake_path(tmp_path), {"event_id": event_id})
+    seen = []
+    original = loop.register_wait_from_await_drop
+    blocked = [True]
+
+    class Adapter:
+        def start_turn(self, wake, **kwargs):
+            seen.append(wake.event_id)
+            if wake.event_id == ids[0]:
+                return TurnResult(status="suspended", summary="waiting", detail={
+                    "await": {"predicate": {"from_any": ["codex"]}},
+                })
+            return TurnResult(summary="done", suppress_ack=True)
+
+    def register(*args, **kwargs):
+        if blocked[0]:
+            raise OSError("temporary registration error")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(loop, "get_adapter", lambda *args, **kwargs: Adapter())
+    monkeypatch.setattr(loop, "register_wait_from_await_drop", register)
+    loop.run_once(tmp_path, cfg)
+    assert seen == ids
+    assert ids[0] not in loop.load_done_ids(loop._done_path(tmp_path, cfg))
+    blocked[0] = False
+    loop.run_once(tmp_path, cfg)
+    assert seen == ids
+    assert ids[0] in loop.load_done_ids(loop._done_path(tmp_path, cfg))

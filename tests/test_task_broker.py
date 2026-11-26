@@ -228,8 +228,7 @@ def test_broker_renew_uses_transaction_acquisition_time(tmp_path, expired, monke
             details = inbox.task_details(cap.claim.task_id)
             if expired:
                 assert details["lease_until_ms"] == cap.claim.lease_until_ms
-                with pytest.raises(PermissionError):
-                    broker.renew(session, cap, lease_ms=5000)
+                assert not broker.renew(session, cap, lease_ms=5000)
             else:
                 assert details["lease_until_ms"] == 1_005_250
 
@@ -476,8 +475,11 @@ def test_lost_claim_releases_capability(tmp_path, monkeypatch, operation):
         monkeypatch.setattr(inbox, operation, lambda *args, **kwargs: False)
         result = broker.renew(session, claim, lease_ms=1000) if operation == "renew" else broker.complete(session, claim)
         assert result is False
-        with pytest.raises(PermissionError):
-            broker.complete(session, claim)
+        if operation == "renew":
+            assert broker.complete(session, claim)
+        else:
+            with pytest.raises(PermissionError):
+                broker.complete(session, claim)
 
 
 def test_broker_race_before_delivery_does_not_count_crashes(tmp_path, monkeypatch):
@@ -538,3 +540,7 @@ def test_broker_returns_committed_delivery_even_after_concurrent_requeue(tmp_pat
         capability = broker.claim(session, "alice", "worker", lease_ms=10)
         assert capability is not None
         assert capability.claim.lease_until_ms == 1000010
+        assert calls == 2
+        with pytest.raises(PermissionError):
+            broker.complete(session, capability)
+        assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == "READY"
