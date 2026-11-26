@@ -67,7 +67,7 @@ def _complete_records(raw: bytes) -> Iterator[dict[str, Any]]:
             continue
         try:
             item = json.loads(line.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             continue  # A damaged complete line cannot prove dedupe identity.
         if isinstance(item, dict):
             yield item

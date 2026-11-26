@@ -20,6 +20,7 @@ from contextlib import ExitStack, closing
 from heapq import merge
 from pathlib import Path
 
+from agentbus.canonical import canonical_json
 from agentbus.task_inbox import InboxConflict, TaskInbox
 from agentbus.sqlite_safety import require_safe_sqlite
 
@@ -457,7 +458,12 @@ def _handoff_payload_matches_signature(envelope: dict) -> bool:
     if not isinstance(payload, dict):
         return False
     signed = envelope["identity_envelope"]["signed"]
-    return signed.get("payload") == {key: value for key, value in payload.items() if key != "artifacts"}
+    try:
+        return canonical_json(signed.get("payload")) == canonical_json(
+            {key: value for key, value in payload.items() if key != "artifacts"}
+        )
+    except (TypeError, ValueError, RecursionError):
+        return False
 
 
 def _source_timed_out(connection: sqlite3.Connection, event_id: int, recipient: str) -> bool:
@@ -882,7 +888,7 @@ def _validate_quarantine_body(
                 or signed.get("causation_id") != (
                     str(envelope["causation_id"]) if envelope.get("causation_id") is not None else None
                 )
-                or signed.get("payload") != {key: value for key, value in payload.items() if key != "artifacts"}):
+                or not _handoff_payload_matches_signature(envelope)):
             raise ValueError("quarantine immutable identity mismatch")
     if not _artifact_set_matches(envelope, payload.get("artifacts", [])):
         # A capture quarantined for absent source artifacts has no embedded

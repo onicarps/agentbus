@@ -46,7 +46,7 @@ from agentbus.runner.wait_store import (
 )
 from agentbus.runner.wait_tick import register_wait_from_await_drop, tick_waits
 from agentbus.store import EventStore
-from agentbus.wake_mailbox import ensure_directory, write_synced_json
+from agentbus.wake_mailbox import ensure_directory, sync_directory, write_synced_json
 
 log = logging.getLogger("agentbus.runner")
 
@@ -799,6 +799,39 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
     store = EventStore(workspace)
     try:
         pending = collect_pending(workspace, cfg, done, store)
+        root = runner_artifact_dir(
+            workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
+            1, fallback_runner_id=cfg.runner_id,
+        ).parent
+        replay_markers = {}
+        for marker in sorted(root.glob("*/restore-ack.json")):
+            try:
+                saved = json.loads(marker.with_name("turn.json").read_text(encoding="utf-8"))
+                wake = WakeEnvelope(**saved["wake"])
+                if marker.parent.name != str(wake.event_id) or saved.get("runner_id") != cfg.runner_id:
+                    raise ValueError("invalid restored runner marker")
+                result = saved.get("result", {})
+                if isinstance(result, dict) and (result.get("suppress_ack") or result.get("status") == "skipped"):
+                    marker.unlink()
+                    sync_directory(marker.parent)
+                    continue
+                keys = (f"runner-ack:{cfg.runner_id}:{wake.event_id}",
+                        suspend_ack_idempotency_key(cfg.runner_id, wake.event_id))
+                exists = store._conn.execute(
+                    "SELECT 1 FROM events WHERE producer_id=? AND "
+                    "(scoped_idempotency_key IN (?, ?) OR idempotency_key IN (?, ?)) LIMIT 1",
+                    (cfg.producer_id, *keys, *keys),
+                ).fetchone()
+                if exists:
+                    marker.unlink()
+                    sync_directory(marker.parent)
+                    continue
+                done.discard(wake.event_id)
+                replay_markers[wake.event_id] = marker
+                if not any(candidate.event_id == wake.event_id for candidate in pending):
+                    pending.append(wake)
+            except (ValueError, TypeError, KeyError, OSError):
+                log.exception("invalid restored runner checkpoint marker %s", marker)
         for candidate in pending:
             # Earlier turns can change a later event's status, identity or
             # deadline. Never execute the batch's previously hydrated copy.
@@ -807,21 +840,21 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
                 candidate.event_id, fallback_runner_id=cfg.runner_id,
             ) / "turn.json"
             resume_only = checkpoint.is_file()
-            wake = rehydrate_wake(workspace, store, candidate, allow_ineligible=resume_only)
-            if wake is None:
-                continue
-            results.append(
-                process_envelope(
-                    workspace,
-                    cfg,
-                    wake,
-                    store=store,
-                    budget=budget,
-                    done_path=done_path,
-                    done=done,
-                    resume_only=resume_only,
+            try:
+                wake = rehydrate_wake(workspace, store, candidate, allow_ineligible=resume_only)
+                if wake is None:
+                    continue
+                result = process_envelope(
+                    workspace, cfg, wake, store=store, budget=budget,
+                    done_path=done_path, done=done, resume_only=resume_only,
                 )
-            )
+                results.append(result)
+                if candidate.event_id in replay_markers and result.get("status") in {"processed", "suspended"}:
+                    marker = replay_markers[candidate.event_id]
+                    marker.unlink()
+                    sync_directory(marker.parent)
+            except ValueError:
+                log.exception("invalid runner candidate event_id=%s", candidate.event_id)
         # Wait plane: resolve timeouts + fulfillments (lost-wakeup safe)
         wait_results = tick_waits(workspace, store)
         for wr in wait_results:

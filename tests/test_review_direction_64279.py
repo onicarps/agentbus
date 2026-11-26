@@ -129,8 +129,7 @@ def test_checkpoint_identity_mismatch_never_adopts_or_executes(tmp_path, monkeyp
     checkpoint.write_text(json.dumps(saved))
     seen = []
     monkeypatch.setattr(loop, "get_adapter", lambda *a, **kw: seen.append(True))
-    with pytest.raises(ValueError, match="identity mismatch"):
-        loop.run_once(tmp_path, cfg)
+    assert loop.run_once(tmp_path, cfg) == []
     assert seen == []
     assert eid not in loop.load_done_ids(loop._done_path(tmp_path, cfg))
 

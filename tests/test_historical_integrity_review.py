@@ -340,3 +340,21 @@ def test_pending_timeout_migration_and_status_changes_are_atomic(tmp_path):
         store._conn.execute("DELETE FROM inbox_outbox")
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox_timeout_pending").fetchone()[0] == 0
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox_terminal").fetchone()[0] == 1
+
+
+def test_parity_accepts_post_delivery_source_timeout(tmp_path, signed_handoff):
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                                 payload={"from": "agy", "to": "codex", "summary": "work"},
+                                 skip_rbac=True, skip_intercept=True)
+        path = tmp_path / "inbox.db"
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+        with TaskInbox(path) as inbox:
+            inbox._conn.execute("UPDATE task_inbox SET status='CANCELLED'")
+            assert verify_inbox_shadow_parity(store._conn, inbox._conn).state_divergence
+            store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event.event_id,))
+            assert not verify_inbox_shadow_parity(store._conn, inbox._conn).state_divergence
+            store._conn.execute("DELETE FROM events WHERE event_id=?", (event.event_id,))
+            store._conn.execute("INSERT OR IGNORE INTO inbox_outbox_terminal(event_id,recipient,status) VALUES (?,?,'TIMEOUT_FAILED')", (event.event_id, "codex"))
+            assert not verify_inbox_shadow_parity(store._conn, inbox._conn).state_divergence

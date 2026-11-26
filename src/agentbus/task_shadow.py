@@ -150,6 +150,11 @@ def verify_inbox_shadow_parity(
     unexpected_capture = {key for key in outbox.keys() - expected - eligible_timeouts if key[0] in retained}
     missing_inbox = {key for key, (_, _, state) in outbox.items() if state in ("PENDING", "DELIVERED") and key not in inbox}
     orphan = inbox.keys() - outbox.keys()
+    terminal_keys = set()
+    if events_conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_terminal'").fetchone():
+        terminal_keys = {tuple(row) for row in events_conn.execute(
+            "SELECT event_id,recipient FROM inbox_outbox_terminal WHERE event_id > ?", (baseline,)
+        )}
     mismatch = set()
     divergence = set()
     for key in inbox.keys() & outbox.keys():
@@ -160,7 +165,7 @@ def verify_inbox_shadow_parity(
         except (TypeError, ValueError):
             delivered = None
         terminal = isinstance(delivered, dict) and delivered.get("status") == "TIMEOUT_FAILED"
-        if inbox_status != ("CANCELLED" if terminal else "READY") or state != "DELIVERED":
+        if inbox_status != ("CANCELLED" if terminal or key in eligible_timeouts or key in terminal_keys else "READY") or state != "DELIVERED":
             divergence.add(key)
         if state == "DELIVERED":
             actual = hashlib.sha256(inbox_body.encode("utf-8")).hexdigest()

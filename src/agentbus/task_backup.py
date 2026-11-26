@@ -1066,6 +1066,12 @@ def _reconcile_runner_checkpoints(workspace: Path, journal: dict) -> None:
             if target.exists() and _digest(target) != entry["sha256"]:
                 raise ValueError("conflicting runner checkpoint during reconciliation")
             write_synced_json(target, saved)
+            result = saved.get("result", {})
+            if (isinstance(result, dict) and not result.get("suppress_ack")
+                    and result.get("status") != "skipped"):
+                # Producer identity belongs to runner configuration, so the
+                # runner checks for a surviving ACK before replaying this.
+                write_synced_json(target.with_name("restore-ack.json"), {"event_id": wake.event_id})
 
 
 def restore_paired_databases(

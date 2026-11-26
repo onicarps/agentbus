@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 
 from agentbus.identity import configured as identity_configured, load_trust_state
 from agentbus.runner.types import WakeEnvelope
-from agentbus.wake_mailbox import ensure_directory, positive_int64, quarantine_legacy_wake, read_mailbox, sync_directory
+from agentbus.wake_mailbox import ensure_directory, positive_int64, quarantine_legacy_wake, read_mailbox, reject_json_constant, sync_directory
 
 if TYPE_CHECKING:
     from agentbus.store import EventStore
@@ -170,8 +170,8 @@ def iter_queue_envelopes(queue_path: Path, done: set[int]) -> Iterator[WakeEnvel
             if not line:
                 continue
             try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
+                rec = json.loads(line, parse_constant=reject_json_constant)
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(rec, dict):
                 continue
@@ -221,7 +221,7 @@ def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
         legacy = None
     else:
         try:
-            data = json.loads(body)
+            data = json.loads(body, parse_constant=reject_json_constant)
             if not isinstance(data, dict) or (legacy := envelope_from_wake_file(data)) is None:
                 raise ValueError(f"invalid legacy wake {path}")
         except (ValueError, UnicodeError, RecursionError):

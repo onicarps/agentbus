@@ -175,14 +175,14 @@ def test_restore_reconciles_matching_checkpoint_without_reexecution(tmp_path, mo
     assert eid in loop.load_done_ids(loop._done_path(tmp_path, cfg))
 
 
-def test_legacy_duplicate_ack_requires_budget_reconciliation(tmp_path):
+def test_legacy_duplicate_ack_reconciles_unattributed_count(tmp_path):
     path = tmp_path / "budget.json"
     original = b'{"chains":{"17":1}}\n'
     path.write_bytes(original)
     budget = ChainBudget(path, 2, strict=True)
-    with pytest.raises(ValueError, match="legacy.*reconciliation"):
-        budget.record("17", event_id=42, duplicate_ack=True)
-    assert path.read_bytes() == original
+    assert budget.record("17", event_id=42, duplicate_ack=True) == 1
+    assert budget.record("17", event_id=42, duplicate_ack=True) == 1
+    assert json.loads(path.read_text())["charged_events"] == {"42": "17"}
     assert budget.remaining("17") == 1
 
 
@@ -206,9 +206,9 @@ def test_legacy_budget_duplicate_ack_real_entrypoint_never_double_charges(tmp_pa
     state = runner_state_path(tmp_path, cfg.runner_id)
     original = json.dumps({"chains": {str(eid): 1}}).encode()
     state.write_bytes(original)
-    with pytest.raises(ValueError, match="legacy.*reconciliation"):
-        loop.run_once(tmp_path, cfg)
-    assert state.read_bytes() == original
+    assert loop.run_once(tmp_path, cfg)[0]["duplicate_ack"]
+    assert json.loads(state.read_bytes())["chains"] == {str(eid): 1}
+    assert json.loads(state.read_bytes())["charged_events"] == {str(eid): str(eid)}
 
 
 def test_operator_reconciles_signed_workspace_uuid_without_resetting_cursor(tmp_path):

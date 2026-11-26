@@ -19,6 +19,10 @@ from typing import Any
 log = logging.getLogger("agentbus.runner")
 
 
+def reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
 def positive_int64(value: Any) -> int:
     if type(value) is not int and not isinstance(value, str):
         raise ValueError("wake identifier must be a positive int64")
@@ -231,7 +235,7 @@ def read_mailbox(
             _sync_quarantine(entry)
             continue
         try:
-            data = json.loads(raw)
+            data = json.loads(raw, parse_constant=reject_json_constant)
             if entry.name != f"{_event_id(data):020d}.json":
                 raise ValueError("wake filename does not match event_id")
         except (ValueError, TypeError, OverflowError, UnicodeError, RecursionError):
