@@ -1917,3 +1917,36 @@ def test_router_holds_lock_during_routing(tmp_path, monkeypatch):
         assert not thread.is_alive()
         assert not errors
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 0
+
+
+def test_v1_migration_rebuilds_all_timeout_triggers(tmp_path):
+    from agentbus.task_outbox import _routing_indexes
+
+    with EventStore(tmp_path, auto_prune=False) as store:
+        conn = store._conn
+        install_capture(conn, [("codex", "agy")])
+        event = publish(store, "migration timeout")
+        conn.execute("UPDATE inbox_capture_meta SET version=1")
+        conn.commit()
+        install_capture(conn, [("codex", "agy")])
+        triggers = dict(conn.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name LIKE 'inbox_%'").fetchall())
+        for name in ("inbox_capture_timeout_new", "inbox_capture_timeout_old", "inbox_timeout_pending_capture",
+                     "inbox_timeout_pending_insert", "inbox_timeout_pending_update", "inbox_timeout_pending_delete",
+                     "inbox_timeout_delivered_capture", "inbox_timeout_delivered_ack"):
+            assert name in triggers and "inbox_outbox_v1" not in triggers[name].lower()
+        conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event.event_id,))
+        assert conn.execute("SELECT event_id FROM inbox_outbox_terminal").fetchone()[0] == event.event_id
+        assert conn.execute("SELECT event_id FROM inbox_outbox_timeout_pending").fetchone()[0] == event.event_id
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(?,?,?)", (event.event_id, "codex", "/inbox"))
+        conn.execute("UPDATE inbox_outbox SET state='DELIVERED',envelope_digest='digest' WHERE event_id=?", (event.event_id,))
+        assert conn.execute("SELECT event_id FROM inbox_outbox_timeout_delivered").fetchone()[0] == event.event_id
+        assert conn.execute("SELECT count(*) FROM inbox_outbox_timeout_pending").fetchone()[0] == 0
+        conn.execute("DROP TRIGGER inbox_timeout_pending_capture")
+        conn.execute("CREATE TRIGGER inbox_timeout_pending_capture AFTER INSERT ON inbox_outbox_terminal "
+                     "BEGIN INSERT OR IGNORE INTO inbox_outbox_timeout_pending "
+                     "SELECT recipient,event_id FROM inbox_outbox_v1; END")
+        conn.execute("DROP TRIGGER inbox_timeout_pending_delete")
+        _routing_indexes(conn)
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='inbox_timeout_pending_capture'").fetchone()[0]
+        assert "inbox_outbox_v1" not in sql
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='inbox_timeout_pending_delete'").fetchone()

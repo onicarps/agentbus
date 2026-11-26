@@ -349,3 +349,18 @@ def test_absent_fence_history_is_monotonic_and_included_in_backups(tmp_path):
         assert current is not None and current.fence > stale.fence
         assert not inbox.complete(stale, now_ms=1003)
         assert inbox.complete(current, now_ms=1003)
+
+
+def test_pending_notice_requires_durable_journal_after_reopen(tmp_path, monkeypatch):
+    from agentbus.store import DurableJournalRequiredError
+
+    queued_notice(tmp_path)
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "MEMORY")
+    with EventStore(tmp_path, auto_prune=False) as store:
+        assert store._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+        store._conn.execute("PRAGMA journal_mode=MEMORY")
+        with pytest.raises(DurableJournalRequiredError):
+            store._require_durable_capture()
+        store._conn.execute("PRAGMA journal_mode=DELETE")
+        store._retry_expiry_notices()
+        assert store._conn.execute("SELECT count(*) FROM hitl_expiry_notices").fetchone()[0] == 0

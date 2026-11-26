@@ -63,14 +63,32 @@ def _routing_indexes(connection: sqlite3.Connection) -> None:
     _ensure_delivered_timeouts(connection)
 
 
+def _triggers_current(connection: sqlite3.Connection, names: tuple[str, ...]) -> bool:
+    rows = dict(connection.execute(
+        "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name IN ("
+        + ",".join("?" for _ in names) + ")", names,
+    ).fetchall())
+    return all(name in rows and "inbox_outbox_v1" not in (rows[name] or "").lower() for name in names)
+
+
+def _drop_triggers(connection: sqlite3.Connection, names: tuple[str, ...]) -> None:
+    for name in names:
+        connection.execute(f'DROP TRIGGER IF EXISTS "{name}"')
+
+
+_TERMINAL_TRIGGERS = ("inbox_capture_timeout_new", "inbox_capture_timeout_old")
+_PENDING_TRIGGERS = ("inbox_timeout_pending_capture", "inbox_timeout_pending_insert",
+                     "inbox_timeout_pending_update", "inbox_timeout_pending_delete")
+_DELIVERED_TRIGGERS = ("inbox_timeout_delivered_capture", "inbox_timeout_delivered_ack")
+
+
 def _ensure_delivered_timeouts(connection: sqlite3.Connection) -> None:
     """One-time backfill and bounded retry queue for post-ACK timeouts."""
-    if connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='inbox_timeout_delivered_capture'"
-    ).fetchone():
+    if _triggers_current(connection, _DELIVERED_TRIGGERS):
         return
     connection.execute("SAVEPOINT delivered_timeouts")
     try:
+        _drop_triggers(connection, _DELIVERED_TRIGGERS)
         connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_destinations (
             event_id INTEGER NOT NULL, recipient TEXT NOT NULL, inbox_path TEXT NOT NULL,
             PRIMARY KEY(event_id,recipient))""")
@@ -130,13 +148,12 @@ def _reconcile_delivered_timeouts(
 
 def _ensure_terminal_capture(connection: sqlite3.Connection) -> None:
     """Add terminal retention to existing captures without resetting them."""
-    if connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_terminal'"
-    ).fetchone():
+    if _triggers_current(connection, _TERMINAL_TRIGGERS):
         _ensure_pending_timeouts(connection)
         return
     connection.execute("SAVEPOINT terminal_capture")
     try:
+        _drop_triggers(connection, _TERMINAL_TRIGGERS)
         connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_terminal (
             event_id INTEGER NOT NULL, recipient TEXT NOT NULL,
             status TEXT NOT NULL CHECK(status='TIMEOUT_FAILED'), PRIMARY KEY(recipient,event_id))""")
@@ -168,12 +185,11 @@ def _ensure_pending_timeouts(connection: sqlite3.Connection) -> None:
     Filtering that history, or global live timeouts, on every paused page is
     unbounded work even when a LIMIT returns no rows.
     """
-    if connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='inbox_timeout_pending_capture'"
-    ).fetchone():
+    if _triggers_current(connection, _PENDING_TRIGGERS):
         return
     connection.execute("SAVEPOINT pending_timeouts")
     try:
+        _drop_triggers(connection, _PENDING_TRIGGERS)
         connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_timeout_pending (
             recipient TEXT NOT NULL, event_id INTEGER NOT NULL,
             PRIMARY KEY(recipient,event_id))""")
@@ -276,6 +292,7 @@ def install_capture(
                 raise ValueError(
                     "legacy quarantine requires explicit archival before migration"
                 )
+            _drop_triggers(connection, _TERMINAL_TRIGGERS + _PENDING_TRIGGERS + _DELIVERED_TRIGGERS)
             connection.execute("DROP TRIGGER IF EXISTS inbox_capture_insert")
             connection.execute("DROP TRIGGER IF EXISTS inbox_capture_approval")
             connection.execute("DROP TRIGGER IF EXISTS inbox_capture_retain")

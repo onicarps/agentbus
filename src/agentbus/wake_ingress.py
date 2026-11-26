@@ -85,10 +85,11 @@ class IngressStore:
             # Durably append under the shared resume lock before committing
             # seen: a failed append must not mark the event seen, and a
             # retry finds the durable record instead of duplicating it.
-            append_resume_record(
+            target = record.get("target")
+            appended = append_resume_record(
                 self.queue_path,
                 record,
-                matches=lambda item: item.get("event_id") == event_id,
+                matches=lambda item: item.get("event_id") == event_id and item.get("target") == target,
             )
             try:
                 self._conn.execute(
@@ -99,7 +100,7 @@ class IngressStore:
             except sqlite3.IntegrityError:
                 self._conn.rollback()
                 return False
-            return True
+            return appended
 
     def queue_depth(self) -> int:
         if not self.queue_path.is_file():

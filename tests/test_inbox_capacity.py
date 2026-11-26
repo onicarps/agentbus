@@ -68,7 +68,7 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
         before = [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_inbox")]
         audit = [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_audit")]
         inbox._conn.execute("DROP INDEX IF EXISTS task_active")
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 5
     with TaskInbox(path) as inbox:
         assert [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_inbox")] == before
         assert [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_audit")] == audit

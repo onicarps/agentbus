@@ -132,3 +132,18 @@ def test_n34_rejects_cross_origin_rebinding_and_non_json(ingress):
     with pytest.raises(urllib.error.HTTPError) as error:
         urllib.request.urlopen(request, timeout=3)
     assert error.value.code == 415
+
+
+def test_ingress_dedupe_includes_target_and_reports_existing_queue_record(tmp_path):
+    from agentbus.wake_ingress import IngressStore
+
+    store = IngressStore(tmp_path, "codex")
+    try:
+        store.queue_path.write_text(json.dumps({"event_id": 42, "target": "runner-a"}) + "\n")
+        assert store.mark_and_enqueue(42, {"event_id": 42})
+        assert len(store.queue_path.read_text().splitlines()) == 2
+        store.queue_path.write_text(store.queue_path.read_text() + json.dumps({"event_id": 43}) + "\n")
+        assert not store.mark_and_enqueue(43, {"event_id": 43})
+        assert store.seen(43)
+    finally:
+        store.close()

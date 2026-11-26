@@ -111,6 +111,7 @@ class Claim:
     fence: int
     lease_until_ms: int
     attempts: int
+    inbox_path: str | None = None
 
 
 class TaskInbox:
@@ -219,7 +220,7 @@ class TaskInbox:
         self._conn.execute("PRAGMA synchronous = FULL")
         self._conn.execute("PRAGMA foreign_keys = ON")
         version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, 3, 4):
+        if version not in (0, 1, 2, 3, 4, 5):
             raise ValueError("unsupported inbox schema version")
         if (
             version == 0
@@ -237,9 +238,9 @@ class TaskInbox:
 
         def initialize() -> None:
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4):
+            if version not in (0, 1, 2, 3, 4, 5):
                 raise ValueError("unsupported inbox schema version")
-            if version in (1, 2, 3, 4):
+            if version in (1, 2, 3, 4, 5):
                 columns = {
                     row["name"]
                     for row in self._conn.execute("PRAGMA table_info(task_inbox)")
@@ -257,7 +258,7 @@ class TaskInbox:
                     "attempts",
                 }.issubset(columns):
                     raise ValueError("incompatible inbox schema")
-            if version in (2, 3, 4):
+            if version in (2, 3, 4, 5):
                 audit_columns = {
                     row["name"]
                     for row in self._conn.execute("PRAGMA table_info(task_audit)")
@@ -271,12 +272,19 @@ class TaskInbox:
                     "detail_json",
                 }.issubset(audit_columns):
                     raise ValueError("incompatible inbox audit schema")
-                if version in (3, 4):
+                if version in (3, 4, 5):
                     if not {"consecutive_crashes", "consecutive_unknown"}.issubset(
                         columns
                     ):
                         raise ValueError("incompatible inbox schema")
-                    if version == 4:
+                    if version in (4, 5):
+                        if version == 4:
+                            if "delivered" not in columns:
+                                self._conn.execute("ALTER TABLE task_inbox ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0")
+                                self._conn.execute("UPDATE task_inbox SET delivered=1 WHERE status='CLAIMED'")
+                            self._conn.execute("PRAGMA user_version = 5")
+                        elif "delivered" not in columns:
+                            raise ValueError("incompatible inbox schema")
                         return
                     self._conn.execute("CREATE TEMP TABLE inbox_saved_audit AS SELECT * FROM task_audit")
                     self._conn.execute("DROP TABLE task_audit")
@@ -366,10 +374,13 @@ class TaskInbox:
                     "INSERT INTO task_audit SELECT * FROM inbox_saved_audit"
                 )
                 self._conn.execute("DROP TABLE inbox_saved_audit")
+            if "delivered" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(task_inbox)")}:
+                self._conn.execute("ALTER TABLE task_inbox ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0")
+                self._conn.execute("UPDATE task_inbox SET delivered=1 WHERE status='CLAIMED'")
             self._protect_audit()
-            self._conn.execute("PRAGMA user_version = 4")
+            self._conn.execute("PRAGMA user_version = 5")
 
-        if version == 4:
+        if version == 5:
             initialize()
         else:
             self._write(initialize)
@@ -765,7 +776,7 @@ class TaskInbox:
             row = self._conn.execute(
                 """
                 UPDATE task_inbox SET status='CLAIMED', owner=?, lease_until_ms=?,
-                    fence=fence+1, attempts=attempts+1
+                    fence=fence+1, attempts=attempts+1, delivered=0
                 WHERE task_id=(SELECT task_id FROM task_inbox
                     WHERE recipient=? AND status='READY' AND available_ms<=?
                     AND COALESCE(json_extract(envelope_json,'$.status'),'') <> 'TIMEOUT_FAILED'
@@ -778,7 +789,7 @@ class TaskInbox:
                 self._audit(
                     row["task_id"], now, owner, "claim", {"fence": row["fence"]}
                 )
-            return Claim(**dict(row)) if row is not None else None
+            return Claim(**dict(row), inbox_path=str(self.path)) if row is not None else None
 
         claim = self._write(operation)
         return self._deliver_claim(claim, now_ms=now_ms)
@@ -799,7 +810,27 @@ class TaskInbox:
             return None
         now = max(now, row[4])
         if row[3] > now:
-            return replace(claim, lease_until_ms=row[3])
+            def mark_delivered() -> int | None:
+                current = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
+                marked = self._conn.execute(
+                    "UPDATE task_inbox SET delivered=1 WHERE task_id=? AND event_id=? AND recipient=? "
+                    "AND status='CLAIMED' AND owner=? AND fence=? AND lease_until_ms>? RETURNING lease_until_ms",
+                    (claim.task_id, claim.event_id, claim.recipient, claim.owner, claim.fence, current),
+                ).fetchone()
+                return marked[0] if marked else None
+            lease = self._write(mark_delivered)
+            if lease is not None:
+                # The durable marker commit can itself consume the lease.
+                row = self._conn.execute(
+                    "SELECT status,owner,fence,lease_until_ms,"
+                    "(SELECT high_water_ms FROM task_clock WHERE id=1) "
+                    "FROM task_inbox WHERE task_id=?", (claim.task_id,),
+                ).fetchone()
+                now = int(time.time() * 1000) if now_ms is None else now_ms
+                if row is None or tuple(row[:3]) != ("CLAIMED", claim.owner, claim.fence):
+                    return None
+                if row[3] > max(now, row[4]):
+                    return replace(claim, lease_until_ms=row[3])
 
         def retire_undelivered() -> None:
             current = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
@@ -886,7 +917,7 @@ class TaskInbox:
                 "ORDER BY lease_until_ms,task_id LIMIT ?",
                 (now, limit),
             ).fetchall()
-            return [Claim(**dict(row)) for row in rows]
+            return [Claim(**dict(row), inbox_path=str(self.path)) for row in rows]
 
         return self._write(operation)
 
@@ -948,6 +979,8 @@ class TaskInbox:
         if (isinstance(lease_ms, bool) or not isinstance(lease_ms, int) or lease_ms <= 0
                 or (now_ms is not None and (isinstance(now_ms, bool) or not isinstance(now_ms, int)))):
             raise ValueError("lease must be positive")
+        if claim.inbox_path != str(self.path):
+            return False
         # Explicit times remain a trusted deterministic hook, as in claim().
         # Production callers omit them so lock waits cannot stale the sample.
         def operation() -> bool:
@@ -955,8 +988,8 @@ class TaskInbox:
             now = self._check_clock(now)
             changed = self._conn.execute(
                 "UPDATE task_inbox SET lease_until_ms=MAX(lease_until_ms,?) WHERE task_id=? AND status='CLAIMED' "
-                "AND owner=? AND fence=? AND lease_until_ms>?",
-                (now + lease_ms, claim.task_id, claim.owner, claim.fence, now),
+                "AND owner=? AND fence=? AND event_id=? AND recipient=? AND lease_until_ms>?",
+                (now + lease_ms, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, now),
             ).rowcount == 1
             if changed:
                 self._audit(claim.task_id, now, claim.owner, "renew", {"fence": claim.fence})
@@ -965,14 +998,16 @@ class TaskInbox:
         return self._write(operation)
 
     def complete(self, claim: Claim, *, now_ms: int | None = None) -> bool:
+        if claim.inbox_path != str(self.path):
+            return False
         def operation() -> bool:
             now = int(time.time() * 1000) if now_ms is None else now_ms
             now = self._check_clock(now)
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status='DONE', owner=NULL, lease_until_ms=NULL "
-                    "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=?",
-                    (claim.task_id, claim.owner, claim.fence),
+                    "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND event_id=? AND recipient=?",
+                    (claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient),
                 ).rowcount
                 == 1
             )
@@ -993,13 +1028,17 @@ class TaskInbox:
         if not isinstance(actor, str) or not actor:
             raise ValueError("actor is required")
 
+        if claim.inbox_path != str(self.path):
+            return False
+
         def operation() -> bool:
             now = self._check_clock(now_ms)
+            row = self._conn.execute("SELECT delivered FROM task_inbox WHERE task_id=?", (claim.task_id,)).fetchone()
             changed = (
                 self._conn.execute(
-                    "UPDATE task_inbox SET status=CASE WHEN consecutive_crashes+1>=2 THEN 'POISON_QUARANTINE' ELSE 'READY' END, consecutive_crashes=consecutive_crashes+1, consecutive_unknown=consecutive_unknown+1, owner=NULL, lease_until_ms=NULL, available_ms=? "
-                    "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND lease_until_ms<=?",
-                    (now, claim.task_id, claim.owner, claim.fence, now),
+                    "UPDATE task_inbox SET status=CASE WHEN delivered=1 AND consecutive_crashes+1>=2 THEN 'POISON_QUARANTINE' ELSE 'READY' END, consecutive_crashes=consecutive_crashes+delivered, consecutive_unknown=consecutive_unknown+delivered, owner=NULL, lease_until_ms=NULL, available_ms=? "
+                    "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND event_id=? AND recipient=? AND lease_until_ms<=?",
+                    (now, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, now),
                 ).rowcount
                 == 1
             )
@@ -1008,8 +1047,8 @@ class TaskInbox:
                     claim.task_id,
                     now,
                     actor,
-                    "requeue_expired",
-                    {"fence": claim.fence, "outcome": "unknown"},
+                    "requeue_expired" if row[0] else "claim_undelivered",
+                    {"fence": claim.fence, "outcome": "unknown" if row[0] else "undelivered"},
                 )
             return changed
 
@@ -1021,14 +1060,16 @@ class TaskInbox:
         """Set aside an expired claim without asserting how its worker died."""
         if not actor or not reason or len(reason) > 500:
             raise ValueError("actor and a bounded reason are required")
+        if claim.inbox_path != str(self.path):
+            return False
 
         def operation() -> bool:
             now = self._check_clock(now_ms)
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status='QUARANTINE',owner=NULL,lease_until_ms=NULL "
-                    "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND lease_until_ms<=?",
-                    (claim.task_id, claim.owner, claim.fence, now),
+                    "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND event_id=? AND recipient=? AND lease_until_ms<=?",
+                    (claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, now),
                 ).rowcount
                 == 1
             )

@@ -63,7 +63,7 @@ def test_postcommit_validation_preserves_a_concurrent_generation(tmp_path, monke
                     "SELECT task_id,event_id,recipient,envelope_json,owner,fence,lease_until_ms,attempts "
                     "FROM task_inbox WHERE task_id=?", (task_id,),
                 ).fetchone()
-                old = Claim(**dict(row))
+                old = Claim(**dict(row), inbox_path=str(peer.path))
                 observed.append(old)
                 if race == "replacement":
                     value[0] += 0.002
@@ -76,6 +76,8 @@ def test_postcommit_validation_preserves_a_concurrent_generation(tmp_path, monke
 
         monkeypatch.setattr(inbox, "_conn", ConcurrentCommit())
         result = inbox.claim("codex", "original", lease_ms=1)
+        if race == "renewal":
+            observed[-1]["delivered"] = 1
         assert peer.task_details(task_id) == observed[-1]
         if race == "replacement":
             assert result is None
@@ -87,7 +89,7 @@ def test_postcommit_validation_preserves_a_concurrent_generation(tmp_path, monke
             assert peer.complete(result)
         assert peer._conn.execute(
             "SELECT count(*) FROM task_audit WHERE operation='claim_undelivered'"
-        ).fetchone()[0] == 0
+        ).fetchone()[0] == (1 if race == "replacement" else 0)
 
 
 def test_undelivered_cleanup_audit_error_does_not_issue_or_erase_a_grant(tmp_path, monkeypatch):
@@ -151,7 +153,7 @@ def test_undelivered_cleanup_cannot_overwrite_a_replacement_before_its_writer_lo
         assert current["owner"] == calls[1].owner and current["fence"] == calls[1].fence
         assert peer._conn.execute(
             "SELECT count(*) FROM task_audit WHERE operation='claim_undelivered'"
-        ).fetchone()[0] == 0
+        ).fetchone()[0] == 1
         assert peer.complete(calls[1])
 
 
@@ -293,3 +295,32 @@ def test_redrive_audit_error_rolls_back_an_intact_quarantine(tmp_path, signed_ha
             "SELECT actor,reason FROM inbox_outbox_audit WHERE operation='redrive'"
         ).fetchall()
         assert [tuple(row) for row in audit] == [("op", "resolved")]
+
+
+def test_undelivered_cleanup_timeout_recovers_without_crash_accounting(tmp_path, monkeypatch):
+    value = clock(monkeypatch)
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.enqueue(1, "codex", {})
+        write = inbox._write
+        calls = 0
+
+        def interrupted(operation):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                claim = write(operation)
+                value[0] += 0.002
+                value[1] += 0.002
+                return claim
+            raise TimeoutError("cleanup contention")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(inbox, "_write", interrupted)
+            with pytest.raises(TimeoutError, match="cleanup contention"):
+                inbox.claim("codex", "worker", lease_ms=1)
+        now = int(value[0] * 1000)
+        expired = inbox.list_expired(now_ms=now)[0]
+        assert inbox.requeue_expired(expired, now_ms=now, actor="operator")
+        assert tuple(inbox._conn.execute(
+            "SELECT status,consecutive_crashes,consecutive_unknown FROM task_inbox"
+        ).fetchone()) == ("READY", 0, 0)

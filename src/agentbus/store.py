@@ -241,9 +241,7 @@ class EventStore:
         self._conn.execute("PRAGMA synchronous = EXTRA")
         # Capture is persistent, but synchronous is connection-local. Every
         # reopened writer must durably commit the source event and its outbox.
-        if journal in {"MEMORY", "OFF"} and self._conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='inbox_capture_meta' AND type='table'"
-        ).fetchone():
+        if journal in {"MEMORY", "OFF"} and self._has_durable_backlog():
             journal = "DELETE"
         self._conn.execute("PRAGMA foreign_keys = ON")
         if journal == "WAL":
@@ -1677,6 +1675,17 @@ class EventStore:
             event.verification_reason = result.reason
         return event, result
 
+    def _has_durable_backlog(self) -> bool:
+        tables = {row[0] for row in self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+            "('inbox_capture_meta','hitl_expiry_notices')"
+        )}
+        return "inbox_capture_meta" in tables or (
+            "hitl_expiry_notices" in tables and bool(self._conn.execute(
+                "SELECT 1 FROM hitl_expiry_notices LIMIT 1"
+            ).fetchone())
+        )
+
     def _require_durable_capture(self) -> None:
         from agentbus.sqlite_safety import require_safe_sqlite
 
@@ -1686,9 +1695,7 @@ class EventStore:
             raise DurableJournalRequiredError(
                 "OFF cannot provide rollback or durable SQLite journaling; reopen EventStore"
             )
-        if self._conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
-        ).fetchone() and mode.lower() in {"memory", "off"}:
+        if mode.lower() in {"memory", "off"} and self._has_durable_backlog():
             raise DurableJournalRequiredError(
                 "captured publish requires durable SQLite journaling; reopen EventStore"
             )

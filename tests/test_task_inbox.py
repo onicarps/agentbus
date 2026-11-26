@@ -743,7 +743,7 @@ def test_legacy_migration_rolls_back_if_audit_protection_cannot_be_restored(tmp_
         with pytest.raises(sqlite3.IntegrityError, match="immutable"):
             connection.execute("DELETE FROM task_audit WHERE operation='restore'")
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 5
 
 
 def test_task_inspection_filters_and_paginates_without_payload(tmp_path: Path) -> None:
@@ -849,7 +849,7 @@ def test_v2_migration_preserves_tasks_and_audit(tmp_path: Path) -> None:
         """)
     path.chmod(0o600)
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 5
         assert tuple(inbox._conn.execute(
             "SELECT event_id,recipient,envelope_json,status,available_ms,fence,attempts FROM task_inbox"
         ).fetchone()) == (1, "codex", '{"task":1}', "DONE", 23, 7, 4)
@@ -993,3 +993,58 @@ def test_failed_recovery_does_not_publish_a_generation_to_peers(tmp_path, monkey
         assert operator._conn.execute("SELECT recovery_generation FROM task_clock_sample").fetchone()[0] == 0
         with pytest.raises(ValueError, match="clock is unhealthy"):
             peer.claim("codex", "peer")
+
+
+def test_undelivered_recovery_does_not_count_crashes(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.enqueue(1, "codex", {})
+        original = inbox._deliver_claim
+        def interrupted(*args, **kwargs):
+            raise TimeoutError("handoff interrupted")
+        monkeypatch.setattr(inbox, "_deliver_claim", interrupted)
+        for now in (100, 200):
+            with pytest.raises(TimeoutError):
+                inbox.claim("codex", "worker", now_ms=now, lease_ms=10)
+            expired = inbox.list_expired(now_ms=now + 11)[0]
+            assert inbox.requeue_expired(expired, now_ms=now + 11, actor="operator")
+        row = inbox._conn.execute("SELECT status,consecutive_crashes,consecutive_unknown FROM task_inbox").fetchone()
+        assert tuple(row) == ("READY", 0, 0)
+        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='claim_undelivered'").fetchone()[0] == 2
+        monkeypatch.setattr(inbox, "_deliver_claim", original)
+        assert inbox.claim("codex", "worker", now_ms=300, lease_ms=10)
+
+
+def test_claim_issuer_and_immutable_identity_fence_all_mutations(tmp_path):
+    from dataclasses import replace
+
+    with TaskInbox(tmp_path / "a.db") as a, TaskInbox(tmp_path / "b.db") as b:
+        for inbox in (a, b):
+            inbox.enqueue(1, "codex", {})
+        claim = a.claim("codex", "worker", now_ms=100, lease_ms=10)
+        other = b.claim("codex", "worker", now_ms=100, lease_ms=10)
+        for forged in (claim, replace(other, inbox_path=None), replace(other, event_id=2),
+                       replace(other, recipient="other")):
+            assert not b.renew(forged, now_ms=105, lease_ms=10)
+            assert not b.complete(forged, now_ms=105)
+            assert not b.requeue_expired(forged, now_ms=111, actor="operator")
+            assert not b.quarantine_expired(forged, now_ms=111, actor="operator", reason="test")
+        assert b.requeue_expired(other, now_ms=111, actor="operator")
+
+
+def test_v4_upgrade_preserves_existing_claim_as_delivered(tmp_path):
+    from contextlib import closing
+
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        inbox.enqueue(1, "codex", {})
+        inbox.claim("codex", "worker", now_ms=100, lease_ms=10)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("ALTER TABLE task_inbox DROP COLUMN delivered")
+        conn.execute("PRAGMA user_version=4")
+        conn.commit()
+    with TaskInbox(path) as inbox:
+        claim = inbox.list_expired(now_ms=111)[0]
+        assert inbox.requeue_expired(claim, now_ms=111, actor="operator")
+        assert tuple(inbox._conn.execute(
+            "SELECT status,consecutive_crashes,consecutive_unknown FROM task_inbox"
+        ).fetchone()) == ("READY", 1, 1)
