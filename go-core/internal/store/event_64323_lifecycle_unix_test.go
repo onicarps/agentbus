@@ -33,7 +33,7 @@ func event64323RestoreLocked(t *testing.T, ws string) bool {
 }
 
 func event64323Interrupted(err error) bool {
-	return errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "interrupt")
+	return errors.Is(err, context.Canceled) || strings.Contains(strings.ToLower(err.Error()), "interrupt")
 }
 
 func event64323LongSQL() []struct {
@@ -110,8 +110,15 @@ func TestEvent64323Ordinal008ParentCancellationReachesTransactionSQL(t *testing.
 			if err := tx.Commit(); err == nil {
 				t.Fatal("canceled transaction committed")
 			}
-			if err := s.Close(); err != nil {
-				t.Fatal(err)
+			closeResult := make(chan error, 1)
+			go func() { closeResult <- s.Close() }()
+			select {
+			case err := <-closeResult:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Close timed out")
 			}
 			if live := d.live.Load(); live != 0 {
 				t.Fatalf("%d physical connections open after Close", live)
@@ -130,37 +137,59 @@ func TestEvent64323Ordinal008ShutdownCancellationReachesTransactionSQL(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer s.Close()
+			defer func() {
+				done := make(chan struct{})
+				go func() { _ = s.Close(); close(done) }()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Error("cleanup Close timed out")
+				}
+			}()
 			tx, err := s.DB().Begin()
 			if err != nil {
 				t.Fatal(err)
 			}
-			result := make(chan error, 1)
-			go func() { result <- tc.run(tx) }()
+			type completion struct {
+				err error
+				at  time.Time
+			}
+			result := make(chan completion, 1)
+			go func() { err := tc.run(tx); result <- completion{err, time.Now()} }()
 			select {
 			case <-d.statements:
 			case <-time.After(10 * time.Second):
 				t.Fatal("long statement never reached the driver")
 			}
 			start := time.Now()
-			closed := make(chan error, 1)
-			go func() { closed <- s.Close() }()
+			closed := make(chan completion, 1)
+			go func() { err := s.Close(); closed <- completion{err, time.Now()} }()
 			event64323Await(t, s.closed, time.Second, "shutdown start")
+		grace:
 			for time.Since(start) < 4500*time.Millisecond {
 				select {
-				case err := <-result:
-					t.Fatalf("statement ended inside the drain grace: %v", err)
-				case err := <-closed:
-					t.Fatalf("Close returned inside the drain grace: %v", err)
+				case completion := <-result:
+					if completion.at.Sub(start) < 4500*time.Millisecond {
+						t.Fatalf("statement ended inside drain grace: %v", completion.err)
+					}
+					result <- completion
+					break grace
+				case completion := <-closed:
+					if completion.at.Sub(start) < 4500*time.Millisecond {
+						t.Fatalf("Close returned inside drain grace: %v", completion.err)
+					}
+					closed <- completion
+					break grace
 				default:
 				}
-				if !event64323RestoreLocked(t, ws) {
+				if time.Since(start) < 4*time.Second && !event64323RestoreLocked(t, ws) {
 					t.Fatal("restore exclusion released while a managed statement was running")
 				}
 				time.Sleep(250 * time.Millisecond)
 			}
 			select {
-			case err := <-result:
+			case completion := <-result:
+				err := completion.err
 				if err == nil || !event64323Interrupted(err) {
 					t.Fatalf("statement was not interrupted by shutdown: %v", err)
 				}
@@ -169,7 +198,8 @@ func TestEvent64323Ordinal008ShutdownCancellationReachesTransactionSQL(t *testin
 				t.Fatal("shutdown cancellation did not reach the SQLite statement")
 			}
 			select {
-			case err := <-closed:
+			case completion := <-closed:
+				err := completion.err
 				if err != nil {
 					t.Fatal(err)
 				}

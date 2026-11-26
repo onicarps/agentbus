@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"modernc.org/sqlite"
+	"sync"
 	"testing"
 	"time"
 )
@@ -24,6 +25,18 @@ func TestCanceledPublishWithUnbufferedResultDoesNotBlockClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(func() {
+		unblock()
+		done := make(chan struct{})
+		go func() { _ = s.Close(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("cleanup Close timed out")
+		}
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
@@ -36,10 +49,15 @@ func TestCanceledPublishWithUnbufferedResultDoesNotBlockClose(t *testing.T) {
 		t.Fatal("writer did not enter marshal")
 	}
 	cancel()
-	if err := <-result; !errors.Is(err, context.Canceled) {
-		t.Fatalf("publish: %v", err)
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("publish: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled Publish did not return")
 	}
-	close(release)
+	unblock()
 	done := make(chan error, 1)
 	go func() { done <- s.Close() }()
 	select {

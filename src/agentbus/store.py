@@ -165,6 +165,8 @@ class EventStore:
             from agentbus.workspace_identity import ensure_workspace_id
 
             ensure_workspace_id(self.workspace)
+            if self.db_path.is_symlink():
+                raise ValueError("events database must not be a symlink")
             self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
             resources.callback(self._conn.close)
             self._conn.row_factory = sqlite3.Row

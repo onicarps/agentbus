@@ -300,6 +300,8 @@ def _validate_restore_preflight(
     if any((state / name).exists() or (state / name).is_symlink()
            for name in (".rollback.staging", ".rollback")):
         raise ValueError("rollback artifacts already exist; move or archive them before restore")
+    if (state / "events.db").is_symlink():
+        raise ValueError("events database must not be a symlink")
     events = (state / "events.db").resolve(strict=True)
     inbox = Path(inbox_path).resolve(strict=True)
     if not events.is_relative_to(workspace):
@@ -1337,6 +1339,8 @@ def recover_interrupted_restore(
                 raise ValueError("invalid restore journal")
         except (ValueError, UnicodeError) as exc:
             _mark_restore_corrupt(state, "invalid restore journal", None, [str(exc)])
+        if (state / "events.db").is_symlink():
+            _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events database is a symlink"])
         events = (state / "events.db").resolve()
         inbox = Path(journal["inbox_path"]).resolve()
         if not events.is_relative_to(workspace):

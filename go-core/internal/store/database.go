@@ -54,13 +54,22 @@ type Row struct {
 	db    *Database
 	query string
 	args  []any
+	mu    sync.Mutex
+	used  bool
 }
 
 func (db *Database) QueryRow(query string, args ...any) *Row {
-	return &Row{db: db, query: query, args: args}
+	return &Row{db: db, query: query, args: append([]any(nil), args...)}
 }
 
 func (r *Row) Scan(dest ...any) error {
+	r.mu.Lock()
+	if r.used {
+		r.mu.Unlock()
+		return errors.New("row already scanned")
+	}
+	r.used = true
+	r.mu.Unlock()
 	ctx, finish, err := r.db.store.beginWork(context.Background())
 	if err != nil {
 		return err
@@ -72,6 +81,8 @@ func (r *Row) Scan(dest ...any) error {
 // Transaction is drained on Commit/Rollback and canceled after shutdown grace.
 type Transaction struct {
 	tx     *sql.Tx
+	conn   *sql.Conn
+	store  *EventStore
 	ctx    context.Context
 	ended  *txCompletion
 	finish func()
@@ -90,17 +101,29 @@ func (db *Database) BeginTx(parent context.Context, opts *sql.TxOptions) (*Trans
 	}
 	ended := newTxCompletion()
 	ctx = context.WithValue(ctx, txCompletionKey{}, ended)
-	tx, err := db.store.db.BeginTx(ctx, opts)
+	conn, err := db.store.db.Conn(ctx)
 	if err != nil {
+		finish()
+		return nil, err
+	}
+	if err := db.store.repairCapture(ctx, conn); err != nil {
+		conn.Close()
+		finish()
+		return nil, err
+	}
+	tx, err := conn.BeginTx(ctx, opts)
+	if err != nil {
+		conn.Close()
 		finish()
 		return nil, err
 	}
 	if !ended.bound.Load() {
 		_ = tx.Rollback()
+		conn.Close()
 		finish()
 		return nil, errors.New("managed transaction did not start on a tracked SQLite connection")
 	}
-	managed := &Transaction{tx: tx, ctx: ctx, ended: ended, finish: finish, done: make(chan struct{})}
+	managed := &Transaction{tx: tx, conn: conn, store: db.store, ctx: ctx, ended: ended, finish: finish, done: make(chan struct{})}
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -114,6 +137,7 @@ func (db *Database) BeginTx(parent context.Context, opts *sql.TxOptions) (*Trans
 func (tx *Transaction) finished() {
 	tx.once.Do(func() {
 		close(tx.done)
+		_ = tx.conn.Close()
 		tx.finish()
 	})
 }
@@ -146,18 +170,24 @@ func (tx *Transaction) QueryRow(query string, args ...any) *sql.Row {
 
 // RequireDurableCapture must follow a writer reservation and precede writes.
 func (tx *Transaction) RequireDurableCapture() error {
+	var capture int
+	if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'`).Scan(&capture); err != nil {
+		return err
+	}
+	if capture == 0 {
+		return nil
+	}
 	var journal string
 	if err := tx.QueryRow(`PRAGMA journal_mode`).Scan(&journal); err != nil {
 		return err
 	}
-	if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") {
-		var count int
-		if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'`).Scan(&count); err != nil {
-			return err
-		}
-		if count != 0 {
-			return errCaptureRequiresDurableJournal
-		}
+	var synchronous int
+	if err := tx.QueryRow(`PRAGMA synchronous`).Scan(&synchronous); err != nil {
+		return err
+	}
+	if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") || synchronous < 2 {
+		tx.store.captureRecoveryNeeded.Store(true)
+		return errCaptureRequiresDurableJournal
 	}
 	return nil
 }

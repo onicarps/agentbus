@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	wsguard "github.com/onicarps/agentbus-go/internal/workspace"
@@ -80,6 +81,7 @@ type EventStore struct {
 	conns           *connTracker
 	dbPath          string
 	writeCh         chan PublishRequest
+	writeSpace      chan struct{}
 	wg              sync.WaitGroup
 	closed          chan struct{}
 	closeMu         sync.Mutex
@@ -89,9 +91,8 @@ type EventStore struct {
 	nextBorrower    uint64
 	closeDone       chan struct{}
 	closeErr        error
-	// Owned only by the writer loop. A rejected, unwritten request is never
-	// replayed; repair its connection before a subsequent request instead.
-	captureRecoveryNeeded bool
+	// A rejected request is never replayed. Repair under connection ownership.
+	captureRecoveryNeeded atomic.Bool
 }
 
 // Open creates or opens events.db under workspace/.agentbus and starts the writer.
@@ -130,6 +131,13 @@ func openWithDriverAndHook(workspace string, drv driver.Driver, afterJournal fun
 		}
 	}()
 	dbPath := filepath.Join(dir, "events.db")
+	if info, err := os.Lstat(dbPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("events database must not be a symlink")
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
 	conns := newConnTracker()
 	connector, err := newTrackingConnector(drv, eventStoreDSN(dbPath), conns)
 	if err != nil {
@@ -163,6 +171,7 @@ func openWithDriverAndHook(workspace string, drv driver.Driver, afterJournal fun
 		conns:           conns,
 		dbPath:          dbPath,
 		writeCh:         make(chan PublishRequest, 256),
+		writeSpace:      make(chan struct{}),
 		closed:          make(chan struct{}),
 	}
 	if err := s.configureJournal(true, journal); err != nil {
@@ -662,18 +671,23 @@ func (s *EventStore) ensureEventColumn(ctx context.Context, conn *sql.Conn, name
 
 // The caller must hold BEGIN IMMEDIATE until all guarded writes complete.
 func requireDurableCapture(ctx context.Context, conn *sql.Conn) error {
+	var capture int
+	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'`).Scan(&capture); err != nil {
+		return err
+	}
+	if capture == 0 {
+		return nil
+	}
 	var journal string
 	if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journal); err != nil {
 		return err
 	}
-	if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") {
-		var capture int
-		if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'`).Scan(&capture); err != nil {
-			return err
-		}
-		if capture != 0 {
-			return errCaptureRequiresDurableJournal
-		}
+	var synchronous int
+	if err := conn.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&synchronous); err != nil {
+		return err
+	}
+	if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") || synchronous < 2 {
+		return errCaptureRequiresDurableJournal
 	}
 	return nil
 }
@@ -701,9 +715,38 @@ func (s *EventStore) writerLoop() {
 				}
 			}
 		case req := <-s.writeCh:
+			s.closeMu.Lock()
+			close(s.writeSpace)
+			s.writeSpace = make(chan struct{})
+			s.closeMu.Unlock()
 			s.handlePublish(req)
 		}
 	}
+}
+
+func (s *EventStore) repairCapture(ctx context.Context, conn *sql.Conn) error {
+	if s.captureRecoveryNeeded.Load() {
+		// The previous guard rejected before any write. Configure this same
+		// pooled connection outside a transaction; do not replace the store,
+		// reset identity/cursors, or replay an ambiguously committed request.
+		var journal string
+		if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journal); err != nil {
+			return err
+		}
+		if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") {
+			if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode=DELETE`).Scan(&journal); err != nil {
+				return err
+			}
+		}
+		if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") {
+			return fmt.Errorf("capture recovery did not establish durable journaling: %s", journal)
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA synchronous=EXTRA`); err != nil {
+			return err
+		}
+		s.captureRecoveryNeeded.Store(false)
+	}
+	return nil
 }
 
 func (s *EventStore) handlePublish(req PublishRequest) {
@@ -761,30 +804,9 @@ func (s *EventStore) handlePublish(req PublishRequest) {
 		return
 	}
 	defer conn.Close()
-	if s.captureRecoveryNeeded {
-		// The previous guard rejected before any write. Configure this same
-		// pooled connection outside a transaction; do not replace the store,
-		// reset identity/cursors, or replay an ambiguously committed request.
-		var journal string
-		if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journal); err != nil {
-			res.Err = err
-			return
-		}
-		if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") {
-			if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode=DELETE`).Scan(&journal); err != nil {
-				res.Err = err
-				return
-			}
-		}
-		if strings.EqualFold(journal, "MEMORY") || strings.EqualFold(journal, "OFF") {
-			res.Err = fmt.Errorf("capture recovery did not establish durable journaling: %s", journal)
-			return
-		}
-		if _, err := conn.ExecContext(ctx, `PRAGMA synchronous=EXTRA`); err != nil {
-			res.Err = err
-			return
-		}
-		s.captureRecoveryNeeded = false
+	if err := s.repairCapture(ctx, conn); err != nil {
+		res.Err = err
+		return
 	}
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		res.Err = err
@@ -803,7 +825,9 @@ func (s *EventStore) handlePublish(req PublishRequest) {
 	// Preserve this request's rejection. Repair before the next request; no
 	// database write has occurred and nothing is automatically republished.
 	if err := requireDurableCapture(ctx, conn); err != nil {
-		s.captureRecoveryNeeded = errors.Is(err, errCaptureRequiresDurableJournal)
+		if errors.Is(err, errCaptureRequiresDurableJournal) {
+			s.captureRecoveryNeeded.Store(true)
+		}
 		res.Err = err
 		return
 	}
@@ -949,14 +973,15 @@ func (s *EventStore) Publish(ctx context.Context, req PublishRequest) (Event, bo
 			s.closeMu.Unlock()
 			goto submitted
 		default:
+			space := s.writeSpace
 			s.closeMu.Unlock()
-		}
-		select {
-		case <-s.closed:
-			return Event{}, false, ErrStoreClosed
-		case <-ctx.Done():
-			return Event{}, false, ctx.Err()
-		case <-time.After(time.Millisecond):
+			select {
+			case <-s.closed:
+				return Event{}, false, ErrStoreClosed
+			case <-ctx.Done():
+				return Event{}, false, ctx.Err()
+			case <-space:
+			}
 		}
 	}
 submitted:

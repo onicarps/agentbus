@@ -38,5 +38,9 @@ func acquireInitLock(dir string) (func(), error) {
 			remaining = 10 * time.Millisecond
 		}
 		time.Sleep(remaining)
+		if time.Until(deadline) <= 0 {
+			_ = f.Close()
+			return nil, fmt.Errorf("event store initialization lock deadline exceeded: %w", err)
+		}
 	}
 }

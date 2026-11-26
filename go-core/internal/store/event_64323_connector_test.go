@@ -20,7 +20,7 @@ import (
 
 var (
 	event64323HookMu       sync.Mutex
-	event64323HookPragmas  []string
+	event64323HookPragmas  = make(map[string][]string)
 	event64323MinimalNames atomic.Int64
 )
 
@@ -46,7 +46,7 @@ var _ = func() bool {
 			observed = append(observed, fmt.Sprintf("%s=%v", pragma, value[0]))
 		}
 		event64323HookMu.Lock()
-		event64323HookPragmas = append(event64323HookPragmas, strings.Join(observed, ","))
+		event64323HookPragmas[dsn] = append(event64323HookPragmas[dsn], strings.Join(observed, ","))
 		event64323HookMu.Unlock()
 		return nil
 	})
@@ -61,7 +61,12 @@ func TestEvent64323Ordinal013ConnectorPreservesInstalledSQLiteCapabilities(t *te
 	}
 	defer s.Close()
 	event64323HookMu.Lock()
-	hooked := append([]string(nil), event64323HookPragmas...)
+	var hooked []string
+	for dsn, observations := range event64323HookPragmas {
+		if strings.Contains(dsn, ws) {
+			hooked = append(hooked, observations...)
+		}
+	}
 	event64323HookMu.Unlock()
 	want := fmt.Sprintf("busy_timeout=%d,synchronous=3", sqliteBusyTimeout())
 	if len(hooked) == 0 || hooked[0] != want {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"fmt"
+	sqlite "modernc.org/sqlite"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +15,22 @@ import (
 
 // event64323LongStatement runs for tens of seconds unless interrupted.
 const event64323LongStatement = `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n LIMIT 20000000) SELECT count(*) FROM n -- event64323-long`
+
+var event64323DriverIDs atomic.Int64
+var event64323Drivers sync.Map
+
+func init() {
+	sqlite.MustRegisterScalarFunction("event64323_started", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		if value, ok := event64323Drivers.Load(args[0].(int64)); ok {
+			d := value.(*event64323GatedSQLite)
+			select {
+			case d.statements <- "stepping":
+			default:
+			}
+		}
+		return int64(1), nil
+	})
+}
 
 type event64323FullConn interface {
 	driver.Conn
@@ -38,6 +56,7 @@ func (g *event64323Gate) pass() {
 // event64323GatedSQLite wraps the installed SQLite driver with one-shot gates
 // at the physical Open, Close and driver-Rollback boundaries.
 type event64323GatedSQLite struct {
+	id           int64
 	base         driver.Driver
 	mu           sync.Mutex
 	openGate     *event64323Gate
@@ -55,7 +74,10 @@ func newEvent64323GatedSQLite(t *testing.T) *event64323GatedSQLite {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &event64323GatedSQLite{base: base, statements: make(chan string, 16)}
+	d := &event64323GatedSQLite{id: event64323DriverIDs.Add(1), base: base, statements: make(chan string, 16)}
+	event64323Drivers.Store(d.id, d)
+	t.Cleanup(func() { event64323Drivers.Delete(d.id) })
+	return d
 }
 
 func (d *event64323GatedSQLite) arm(slot **event64323Gate) *event64323Gate {
@@ -110,23 +132,17 @@ func (c *event64323GatedConn) IsValid() bool {
 	return !c.owner.invalid.Load() && c.event64323FullConn.IsValid()
 }
 
-func (c *event64323GatedConn) note(query string) {
+func (c *event64323GatedConn) instrument(query string) string {
 	if strings.Contains(query, "event64323-long") {
-		select {
-		case c.owner.statements <- query:
-		default:
-		}
+		return strings.Replace(query, "SELECT 1 UNION ALL", fmt.Sprintf("SELECT event64323_started(%d) UNION ALL", c.owner.id), 1)
 	}
+	return query
 }
-
 func (c *event64323GatedConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	c.note(query)
-	return c.event64323FullConn.ExecContext(ctx, query, args)
+	return c.event64323FullConn.ExecContext(ctx, c.instrument(query), args)
 }
-
 func (c *event64323GatedConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	c.note(query)
-	return c.event64323FullConn.QueryContext(ctx, query, args)
+	return c.event64323FullConn.QueryContext(ctx, c.instrument(query), args)
 }
 
 func (c *event64323GatedConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {

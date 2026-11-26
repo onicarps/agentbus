@@ -125,12 +125,31 @@ func (c *trackingConnector) enableJournalInit(requested, dir string) {
 	c.initMu.Lock()
 	defer c.initMu.Unlock()
 	c.initConn = func(ctx context.Context, conn driver.Conn) error {
-		queryer, ok := conn.(driver.QueryerContext)
-		if !ok {
-			return fmt.Errorf("SQLite connection cannot initialize journal mode")
-		}
 		query := func(q string) (driver.Value, error) {
-			rows, err := queryer.QueryContext(ctx, q, nil)
+			var rows driver.Rows
+			var err error
+			if queryer, ok := conn.(driver.QueryerContext); ok {
+				rows, err = queryer.QueryContext(ctx, q, nil)
+			} else {
+				err = driver.ErrSkip
+			}
+			if errors.Is(err, driver.ErrSkip) {
+				var stmt driver.Stmt
+				if preparer, ok := conn.(driver.ConnPrepareContext); ok {
+					stmt, err = preparer.PrepareContext(ctx, q)
+				} else {
+					stmt, err = conn.Prepare(q)
+				}
+				if err != nil {
+					return nil, err
+				}
+				defer stmt.Close()
+				if queryer, ok := stmt.(driver.StmtQueryContext); ok {
+					rows, err = queryer.QueryContext(ctx, nil)
+				} else if err = ctx.Err(); err == nil {
+					rows, err = stmt.Query(nil)
+				}
+			}
 			if err != nil {
 				return nil, err
 			}

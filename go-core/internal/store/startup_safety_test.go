@@ -253,11 +253,16 @@ func TestOpenPreservesDSNMetacharactersInWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := filepath.Join(workspace, ".agentbus", "events.db")
-		if filename != want {
-			t.Fatalf("opened %q instead of locked path %q", filename, want)
-		}
-		if _, err := os.Stat(want); err != nil {
+		actualInfo, err := os.Stat(filename)
+		if err != nil {
 			t.Fatal(err)
+		}
+		wantInfo, err := os.Stat(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(actualInfo, wantInfo) {
+			t.Fatalf("opened %q instead of locked path %q", filename, want)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(root, "team")); !os.IsNotExist(err) {

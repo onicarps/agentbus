@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"modernc.org/sqlite"
 )
@@ -18,6 +19,10 @@ import (
 // The installer signals only after its real OS lock attempt encounters the
 // Go initializer. This tests both runtimes without relying on scheduler timing.
 func TestCaptureInstallerSerializesUnsafeJournalInit(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
 	for _, mode := range []string{"MEMORY", "OFF"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
@@ -58,7 +63,9 @@ conn = sqlite3.connect(sys.argv[1])
 install_capture(conn, [('codex', 'agy')])
 print('installed', flush=True)
 `
-			cmd := exec.Command("python3", "-c", script, dbPath)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, python, "-c", script, dbPath)
 			root, err := filepath.Abs("../../..")
 			if err != nil {
 				t.Fatal(err)
@@ -78,7 +85,7 @@ print('installed', flush=True)
 					handshakeErr = err
 					return
 				}
-				t.Cleanup(func() { _ = cmd.Process.Kill() })
+				t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 				scanner = bufio.NewScanner(stdout)
 				if !scanner.Scan() || scanner.Text() != "contended" {
 					handshakeErr = fmt.Errorf("installer did not contend: %s", scanner.Text())
@@ -95,6 +102,7 @@ print('installed', flush=True)
 				t.Fatalf("%v: %s", handshakeErr, stderr.String())
 			}
 			if !scanner.Scan() || scanner.Text() != "installed" {
+				_ = cmd.Wait()
 				t.Fatalf("installer did not finish: %s", stderr.String())
 			}
 			if err := cmd.Wait(); err != nil {
