@@ -47,12 +47,7 @@ class ChainBudget:
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {"chains": self._counts, "charged_events": self._charged}
-        if self.strict:
-            write_synced_json(self.path, payload)
-            return
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(self.path)
+        write_synced_json(self.path, payload)
 
     def chain_key(self, event_id: int, causation_id: int | None) -> str:
         return str(causation_id if causation_id is not None else event_id)

@@ -117,17 +117,17 @@ def check_sqlite_runtime(workspace: Path | None = None) -> DiagnosticCheck:
             empty = True
         except OSError:
             pass
-    if empty:
-        configured = os.getenv("AGENTBUS_SQLITE_JOURNAL", "").strip().upper()
-        mode = (configured if configured in {"WAL", "MEMORY", "DELETE", "TRUNCATE", "PERSIST", "OFF"}
-                else "MEMORY" if _sqlite_windows_defaults() else "WAL" if safe else "DELETE")
-        journal = "WAL" if mode == "WAL" else "non-WAL"
-    status = "OK" if safe else "WARN" if override or journal == "non-WAL" else "FAIL"
+    configured = os.getenv("AGENTBUS_SQLITE_JOURNAL", "").strip().upper()
+    mode = (configured if configured in {"WAL", "MEMORY", "DELETE", "TRUNCATE", "PERSIST", "OFF"}
+            else "MEMORY" if _sqlite_windows_defaults() else "WAL" if safe else "DELETE")
+    effective_journal = ("WAL" if mode == "WAL" else "non-WAL") if empty else journal
+    status = "OK" if safe else "WARN" if override or effective_journal == "non-WAL" else "FAIL"
     message = f"SQLite {sqlite3.sqlite_version}: {'safe' if safe else 'vulnerable'}"
     if not safe and journal == "non-WAL":
         message += "; events database is non-WAL, but WAL inboxes remain affected"
     return DiagnosticCheck("sqlite_runtime", status, message,
-                           {"version": sqlite3.sqlite_version, "safe": safe, "override": override, "events_journal": journal})
+                           {"version": sqlite3.sqlite_version, "safe": safe, "override": override,
+                            "events_journal": journal, "requested_journal": mode})
 
 
 def check_database(workspace: Path) -> DiagnosticCheck:

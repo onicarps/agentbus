@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import stat
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
@@ -214,7 +215,7 @@ def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
             pending.setdefault(env.event_id, env)
     try:
         legacy_records = read_mailbox(Path(str(path) + ".legacy"), skip_ids=done)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         logging.getLogger("agentbus.runner").error(
             "legacy wake mailbox is unreadable: %s (%s)", path, type(exc).__name__,
         )
@@ -226,6 +227,8 @@ def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
             pending.setdefault(env.event_id, env)
     # Legacy-only audit-mode synthetic wakes retain their original compatibility.
     try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return [pending[eid] for eid in sorted(pending)]
         body = path.read_bytes()
     except FileNotFoundError:
         legacy = None

@@ -1252,7 +1252,7 @@ def task_restore(ctx: click.Context, snapshot_dir: Path | None, workspace: str |
             )
             click.echo(json.dumps({"snapshot_generation_id": generation,
                                    "previous": str(target / ".agentbus" / ".rollback") if keep_previous else None}))
-    except (ValueError, OSError, sqlite3.Error) as exc:
+    except (ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
         raise _task_error(exc) from exc
 
 
@@ -3305,7 +3305,7 @@ def identity_init(
             )
             return
         state = bootstrap_workspace_identity(ws, mode=mode.lower())
-    except _identity_error() as exc:
+    except (_identity_error(), OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(
         json.dumps(
