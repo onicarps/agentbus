@@ -206,3 +206,26 @@ func TestDirectionLeaseLostDuringExecCannotFinalizeReceiptOrCursor(t *testing.T)
 		})
 	}
 }
+
+func TestUnsettledWebhookDoesNotAdvanceServiceCursor(t *testing.T) {
+	ws := t.TempDir()
+	s := reviewService(t, ws, "owner", "unused", []OnTaskAction{})
+	s.cfg.WakeMode, s.cfg.WebhookUrl = "webhook", "http://127.0.0.1:1/"
+	ev := reviewEvent(t, s)
+	if _, err := s.store.DB().Exec(`CREATE TRIGGER reject_dead_letter BEFORE INSERT ON events WHEN NEW.topic='okf/dead-letter' BEGIN SELECT RAISE(ABORT, 'blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".agentbus/dead-letter"), []byte("blocked"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Once(); err == nil {
+		t.Fatal("expected unsettled delivery")
+	}
+	cur, err := LoadCursor(s.cursorPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur >= ev.EventID {
+		t.Fatalf("cursor advanced to %d past unsettled event %d", cur, ev.EventID)
+	}
+}

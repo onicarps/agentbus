@@ -466,7 +466,7 @@ func webhookDeliveryKey(workspace string, cfg *Config, ev store.Event) string {
 	}
 	if id, err := os.ReadFile(filepath.Join(namespace, ".agentbus", "workspace_id")); err == nil {
 		if parsed, err := uuid.Parse(strings.TrimSpace(string(id))); err == nil && parsed != uuid.Nil {
-			namespace = string(id)
+			namespace = parsed.String()
 		}
 	}
 	role := cfg.Role

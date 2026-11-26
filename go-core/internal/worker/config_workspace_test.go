@@ -41,3 +41,28 @@ func TestWorkspaceWorkerWritePaths(t *testing.T) {
 		t.Fatalf("aliased duplicate accepted: %v", err)
 	}
 }
+
+func TestSiblingConfigsLiteralDirectoryAndMailboxCollision(t *testing.T) {
+	ws := filepath.Join(t.TempDir(), "workspace[1]")
+	dir := filepath.Join(ws, ".agentbus")
+	if err := os.MkdirAll(filepath.Join(dir, "worker.backup.yaml"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "worker.a.yaml"), []byte("worker_id: a\non_task:\n  - write:\n      path: wake\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	external := filepath.Join(t.TempDir(), "external.yaml")
+	if err := os.WriteFile(external, []byte("worker_id: b\non_task:\n  - write:\n      path: wake.d\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(external)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateWorkspaceSiblingConfigs(ws, cfg); err == nil {
+		t.Fatal("snapshot and mailbox collision accepted")
+	}
+	if _, err := LoadConfig(filepath.Join(dir, "worker.a.yaml")); err != nil {
+		t.Fatal(err)
+	}
+}

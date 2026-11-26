@@ -180,6 +180,22 @@ func equivalentWake(a, b []byte) bool {
 	return err == nil && bytes.Equal(lb, rb)
 }
 
+// A different worker can complete an interrupted delivery for the same event.
+func equivalentTakeoverWake(a, b []byte) bool {
+	var left, right map[string]json.RawMessage
+	if json.Unmarshal(a, &left) != nil || json.Unmarshal(b, &right) != nil || left == nil || right == nil {
+		return false
+	}
+	delete(left, "worker_id")
+	delete(right, "worker_id")
+	lb, err := json.Marshal(left)
+	if err != nil {
+		return false
+	}
+	rb, err := json.Marshal(right)
+	return err == nil && equivalentWake(lb, rb)
+}
+
 func enqueueWake(path string, body []byte) error {
 	id, err := wakeID(body)
 	if err != nil {
@@ -220,7 +236,7 @@ func enqueueWake(path string, body []byte) error {
 		if err != nil || existingID != id {
 			return fmt.Errorf("corrupt wake mailbox entry %s", dest)
 		}
-		if !equivalentWake(existing, body) {
+		if !equivalentTakeoverWake(existing, body) {
 			return fmt.Errorf("conflicting wake mailbox entry %s", dest)
 		}
 	}
@@ -268,7 +284,7 @@ func fileWakesPersisted(cfg *Config, workspace string, eventID int64, expected [
 			return false
 		}
 		id, err := wakeID(body)
-		if err != nil || id != eventID || !wakeWorkspaceMatches(body, identity) || (expected != nil && !equivalentWake(body, expected)) {
+		if err != nil || id != eventID || !wakeWorkspaceMatches(body, identity) || (expected != nil && !equivalentTakeoverWake(body, expected)) {
 			return false
 		}
 		// A peer may have linked the record but not yet synced its directory.
@@ -288,7 +304,7 @@ func fileWakesPersisted(cfg *Config, workspace string, eventID int64, expected [
 			return false
 		}
 		snapshotID, err := wakeID(body)
-		if err != nil || snapshotID < eventID || !wakeWorkspaceMatches(body, identity) || (snapshotID == eventID && !equivalentWake(entry, body)) {
+		if err != nil || snapshotID < eventID || !wakeWorkspaceMatches(body, identity) || (snapshotID == eventID && !equivalentTakeoverWake(entry, body)) {
 			f.Close()
 			return false
 		}

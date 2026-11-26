@@ -906,3 +906,9 @@ Receipt fast-return now syncs its directory; delivery namespace accepts only val
 ### Final Go worker follow-up (event 64464)
 
 Lease migration checks canonical resources first and resolves each possible workspace boundary when marker components also appear in ancestors or topics. Worker configuration loading validates resolved write destinations across sibling worker configurations with distinct identities. The configuration-change regression now checks the specific reconciliation refusal and an unchanged repeat. These checks do not constitute the full candidate release gate.
+
+### Partial Go worker follow-up (event 64484)
+
+Literal workspace sibling discovery skips directories and applies to external configs; snapshot and mailbox destinations are compared together. Lease migration scans overlapping markers and rejects ambiguous workspace boundaries. New webhook keys canonicalize UUIDs while persisted keys remain authoritative. File mailbox retries accept equivalent deliveries from a successor worker while retaining workspace, event and payload checks. Regression tests cover these changes and the previously incomplete cursor and receipt assertions.
+
+Remaining: detection of case-equivalent destinations on case-insensitive filesystems, and avoiding a full legacy lease migration scan on every public dispatch. This checkpoint does not close event 64484 or the candidate release gates. The first race run exposed a self-conflict for canonical resources with embedded markers; that defect was corrected before the subsequent run.

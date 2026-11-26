@@ -85,3 +85,23 @@ func TestLeaseAliasWithMarkersInAncestorAndTopic(t *testing.T) {
 		t.Fatalf("canonical count %d: %v", n, err)
 	}
 }
+
+func TestLeaseAliasInsideCanonicalMarkerIsRejectedAsAmbiguous(t *testing.T) {
+	ws := t.TempDir()
+	s := reviewService(t, ws, "owner", "wake", nil)
+	dir := filepath.Join(ws, ".agentbus", "wake-locks")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(ws, alias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	legacy := filepath.Join(alias, ".agentbus", "wake-locks", "topic", "42", "role")
+	if _, err := s.store.DB().Exec(`INSERT INTO leases VALUES(?,?,?,?,?)`, "old", legacy, "owner", "2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewLeaseStore(s.store.DB(), ws); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("ambiguous lease accepted: %v", err)
+	}
+}

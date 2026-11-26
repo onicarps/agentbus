@@ -70,8 +70,12 @@ func TestWebhookKeySurvivesWorkspaceIDCreation(t *testing.T) {
 	if _, err := Dispatch(s.cfg, ws, ev); err == nil {
 		t.Fatal("expected unsettled delivery")
 	}
-	if err := os.WriteFile(filepath.Join(ws, ".agentbus/workspace_id"), []byte("new-id"), 0600); err != nil {
+	oldKey := webhookDeliveryKey(ws, s.cfg, ev)
+	if err := os.WriteFile(filepath.Join(ws, ".agentbus/workspace_id"), []byte("b10c2df3-a84a-4a1f-b392-681cb17a4e01"), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if webhookDeliveryKey(ws, s.cfg, ev) == oldKey {
+		t.Fatal("new workspace ID did not change a fresh key")
 	}
 	if _, err := Dispatch(s.cfg, ws, ev); err != nil {
 		t.Fatal(err)

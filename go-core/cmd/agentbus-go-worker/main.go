@@ -67,6 +67,9 @@ func main() {
 		}
 	}
 
+	if err := worker.ValidateWorkspaceSiblingConfigs(*ws, cfg); err != nil {
+		fail(err)
+	}
 	svc, err := worker.NewService(*ws, cfg)
 	if err != nil {
 		fail(err)

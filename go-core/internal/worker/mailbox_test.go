@@ -210,3 +210,27 @@ func TestPreserveLegacySkipsOnlyValidPrimary(t *testing.T) {
 		})
 	}
 }
+
+func TestTakeoverReusesPartialMailboxAndRejectsDifferentPayload(t *testing.T) {
+	ws := t.TempDir()
+	first, second := filepath.Join(ws, "wake-a"), filepath.Join(ws, "wake-b")
+	a := []byte(`{"workspace":"same","event_id":42,"worker_id":"a","payload":{"x":1}}`)
+	b := []byte(`{"workspace":"same","event_id":42,"worker_id":"b","payload":{"x":1}}`)
+	if err := enqueueWake(first, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := enqueueWake(first, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := enqueueWake(second, b); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]byte{
+		[]byte(`{"workspace":"other","event_id":42,"worker_id":"b","payload":{"x":1}}`),
+		[]byte(`{"workspace":"same","event_id":42,"worker_id":"b","payload":{"x":2}}`),
+	} {
+		if err := enqueueWake(first, bad); err == nil {
+			t.Fatal("conflicting receipt accepted")
+		}
+	}
+}

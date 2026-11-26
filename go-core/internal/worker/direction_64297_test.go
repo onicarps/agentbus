@@ -61,11 +61,14 @@ func TestDirection64297PeerRequiresCompleteDispatchEvenWithFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !ownerWakesPersisted(ws, "a", ev.EventID, ev) {
+		t.Fatal("completed dispatch rejected")
+	}
 	p.Complete = false
 	if err := saveWakeProgress(ws, p); err != nil {
 		t.Fatal(err)
 	}
-	if ownerWakesPersisted(ws, "a", ev.EventID) {
+	if ownerWakesPersisted(ws, "a", ev.EventID, ev) {
 		t.Fatal("partial dispatch accepted")
 	}
 }

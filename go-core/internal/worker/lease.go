@@ -104,7 +104,7 @@ func (ls *LeaseStore) migrateLegacyResources() error {
 	}
 	resolvedPaths := make(map[string]string)
 	for _, resource := range resources {
-		if strings.HasPrefix(resource, ls.workspace+marker) {
+		if strings.Count(resource, marker) == 1 && strings.HasPrefix(resource, ls.workspace+marker) {
 			continue
 		}
 		var oldCount int
@@ -132,11 +132,13 @@ func (ls *LeaseStore) migrateLegacyResources() error {
 				}
 			}
 			if err == nil && resolved == ls.workspace {
+				if at >= 0 {
+					return fmt.Errorf("ambiguous legacy wake lease resource %q", resource)
+				}
 				at = i
-				break
 			}
 			err = nil
-			start = i + len(marker)
+			start = i + 1
 		}
 		if at < 0 {
 			if resolutionErr != nil {
@@ -149,6 +151,9 @@ func (ls *LeaseStore) migrateLegacyResources() error {
 			continue
 		}
 		canonical := ls.workspace + resource[at:]
+		if canonical == resource {
+			continue
+		}
 		var newCount int
 		if err := tx.QueryRow(`SELECT count(*) FROM leases WHERE resource=?`, canonical).Scan(&newCount); err != nil {
 			return err

@@ -169,7 +169,11 @@ func loadConfigFile(path string) (*Config, error) {
 
 // ValidateWorkspaceWorkerConfigs rejects shared wake destinations across worker identities.
 func ValidateWorkspaceWorkerConfigs(workspace string, configs ...*Config) error {
-	paths := make(map[string]string)
+	type destination struct {
+		owner   string
+		mailbox bool
+	}
+	paths := make(map[string]destination)
 	for _, cfg := range configs {
 		for _, action := range cfg.OnTask {
 			if action.Write == nil || action.Write.Path == "" {
@@ -201,10 +205,13 @@ func ValidateWorkspaceWorkerConfigs(workspace string, configs ...*Config) error 
 				suffix = append(suffix, filepath.Base(parent))
 				parent = next
 			}
-			if owner, ok := paths[path]; ok && owner != cfg.WorkerID {
-				return fmt.Errorf("duplicate write.path %q for workers %q and %q", path, owner, cfg.WorkerID)
+			for index, candidate := range []string{path, path + ".d"} {
+				mailbox := index == 1
+				if prior, ok := paths[candidate]; ok && (prior.owner != cfg.WorkerID || prior.mailbox != mailbox) {
+					return fmt.Errorf("duplicate write.path or mailbox %q for workers %q and %q", candidate, prior.owner, cfg.WorkerID)
+				}
+				paths[candidate] = destination{owner: cfg.WorkerID, mailbox: mailbox}
 			}
-			paths[path] = cfg.WorkerID
 		}
 	}
 	return nil
@@ -223,27 +230,41 @@ func LoadConfig(path string) (*Config, error) {
 	if filepath.Base(dir) != ".agentbus" {
 		return cfg, nil
 	}
-	files, err := filepath.Glob(filepath.Join(dir, "worker*.yaml"))
-	if err != nil {
+	if err := ValidateWorkspaceSiblingConfigs(filepath.Dir(dir), cfg); err != nil {
 		return nil, err
 	}
+	return cfg, nil
+}
+
+// ValidateWorkspaceSiblingConfigs compares a loaded config with all workspace workers.
+func ValidateWorkspaceSiblingConfigs(workspace string, cfg *Config) error {
+	dir := filepath.Join(workspace, ".agentbus")
+	files, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return ValidateWorkspaceWorkerConfigs(workspace, cfg)
+	}
+	if err != nil {
+		return err
+	}
 	configs := []*Config{cfg}
-	for _, sibling := range files {
-		if sibling == abs {
+	for _, entry := range files {
+		match, err := filepath.Match("worker*.yaml", entry.Name())
+		if err != nil {
+			return err
+		}
+		if !match || entry.IsDir() {
 			continue
 		}
+		sibling := filepath.Join(dir, entry.Name())
 		other, err := loadConfigFile(sibling)
 		if err != nil {
-			return nil, fmt.Errorf("load sibling worker config %q: %w", sibling, err)
+			return fmt.Errorf("load sibling worker config %q: %w", sibling, err)
 		}
 		if other.WorkerID != cfg.WorkerID {
 			configs = append(configs, other)
 		}
 	}
-	if err := ValidateWorkspaceWorkerConfigs(filepath.Dir(dir), configs...); err != nil {
-		return nil, err
-	}
-	return cfg, nil
+	return ValidateWorkspaceWorkerConfigs(workspace, configs...)
 }
 
 func (c *Config) MaxEventAge() time.Duration {
