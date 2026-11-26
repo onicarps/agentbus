@@ -57,7 +57,10 @@ func TestDirection64297PeerRequiresCompleteDispatchEvenWithFiles(t *testing.T) {
 	if _, err := Dispatch(s.cfg, ws, ev); err != nil {
 		t.Fatal(err)
 	}
-	p, _ := loadWakeProgress(ws, "a", ev.EventID)
+	p, err := loadWakeProgress(ws, "a", ev.EventID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	p.Complete = false
 	if err := saveWakeProgress(ws, p); err != nil {
 		t.Fatal(err)

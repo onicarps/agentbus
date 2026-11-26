@@ -50,9 +50,16 @@ func TestLeaseFenceAndReleaseRejectUnsafeCaptureJournal(t *testing.T) {
 	if err == nil || ran {
 		t.Fatalf("fence err=%v ran=%v", err, ran)
 	}
-	s.leases.Release("topic", 2, "owner", "role", token)
 	var count int
 	if err := db.QueryRow(`SELECT count(*) FROM leases`).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("count=%d err=%v", count, err)
+		t.Fatalf("rejected fence changed lease: count=%d err=%v", count, err)
+	}
+	// The next writer repairs the connection before allowing the release.
+	s.leases.Release("topic", 2, "owner", "role", token)
+	if err := db.QueryRow(`SELECT count(*) FROM leases`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("repaired release count=%d err=%v", count, err)
+	}
+	if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil || strings.EqualFold(mode, "off") || strings.EqualFold(mode, "memory") {
+		t.Fatalf("release did not repair journal: mode=%s err=%v", mode, err)
 	}
 }

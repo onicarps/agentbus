@@ -897,3 +897,8 @@ release readiness. The present follow-up coordinates Python capture installation
 and Go unsafe journal initialization through `events_init.lock` and adds a
 cross-runtime contention regression. Full candidate verification and review
 remain separate release gates.
+
+
+### Batch G2 partial follow-up (event 64460)
+
+Receipt fast-return now syncs its directory; delivery namespace accepts only valid nonzero UUIDs while preserving the original valid ID bytes and persisted retry keys. Lease migration filters candidates, caches resolved aliases, handles ancestor marker components and retains missing marker-only aliases; active unresolved leases remain errors. The worker resets idle activity even when a drain reports both matches and an error. Additional focused regressions cover namespace isolation and missing aliases. Cross-config duplicate write paths and test hardening in direction_64279_test.go remain open. The first Go race run exposed a stale lease capture guard assertion: after the rejected fence, the next writer repairs the connection before releasing the lease. The test now checks both the unchanged lease at rejection and durable repair before release. This checkpoint is not a release gate.

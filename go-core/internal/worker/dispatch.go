@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -340,6 +341,9 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 		return res, &wakePersistenceError{err}
 	}
 	if progress.Complete && progress.deliverySettled() && fileWakesPersisted(cfg, workspace, ev.EventID, expectedBody) {
+		if err := syncWakeDir(filepath.Dir(wakeProgressPath(workspace, cfg.WorkerID, ev.EventID))); err != nil {
+			return res, &wakePersistenceError{err}
+		}
 		return progress.Result, progress.execError()
 	}
 	wroteFile := false
@@ -452,13 +456,18 @@ func makeWakeFile(cfg *Config, ev store.Event) WakeFile {
 	}
 }
 
+// webhookDeliveryKey identifies new deliveries independently of an event's
+// idempotency key. Receipts preserve existing keys across retries; legacy
+// drain consumers must deduplicate their own pre-upgrade deliveries.
 func webhookDeliveryKey(workspace string, cfg *Config, ev store.Event) string {
 	namespace, _ := filepath.Abs(workspace)
 	if canonical, err := filepath.EvalSymlinks(namespace); err == nil {
 		namespace = canonical
 	}
 	if id, err := os.ReadFile(filepath.Join(namespace, ".agentbus", "workspace_id")); err == nil {
-		namespace = string(id)
+		if parsed, err := uuid.Parse(strings.TrimSpace(string(id))); err == nil && parsed != uuid.Nil {
+			namespace = string(id)
+		}
 	}
 	role := cfg.Role
 	if role == "" {

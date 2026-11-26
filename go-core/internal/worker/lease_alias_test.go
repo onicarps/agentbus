@@ -3,6 +3,7 @@ package worker
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -32,6 +33,9 @@ func TestLeaseAliasMigrationAndConflict(t *testing.T) {
 			_, err := NewLeaseStore(db, ws)
 			if conflict != (err != nil) {
 				t.Fatalf("conflict=%v err=%v", conflict, err)
+			}
+			if conflict && !strings.Contains(err.Error(), "conflicting legacy and canonical wake leases") {
+				t.Fatalf("unexpected migration error: %v", err)
 			}
 			var count int
 			if err := db.QueryRow(`SELECT count(*) FROM leases WHERE resource=?`, legacy).Scan(&count); err != nil {

@@ -3,7 +3,9 @@ package worker
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"path/filepath"
 	"strings"
@@ -91,33 +93,46 @@ func (ls *LeaseStore) migrateLegacyResources() error {
 	if err := tx.RequireDurableCapture(); err != nil {
 		return err
 	}
+	marker := string(filepath.Separator) + filepath.Join(".agentbus", "wake-locks") + string(filepath.Separator)
 	var raw string
-	if err := tx.QueryRow(`SELECT json_group_array(resource) FROM (SELECT resource FROM leases UNION SELECT resource FROM wake_claim_starts)`).Scan(&raw); err != nil {
+	if err := tx.QueryRow(`SELECT json_group_array(resource) FROM (SELECT resource FROM leases UNION SELECT resource FROM wake_claim_starts) WHERE instr(resource, ?) > 0`, marker).Scan(&raw); err != nil {
 		return err
 	}
 	var resources []string
 	if err := json.Unmarshal([]byte(raw), &resources); err != nil {
 		return err
 	}
-	marker := string(filepath.Separator) + filepath.Join(".agentbus", "wake-locks") + string(filepath.Separator)
+	resolvedPaths := make(map[string]string)
 	for _, resource := range resources {
-		at := strings.Index(resource, marker)
+		at := strings.LastIndex(resource, marker)
 		if at < 0 {
 			continue
 		}
 		oldWorkspace := resource[:at]
-		resolved, err := filepath.EvalSymlinks(oldWorkspace)
-		if err != nil {
-			return fmt.Errorf("cannot resolve legacy wake lease workspace %q: %w", oldWorkspace, err)
-		}
-		if resolved != ls.workspace || oldWorkspace == ls.workspace {
+		if oldWorkspace == ls.workspace {
 			continue
 		}
-		canonical := ls.workspace + resource[at:]
-		var oldCount, newCount int
+		var oldCount int
 		if err := tx.QueryRow(`SELECT count(*) FROM leases WHERE resource=?`, resource).Scan(&oldCount); err != nil {
 			return err
 		}
+		resolved, cached := resolvedPaths[oldWorkspace]
+		if !cached {
+			resolved, err = filepath.EvalSymlinks(oldWorkspace)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) && oldCount == 0 {
+					log.Printf("legacy wake marker workspace %q no longer exists; retaining marker", oldWorkspace)
+					continue
+				}
+				return fmt.Errorf("cannot resolve legacy wake lease workspace %q: %w", oldWorkspace, err)
+			}
+			resolvedPaths[oldWorkspace] = resolved
+		}
+		if resolved != ls.workspace {
+			continue
+		}
+		canonical := ls.workspace + resource[at:]
+		var newCount int
 		if err := tx.QueryRow(`SELECT count(*) FROM leases WHERE resource=?`, canonical).Scan(&newCount); err != nil {
 			return err
 		}

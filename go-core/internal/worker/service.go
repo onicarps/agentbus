@@ -381,11 +381,16 @@ func (s *Service) Run() error {
 		idleTimer.Reset(time.Duration(*s.cfg.Budget.IdleSleepAfterMinutes) * time.Minute)
 	}
 
-	if n, err := s.drain(); err != nil {
-		log.Printf("drain: %v", err)
-	} else if n > 0 {
-		resetIdle()
+	drainAndReset := func() {
+		n, err := s.drain()
+		if err != nil {
+			log.Printf("drain: %v", err)
+		}
+		if n > 0 {
+			resetIdle()
+		}
 	}
+	drainAndReset()
 
 	debounce := time.NewTimer(0)
 	if !debounce.Stop() {
@@ -398,17 +403,9 @@ func (s *Service) Run() error {
 		case <-s.stopCh:
 			return nil
 		case <-s.wakeCh:
-			if n, err := s.drain(); err != nil {
-				log.Printf("drain: %v", err)
-			} else if n > 0 {
-				resetIdle()
-			}
+			drainAndReset()
 		case <-pollCh:
-			if n, err := s.drain(); err != nil {
-				log.Printf("drain: %v", err)
-			} else if n > 0 {
-				resetIdle()
-			}
+			drainAndReset()
 		case _, ok := <-fsEvents:
 			if !ok {
 				fsEvents = nil
@@ -419,11 +416,7 @@ func (s *Service) Run() error {
 		case <-debounce.C:
 			if pendingFS {
 				pendingFS = false
-				if n, err := s.drain(); err != nil {
-					log.Printf("drain: %v", err)
-				} else if n > 0 {
-					resetIdle()
-				}
+				drainAndReset()
 			}
 		case err, ok := <-fsErrors:
 			if !ok {

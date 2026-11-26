@@ -702,8 +702,13 @@ func TestEvent64323ProductionStartMarkerVisibleAtAction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := <-observed; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-observed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("webhook did not observe the production start marker")
 	}
 	fx.assertSettled(s, ev)
 }

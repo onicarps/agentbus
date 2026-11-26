@@ -643,3 +643,5 @@ Resumes target the waiting runner identity, and foreign runners ignore them.
 File-only resumes do not depend on queue appends. Fresh uncleared SLA deadlines
 are checked before adapter execution without charging turn quota; recorded
 checkpoint bookkeeping remains retryable after source expiry.
+
+Webhook delivery keys for new deliveries use `agentbus:` followed by a SHA-256 digest of the workspace namespace, worker role, topic, event ID, and webhook URL. This is distinct from the event idempotency key; a saved dispatch receipt keeps its original delivery key for retries. Legacy drain consumers must handle deduplication across the upgrade boundary.
