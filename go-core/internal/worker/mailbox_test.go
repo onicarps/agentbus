@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"encoding/json"
 	"fmt"
 	"github.com/onicarps/agentbus-go/internal/store"
 	"os"
@@ -54,6 +55,77 @@ func TestMailboxRefusesCorruptionWithoutOverwriting(t *testing.T) {
 	body, _ := os.ReadFile(entry)
 	if string(body) != "{truncated" {
 		t.Fatal("corrupt evidence overwritten")
+	}
+}
+
+func TestMailboxRetryContentMustMatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wake")
+	original := []byte(`{"event_id":1,"woken_at":"first","payload":{"n":9007199254740992}}`)
+	if err := enqueueWake(path, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := enqueueWake(path, []byte(`{"payload":{"n":9007199254740992},"woken_at":"later","event_id":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := enqueueWake(path, []byte(`{"event_id":1,"woken_at":"later","payload":{"n":9007199254740993}}`)); err == nil {
+		t.Fatal("accepted conflicting payload")
+	}
+	got, err := os.ReadFile(filepath.Join(path+".d", "00000000000000000001.json"))
+	if err != nil || string(got) != string(original) {
+		t.Fatalf("receipt changed: %s, %v", got, err)
+	}
+}
+
+func TestPreserveLegacyArchivesConflictingPrimary(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wake")
+	if err := enqueueWake(path, []byte(`{"event_id":1,"payload":"primary"}`)); err != nil {
+		t.Fatal(err)
+	}
+	legacy := []byte(`{"event_id":1,"payload":"legacy"}`)
+	if err := os.WriteFile(path, legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := preserveLegacyWake(path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(path+".legacy.d", "00000000000000000001.json"))
+	if err != nil || string(got) != string(legacy) {
+		t.Fatalf("archive=%s err=%v", got, err)
+	}
+}
+
+func TestMailboxRejectsDifferentWorkspace(t *testing.T) {
+	root := t.TempDir()
+	ws1, ws2 := filepath.Join(root, "one"), filepath.Join(root, "two")
+	for _, ws := range []string{ws1, ws2} {
+		if err := os.Mkdir(ws, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(root, "shared", "wake")
+	cfg := DefaultConfig()
+	ev := store.Event{EventID: 1, Payload: map[string]any{"key": "value"}}
+	if err := writeWake(cfg, ws1, path, ev); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeWake(cfg, ws2, path, ev); err == nil {
+		t.Fatal("accepted wake from another workspace")
+	}
+	cfg.OnTask = []OnTaskAction{{Write: &WriteAction{Path: path}}}
+	if !fileWakesPersisted(cfg, ws1, 1, nil) {
+		t.Fatal("original wake missing")
+	}
+	if fileWakesPersisted(cfg, ws2, 1, nil) {
+		t.Fatal("other workspace accepted receipt")
+	}
+	wrong := makeWakeFile(cfg, store.Event{EventID: 1, Payload: map[string]any{"key": "different"}})
+	wrong.Workspace, _ = wakeWorkspace(ws1)
+	wrongBody, err := json.Marshal(wrong)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileWakesPersisted(cfg, ws1, 1, wrongBody) {
+		t.Fatal("accepted mismatched event content")
 	}
 }
 

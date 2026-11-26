@@ -20,6 +20,7 @@ import (
 
 // WakeFile is the default on_task write payload (PRD §5.3 / v0.13 webhook).
 type WakeFile struct {
+	Workspace     string            `json:"workspace,omitempty"`
 	SchemaVersion string            `json:"schema_version"`
 	WokenAt       string            `json:"woken_at"`
 	WorkerID      string            `json:"worker_id"`
@@ -329,7 +330,16 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 	if progress.InFlight != "" && !progress.ClaimPending {
 		return res, &wakePersistenceError{fmt.Errorf("exec action %s has an uncertain outcome; reconcile event_id=%d", progress.InFlight, ev.EventID)}
 	}
-	if progress.Complete && progress.deliverySettled() && fileWakesPersisted(cfg, workspace, ev.EventID) {
+	expectedWake := makeWakeFile(cfg, ev)
+	expectedWake.Workspace, err = wakeWorkspace(workspace)
+	if err != nil {
+		return res, &wakePersistenceError{err}
+	}
+	expectedBody, err := json.Marshal(expectedWake)
+	if err != nil {
+		return res, &wakePersistenceError{err}
+	}
+	if progress.Complete && progress.deliverySettled() && fileWakesPersisted(cfg, workspace, ev.EventID, expectedBody) {
 		return progress.Result, progress.execError()
 	}
 	wroteFile := false
@@ -617,6 +627,11 @@ func writeWake(cfg *Config, workspace, rel string, ev store.Event) error {
 		return err
 	}
 	wf := makeWakeFile(cfg, ev)
+	workspaceID, err := wakeWorkspace(workspace)
+	if err != nil {
+		return err
+	}
+	wf.Workspace = workspaceID
 	b, err := json.MarshalIndent(wf, "", "  ")
 	if err != nil {
 		return err

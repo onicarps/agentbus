@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -124,6 +125,61 @@ func wakeID(body []byte) (int64, error) {
 	return ref.EventID, nil
 }
 
+func wakeWorkspace(workspace string) (string, error) {
+	path, err := filepath.Abs(workspace)
+	if err != nil {
+		return "", err
+	}
+	path, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(path))), nil
+}
+
+func wakeWorkspaceMatches(body []byte, workspace string) bool {
+	var ref struct {
+		Workspace string `json:"workspace"`
+	}
+	return json.Unmarshal(body, &ref) == nil && ref.Workspace == workspace
+}
+
+// equivalentWake compares the entire receipt apart from its retry timestamp.
+func equivalentWake(a, b []byte) bool {
+	var left, right map[string]json.RawMessage
+	if json.Unmarshal(a, &left) != nil || json.Unmarshal(b, &right) != nil || left == nil || right == nil {
+		return false
+	}
+	delete(left, "woken_at")
+	delete(right, "woken_at")
+	// Re-encode decoded JSON so object key order and whitespace do not matter.
+	var lv, rv any
+	lb, err := json.Marshal(left)
+	if err != nil {
+		return false
+	}
+	ld := json.NewDecoder(bytes.NewReader(lb))
+	ld.UseNumber()
+	if ld.Decode(&lv) != nil {
+		return false
+	}
+	rb, err := json.Marshal(right)
+	if err != nil {
+		return false
+	}
+	rd := json.NewDecoder(bytes.NewReader(rb))
+	rd.UseNumber()
+	if rd.Decode(&rv) != nil {
+		return false
+	}
+	lb, err = json.Marshal(lv)
+	if err != nil {
+		return false
+	}
+	rb, err = json.Marshal(rv)
+	return err == nil && bytes.Equal(lb, rb)
+}
+
 func enqueueWake(path string, body []byte) error {
 	id, err := wakeID(body)
 	if err != nil {
@@ -164,6 +220,9 @@ func enqueueWake(path string, body []byte) error {
 		if err != nil || existingID != id {
 			return fmt.Errorf("corrupt wake mailbox entry %s", dest)
 		}
+		if !equivalentWake(existing, body) {
+			return fmt.Errorf("conflicting wake mailbox entry %s", dest)
+		}
 	}
 	return syncWakeDir(dir)
 }
@@ -184,7 +243,7 @@ func preserveLegacyWake(path string) error {
 		return writeWakeBytes(fmt.Sprintf("%s.invalid-%x", path, sha256.Sum256(body)), body)
 	}
 	if primary, err := os.ReadFile(filepath.Join(path+".d", fmt.Sprintf("%020d.json", id))); err == nil {
-		if primaryID, err := wakeID(primary); err == nil && primaryID == id {
+		if primaryID, err := wakeID(primary); err == nil && primaryID == id && equivalentWake(primary, body) {
 			return nil
 		}
 	}
@@ -194,7 +253,11 @@ func preserveLegacyWake(path string) error {
 	return nil
 }
 
-func fileWakesPersisted(cfg *Config, workspace string, eventID int64) bool {
+func fileWakesPersisted(cfg *Config, workspace string, eventID int64, expected []byte) bool {
+	identity, err := wakeWorkspace(workspace)
+	if err != nil {
+		return false
+	}
 	for _, action := range cfg.OnTask {
 		if action.Write == nil {
 			continue
@@ -205,7 +268,7 @@ func fileWakesPersisted(cfg *Config, workspace string, eventID int64) bool {
 			return false
 		}
 		id, err := wakeID(body)
-		if err != nil || id != eventID {
+		if err != nil || id != eventID || !wakeWorkspaceMatches(body, identity) || (expected != nil && !equivalentWake(body, expected)) {
 			return false
 		}
 		// A peer may have linked the record but not yet synced its directory.
@@ -218,13 +281,14 @@ func fileWakesPersisted(cfg *Config, workspace string, eventID int64) bool {
 		if err != nil {
 			return false
 		}
+		entry := body
 		body, err = io.ReadAll(f)
 		if err != nil {
 			f.Close()
 			return false
 		}
 		snapshotID, err := wakeID(body)
-		if err != nil || snapshotID < eventID {
+		if err != nil || snapshotID < eventID || !wakeWorkspaceMatches(body, identity) || (snapshotID == eventID && !equivalentWake(entry, body)) {
 			f.Close()
 			return false
 		}

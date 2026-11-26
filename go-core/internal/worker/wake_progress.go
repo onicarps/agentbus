@@ -93,5 +93,5 @@ func ownerWakesPersisted(workspace, owner string, eventID int64) bool {
 	for _, path := range p.Paths {
 		cfg.OnTask = append(cfg.OnTask, OnTaskAction{Write: &WriteAction{Path: path}})
 	}
-	return fileWakesPersisted(cfg, workspace, eventID)
+	return fileWakesPersisted(cfg, workspace, eventID, nil)
 }
