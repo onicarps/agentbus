@@ -267,3 +267,181 @@ def test_group_inbox_refuses_missing_environment_workspace(tmp_path, monkeypatch
     assert "Workspace not found" in result.stderr
     assert "file is not a database" not in result.stderr
     assert inbox.read_bytes() == b"invalid"
+
+
+_SQLITE_MAX = 9223372036854775807
+
+
+def _tree(root):
+    return {
+        str(path.relative_to(root)): (path.read_bytes() if path.is_file() else None)
+        for path in sorted(root.rglob("*"))
+    }
+
+
+def _unsupported_inbox(path, kind, journal_mode="delete"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "empty":
+        path.write_bytes(b"")
+    else:
+        with closing(sqlite3.connect(path)) as conn:
+            assert conn.execute(f"PRAGMA journal_mode = {journal_mode}").fetchone()[0] == journal_mode
+            if kind == "unrelated":
+                conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+            elif kind == "unsupported_version":
+                conn.execute("CREATE TABLE task_inbox (task_id INTEGER PRIMARY KEY)")
+                conn.execute("PRAGMA user_version = 99")
+            elif kind == "legacy_version":
+                conn.execute(
+                    "CREATE TABLE task_inbox (task_id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER, "
+                    "recipient TEXT, envelope_json TEXT, status TEXT, available_ms INTEGER, owner TEXT, "
+                    "lease_until_ms INTEGER, fence INTEGER, attempts INTEGER)"
+                )
+                conn.execute("PRAGMA user_version = 1")
+            else:
+                conn.execute(
+                    "CREATE TABLE task_inbox (task_id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER, "
+                    "recipient TEXT, envelope_json TEXT, status TEXT, available_ms INTEGER, owner TEXT, "
+                    "lease_until_ms INTEGER, fence INTEGER, attempts INTEGER, consecutive_crashes INTEGER, "
+                    "consecutive_unknown INTEGER)"
+                )
+                conn.execute(
+                    "CREATE TABLE task_audit (audit_id INTEGER PRIMARY KEY, task_id INTEGER, at_ms INTEGER, "
+                    "actor TEXT, operation TEXT, detail_json TEXT)"
+                )
+                conn.execute("PRAGMA user_version = 5")
+            conn.commit()
+    path.chmod(0o600)
+
+
+@pytest.mark.parametrize(("kind", "journal_mode"), [
+    ("empty", "delete"),
+    ("unrelated", "delete"),
+    ("unrelated", "wal"),
+    ("unsupported_version", "delete"),
+    ("unsupported_version", "wal"),
+    ("legacy_version", "delete"),
+    ("legacy_version", "wal"),
+    ("missing_column", "delete"),
+])
+@pytest.mark.parametrize("command", [["list"], ["show", "1"]])
+def test_task_inspection_refuses_unsupported_inbox_without_mutation(tmp_path, kind, journal_mode, command):
+    workspace = tmp_path / "workspace"
+    path = workspace / ".agentbus" / "task_inbox.db"
+    _unsupported_inbox(path, kind, journal_mode)
+    before = _tree(workspace)
+    result = _runner().invoke(main, ["task", "--inbox", str(path)] + command)
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.stderr
+    assert "inbox" in result.stderr and "schema" in result.stderr
+    assert not isinstance(result.exception, (sqlite3.Error, OverflowError))
+    assert _tree(workspace) == before
+
+
+def test_task_inspection_uses_read_only_connection_and_sees_live_wal(tmp_path, monkeypatch):
+    from agentbus import task_inbox
+
+    workspace = tmp_path / "workspace"
+    path = workspace / ".agentbus" / "task_inbox.db"
+    opened = []
+    original_connect = sqlite3.connect
+
+    def connect(database, *args, **kwargs):
+        opened.append((str(database), kwargs.get("uri", False)))
+        return original_connect(database, *args, **kwargs)
+
+    runner = _runner()
+    prefix = ["task", "--inbox", str(path)]
+    with TaskInbox(path) as writer:
+        task_id = writer.enqueue(1, "worker", {"secret": "private-value"})
+        assert writer._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert os.path.getsize(str(path) + "-wal") > 0
+        monkeypatch.setattr(task_inbox.sqlite3, "connect", connect)
+        names = sorted(p.name for p in path.parent.iterdir())
+        database = path.read_bytes()
+        listing = runner.invoke(main, prefix + ["list"])
+        assert listing.exit_code == 0, listing.output
+        assert [row["task_id"] for row in json.loads(listing.stdout)] == [task_id]
+        assert "private-value" not in listing.output
+        hidden = runner.invoke(main, prefix + ["show", str(task_id)])
+        assert hidden.exit_code == 0, hidden.output
+        assert json.loads(hidden.stdout)["envelope"] == "[REDACTED]"
+        assert "private-value" not in hidden.output
+        shown = runner.invoke(main, prefix + ["show", str(task_id), "--show-envelope"])
+        assert json.loads(shown.stdout)["envelope"]["secret"] == "private-value"
+        assert sorted(p.name for p in path.parent.iterdir()) == names
+        assert path.read_bytes() == database
+        monkeypatch.setattr(task_inbox.sqlite3, "connect", original_connect)
+    assert len(opened) == 3
+    for database, uri in opened:
+        assert uri and database.endswith("?mode=ro") and "immutable" not in database
+    # Without a live WAL, SQLite's read-only WAL protocol may add only its own
+    # coordination sidecars; the database and all inbox state stay untouched.
+    before = _tree(workspace)
+    assert not any(name.endswith(("-wal", "-shm")) for name in before)
+    missing = runner.invoke(main, prefix + ["show", "2"])
+    assert missing.exit_code == 1
+    assert "task not found" in missing.stderr
+    listing = runner.invoke(main, prefix + ["list"])
+    assert listing.exit_code == 0, listing.output
+    after = _tree(workspace)
+    assert {name: data for name, data in after.items() if name in before} == before
+    assert set(after) - set(before) <= {".agentbus/task_inbox.db-wal", ".agentbus/task_inbox.db-shm"}
+    assert after.get(".agentbus/task_inbox.db-wal", b"") == b""
+    with TaskInbox(path) as inbox:
+        assert inbox._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert [row["task_id"] for row in inbox.list_tasks()] == [task_id]
+
+
+def test_task_inspection_refuses_unresolved_restore_without_recovery(tmp_path):
+    workspace = tmp_path / "workspace"
+    path = workspace / ".agentbus" / "task_inbox.db"
+    with TaskInbox(path):
+        pass
+    (path.parent / "restore_journal.json").write_text('{"state":"CLEANUP"}')
+    before = _tree(workspace)
+    for command in (["list"], ["show", "1"]):
+        result = _runner().invoke(main, ["task", "--inbox", str(path)] + command)
+        assert result.exit_code == 1, result.output
+        assert "restore" in result.stderr
+        assert "Traceback" not in result.stderr
+    assert _tree(workspace) == before
+
+
+@pytest.mark.parametrize(("args", "accepted"), [
+    (["list", "--after-id", "0"], True),
+    (["list", "--after-id", str(_SQLITE_MAX)], True),
+    (["list", "--after-id", "-1"], False),
+    (["list", "--after-id", str(_SQLITE_MAX + 1)], False),
+    (["show", "1"], True),
+    (["show", str(_SQLITE_MAX)], True),
+    (["show", "0"], False),
+    (["show", str(_SQLITE_MAX + 1)], False),
+    (["unstick", "1", "--reason", "checked", "--actor", "op"], True),
+    (["unstick", str(_SQLITE_MAX), "--reason", "checked", "--actor", "op"], True),
+    (["unstick", "0", "--reason", "checked", "--actor", "op"], False),
+    (["unstick", str(_SQLITE_MAX + 1), "--reason", "checked", "--actor", "op"], False),
+])
+def test_task_identifiers_are_bounded_by_sqlite_integer_range(tmp_path, monkeypatch, args, accepted):
+    from agentbus import task_inbox
+
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path):
+        pass
+    if not accepted:
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("rejected input reached the inbox")
+
+        monkeypatch.setattr(task_inbox.sqlite3, "connect", refuse)
+    result = _runner().invoke(main, ["task", "--inbox", str(path)] + args)
+    assert "Traceback" not in result.stderr
+    assert not isinstance(result.exception, (OverflowError, AssertionError))
+    if not accepted:
+        assert result.exit_code == 2
+        assert "Invalid value" in result.stderr
+    elif args[0] == "list":
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == []
+    else:
+        assert result.exit_code == 1
+        assert "not found" in result.stderr

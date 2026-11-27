@@ -255,3 +255,49 @@ def acquire_startup_restore_lock(workspace: Path, inbox_path: Path | None = None
         if not _is_lock_contention(exc):
             raise
         raise DatabaseLockedError("workspace restore in progress") from exc
+
+
+def inspect_restore_lock(workspace: Path) -> int | None:
+    """Hold a shared restore lock for read-only inspection without creating state.
+
+    Returns ``None`` when the workspace has no restore lock file, since no
+    restore can have run there yet. Unresolved restore state is refused
+    rather than recovered, so inspection never writes to the workspace.
+    """
+    from agentbus.state_directory import require_state_directory
+
+    native_path = WindowsPath if sys.platform == "win32" else PosixPath
+    require_state_directory(native_path(workspace))
+    state = native_path(workspace) / ".agentbus"
+
+    def refuse_unresolved() -> None:
+        if (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists():
+            raise DatabaseInconsistentError("database requires manual intervention: unrecoverable restore state")
+        if (state / "restore_journal.json").exists():
+            raise RuntimeError("Unresolved restore state requires recovery; run `agentbus task restore --recover` before inspection")
+
+    refuse_unresolved()
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(state / "restore.lock", os.O_RDONLY | nofollow)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if nofollow and exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+            raise UnsafeRestoreLockError("restore lock must not be a symlink") from exc
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise UnsafeRestoreLockError("restore lock must be a regular file without hard links")
+        try:
+            _lock(fd, exclusive=False)
+        except OSError as exc:
+            if not _is_lock_contention(exc):
+                raise
+            raise DatabaseLockedError("workspace restore in progress") from exc
+        refuse_unresolved()
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise

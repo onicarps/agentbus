@@ -1136,6 +1136,9 @@ def _task_error(exc: Exception) -> click.ClickException:
     return click.ClickException(str(exc))
 
 
+_SQLITE_INTEGER_MAX = 2**63 - 1
+
+
 @main.group("task")
 @click.option("--inbox", "inbox_path", required=False, type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--workspace", default=None, envvar="AGENTBUS_WORKSPACE")
@@ -1259,15 +1262,15 @@ def task_restore(ctx: click.Context, snapshot_dir: Path | None, workspace: str |
 @task_group.command("list")
 @click.option("--recipient")
 @click.option("--status")
-@click.option("--after-id", default=0, type=click.IntRange(min=0))
+@click.option("--after-id", default=0, type=click.IntRange(0, _SQLITE_INTEGER_MAX))
 @click.option("--limit", default=100, type=click.IntRange(1, 1000))
 @click.pass_context
 def task_list(ctx: click.Context, recipient: str | None, status: str | None, after_id: int, limit: int) -> None:
     """List a page of task metadata without envelopes."""
-    from agentbus.task_inbox import TaskInbox
+    from agentbus.task_inbox import TaskInboxReader
 
     try:
-        with TaskInbox(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
+        with TaskInboxReader(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
             rows = inbox.list_tasks(recipient=recipient, status=status, after_id=after_id, limit=limit)
         click.echo(json.dumps(rows))
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
@@ -1275,15 +1278,15 @@ def task_list(ctx: click.Context, recipient: str | None, status: str | None, aft
 
 
 @task_group.command("show")
-@click.argument("task_id", type=click.IntRange(min=1))
+@click.argument("task_id", type=click.IntRange(1, _SQLITE_INTEGER_MAX))
 @click.option("--show-envelope", is_flag=True, help="Include the full envelope, which may contain secrets.")
 @click.pass_context
 def task_show(ctx: click.Context, task_id: int, show_envelope: bool) -> None:
     """Show task details; the envelope is hidden unless explicitly requested."""
-    from agentbus.task_inbox import TaskInbox
+    from agentbus.task_inbox import TaskInboxReader
 
     try:
-        with TaskInbox(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
+        with TaskInboxReader(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
             row = inbox.task_details(task_id)
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
@@ -1295,7 +1298,7 @@ def task_show(ctx: click.Context, task_id: int, show_envelope: bool) -> None:
 
 
 @task_group.command("unstick")
-@click.argument("task_id", type=click.IntRange(min=1))
+@click.argument("task_id", type=click.IntRange(1, _SQLITE_INTEGER_MAX))
 @click.option("--reason", required=True)
 @click.option("--actor", required=True)
 @click.pass_context

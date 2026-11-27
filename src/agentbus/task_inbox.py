@@ -117,7 +117,76 @@ class Claim:
     inbox_path: str | None = None
 
 
-class TaskInbox:
+_TASK_COLUMNS = frozenset({
+    "task_id", "event_id", "recipient", "envelope_json", "status", "available_ms",
+    "owner", "lease_until_ms", "fence", "attempts",
+})
+_CURRENT_TASK_COLUMNS = _TASK_COLUMNS | {"consecutive_crashes", "consecutive_unknown", "delivered"}
+_AUDIT_COLUMNS = frozenset({"audit_id", "task_id", "at_ms", "actor", "operation", "detail_json"})
+_CURRENT_SCHEMA_VERSION = 5
+
+
+class _TaskInspection:
+    """Metadata queries shared by writable inboxes and read-only readers."""
+
+    _conn: sqlite3.Connection
+
+    def list_tasks(
+        self,
+        *,
+        recipient: str | None = None,
+        status: str | None = None,
+        after_id: int = 0,
+        limit: int = 100,
+    ) -> list[dict]:
+        """Inspect bounded task metadata without returning payload contents."""
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 1000
+        ):
+            raise ValueError("limit must be between 1 and 1000")
+        if isinstance(after_id, bool) or not isinstance(after_id, int) or after_id < 0:
+            raise ValueError("after_id must be a non-negative integer")
+        if status is not None and status not in {
+            "READY",
+            "CLAIMED",
+            "DONE",
+            "QUARANTINE",
+            "POISON_QUARANTINE",
+            "CANCELLED",
+        }:
+            raise ValueError("invalid task status")
+        clauses, args = ["task_id > ?"], [after_id]
+        if recipient is not None:
+            clauses.append("recipient = ?")
+            args.append(recipient)
+        if status is not None:
+            clauses.append("status = ?")
+            args.append(status)
+        args.append(limit)
+        rows = self._conn.execute(
+            "SELECT task_id,event_id,recipient,status,available_ms,owner,lease_until_ms,fence,attempts "
+            "FROM task_inbox WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY task_id LIMIT ?",
+            args,
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def task_details(self, task_id: int) -> dict | None:
+        """Return one task with its envelope for an authorized direct-mode caller."""
+        row = self._conn.execute(
+            "SELECT * FROM task_inbox WHERE task_id=?", (task_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["envelope"] = json.loads(result.pop("envelope_json"))
+        return result
+
+
+class TaskInbox(_TaskInspection):
     """A local SQLite inbox. One instance is confined to its calling thread."""
 
     def __init__(self, path: Path, *, workspace: Path | None = None, allow_unsafe_sqlite: bool = False) -> None:
@@ -248,32 +317,14 @@ class TaskInbox:
                     row["name"]
                     for row in self._conn.execute("PRAGMA table_info(task_inbox)")
                 }
-                if not {
-                    "task_id",
-                    "event_id",
-                    "recipient",
-                    "envelope_json",
-                    "status",
-                    "available_ms",
-                    "owner",
-                    "lease_until_ms",
-                    "fence",
-                    "attempts",
-                }.issubset(columns):
+                if not _TASK_COLUMNS.issubset(columns):
                     raise ValueError("incompatible inbox schema")
             if version in (2, 3, 4, 5):
                 audit_columns = {
                     row["name"]
                     for row in self._conn.execute("PRAGMA table_info(task_audit)")
                 }
-                if not {
-                    "audit_id",
-                    "task_id",
-                    "at_ms",
-                    "actor",
-                    "operation",
-                    "detail_json",
-                }.issubset(audit_columns):
+                if not _AUDIT_COLUMNS.issubset(audit_columns):
                     raise ValueError("incompatible inbox audit schema")
                 if version in (3, 4, 5):
                     if not {"consecutive_crashes", "consecutive_unknown"}.issubset(
@@ -944,60 +995,6 @@ class TaskInbox:
 
         return self._write(operation)
 
-    def list_tasks(
-        self,
-        *,
-        recipient: str | None = None,
-        status: str | None = None,
-        after_id: int = 0,
-        limit: int = 100,
-    ) -> list[dict]:
-        """Inspect bounded task metadata without returning payload contents."""
-        if (
-            isinstance(limit, bool)
-            or not isinstance(limit, int)
-            or not 1 <= limit <= 1000
-        ):
-            raise ValueError("limit must be between 1 and 1000")
-        if isinstance(after_id, bool) or not isinstance(after_id, int) or after_id < 0:
-            raise ValueError("after_id must be a non-negative integer")
-        if status is not None and status not in {
-            "READY",
-            "CLAIMED",
-            "DONE",
-            "QUARANTINE",
-            "POISON_QUARANTINE",
-            "CANCELLED",
-        }:
-            raise ValueError("invalid task status")
-        clauses, args = ["task_id > ?"], [after_id]
-        if recipient is not None:
-            clauses.append("recipient = ?")
-            args.append(recipient)
-        if status is not None:
-            clauses.append("status = ?")
-            args.append(status)
-        args.append(limit)
-        rows = self._conn.execute(
-            "SELECT task_id,event_id,recipient,status,available_ms,owner,lease_until_ms,fence,attempts "
-            "FROM task_inbox WHERE "
-            + " AND ".join(clauses)
-            + " ORDER BY task_id LIMIT ?",
-            args,
-        ).fetchall()
-        return [dict(row) for row in rows]
-
-    def task_details(self, task_id: int) -> dict | None:
-        """Return one task with its envelope for an authorized direct-mode caller."""
-        row = self._conn.execute(
-            "SELECT * FROM task_inbox WHERE task_id=?", (task_id,)
-        ).fetchone()
-        if row is None:
-            return None
-        result = dict(row)
-        result["envelope"] = json.loads(result.pop("envelope_json"))
-        return result
-
     def renew(self, claim: Claim, *, now_ms: int | None = None, lease_ms: int) -> bool:
         if (isinstance(lease_ms, bool) or not isinstance(lease_ms, int) or lease_ms <= 0
                 or (now_ms is not None and (isinstance(now_ms, bool) or not isinstance(now_ms, int)))):
@@ -1140,3 +1137,120 @@ class TaskInbox:
             return changed
 
         return self._write(operation)
+
+
+class TaskInboxReader(_TaskInspection):
+    """Inspect a current-schema inbox through a read-only SQLite connection.
+
+    Opening never creates, initializes, migrates, or recovers the inbox and
+    never creates lock files. ``immutable=1`` is deliberately not used: it
+    would hide committed transactions that are still only in the live WAL.
+    """
+
+    def __init__(self, path: Path, *, workspace: Path | None = None, allow_unsafe_sqlite: bool = False) -> None:
+        from agentbus.restore_lock import (
+            inbox_workspace,
+            inspect_restore_lock,
+            release_restore_lock,
+            require_inbox_workspace,
+        )
+        from agentbus.sqlite_safety import require_safe_sqlite
+
+        require_safe_sqlite(allow_unsafe_sqlite=allow_unsafe_sqlite)
+        path = Path(path)
+        if path.is_symlink():
+            raise ValueError("inbox must be a regular file without hard links")
+        path = path.parent.resolve() / path.name
+        self.path = path
+        if workspace is not None:
+            self.workspace: Path | None = Path(workspace).resolve()
+            require_inbox_workspace(path, self.workspace)
+        else:
+            self.workspace = inbox_workspace(path)
+        self._resources = ExitStack()
+        self._resource_finalizer = weakref.finalize(self, self._resources.close)
+        try:
+            if self.workspace is not None:
+                fd = inspect_restore_lock(self.workspace)
+                if fd is not None:
+                    self._resources.callback(release_restore_lock, fd)
+            self._check_sidecars(path)
+            self._check_header(path)
+            self._conn = sqlite3.connect(
+                f"{path.as_uri()}?mode=ro", uri=True, timeout=5.0, check_same_thread=False
+            )
+            self._resources.callback(self._conn.close)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA busy_timeout = 5000")
+            self._validate_schema()
+        except BaseException:
+            self.close()
+            raise
+
+    @staticmethod
+    def _check_sidecars(path: Path) -> None:
+        if os.name == "nt":
+            return
+        for suffix in ("-wal", "-shm"):
+            try:
+                info = os.lstat(str(path) + suffix)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                raise ValueError("inbox sidecar must be a regular file without hard links")
+
+    @staticmethod
+    def _check_header(path: Path) -> None:
+        # Refusing from the file header avoids opening SQLite at all, so a
+        # quiescent WAL database never gains reader-created -wal/-shm files.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("inbox must be a regular file without hard links")
+            if os.name != "nt" and info.st_mode & 0o077:
+                raise ValueError("inbox file permissions must be private")
+            header = os.read(fd, 100)
+        finally:
+            os.close(fd)
+        if not header:
+            raise ValueError("database has no initialized inbox schema")
+        if len(header) < 100 or not header.startswith(b"SQLite format 3\x00"):
+            raise ValueError("file is not a database with a supported inbox schema")
+        # Committed WAL frames can supersede page 1, so the header version is
+        # authoritative only when no WAL file exists.
+        if not os.path.lexists(str(path) + "-wal"):
+            _require_current_version(int.from_bytes(header[60:64], "big"), unrelated=None)
+
+    def _validate_schema(self) -> None:
+        version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        unrelated = version == 0 and bool(self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+        ).fetchone())
+        _require_current_version(version, unrelated=unrelated)
+        task_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(task_inbox)")}
+        audit_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(task_audit)")}
+        if not _CURRENT_TASK_COLUMNS <= task_columns or not _AUDIT_COLUMNS <= audit_columns:
+            raise ValueError("incompatible inbox schema: required columns are missing")
+
+    def close(self) -> None:
+        self._resource_finalizer()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
+
+
+def _require_current_version(version: int, *, unrelated: bool | None) -> None:
+    if version == 0:
+        if unrelated is False:
+            raise ValueError("database has no initialized inbox schema")
+        raise ValueError("unversioned database is not a supported inbox schema")
+    if 0 < version < _CURRENT_SCHEMA_VERSION:
+        raise ValueError(
+            f"inbox schema version {version} requires migration by a writable inbox command before inspection"
+        )
+    if version != _CURRENT_SCHEMA_VERSION:
+        raise ValueError("unsupported inbox schema version")
