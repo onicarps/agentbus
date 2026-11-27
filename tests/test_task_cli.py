@@ -335,7 +335,15 @@ def test_task_inspection_refuses_unsupported_inbox_without_mutation(tmp_path, ki
     assert "Traceback" not in result.stderr
     assert "inbox" in result.stderr and "schema" in result.stderr
     assert not isinstance(result.exception, (sqlite3.Error, OverflowError))
-    assert _tree(workspace) == before
+    after = _tree(workspace)
+    if journal_mode == "wal":
+        # Schema refusal follows SQLite's own read-only WAL open, which may add
+        # only its coordination sidecars; durable state and other files stay put.
+        assert {name: data for name, data in after.items() if name in before} == before
+        assert set(after) - set(before) <= {".agentbus/task_inbox.db-wal", ".agentbus/task_inbox.db-shm"}
+        assert after.get(".agentbus/task_inbox.db-wal", b"") == b""
+    else:
+        assert after == before
 
 
 def test_task_inspection_uses_read_only_connection_and_sees_live_wal(tmp_path, monkeypatch):
@@ -445,3 +453,123 @@ def test_task_identifiers_are_bounded_by_sqlite_integer_range(tmp_path, monkeypa
     else:
         assert result.exit_code == 1
         assert "not found" in result.stderr
+
+_LOCK_PROBE = """
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    print("blocked")
+else:
+    print("acquired")
+finally:
+    os.close(fd)
+"""
+
+
+def _external_lock_probe(path):
+    import subprocess
+
+    probe = subprocess.run(
+        [sys.executable, "-c", _LOCK_PROBE, str(path)], capture_output=True, text=True, timeout=30, check=True
+    )
+    return probe.stdout.strip()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX record-lock semantics")
+def test_task_inspection_preserves_same_process_sqlite_locks(tmp_path, monkeypatch):
+    from agentbus.task_inbox import TaskInboxReader
+
+    path = tmp_path / "inbox.db"
+    raw_opens = []
+    original_open = os.open
+
+    def tracking_open(target, *args, **kwargs):
+        if os.path.abspath(os.fspath(target)) == str(path):
+            raw_opens.append(target)
+        return original_open(target, *args, **kwargs)
+
+    with TaskInbox(path) as writer:
+        task_id = writer.enqueue(1, "worker", {"body": "live"})
+        assert writer._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        monkeypatch.setattr(os, "open", tracking_open)
+        assert _external_lock_probe(path) == "blocked"
+        with TaskInboxReader(path) as reader:
+            assert [row["task_id"] for row in reader.list_tasks()] == [task_id]
+            assert _external_lock_probe(path) == "blocked"
+        assert _external_lock_probe(path) == "blocked"
+        listing = _runner().invoke(main, ["task", "--inbox", str(path), "list"])
+        assert listing.exit_code == 0, listing.output
+        assert _external_lock_probe(path) == "blocked"
+        path.chmod(0o640)
+        with pytest.raises(ValueError, match="permissions must be private"):
+            TaskInboxReader(path)
+        path.chmod(0o600)
+        assert _external_lock_probe(path) == "blocked"
+        link = tmp_path / "inbox-link.db"
+        os.link(path, link)
+        with pytest.raises(ValueError, match="without hard links"):
+            TaskInboxReader(path)
+        link.unlink()
+        assert _external_lock_probe(path) == "blocked"
+        assert raw_opens == []
+        writer.enqueue(2, "worker", {"body": "after"})
+    assert _external_lock_probe(path) == "acquired"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires FIFOs")
+@pytest.mark.parametrize("target", ["inbox", "restore_lock"])
+@pytest.mark.parametrize("command", [["list"], ["show", "1"]])
+def test_task_inspection_refuses_fifo_without_blocking(tmp_path, target, command):
+    import subprocess
+
+    if target == "inbox":
+        path = tmp_path / "inbox.db"
+        os.mkfifo(path, 0o600)
+        expected = "inbox must be a regular file"
+    else:
+        path = tmp_path / "workspace" / ".agentbus" / "task_inbox.db"
+        with TaskInbox(path):
+            pass
+        lock = path.parent / "restore.lock"
+        lock.unlink()
+        os.mkfifo(lock, 0o600)
+        expected = "restore lock must be a regular file"
+    env = {key: value for key, value in os.environ.items() if key not in {"AGENTBUS_WORKSPACE", "PYTHONPATH"}}
+    result = subprocess.run(
+        [sys.executable, "-c", "from agentbus.cli import main; main()", "task", "--inbox", str(path)] + command,
+        capture_output=True, text=True, timeout=15, env=env, cwd=tmp_path,
+    )
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert expected in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ownership metadata")
+@pytest.mark.parametrize("kind", ["nonprivate", "hardlinked"])
+@pytest.mark.parametrize("command", [["list"], ["show", "1"]])
+def test_task_inspection_refuses_unsafe_inbox_metadata_without_opening(tmp_path, monkeypatch, kind, command):
+    from agentbus import task_inbox
+
+    workspace = tmp_path / "workspace"
+    path = workspace / ".agentbus" / "task_inbox.db"
+    with TaskInbox(path):
+        pass
+    if kind == "nonprivate":
+        path.chmod(0o644)
+        expected = "permissions must be private"
+    else:
+        os.link(path, workspace / "copy.db")
+        expected = "without hard links"
+    before = _tree(workspace)
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("unsafe inbox reached SQLite")
+
+    monkeypatch.setattr(task_inbox.sqlite3, "connect", refuse)
+    result = _runner().invoke(main, ["task", "--inbox", str(path)] + command)
+    assert result.exit_code == 1, result.output
+    assert expected in result.stderr
+    assert "Traceback" not in result.stderr
+    assert _tree(workspace) == before

@@ -1175,7 +1175,7 @@ class TaskInboxReader(_TaskInspection):
                 if fd is not None:
                     self._resources.callback(release_restore_lock, fd)
             self._check_sidecars(path)
-            self._check_header(path)
+            self._check_metadata(path)
             self._conn = sqlite3.connect(
                 f"{path.as_uri()}?mode=ro", uri=True, timeout=5.0, check_same_thread=False
             )
@@ -1200,30 +1200,25 @@ class TaskInboxReader(_TaskInspection):
                 raise ValueError("inbox sidecar must be a regular file without hard links")
 
     @staticmethod
-    def _check_header(path: Path) -> None:
-        # Refusing from the file header avoids opening SQLite at all, so a
-        # quiescent WAL database never gains reader-created -wal/-shm files.
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError("inbox must be a regular file without hard links")
-            if os.name != "nt" and info.st_mode & 0o077:
-                raise ValueError("inbox file permissions must be private")
-            header = os.read(fd, 100)
-        finally:
-            os.close(fd)
-        if not header:
+    def _check_metadata(path: Path) -> None:
+        # Metadata only: opening and closing any descriptor for the database
+        # inode would release POSIX record locks held by SQLite connections in
+        # this process, and a blocking open of a FIFO would never return.
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("inbox must be a regular file without hard links")
+        if os.name != "nt" and info.st_mode & 0o077:
+            raise ValueError("inbox file permissions must be private")
+        if info.st_size == 0:
             raise ValueError("database has no initialized inbox schema")
-        if len(header) < 100 or not header.startswith(b"SQLite format 3\x00"):
-            raise ValueError("file is not a database with a supported inbox schema")
-        # Committed WAL frames can supersede page 1, so the header version is
-        # authoritative only when no WAL file exists.
-        if not os.path.lexists(str(path) + "-wal"):
-            _require_current_version(int.from_bytes(header[60:64], "big"), unrelated=None)
 
     def _validate_schema(self) -> None:
-        version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        try:
+            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        except sqlite3.DatabaseError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB:
+                raise
+            raise ValueError("file is not a database with a supported inbox schema") from exc
         unrelated = version == 0 and bool(self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
         ).fetchone())

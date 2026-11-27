@@ -279,7 +279,8 @@ def inspect_restore_lock(workspace: Path) -> int | None:
     refuse_unresolved()
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(state / "restore.lock", os.O_RDONLY | nofollow)
+        # O_NONBLOCK keeps a FIFO from blocking the open before fstat rejects it.
+        fd = os.open(state / "restore.lock", os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | nofollow)
     except FileNotFoundError:
         return None
     except OSError as exc:
