@@ -233,6 +233,28 @@ def _ensure_pending_timeouts(connection: sqlite3.Connection) -> None:
         raise
 
 
+def _require_delivered_bindings(connection: sqlite3.Connection) -> None:
+    """Refuse legacy delivered receipts that no source-timeout path can reach.
+
+    Only a recorded destination is trustworthy; the recipient alone does not
+    identify which inbox holds the delivered task.
+    """
+    bound = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_destinations'"
+    ).fetchone()
+    unbound = connection.execute(
+        "SELECT 1 FROM inbox_outbox o WHERE o.state='DELIVERED'"
+        + (" AND NOT EXISTS(SELECT 1 FROM inbox_outbox_destinations d "
+           "WHERE d.event_id=o.event_id AND d.recipient=o.recipient)" if bound else "")
+        + " LIMIT 1"
+    ).fetchone()
+    if unbound:
+        raise ValueError(
+            "legacy delivered receipts lack a destination binding; "
+            "explicit archival or binding is required before migration"
+        )
+
+
 def install_capture(
     connection: sqlite3.Connection, routes: Iterable[tuple[str, str]]
 ) -> None:
@@ -324,6 +346,7 @@ def _install_capture_locked(connection: sqlite3.Connection, items: list[tuple[st
         if version is not None and version[0] == 1:
             connection.execute("INSERT INTO inbox_outbox SELECT * FROM inbox_outbox_v1")
             connection.execute("DROP TABLE inbox_outbox_v1")
+            _require_delivered_bindings(connection)
             connection.execute(
                 "UPDATE inbox_capture_meta SET version=2 WHERE singleton=1"
             )

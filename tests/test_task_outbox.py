@@ -1978,3 +1978,127 @@ def test_detached_retained_timeout_bypasses_blocked_recipient(tmp_path):
         with TaskInbox(path) as inbox:
             assert inbox._conn.execute("SELECT status FROM task_inbox WHERE event_id=2").fetchone()[0] == "CANCELLED"
         assert store._conn.execute("SELECT state FROM inbox_outbox WHERE event_id=1").fetchone()[0] == "PENDING"
+
+
+def _schema_snapshot(conn):
+    return sorted(tuple(row) for row in conn.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"))
+
+
+def _legacy_delivered_capture(store, *, bound: bool):
+    conn = store._conn
+    install_capture(conn, [("codex", "agy")])
+    event = publish(store, "legacy delivered")
+    if bound:
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(?,?,?)", (event.event_id, "codex", "/inbox"))
+    conn.execute("UPDATE inbox_outbox SET state='DELIVERED',envelope_json=NULL,envelope_digest='digest' "
+                 "WHERE event_id=?", (event.event_id,))
+    conn.execute("UPDATE inbox_capture_meta SET version=1")
+    conn.commit()
+    return event
+
+
+def test_v1_migration_rejects_unbound_delivered_receipt_atomically(tmp_path):
+    with EventStore(tmp_path, auto_prune=False) as store:
+        conn = store._conn
+        event = _legacy_delivered_capture(store, bound=False)
+        schema = _schema_snapshot(conn)
+        receipts = [tuple(row) for row in conn.execute("SELECT * FROM inbox_outbox")]
+        with pytest.raises(ValueError, match="destination binding"):
+            install_capture(conn, [("codex", "agy")])
+        assert not conn.in_transaction
+        assert conn.execute("SELECT version FROM inbox_capture_meta").fetchone()[0] == 1
+        assert _schema_snapshot(conn) == schema
+        assert [tuple(row) for row in conn.execute("SELECT * FROM inbox_outbox")] == receipts
+        assert receipts[0][0] == event.event_id and receipts[0][-1] == "DELIVERED"
+        assert conn.execute("SELECT count(*) FROM inbox_outbox_destinations").fetchone()[0] == 0
+
+
+def test_v1_migration_rejects_delivered_receipt_without_destination_schema(tmp_path):
+    with EventStore(tmp_path, auto_prune=False) as store:
+        conn = store._conn
+        _legacy_delivered_capture(store, bound=False)
+        conn.execute("DROP TABLE inbox_outbox_destinations")
+        conn.commit()
+        schema = _schema_snapshot(conn)
+        with pytest.raises(ValueError, match="destination binding"):
+            install_capture(conn, [("codex", "agy")])
+        assert conn.execute("SELECT version FROM inbox_capture_meta").fetchone()[0] == 1
+        assert _schema_snapshot(conn) == schema
+
+
+def test_v1_migration_keeps_bound_delivered_receipt_timeout_capable(tmp_path):
+    with EventStore(tmp_path, auto_prune=False) as store:
+        conn = store._conn
+        event = _legacy_delivered_capture(store, bound=True)
+        install_capture(conn, [("codex", "agy")])
+        assert conn.execute("SELECT version FROM inbox_capture_meta").fetchone()[0] == 2
+        assert conn.execute(
+            "SELECT count(*) FROM inbox_outbox o LEFT JOIN inbox_outbox_destinations d "
+            "USING(event_id,recipient) WHERE o.state='DELIVERED' AND d.event_id IS NULL"
+        ).fetchone()[0] == 0
+        conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event.event_id,))
+        assert tuple(conn.execute("SELECT event_id,inbox_path FROM inbox_outbox_timeout_delivered").fetchone()) == (
+            event.event_id, "/inbox")
+
+
+def _routed_task(store, tmp_path, path):
+    install_capture(store._conn, [("codex", "agy")])
+    event = publish(store, "routed")
+    assert route_pending(store._conn, path, workspace=tmp_path) == 1
+    return event
+
+
+@pytest.mark.parametrize("binding", ["absent", "absent_schema", "mismatched"])
+def test_timed_out_source_without_matching_binding_cannot_be_claimed(tmp_path, binding):
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        conn = store._conn
+        event = _routed_task(store, tmp_path, path)
+        if binding == "absent":
+            conn.execute("DELETE FROM inbox_outbox_destinations")
+        elif binding == "absent_schema":
+            conn.execute("DROP TRIGGER inbox_timeout_delivered_capture")
+            conn.execute("DROP TRIGGER inbox_timeout_delivered_ack")
+            conn.execute("DROP TABLE inbox_outbox_destinations")
+        else:
+            conn.execute("UPDATE inbox_outbox_destinations SET inbox_path=?", (str(tmp_path / "other.db"),))
+        conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event.event_id,))
+        conn.commit()
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            assert inbox.claim("codex", "worker") is None
+            assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == "CANCELLED"
+            assert inbox._conn.execute(
+                "SELECT count(*) FROM task_audit WHERE operation='claim_timeout_cancelled'").fetchone()[0] == 1
+
+
+def test_bound_and_standalone_claims_keep_source_timeout_behavior(tmp_path):
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        conn = store._conn
+        event = _routed_task(store, tmp_path, path)
+        unrelated = store.publish(topic="test/other", producer_id="agy", schema_version="1.0",
+                                  payload={}, skip_rbac=True, skip_intercept=True)[0]
+        conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (unrelated.event_id,))
+        conn.commit()
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            # Recipient alone is not routing evidence: a standalone task whose
+            # id matches an unrouted timed-out event keeps its behavior.
+            inbox.enqueue(unrelated.event_id, "codex", {"standalone": True})
+            inbox.enqueue(999_999, "codex", {"standalone": True})
+            claims = [inbox.claim("codex", "worker") for _ in range(3)]
+            assert [claim.event_id for claim in claims] == [event.event_id, unrelated.event_id, 999_999]
+    with TaskInbox(tmp_path / "plain.db") as standalone:
+        standalone.enqueue(event.event_id, "codex", {})
+        assert standalone.claim("codex", "worker").event_id == event.event_id
+
+
+def test_bound_timed_out_source_is_cancelled_at_claim(tmp_path):
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        event = _routed_task(store, tmp_path, path)
+        store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event.event_id,))
+        store._conn.commit()
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            assert inbox.claim("codex", "worker") is None
+            assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == "CANCELLED"

@@ -866,23 +866,43 @@ class TaskInbox:
         with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as source:
             tables = {row[0] for row in source.execute(
                 "SELECT name FROM sqlite_master WHERE name IN "
-                "('inbox_outbox_destinations','inbox_outbox_terminal')"
+                "('inbox_outbox','inbox_outbox_destinations','inbox_outbox_terminal')"
             )}
-            if "inbox_outbox_destinations" not in tables:
-                return False, None
             terminal = ("EXISTS(SELECT 1 FROM inbox_outbox_terminal t "
                         "WHERE t.event_id=d.event_id AND t.recipient=d.recipient)"
                         if "inbox_outbox_terminal" in tables else "0")
+            if "inbox_outbox_destinations" in tables:
+                row = source.execute(
+                    f"SELECT {terminal} OR e.status='TIMEOUT_FAILED', "
+                    "CASE WHEN e.sla_cleared=0 THEN julianday(e.sla_deadline) END "
+                    "FROM inbox_outbox_destinations d LEFT JOIN events e ON e.event_id=d.event_id "
+                    "WHERE d.event_id=? AND d.recipient=? AND d.inbox_path=?",
+                    (event_id, recipient, str(self.path)),
+                ).fetchone()
+                # The caller compares the observed deadline with its final effective
+                # clock, after the source read and serialized high-water refresh.
+                if row is not None:
+                    return bool(row[0]), row[1]
+            # A captured receipt without this inbox's binding (legacy, damaged,
+            # or bound elsewhere) cannot reach delivered-timeout cancellation,
+            # so judge it from the source event itself. Only capture evidence
+            # for this exact event and recipient marks a task source-backed.
+            key = {"event": event_id, "recipient": recipient}
+            evidence = [f"EXISTS(SELECT 1 FROM {table} WHERE event_id=:event AND recipient=:recipient)"
+                        for table in ("inbox_outbox", "inbox_outbox_destinations",
+                                      "inbox_outbox_terminal") if table in tables]
+            if not evidence or not source.execute(
+                "SELECT " + " OR ".join(evidence), key
+            ).fetchone()[0]:
+                return False, None
             row = source.execute(
-                f"SELECT {terminal} OR e.status='TIMEOUT_FAILED', "
+                "SELECT " + terminal.replace("d.event_id", ":event").replace("d.recipient", ":recipient")
+                + " OR COALESCE(e.status='TIMEOUT_FAILED',0), "
                 "CASE WHEN e.sla_cleared=0 THEN julianday(e.sla_deadline) END "
-                "FROM inbox_outbox_destinations d LEFT JOIN events e ON e.event_id=d.event_id "
-                "WHERE d.event_id=? AND d.recipient=? AND d.inbox_path=?",
-                (event_id, recipient, str(self.path)),
+                "FROM (SELECT :event AS event_id) k LEFT JOIN events e ON e.event_id=k.event_id",
+                key,
             ).fetchone()
-            # The caller compares the observed deadline with its final effective
-            # clock, after the source read and serialized high-water refresh.
-            return (bool(row[0]), row[1]) if row is not None else (False, None)
+            return bool(row[0]), row[1]
 
     def cancel_source_timeout(self, event_id: int, recipient: str) -> None:
         """Reconcile a terminal source without touching a worker's lease."""
