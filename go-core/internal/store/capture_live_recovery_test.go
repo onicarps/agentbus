@@ -54,7 +54,7 @@ CREATE TRIGGER capture AFTER INSERT ON events BEGIN INSERT INTO captured VALUES(
 			if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&journal); err != nil || journal != "delete" {
 				t.Fatalf("recovered mode %q: %v", journal, err)
 			}
-			if err := s.db.QueryRow(`PRAGMA synchronous`).Scan(&synchronous); err != nil || synchronous < 2 {
+			if err := s.db.QueryRow(`PRAGMA synchronous`).Scan(&synchronous); err != nil || synchronous < 3 {
 				t.Fatalf("recovered sync %d: %v", synchronous, err)
 			}
 			for _, table := range []string{"events", "captured"} {

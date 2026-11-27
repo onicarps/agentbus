@@ -99,8 +99,12 @@ func (ls *LeaseStore) reconcileLegacyResources(target string) error {
 	if target != "" {
 		suffix = strings.TrimPrefix(target, ls.workspace)
 	}
-	if target != "" && len(suffix) >= 20 {
-		tail := suffix[len(suffix)-20:]
+	runes := []rune(suffix)
+	tail := ""
+	if len(runes) >= 20 {
+		tail = string(runes[len(runes)-20:])
+	}
+	if target != "" && len(runes) >= 20 {
 		var hasCandidate int
 		if err := ls.db.QueryRow(`
 SELECT EXISTS(
@@ -126,8 +130,7 @@ SELECT EXISTS(
 		return err
 	}
 	var raw string
-	if target != "" && len(suffix) >= 20 {
-		tail := suffix[len(suffix)-20:]
+	if target != "" && len(runes) >= 20 {
 		if err := tx.QueryRow(`SELECT json_group_array(resource) FROM (
   SELECT resource FROM leases WHERE length(resource) >= 20 AND substr(resource, -20) = ? AND resource != ?
   UNION
@@ -146,6 +149,9 @@ SELECT EXISTS(
 	}
 	resolvedPaths := make(map[string]string)
 	for _, resource := range resources {
+		if target != "" && !strings.HasSuffix(resource, suffix) {
+			continue
+		}
 		if strings.Count(resource, marker) == 1 && strings.HasPrefix(resource, ls.workspace+marker) {
 			continue
 		}

@@ -144,10 +144,18 @@ func TestInitializationLockRetryAndContext(t *testing.T) {
 		default:
 		}
 	}
-	defer func() { onInitLockContention = nil }()
 	result := make(chan error, 1)
+	contenderCtx, cancelContender := context.WithCancel(context.Background())
+	joined := false
+	defer func() {
+		cancelContender()
+		if !joined {
+			<-result
+		}
+		onInitLockContention = nil
+	}()
 	go func() {
-		release, err := acquireInitLock(context.Background(), dir)
+		release, err := acquireInitLock(contenderCtx, dir)
 		if err == nil {
 			release()
 		}
@@ -162,6 +170,7 @@ func TestInitializationLockRetryAndContext(t *testing.T) {
 	unlock = nil
 	select {
 	case err := <-result:
+		joined = true
 		if err != nil {
 			t.Fatal(err)
 		}

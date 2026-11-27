@@ -365,6 +365,7 @@ func TestReviewWebhookOnlySettledReceiptsAllowPeer(t *testing.T) {
 				t.Fatalf("webhook requests=%d, want %d", got, expected)
 			}
 			b := reviewService(t, ws, "b", "unused", []OnTaskAction{})
+			b.cfg.WakeMode, b.cfg.WebhookUrl = "webhook", server.URL
 			if _, err := b.Once(); err != nil {
 				t.Fatal(err)
 			}

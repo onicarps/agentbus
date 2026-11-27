@@ -940,3 +940,20 @@ restored event head. Runner budgets append durable incremental charges and
 periodically compact them into a sequenced snapshot, retaining per-event
 identities for replay after restore. Candidate-wide checks and CodeRabbit
 reviews remain separate gates.
+
+### Event 64519 partial checkpoint
+
+Codex addressed typed nil and defined byte-slice argument snapshots, wake path
+normalization, generic exec diagnostics, Unicode and full-suffix lease filtering,
+partial budget WAL preservation and repair, batch-aborting reload errors, wait
+cursor handling, topic-specific visibility barriers, synced terminal transitions,
+mailbox entry checks and filename encoding, streamer unlock, and several review
+test weaknesses. This checkpoint is incomplete: later snapshot ordering in
+`writeWake`, early restore canonicalization, legacy budget duplicate-ACK policy,
+and remaining review and regression coverage still require work. Do not treat
+this checkpoint as the requested final polish or release authorization.
+
+The current partial checkpoint ran 137 selected Python tests under SQLite
+3.51.3 with the Go worker required, the full Go race suite, Windows cross-vet,
+Ruff 0.15.15, and the diff whitespace check. The worker binary was rebuilt.
+The wider review and full set of directed changes remain open.

@@ -44,14 +44,18 @@ def test_wait_tick_continues_pages_and_stops_at_barrier(tmp_path, monkeypatch):
     wait = waits.create(runner_id="runner", producer_id="alice", chain_key="1",
                         origin_event_id=1, predicate=WaitPredicate(topic="a", from_any=["bob"]))
     calls = []
+    barrier_active = True
 
     class Store:
         def poll(self, topic, *, since_id, limit):
             calls.append(since_id)
             if since_id == 1:
                 return {"events": [], "latest_id": 500, "has_more": True}
-            return {"events": [{"event_id": 503, "topic": "a", "producer_id": "bob", "payload": {}}],
-                    "latest_id": 503, "has_more": False, "visibility_barrier": 502}
+            if barrier_active:
+                return {"events": [{"event_id": 503, "topic": "a", "producer_id": "bob", "payload": {}}],
+                        "latest_id": 503, "has_more": False, "visibility_barrier": 502}
+            return {"events": [{"event_id": 502, "topic": "a", "producer_id": "bob", "payload": {}}],
+                    "latest_id": 502, "has_more": False}
 
     matched = []
     monkeypatch.setattr(wait_tick, "fulfill_wait", lambda *a, **kw: matched.append(kw["fulfilled_by"]) or {})
@@ -61,8 +65,13 @@ def test_wait_tick_continues_pages_and_stops_at_barrier(tmp_path, monkeypatch):
     assert calls == [1, 500]
     assert matched == []
     assert waits.load(wait.wait_id).status == "pending"
+    assert waits.load(wait.wait_id).scan_cursor < 502
+    barrier_active = False
+    wait_tick.tick_waits(tmp_path, Store(), waits=waits)
+    assert matched == [502]
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO unavailable")
 def test_legacy_fifo_does_not_block_intake(tmp_path):
     from agentbus.runner.intake import read_file_intake
 

@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"testing"
 
@@ -148,8 +147,18 @@ func TestWebhookTakeoverAlignsHeaderWithBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.WriteFile(filepath.Join(ws, ".agentbus/dead-letter"), []byte("blocked"), 0o600)
-	_, _ = a.Once()
-	_, _ = a.store.DB().Exec("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'")
+	if _, err := a.Once(); err == nil {
+		t.Fatal("first delivery should remain unsettled")
+	}
+	mu.Lock()
+	firstAttempts := len(headers)
+	mu.Unlock()
+	if firstAttempts != webhookMaxTries {
+		t.Fatalf("first worker made %d attempts", firstAttempts)
+	}
+	if _, err := a.store.DB().Exec("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'"); err != nil {
+		t.Fatal(err)
+	}
 	b := reviewService(t, ws, "b", "unused", []OnTaskAction{})
 	b.cfg.WakeMode, b.cfg.WebhookUrl = "webhook", server.URL
 	if _, err := b.Once(); err != nil {
@@ -157,6 +166,9 @@ func TestWebhookTakeoverAlignsHeaderWithBody(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	if len(headers) != firstAttempts+1 {
+		t.Fatalf("unexpected webhook attempts: %v", headers)
+	}
 	for i := range headers {
 		if headers[i] != bodyIDs[i] {
 			t.Fatalf("attempt %d header=%q body=%q mismatch", i, headers[i], bodyIDs[i])
@@ -164,15 +176,15 @@ func TestWebhookTakeoverAlignsHeaderWithBody(t *testing.T) {
 	}
 }
 
-func TestExecErrorRetainsSanitizedDiagnostic(t *testing.T) {
+func TestExecErrorOmitsCommandDetails(t *testing.T) {
 	ws := t.TempDir()
 	s := reviewService(t, ws, "a", "wake", []OnTaskAction{{
 		Exec: &ExecAction{Command: []string{"/nonexistent-agentbus-test-binary"}},
 	}})
 	ev := reviewEvent(t, s)
 	_, err := Dispatch(s.cfg, ws, ev)
-	if err == nil || !strings.Contains(err.Error(), "exec action 0 failed:") {
-		t.Fatalf("expected sanitized exec cause diagnostic, got %v", err)
+	if err == nil || err.Error() != "exec action 0 failed" {
+		t.Fatalf("expected generic exec diagnostic, got %v", err)
 	}
 }
 

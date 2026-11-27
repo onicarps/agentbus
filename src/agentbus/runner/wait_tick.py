@@ -75,7 +75,7 @@ def deliver_resume_intake(
     producer = wait.producer_id
     if hint.get("runtime") is not None:
         validate_runtime(hint["runtime"])
-    else:
+    elif hint.get("explicit_wake_file") is not True:
         validate_runtime(producer)
     wake_body = {
         "event_id": resume_event_id,
@@ -415,6 +415,7 @@ def tick_waits(
     scan_topics = topics or sorted({w.predicate.topic or "okf/handoff" for w in pending})
     candidates: list[dict[str, Any]] = []
     topic_end: dict[str, int] = {}
+    topic_ceiling: dict[str, int] = {}
     cursor_ceiling: int | None = None
     cursor_blocked = False
     for topic in scan_topics:
@@ -433,6 +434,7 @@ def tick_waits(
         barrier = polled.get("visibility_barrier")
         if barrier is not None:
             ceiling = int(barrier) - 1
+            topic_ceiling[topic] = ceiling
             cursor_ceiling = ceiling if cursor_ceiling is None else min(cursor_ceiling, ceiling)
         topic_end[topic] = max(since, int(polled.get("latest_id", since)))
         for raw in polled.get("events") or []:
@@ -449,8 +451,8 @@ def tick_waits(
         if topic not in topic_end or wait_store.is_expired(wait, now=clock):
             continue
         end = topic_end[topic]
-        if cursor_ceiling is not None:
-            end = min(end, cursor_ceiling)
+        if topic in topic_ceiling:
+            end = min(end, topic_ceiling[topic])
         for ev in candidates:
             eid = int(ev.get("event_id") or 0)
             if eid > end or eid <= max(wait.scan_from_event_id, wait.scan_cursor):
@@ -469,6 +471,9 @@ def tick_waits(
             else:
                 if outcome:
                     results.append(outcome)
+                else:
+                    end = min(end, eid - 1)
+                    cursor_blocked = True
             break
         wait_store.advance_scan_cursor(wait.wait_id, end)
 

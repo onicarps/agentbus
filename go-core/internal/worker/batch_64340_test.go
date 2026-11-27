@@ -56,8 +56,8 @@ func TestPublicDispatchConcurrentSingleExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	errs <- <-secondDone
-	close(errs)
-	for err := range errs {
+	for i := 0; i < 2; i++ {
+		err := <-errs
 		if err != nil {
 			t.Fatal(err)
 		}

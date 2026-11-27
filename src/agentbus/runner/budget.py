@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from agentbus.wake_mailbox import sync_directory, write_synced_json
+
+
+class BudgetReloadError(RuntimeError):
+    """An ambiguous ledger write could not be safely reloaded."""
 
 
 class ChainBudget:
@@ -65,11 +70,24 @@ class ChainBudget:
     def _replay_wal(self) -> None:
         if not self._wal_path.exists():
             return
-        with self._wal_path.open("rb") as stream:
-            for line in stream:
+        with self._wal_path.open("r+b") as stream:
+            while True:
+                offset = stream.tell()
+                line = stream.readline()
+                if not line:
+                    break
+                if not line.endswith(b"\n"):
+                    fd, _name = tempfile.mkstemp(prefix=self._wal_path.name + ".damaged-", dir=self._wal_path.parent)
+                    with os.fdopen(fd, "wb") as damaged:
+                        damaged.write(line)
+                        damaged.flush()
+                        os.fsync(damaged.fileno())
+                    sync_directory(self._wal_path.parent)
+                    stream.truncate(offset)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    break
                 try:
-                    if not line.endswith(b"\n"):
-                        raise ValueError("incomplete ledger entry")
                     entry = json.loads(line)
                     seq, chain, count, event = (entry[k] for k in ("seq", "chain", "count", "event"))
                     if (type(seq) is not int or seq <= 0 or not isinstance(chain, str)
@@ -103,7 +121,10 @@ class ChainBudget:
             sync_directory(self._wal_path.parent)
         except BaseException:
             # An ambiguous write must be reloaded before any further charge.
-            self._load()
+            try:
+                self._load()
+            except Exception as reload_error:
+                raise BudgetReloadError("cannot reload runner budget after ambiguous write") from reload_error
             raise
         self._sequence += 1
         self._wal_entries += 1

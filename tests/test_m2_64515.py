@@ -29,13 +29,16 @@ def test_budget_incremental_compaction_and_replay(tmp_path):
     assert restored.record("chain", event_id=502) == 502
 
 
-def test_incomplete_budget_ledger_is_rejected(tmp_path):
+def test_incomplete_budget_ledger_is_preserved_and_repaired(tmp_path):
     path = tmp_path / "budget.json"
     budget = ChainBudget(path, 10, strict=True)
     budget.record("a", event_id=1)
     path.with_name(path.name + ".events.jsonl").write_text('{"seq":')
-    with pytest.raises(ValueError, match="incremental ledger"):
-        ChainBudget(path, 10, strict=True)
+    restored = ChainBudget(path, 10, strict=True)
+    wal = path.with_name(path.name + ".events.jsonl")
+    assert wal.read_bytes() == b""
+    assert [p.read_bytes() for p in tmp_path.glob("*.damaged-*")] == [b'{"seq":']
+    assert restored.record("a", event_id=2) == 2
 
 
 def test_wait_retry_cursor_stops_before_unclaimed_match(tmp_path, monkeypatch):
@@ -117,3 +120,63 @@ def test_budget_retry_after_ambiguous_append_is_idempotent(tmp_path, monkeypatch
         budget.record("a", event_id=2)
     assert budget.record("a", event_id=2) == 2
     assert ChainBudget(path, 10, strict=True).record("a", event_id=2) == 2
+
+
+def test_unavailable_wait_claim_keeps_match_retryable(tmp_path, monkeypatch):
+    from agentbus.runner import wait_tick
+
+    waits = WaitStore(tmp_path)
+    wait = waits.create(runner_id="runner", producer_id="alice", chain_key="1",
+                        origin_event_id=1, predicate=WaitPredicate(topic="a", from_any=["bob"]))
+
+    class Store:
+        def poll(self, topic, *, since_id, limit):
+            return {"events": [{"event_id": 10, "topic": "a", "producer_id": "bob",
+                                "payload": {"from": "bob"}}], "latest_id": 20}
+
+    monkeypatch.setattr(wait_tick, "fulfill_wait", lambda *args, **kwargs: None)
+    tick_waits(tmp_path, Store(), waits=waits)
+    assert waits.load(wait.wait_id).scan_cursor == 9
+
+
+def test_wait_barrier_applies_only_to_its_topic(tmp_path, monkeypatch):
+    from agentbus.runner import wait_tick
+
+    waits = WaitStore(tmp_path)
+    waits.create(runner_id="runner", producer_id="alice", chain_key="1",
+                 origin_event_id=1, predicate=WaitPredicate(topic="a"))
+    other = waits.create(runner_id="runner", producer_id="alice", chain_key="2",
+                         origin_event_id=1, predicate=WaitPredicate(topic="b", from_any=["bob"]))
+
+    class Store:
+        def poll(self, topic, *, since_id, limit):
+            if topic == "a":
+                return {"events": [], "latest_id": 5, "visibility_barrier": 6}
+            return {"events": [{"event_id": 10, "topic": "b", "producer_id": "bob",
+                                "payload": {"from": "bob"}}], "latest_id": 10}
+
+    matched = []
+    monkeypatch.setattr(wait_tick, "fulfill_wait",
+                        lambda *args, **kwargs: matched.append(kwargs["fulfilled_by"]) or {"ok": True})
+    tick_waits(tmp_path, Store(), waits=waits)
+    assert matched == [10]
+    assert waits.load(other.wait_id).scan_cursor == 10
+
+
+def test_budget_reload_error_aborts_candidate_batch(tmp_path, monkeypatch):
+    from agentbus.runner.budget import BudgetReloadError
+
+    path = tmp_path / "budget.json"
+    budget = ChainBudget(path, 10, strict=True)
+    budget.record("a", event_id=1)
+
+    def broken_sync(_path):
+        raise OSError("ambiguous write")
+
+    def broken_load():
+        raise ValueError("corrupt ledger")
+
+    monkeypatch.setattr("agentbus.runner.budget.sync_directory", broken_sync)
+    monkeypatch.setattr(budget, "_load", broken_load)
+    with pytest.raises(BudgetReloadError, match="cannot reload"):
+        budget.record("a", event_id=2)

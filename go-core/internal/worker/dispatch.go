@@ -368,7 +368,7 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 					continue
 				}
 				if err := runExec(workspace, action.Exec, ev); err != nil {
-					progress.ExecError = sanitizeExecError(index, err)
+					progress.ExecError = fmt.Sprintf("exec action %d failed", index)
 				} else {
 					progress.Executed[key] = true
 				}

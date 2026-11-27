@@ -86,11 +86,16 @@ func cloneRowArgDepth(arg any, depth int) any {
 		return copyOfB
 	}
 	rv := reflect.ValueOf(arg)
+	if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 && !rv.IsNil() {
+		cloned := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		reflect.Copy(cloned, rv)
+		return cloned.Interface()
+	}
 	if rv.Kind() != reflect.Pointer {
 		return arg
 	}
 	if rv.IsNil() {
-		return nil
+		return arg
 	}
 	elem := rv.Elem()
 	cloned := cloneRowArgDepth(elem.Interface(), depth+1)

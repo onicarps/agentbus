@@ -94,7 +94,11 @@ func TestServingProcessRecoversCaptureWithoutRestart(t *testing.T) {
 				t.Fatal("server did not initialize")
 			}
 			path := filepath.Join(workspace, ".agentbus", "events.db")
-			dsn := (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+			uriPath := filepath.ToSlash(path)
+			if !strings.HasPrefix(uriPath, "/") {
+				uriPath = "/" + uriPath
+			}
+			dsn := (&url.URL{Scheme: "file", Path: uriPath}).String()
 			installer, err := sql.Open("sqlite", dsn)
 			if err != nil {
 				t.Fatal(err)

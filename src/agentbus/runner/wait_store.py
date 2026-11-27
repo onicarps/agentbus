@@ -213,7 +213,7 @@ class WaitRegistration:
             scan_from = 0
         try:
             scan_cursor = max(0, int(data.get("scan_cursor") or 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             scan_cursor = 0
         try:
             resume_eid = data.get("resume_event_id")
@@ -688,7 +688,7 @@ class WaitStore:
             wait.status = status
             if fulfilled_by is not None:
                 wait.fulfilled_by = int(fulfilled_by)
-            self.save(wait)
+            write_synced_json(self.path_for(wait.wait_id), wait.to_dict())
         return wait
 
     def is_expired(self, wait: WaitRegistration, *, now: datetime | None = None) -> bool:

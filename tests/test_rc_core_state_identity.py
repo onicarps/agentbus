@@ -322,13 +322,16 @@ def test_windows_identity_regular_file_is_read_through_validated_handle(tmp_path
     target = tmp_path / ".agentbus" / "workspace_id"
     kernel = _FakeKernel()
     converted = []
+    descriptor_source = tmp_path / "descriptor-identity"
+    descriptor_source.write_text(value)
+    target.write_text("12345678-1234-4234-8234-123456789abc")
 
     def osfhandle(handle):
         # Every validation call must precede the transfer of handle ownership.
         assert [call[0] for call in kernel.calls] == [
             "CreateFileW", "GetFileType", "GetFileInformationByHandle"]
         converted.append(handle)
-        return os.open(target, os.O_RDONLY)
+        return os.open(descriptor_source, os.O_RDONLY)
 
     _install_fake_windows(monkeypatch, kernel, osfhandle)
     monkeypatch.setattr(wi, "sys", types.SimpleNamespace(platform="win32"))

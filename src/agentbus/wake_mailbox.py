@@ -123,6 +123,8 @@ def enqueue_wake(path: Path, body: dict[str, Any], *, workspace: Path | None = N
         try:
             os.link(temporary, destination)
         except FileExistsError:
+            if not stat.S_ISREG(destination.lstat().st_mode):
+                raise ValueError(f"unsafe wake mailbox entry {destination}")
             if _event_id(json.loads(destination.read_text(encoding="utf-8"), parse_constant=reject_json_constant)) != eid:
                 raise ValueError(f"corrupt wake mailbox entry {destination}")
         sync_directory(directory)
@@ -319,4 +321,4 @@ def _sync_quarantine(path: Path) -> None:
 
 def _quarantine_marker(path: Path, entry: Path) -> Path:
     directory = Path(str(path) + ".quarantine.synced")
-    return directory / (hashlib.sha256(entry.name.encode("utf-8")).hexdigest() + ".json")
+    return directory / (hashlib.sha256(os.fsencode(entry.name)).hexdigest() + ".json")

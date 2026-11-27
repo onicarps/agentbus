@@ -249,7 +249,7 @@ def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
     """Explicit offline adoption of a verified signed UUID, never a cursor reset."""
     from agentbus.identity import load_trust_state
     from agentbus.posthog import Cursor
-    from agentbus.restore_lock import _lock, acquire_exclusive_restore_lock, release_restore_lock
+    from agentbus.restore_lock import _lock, _unlock, acquire_exclusive_restore_lock, release_restore_lock
     from agentbus.state_directory import require_state_directory
     from agentbus.task_backup import _fsync_directory
     from agentbus.wake_mailbox import write_synced_json
@@ -260,6 +260,7 @@ def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
     require_state_directory(workspace)
     fd = acquire_exclusive_restore_lock(workspace)
     streamer_fd = None
+    streamer_locked = False
     try:
         state = workspace / ".agentbus"
         streamer_fd = os.open(state / "posthog_streamer.pid",
@@ -268,6 +269,7 @@ def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("unsafe PostHog streamer lock")
         _lock(streamer_fd, exclusive=True)
+        streamer_locked = True
         trust = load_trust_state(workspace)
         if trust.workspace_id != expected_signed_id:
             raise ValueError("expected signed workspace identity does not match verified trust state")
@@ -336,9 +338,15 @@ def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
         return {"workspace_id": expected_signed_id, "legacy_workspace_id": expected_legacy_id,
                 "cursor_preserved": True, "audit": str(audit)}
     finally:
-        if streamer_fd is not None:
-            os.close(streamer_fd)
-        release_restore_lock(fd)
+        try:
+            if streamer_fd is not None:
+                try:
+                    if streamer_locked:
+                        _unlock(streamer_fd)
+                finally:
+                    os.close(streamer_fd)
+        finally:
+            release_restore_lock(fd)
 
 
 def _migrated_cursor(raw: str | None, signed_id: str) -> dict | None:

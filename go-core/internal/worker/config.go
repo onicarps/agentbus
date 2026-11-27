@@ -260,7 +260,8 @@ func ValidateWorkspaceWorkerConfigs(workspace string, configs ...*Config) error 
 			if action.Write == nil || action.Write.Path == "" {
 				continue
 			}
-			for index, name := range []string{action.Write.Path, action.Write.Path + ".d"} {
+			resolved := ResolvePath(workspace, action.Write.Path)
+			for index, name := range []string{resolved, resolved + ".d"} {
 				candidate, err := normalizeWakePath(workspace, name)
 				if err != nil {
 					return err
