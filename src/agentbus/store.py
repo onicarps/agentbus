@@ -150,8 +150,10 @@ class EventStore:
         self._allow_unsafe_sqlite = allow_unsafe_sqlite
         self.retention_days = retention_days
         self._mcpsafe: PolicyEnforcer | None = None
+        from agentbus.state_directory import ensure_state_directory
+
+        ensure_state_directory(self.workspace)
         db_dir = self.workspace / ".agentbus"
-        db_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = db_dir / "events.db"
         from agentbus.restore_lock import acquire_startup_restore_lock, release_restore_lock
 

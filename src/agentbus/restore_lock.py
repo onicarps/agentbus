@@ -36,7 +36,10 @@ def require_inbox_workspace(path: Path, workspace: Path) -> None:
 @contextmanager
 def event_store_initialization_lock(workspace: Path):
     """Serialize cold PRAGMA transitions and migrations, never warm readers."""
+    from agentbus.state_directory import require_state_directory
+
     native_path = WindowsPath if sys.platform == "win32" else PosixPath
+    require_state_directory(native_path(workspace))
     path = native_path(workspace) / ".agentbus" / "events_init.lock"
     fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     acquired = False
@@ -100,9 +103,11 @@ def _lock(fd: int, *, exclusive: bool) -> None:
 
 def _acquire(workspace: Path, *, exclusive: bool) -> int:
     # Path() consults os.name, which callers may mock independently of the host.
+    from agentbus.state_directory import ensure_state_directory
+
     native_path = WindowsPath if sys.platform == "win32" else PosixPath
+    ensure_state_directory(native_path(workspace))
     directory = native_path(workspace) / ".agentbus"
-    directory.mkdir(parents=True, exist_ok=True)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(directory / "restore.lock", os.O_RDWR | os.O_CREAT | nofollow, 0o600)
@@ -203,7 +208,10 @@ def downgrade_exclusive_restore_lock(fd: int) -> None:
 
 def acquire_startup_restore_lock(workspace: Path, inbox_path: Path | None = None) -> int:
     """Recover a pending restore before retaining a lifetime shared lock."""
+    from agentbus.state_directory import require_state_directory
+
     native_path = WindowsPath if sys.platform == "win32" else PosixPath
+    require_state_directory(native_path(workspace))
     state = native_path(workspace) / ".agentbus"
     journal = state / "restore_journal.json"
     marker = state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION"

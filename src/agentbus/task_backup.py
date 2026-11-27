@@ -1353,8 +1353,12 @@ def recover_interrupted_restore(
         UnsafeRestoreLockError, acquire_exclusive_restore_lock, release_restore_lock,
     )
 
+    from agentbus.state_directory import require_state_directory
+
     workspace = Path(workspace).resolve(strict=True)
     _require_unambiguous_restore_domain(workspace)
+    # A supplied lock bypasses acquisition, so check the state entry here too.
+    require_state_directory(workspace)
     try:
         fd = acquire_exclusive_restore_lock(workspace) if lock_fd is None else lock_fd
     except UnsafeRestoreLockError as exc:
