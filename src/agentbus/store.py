@@ -1247,9 +1247,11 @@ class EventStore:
             """Internal: a concurrent publisher committed this idempotency key first."""
 
         def _insert_commit() -> int:
+            acquired = False
             try:
                 # Serialize writers before selecting the current hash head.
                 self._conn.execute("BEGIN IMMEDIATE")
+                acquired = True
                 # Capture may have been installed since this connection opened
                 # or even since the precheck. Installation needs the same lock.
                 self._require_durable_capture()
@@ -1394,6 +1396,15 @@ class EventStore:
                 except sqlite3.Error:
                     pass
                 raise
+            except BaseException:
+                # An interrupt after _before_insert must not leave its workflow
+                # mutation pending for a later unrelated commit to persist.
+                if acquired:
+                    try:
+                        self._conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                raise
 
         try:
             event_id = call_with_retry(
@@ -1458,19 +1469,33 @@ class EventStore:
                 ),
             )
 
+    def _variable_batch_size(self, reserved: int) -> int:
+        """Return how many ID parameters fit beside ``reserved`` other bindings."""
+        size = self._conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - reserved
+        if size < 1:
+            raise sqlite3.OperationalError(
+                f"query requires at least {reserved + 1} SQL variables"
+            )
+        return size
+
     def _fetch_artifacts(self, event_ids: list[int]) -> dict[int, list[dict]]:
         if not event_ids:
             return {}
-        placeholders = ",".join("?" for _ in event_ids)
-        rows = self._conn.execute(
-            f"""
-            SELECT event_id, type, name, content_blob
-            FROM artifacts
-            WHERE event_id IN ({placeholders})
-            ORDER BY id ASC
-            """,
-            event_ids,
-        ).fetchall()
+        batch_size = self._variable_batch_size(0)
+        rows: list[sqlite3.Row] = []
+        # Each event's artifacts fall in one batch, so per-event id order holds.
+        for start in range(0, len(event_ids), batch_size):
+            batch = event_ids[start:start + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            rows.extend(self._conn.execute(
+                f"""
+                SELECT event_id, type, name, content_blob
+                FROM artifacts
+                WHERE event_id IN ({placeholders})
+                ORDER BY id ASC
+                """,
+                batch,
+            ).fetchall())
         result: dict[int, list[dict]] = {}
         for row in rows:
             result.setdefault(row["event_id"], []).append(
@@ -1562,13 +1587,18 @@ class EventStore:
         page_ids = ids[:limit]
         rows = []
         if page_ids:
-            placeholders = ",".join("?" for _ in page_ids)
-            rows = self._conn.execute(
-                f"SELECT *, (sla_cleared=0 AND sla_deadline IS NOT NULL AND sla_deadline < ?) "
-                f"AS sla_expired FROM events WHERE topic = ? AND status = ? "
-                f"AND event_id IN ({placeholders}) ORDER BY event_id ASC",
-                (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), topic, STATUS_PUBLISHED, *page_ids),
-            ).fetchall()
+            # Deadline, topic and status share each statement with the IDs.
+            batch_size = self._variable_batch_size(3)
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for start in range(0, len(page_ids), batch_size):
+                batch = page_ids[start:start + batch_size]
+                placeholders = ",".join("?" for _ in batch)
+                rows.extend(self._conn.execute(
+                    f"SELECT *, (sla_cleared=0 AND sla_deadline IS NOT NULL AND sla_deadline < ?) "
+                    f"AS sla_expired FROM events WHERE topic = ? AND status = ? "
+                    f"AND event_id IN ({placeholders}) ORDER BY event_id ASC",
+                    (now, topic, STATUS_PUBLISHED, *batch),
+                ).fetchall())
         authoritative = self._authoritative_events_from_rows(rows)
         visible_ids = {event.event_id for event in authoritative}
         # A failed timeout publication leaves a reversible visibility decision:
@@ -1949,6 +1979,9 @@ class EventStore:
             "SELECT event_id FROM events WHERE event_id > ? ORDER BY event_id ASC", (checkpoint_id,)
         )]
         rows = []
+        # Assigned only after the readable prefix is checked so an earlier
+        # hash or predecessor failure is reported first.
+        malformed: dict | None = None
         with closing(self._conn.execute(
             "SELECT * FROM events WHERE event_id > ? ORDER BY event_id ASC", (checkpoint_id,)
         )) as cursor:
@@ -1958,8 +1991,7 @@ class EventStore:
                 except sqlite3.OperationalError as exc:
                     if "Could not decode to UTF-8" not in str(exc):
                         raise
-                    if divergence is None:
-                        divergence = {"event_id": event_id, "reason": "malformed_text", "detail": str(exc)}
+                    malformed = {"event_id": event_id, "reason": "malformed_text", "detail": str(exc)}
                     break
         expected_prev = checkpoint_hash
         expected_id = checkpoint_id + 1
@@ -2000,6 +2032,8 @@ class EventStore:
             expected_prev = str(stored_hash)
             expected_id = event_id + 1
             checked += 1
+        if divergence is None:
+            divergence = malformed
 
         return {
             "ok": divergence is None,

@@ -98,6 +98,9 @@ def test_completed_suspended_resume_requires_registered_child(tmp_path, nested):
 
 def test_verify_chain_uses_one_read_snapshot(tmp_path, monkeypatch):
     with EventStore(tmp_path, auto_prune=False) as reader, EventStore(tmp_path, auto_prune=False) as writer:
+        if reader._journal_mode != "WAL":
+            # Only WAL lets the writer commit while the reader holds its snapshot.
+            pytest.skip(f"concurrent snapshot commit requires WAL, got {reader._journal_mode}")
         writer.publish(topic="test", producer_id="codex", schema_version="1.0",
                        payload={"summary": "before"}, skip_rbac=True)
         original = reader._meta
