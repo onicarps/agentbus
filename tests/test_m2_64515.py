@@ -189,7 +189,15 @@ def test_legacy_duplicate_ack_does_not_charge_again(tmp_path):
     assert budget.record("chain", event_id=9, duplicate_ack=True) == 2
     assert ChainBudget(path, 10, strict=True).record("chain", event_id=9) == 2
     assert ChainBudget(path, 10, strict=True).record("chain", event_id=10, duplicate_ack=True) == 2
-    assert budget.record("chain", event_id=11) == 3
+    assert ChainBudget(path, 10, strict=True).record("chain", event_id=11, duplicate_ack=True) == 3
+    assert ChainBudget(path, 10, strict=True).record("new", event_id=42, duplicate_ack=True) == 1
+    reloaded = ChainBudget(path, 10, strict=True)
+    assert reloaded.remaining("chain") == 7 and reloaded.remaining("new") == 9
+
+    empty = tmp_path / "empty_legacy.json"
+    empty.write_text(json.dumps({"chains": {}}))
+    assert ChainBudget(empty, 10, strict=True).record("new", event_id=42, duplicate_ack=True) == 1
+    assert ChainBudget(empty, 10, strict=True).remaining("new") == 9
 
     current = tmp_path / "current.json"
     current.write_text(json.dumps({"chains": {"chain": 2}, "charged_events": {}}))

@@ -2020,17 +2020,22 @@ def test_early_recovery_materializes_events_alias(tmp_path):
     from agentbus.task_backup import _write_restore_journal, recover_interrupted_restore
 
     inbox_path = tmp_path / "inbox.db"
-    with closing(EventStore(tmp_path, auto_prune=False)):
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        sent, _ = store.publish(topic="test", producer_id="codex", schema_version="1.0",
+                                payload={"summary": "sentinel"}, skip_rbac=True)
         with TaskInbox(inbox_path, workspace=tmp_path):
             pass
     state = tmp_path / ".agentbus"
     canonical = state / "events.db"
     alias_target = state / "legacy-events.db"
+    expected_bytes = canonical.read_bytes()
     canonical.rename(alias_target)
     canonical.symlink_to(alias_target.name)
     _write_restore_journal(state, {"state": "INITIALIZED", "inbox_path": str(inbox_path), "keep_previous": False})
     assert recover_interrupted_restore(tmp_path)
     assert canonical.is_file() and not canonical.is_symlink()
-    assert alias_target.is_file()
-    with closing(EventStore(tmp_path, auto_prune=False)):
-        pass
+    assert alias_target.is_file() and alias_target.read_bytes() == expected_bytes
+    with closing(EventStore(tmp_path, auto_prune=False)) as reopened:
+        events = reopened.poll("test")["events"]
+        assert [ev["event_id"] for ev in events] == [sent.event_id]
+        assert events[0]["payload"]["summary"] == "sentinel"
