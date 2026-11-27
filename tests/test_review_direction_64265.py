@@ -101,8 +101,7 @@ def test_quarantine_barrier_error_remains_blocking_until_retry(tmp_path, monkeyp
 
     monkeypatch.setattr(mailbox, "sync_directory", interrupted)
     for _ in range(2):
-        with pytest.raises(OSError, match="quarantine directory barrier"):
-            loop.run_once(tmp_path, cfg)
+        assert loop.run_once(tmp_path, cfg) == []
     assert not loop._done_path(tmp_path, cfg).exists()
     assert b"{torn" in [p.read_bytes() for p in directory.iterdir()]
     blocked[0] = False

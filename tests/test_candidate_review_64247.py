@@ -601,9 +601,8 @@ def test_transient_registration_error_does_not_block_later_candidate(tmp_path, m
 
     monkeypatch.setattr(loop, "get_adapter", lambda *args, **kwargs: Adapter())
     monkeypatch.setattr(loop, "register_wait_from_await_drop", register)
-    with pytest.raises(OSError, match="temporary registration error"):
-        loop.run_once(tmp_path, cfg)
-    assert seen == ids[:1]
+    loop.run_once(tmp_path, cfg)
+    assert seen == ids
     assert ids[0] not in loop.load_done_ids(loop._done_path(tmp_path, cfg))
     blocked[0] = False
     loop.run_once(tmp_path, cfg)

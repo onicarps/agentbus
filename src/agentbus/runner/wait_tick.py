@@ -72,9 +72,11 @@ def deliver_resume_intake(
 ) -> None:
     """Write wake file and/or queue so the waiting runner can pick up the resume."""
     hint = wait.intake_hint or {}
-    producer = validate_runtime(wait.producer_id)
+    producer = wait.producer_id
     if hint.get("runtime") is not None:
         validate_runtime(hint["runtime"])
+    else:
+        validate_runtime(producer)
     wake_body = {
         "event_id": resume_event_id,
         "topic": "okf/handoff",
@@ -104,9 +106,9 @@ def deliver_resume_intake(
             paths.append(runtime_path)
     for path in paths:
         if hint.get("mode") == "wake_file":
-            enqueue_wake(path, wake_body)
+            enqueue_wake(path, wake_body, workspace=workspace)
             try:
-                preserve_legacy_wake(path)
+                preserve_legacy_wake(path, workspace=workspace)
             except Exception:  # noqa: BLE001 — primary delivery must survive legacy errors
                 log.exception("legacy wake preservation failed for %s", path)
                 continue

@@ -208,7 +208,12 @@ def read_wake_file(path: Path, done: set[int]) -> WakeEnvelope | None:
 def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
     """Merge the durable mailbox and legacy slot without a high-water replay."""
     pending: dict[int, WakeEnvelope] = {}
-    for record in read_mailbox(path, skip_ids=done):
+    try:
+        primary_records = read_mailbox(path, skip_ids=done)
+    except (OSError, ValueError):
+        logging.getLogger("agentbus.runner").exception("primary wake mailbox is unreadable: %s", path)
+        primary_records = []
+    for record in primary_records:
         env = envelope_from_wake_file(record)
         if env is not None and env.event_id not in done:
             env.source = "wake_mailbox"
@@ -227,10 +232,12 @@ def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
             pending.setdefault(env.event_id, env)
     # Legacy-only audit-mode synthetic wakes retain their original compatibility.
     try:
-        if not stat.S_ISREG(path.stat().st_mode):
-            logging.getLogger("agentbus.runner").error("legacy wake is not a regular file: %s", path)
-            return [pending[eid] for eid in sorted(pending)]
-        body = path.read_bytes()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                logging.getLogger("agentbus.runner").error("legacy wake is not a regular file: %s", path)
+                return [pending[eid] for eid in sorted(pending)]
+            body = stream.read()
     except FileNotFoundError:
         legacy = None
     except OSError as exc:

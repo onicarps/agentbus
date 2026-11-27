@@ -51,6 +51,10 @@ from agentbus.wake_mailbox import ensure_directory, sync_directory, write_synced
 log = logging.getLogger("agentbus.runner")
 
 
+class WaitRegistrationError(OSError):
+    """Retryable wait registration failure after a durable turn checkpoint."""
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -378,7 +382,7 @@ def _recover_archived_checkpoint(
                         owned = Path(owner["path"])
                         if (owned.is_absolute() and owned.name == "turn.json"
                                 and owned.resolve().is_relative_to(workspace.resolve())
-                                and owned != checkpoint):
+                                and owned.resolve() != checkpoint.resolve()):
                             continue
                     if source.is_symlink() or not source.resolve().is_relative_to(workspace):
                         raise ValueError("unsafe archived runner checkpoint")
@@ -497,7 +501,7 @@ def process_envelope(
         deadline = _parse_iso_utc(str(event.get("sla_deadline") or ""))
         if (deadline is not None and not event.get("sla_cleared")
                 and deadline < datetime.now(timezone.utc)):
-            store.expire_sla_breaches()
+            store.expire_sla_breaches(_defer_notice_errors=True)
             return {"event_id": wake.event_id, "status": "sla_expired"}
     skip = should_skip(wake, cfg)
     if skip and completed is None:
@@ -505,6 +509,9 @@ def process_envelope(
         done.add(wake.event_id)
         log.info("skip event_id=%s reason=%s", wake.event_id, skip)
         return {"event_id": wake.event_id, "status": "skipped", "reason": skip}
+
+    # Validate all transport metadata before the adapter can produce effects.
+    json.dumps(asdict(wake), ensure_ascii=False, allow_nan=False).encode("utf-8")
 
     # Root discovery must be durable before the adapter can produce effects.
     _register_checkpoint_root(workspace, cfg, checkpoint)
@@ -613,9 +620,9 @@ def process_envelope(
                 scan_from_event_id=scan_from_event_id,
             )
             wait_id = wait.wait_id
-        except OSError:
+        except OSError as exc:
             log.exception("transient wait registration error event_id=%s", wake.event_id)
-            raise
+            raise WaitRegistrationError(str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
             log.exception("wait registration failed event_id=%s", wake.event_id)
             result = TurnResult(
@@ -898,7 +905,11 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
             ) / "turn.json"
             resume_only = checkpoint.is_file()
             try:
-                wake = rehydrate_wake(workspace, store, candidate, allow_ineligible=resume_only)
+                try:
+                    wake = rehydrate_wake(workspace, store, candidate, allow_ineligible=resume_only)
+                except OSError:
+                    log.exception("unavailable runner candidate event_id=%s", candidate.event_id)
+                    continue
                 if wake is None:
                     continue
                 result = process_envelope(
@@ -906,11 +917,13 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
                     done_path=done_path, done=done, resume_only=resume_only,
                 )
                 results.append(result)
-                if candidate.event_id in replay_markers and result.get("status") in {"processed", "suspended"}:
+                if (candidate.event_id in replay_markers
+                        and result.get("status") in {"processed", "suspended"}
+                        and result.get("ack_event_id") is not None):
                     marker = replay_markers[candidate.event_id]
                     marker.unlink()
                     sync_directory(marker.parent)
-            except (ValueError, TypeError, KeyError):
+            except (ValueError, TypeError, KeyError, WaitRegistrationError):
                 log.exception("invalid or unavailable runner candidate event_id=%s", candidate.event_id)
         # Wait plane: resolve timeouts + fulfillments (lost-wakeup safe)
         wait_results = tick_waits(workspace, store)

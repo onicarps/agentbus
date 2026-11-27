@@ -916,3 +916,17 @@ Remaining: detection of case-equivalent destinations on case-insensitive filesys
 ### Final Go worker follow-up — event 64488
 
 Wake destination validation probes the nearest existing target directory for case sensitivity (Windows uses case-insensitive comparison), including missing suffixes and mailbox names. Probe errors stop validation rather than guessing. Public dispatch now initializes its lease store without the full historical migration and reconciles only aliases with the requested resource suffix, retaining the existing workspace-boundary ambiguity and lease-conflict checks. Full migration remains on service initialization. Regressions cover missing case variants on the host filesystem, targeted migration isolation, and targeted ambiguity rejection. Case-insensitive behavior is exercised when the test runs on a case-insensitive filesystem; this host's filesystem is case-sensitive.
+
+### Partial runner and mailbox follow-up — event 64507
+
+The continuation isolates unreadable primary mailbox intake and retryable wait
+registration, validates the opened legacy slot as a nonblocking regular file,
+confines resume mailbox directories, normalizes configured runtimes, and allows
+structured producer IDs when a runtime is supplied. It bounds new quarantine
+filenames, validates wake serialization before invoking an adapter, defers SLA
+notice errors, compares resolved archived owners, and retains restore ACK markers
+when publication needs retry. The visibility-barrier regression now places its
+matching event beyond the barrier. This is a partial checkpoint: bounded wait
+scanning with durable per-wait/topic continuation and charged-event compaction
+that preserves restore replay remain open. Final candidate verification and
+fresh CodeRabbit reviews remain separate gates.

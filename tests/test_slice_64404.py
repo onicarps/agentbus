@@ -110,8 +110,7 @@ def test_transient_wait_registration_preserves_suspended_checkpoint(tmp_path, mo
         raise OSError('temporary')
 
     monkeypatch.setattr(loop, 'register_wait_from_await_drop', unavailable)
-    with pytest.raises(OSError, match='temporary'):
-        loop.run_once(tmp_path, cfg)
+    loop.run_once(tmp_path, cfg)
     checkpoint = loop.runner_artifact_dir(
         tmp_path, {'runs_dir': cfg.runs_dir, '_runner_id': cfg.runner_id}, eid,
         fallback_runner_id=cfg.runner_id,

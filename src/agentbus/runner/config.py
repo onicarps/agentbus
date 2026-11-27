@@ -97,7 +97,7 @@ def load_runner_config(path: Path) -> RunnerConfig:
         raise ValueError("intake.mode must be webhook_queue or wake_file")
     runtime = intake_raw.get("runtime")
     if runtime is not None:
-        runtime = validate_runtime(runtime)
+        runtime = validate_runtime(runtime.strip() if isinstance(runtime, str) else runtime)
     if mode == "webhook_queue" and not runtime and not intake_raw.get("queue_path"):
         raise ValueError("intake.runtime or intake.queue_path required for webhook_queue")
 

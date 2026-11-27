@@ -106,9 +106,11 @@ def quarantine_legacy_wake(path: Path, body: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def enqueue_wake(path: Path, body: dict[str, Any]) -> None:
+def enqueue_wake(path: Path, body: dict[str, Any], *, workspace: Path | None = None) -> None:
     eid = _event_id(body)
     directory = Path(str(path) + ".d")
+    if workspace is not None and not directory.resolve().is_relative_to(workspace.resolve()):
+        raise ValueError("wake mailbox escapes workspace")
     ensure_directory(directory, mode=0o700)
     destination = directory / f"{eid:020d}.json"
     fd, name = tempfile.mkstemp(prefix=".wake-", suffix=".tmp", dir=directory)
@@ -128,7 +130,7 @@ def enqueue_wake(path: Path, body: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def preserve_legacy_wake(path: Path) -> None:
+def preserve_legacy_wake(path: Path, *, workspace: Path | None = None) -> None:
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -142,7 +144,7 @@ def preserve_legacy_wake(path: Path) -> None:
         return
     # A distinct filesystem lane retains audit-mode synthetic compatibility.
     # A field in an ordinary mailbox body cannot grant that exception.
-    enqueue_wake(Path(str(path) + ".legacy"), body)
+    enqueue_wake(Path(str(path) + ".legacy"), body, workspace=workspace)
 
 
 def write_synced_json(path: Path, body: dict[str, Any]) -> None:
@@ -266,7 +268,11 @@ def read_mailbox(
             if entry.name != f"{_event_id(data):020d}.json":
                 raise ValueError("wake filename does not match event_id")
         except (ValueError, TypeError, OverflowError, UnicodeError, RecursionError):
-            destination = entry.with_name(entry.name + ".corrupt-" + hashlib.sha256(raw).hexdigest())
+            suffix = ".corrupt-" + hashlib.sha256(raw).hexdigest()
+            prefix = entry.name
+            if len(os.fsencode(prefix + suffix)) > 255:
+                prefix = hashlib.sha256(os.fsencode(entry.name)).hexdigest()
+            destination = entry.with_name(prefix + suffix)
             # Mailbox entries are immutable. Unlike the replaceable legacy
             # slot, this exact entry can be atomically moved out of intake.
             # Serialize the move across the runners sharing this mailbox and
