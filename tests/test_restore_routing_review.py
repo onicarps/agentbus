@@ -7,6 +7,7 @@ import time
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -562,3 +563,195 @@ def test_restored_wait_reopens_when_resume_payload_is_not_an_object(tmp_path):
     current = waits.load("wait1")
     assert current.status == "pending"
     assert current.resume_event_id is None
+
+
+def _archive_fixture(workspace, count=2):
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    ensure_workspace_id(workspace)
+    checkpoints = []
+    for event_id in range(1, count + 1):
+        checkpoint = workspace / f".agentbus/runs/runner/{event_id}/turn.json"
+        checkpoint.parent.mkdir(parents=True)
+        checkpoint.write_text(json.dumps({"event_id": event_id}))
+        checkpoints.append(checkpoint)
+    return checkpoints
+
+
+def _discoverable_archives(workspace):
+    return sorted((workspace / ".agentbus/quarantine").glob("runner-checkpoints-*"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="directory fsync ordering is POSIX")
+def test_checkpoint_archive_is_published_with_durable_metadata_before_journal(tmp_path, monkeypatch):
+    from agentbus import wake_mailbox
+
+    checkpoints = _archive_fixture(tmp_path)
+    original = {path: path.read_bytes() for path in checkpoints}
+    quarantine = tmp_path / ".agentbus/quarantine"
+    events = []
+    write_json, fsync_directory = wake_mailbox.write_synced_json, task_backup._fsync_directory
+    publish_archive, write_journal = task_backup._publish_checkpoint_archive, task_backup._write_restore_journal
+
+    def record_json(path, body):
+        write_json(path, body)
+        events.append(("file", path.parent.name, path.name))
+
+    def record_directory(directory):
+        fsync_directory(directory)
+        events.append(("directory", directory.name))
+
+    def record_publish(staging, archive):
+        assert not _discoverable_archives(tmp_path)
+        assert {p.name for p in staging.iterdir()} == {"owner-0.json", "owner-1.json", "manifest.json"}
+        publish_archive(staging, archive)
+        events.append(("publish", archive.name))
+
+    def record_journal(state, journal):
+        archive = Path(journal["runner_checkpoint_archive"])
+        assert _discoverable_archives(tmp_path) == [archive]
+        assert json.loads((archive / "manifest.json").read_text())["paths"][0]["path"] == str(checkpoints[0])
+        assert all(path.read_bytes() == original[path] for path in checkpoints)
+        write_journal(state, journal)
+        events.append(("journal",))
+
+    monkeypatch.setattr(wake_mailbox, "write_synced_json", record_json)
+    monkeypatch.setattr(task_backup, "_fsync_directory", record_directory)
+    monkeypatch.setattr(task_backup, "_publish_checkpoint_archive", record_publish)
+    monkeypatch.setattr(task_backup, "_write_restore_journal", record_journal)
+    journal = task_backup._quarantine_runner_checkpoints(tmp_path, {"state": "RESTORE_STAGED"})
+    archive = Path(journal["runner_checkpoint_archive"])
+    staging = next(e[1] for e in events if e[0] == "file")
+    assert staging.startswith(".") and not staging.startswith("runner-checkpoints-")
+    manifest = events.index(("file", staging, "manifest.json"))
+    owners = [events.index(("file", staging, f"owner-{i}.json")) for i in range(2)]
+    staged_sync = events.index(("directory", staging))
+    published = events.index(("publish", archive.name))
+    quarantine_sync = events.index(("directory", quarantine.name), published)
+    journaled = events.index(("journal",))
+    first_move = events.index(("directory", "0"))
+    assert max(owners) < manifest < staged_sync < published < quarantine_sync < journaled < first_move
+    for index, path in enumerate(checkpoints):
+        assert not path.exists()
+        assert (archive / str(index) / "turn.json").read_bytes() == original[path]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows paired restore remains disabled")
+@pytest.mark.parametrize("boundary", ["owner", "manifest", "staging_sync", "publish", "quarantine_sync"])
+def test_interrupted_archive_publication_never_exposes_partial_archive(tmp_path, monkeypatch, boundary):
+    from agentbus import wake_mailbox
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
+
+    checkpoints = _archive_fixture(tmp_path)
+    original = {path: path.read_bytes() for path in checkpoints}
+    write_json, fsync_directory = wake_mailbox.write_synced_json, task_backup._fsync_directory
+    publish_archive = task_backup._publish_checkpoint_archive
+    published = []
+
+    def failing_json(path, body):
+        if (boundary == "owner" and path.name == "owner-1.json") or (
+                boundary == "manifest" and path.name == "manifest.json"):
+            raise OSError("interrupted metadata write")
+        write_json(path, body)
+
+    def failing_directory(directory):
+        if boundary == "staging_sync" and directory.name.startswith("."):
+            raise OSError("interrupted staging sync")
+        if boundary == "quarantine_sync" and directory.name == "quarantine" and published:
+            raise OSError("interrupted publication sync")
+        fsync_directory(directory)
+
+    def failing_publish(staging, archive):
+        if boundary == "publish":
+            raise OSError("interrupted publication")
+        publish_archive(staging, archive)
+        published.append(archive)
+
+    journal_writes = []
+    monkeypatch.setattr(wake_mailbox, "write_synced_json", failing_json)
+    monkeypatch.setattr(task_backup, "_fsync_directory", failing_directory)
+    monkeypatch.setattr(task_backup, "_publish_checkpoint_archive", failing_publish)
+    monkeypatch.setattr(task_backup, "_write_restore_journal", lambda *a: journal_writes.append(a))
+    with pytest.raises(OSError, match="interrupted"):
+        task_backup._quarantine_runner_checkpoints(tmp_path, {"state": "RESTORE_STAGED"})
+    monkeypatch.undo()
+    assert journal_writes == []
+    assert all(path.read_bytes() == original[path] for path in checkpoints)
+    archives = _discoverable_archives(tmp_path)
+    if boundary == "quarantine_sync":
+        # Published before its directory entry was proven durable: complete
+        # metadata, unreferenced by any journal, and no checkpoint moved.
+        assert len(archives) == 1
+        assert {p.name for p in archives[0].iterdir()} == {"owner-0.json", "owner-1.json", "manifest.json"}
+    else:
+        assert archives == []
+    # A later unrelated restored-wait reconciliation is not blocked by the leftover.
+    waits = WaitStore(tmp_path)
+    waits.save(WaitRegistration(
+        wait_id="wait1", runner_id="runner", producer_id="codex", chain_key="chain",
+        origin_event_id=1, suspended_at="", timeout_at="", reason="", predicate=WaitPredicate(),
+        status="fulfilled", resume_event_id=42, resume_published=True, intake_delivered=True,
+    ))
+    with EventStore(tmp_path, auto_prune=False) as store:
+        task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"state": "RESTORE_STAGED"})
+    assert waits.load("wait1").status == "pending"
+
+
+def _fulfilled_wait(workspace):
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    ensure_workspace_id(workspace)
+    waits = WaitStore(workspace)
+    waits.save(WaitRegistration(
+        wait_id="wait1", runner_id="runner", producer_id="codex", chain_key="chain",
+        origin_event_id=1, suspended_at="", timeout_at="", reason="", predicate=WaitPredicate(),
+        status="fulfilled", resume_event_id=42, resume_published=True, intake_delivered=True,
+    ))
+    return waits
+
+
+@pytest.mark.parametrize("contents", ["empty", "owner_only"])
+def test_unjournaled_incomplete_archive_does_not_block_restored_wait(tmp_path, contents):
+    waits = _fulfilled_wait(tmp_path)
+    archive = tmp_path / ".agentbus/quarantine/runner-checkpoints-interrupted"
+    archive.mkdir(parents=True)
+    if contents == "owner_only":
+        (archive / "owner-0.json").write_text(json.dumps({"path": str(tmp_path / "x/turn.json")}))
+    with EventStore(tmp_path, auto_prune=False) as store:
+        task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"state": "SWAPPED"})
+    current = waits.load("wait1")
+    assert current.status == "pending" and current.resume_event_id is None
+
+
+@pytest.mark.parametrize("contents", ["empty", "owner_only", "checkpoint"])
+def test_journal_referenced_archive_without_manifest_refuses_reconciliation(tmp_path, contents):
+    waits = _fulfilled_wait(tmp_path)
+    archive = tmp_path / ".agentbus/quarantine/runner-checkpoints-referenced"
+    archive.mkdir(parents=True)
+    if contents != "empty":
+        (archive / "owner-0.json").write_text(json.dumps({"path": str(tmp_path / "x/turn.json")}))
+    if contents == "checkpoint":
+        (archive / "0").mkdir()
+        (archive / "0/turn.json").write_text("{}")
+    before = sorted((p.relative_to(archive), p.read_bytes() if p.is_file() else None) for p in archive.rglob("*"))
+    wait_before = waits.path_for("wait1").read_bytes()
+    with EventStore(tmp_path, auto_prune=False) as store:
+        with pytest.raises(ValueError, match="missing its manifest"):
+            task_backup._reconcile_restored_waits(
+                tmp_path, store._conn,
+                journal={"state": "SWAPPED", "runner_checkpoint_archive": str(archive)},
+            )
+    assert sorted((p.relative_to(archive), p.read_bytes() if p.is_file() else None)
+                  for p in archive.rglob("*")) == before
+    assert waits.path_for("wait1").read_bytes() == wait_before
+
+
+def test_unjournaled_manifestless_archive_with_checkpoint_refuses_reconciliation(tmp_path):
+    _fulfilled_wait(tmp_path)
+    archive = tmp_path / ".agentbus/quarantine/runner-checkpoints-damaged"
+    (archive / "0").mkdir(parents=True)
+    (archive / "0/turn.json").write_text("{}")
+    with EventStore(tmp_path, auto_prune=False) as store:
+        with pytest.raises(ValueError, match="missing its manifest"):
+            task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={})

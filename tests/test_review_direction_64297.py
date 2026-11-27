@@ -438,3 +438,60 @@ def test_simulation_final_manifest_detects_lost_committed_source(tmp_path, monke
         assert result["observed_keys"] == sorted(data.expected_committed_keys)
     finally:
         fixture.cleanup_owned_root(root)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows paired restore remains disabled")
+def test_runner_refuses_replay_when_matching_archived_checkpoint_is_missing(tmp_path, monkeypatch, caplog):
+    import hashlib
+
+    cfg = setup(tmp_path)
+    eid = interrupted_turn(tmp_path, cfg, monkeypatch)
+    checkpoint = tmp_path / f".agentbus/runs/{cfg.runner_id}/{eid}/turn.json"
+    body = checkpoint.read_bytes()
+    checkpoint.unlink()
+    archive = tmp_path / ".agentbus/quarantine/runner-checkpoints-lost"
+    archive.mkdir(parents=True)
+    (archive / "manifest.json").write_text(json.dumps({"paths": [
+        {"path": str(checkpoint), "sha256": hashlib.sha256(body).hexdigest()},
+    ]}))
+    calls = []
+    monkeypatch.setattr(loop, "get_adapter", lambda *a, **kw: calls.append(True))
+    with caplog.at_level("ERROR"):
+        results = loop.run_once(tmp_path, cfg)
+    assert calls == []
+    assert eid not in loop.load_done_ids(loop._done_path(tmp_path, cfg))
+    assert not checkpoint.exists()
+    assert all(r.get("event_id") != eid for r in results)
+    assert "archived runner checkpoint is missing" in caplog.text
+
+
+@pytest.mark.parametrize("control", ["unrelated", "relocated"])
+def test_missing_archived_entry_controls(tmp_path, control):
+    import hashlib
+    from dataclasses import asdict
+
+    from agentbus.runner.types import WakeEnvelope
+
+    wake = WakeEnvelope(9, "topic", "a", "b", "summary", {}, "resume")
+    checkpoint = tmp_path / ".agentbus/runs/runner/9/turn.json"
+    saved = {"runner_id": "runner", "workspace_id": "workspace", "wake_digest": loop._wake_digest(wake),
+             "wake": asdict(wake), "result": {"status": "ok", "summary": "done"}, "scan_from_event_id": 0}
+    body = json.dumps(saved).encode()
+    digest = hashlib.sha256(body).hexdigest()
+    lost = tmp_path / ".agentbus/quarantine/runner-checkpoints-a"
+    lost.mkdir(parents=True)
+    other = tmp_path / ".agentbus/runs/runner/8/turn.json"
+    (lost / "manifest.json").write_text(json.dumps({"paths": [
+        {"path": str(other if control == "unrelated" else checkpoint), "sha256": digest},
+    ]}))
+    if control == "relocated":
+        # A rolled-back archive whose checkpoint was re-quarantined intact later.
+        intact = tmp_path / ".agentbus/quarantine/runner-checkpoints-b"
+        (intact / "0").mkdir(parents=True)
+        (intact / "0/turn.json").write_bytes(body)
+        (intact / "manifest.json").write_text(json.dumps({"paths": [{"path": str(checkpoint), "sha256": digest}]}))
+    loop._recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "runner")
+    if control == "unrelated":
+        assert not checkpoint.exists()
+    else:
+        assert json.loads(checkpoint.read_text()) == saved

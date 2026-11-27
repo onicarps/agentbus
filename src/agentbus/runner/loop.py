@@ -359,6 +359,8 @@ def _recover_archived_checkpoint(
 ) -> None:
     """Recover matching pre-upgrade quarantine evidence before any new turn."""
     matches = []
+    missing = set()
+    intact = set()
     for directory in sorted((workspace / ".agentbus/quarantine").glob("runner-checkpoints-*")):
         manifest = directory / "manifest.json"
         try:
@@ -404,19 +406,27 @@ def _recover_archived_checkpoint(
             if Path(entry["path"]) != checkpoint:
                 continue
             source = manifest.parent / str(index) / "turn.json"
-            if not source.is_file():
+            if not source.is_file() and not source.is_symlink():
+                missing.add(entry["sha256"])
                 continue
             if source.is_symlink() or not source.resolve().is_relative_to(workspace):
                 raise ValueError("unsafe archived runner checkpoint")
             body = source.read_bytes()
             if hashlib.sha256(body).hexdigest() != entry["sha256"]:
                 raise ValueError("invalid archived runner checkpoint digest")
+            intact.add(entry["sha256"])
             saved = json.loads(body)
             if (saved.get("runner_id") == runner_id
                     and saved.get("workspace_id") == workspace_id
                     and saved.get("wake_digest") == _wake_digest(wake)
                     and _wake_digest(WakeEnvelope(**saved["wake"])) == _wake_digest(wake)):
                 matches.append(saved)
+    # A recorded checkpoint whose bytes survive in no archive may be this
+    # event's outcome; running the adapter instead could repeat its actions.
+    # Rollback and a later re-quarantine relocate the same bytes, which keeps
+    # the evidence available under another archive.
+    if missing - intact:
+        raise ValueError("archived runner checkpoint is missing; reconciliation required before replay")
     if matches:
         if any(saved != matches[0] for saved in matches):
             raise ValueError("conflicting archived runner outcomes require reconciliation")

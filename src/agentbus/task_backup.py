@@ -963,13 +963,20 @@ def _quarantine_runner_checkpoints(workspace: Path, journal: dict) -> dict:
             checkpoints.append(checkpoint)
     if not checkpoints:
         return journal
-    archive = Path(tempfile.mkdtemp(prefix="runner-checkpoints-", dir=_checkpoint_quarantine_dir(state)))
-    ensure_directory(archive)
+    quarantine = _checkpoint_quarantine_dir(state)
+    # Discovery only globs "runner-checkpoints-*", so an interrupted staging
+    # allocation can never be mistaken for an archive with moved checkpoints.
+    staging = Path(tempfile.mkdtemp(prefix=_CHECKPOINT_STAGING_PREFIX, dir=quarantine))
+    ensure_directory(staging)
     for index, checkpoint in enumerate(checkpoints):
-        write_synced_json(archive / f"owner-{index}.json", {"path": str(checkpoint)})
-    write_synced_json(archive / "manifest.json", {
+        write_synced_json(staging / f"owner-{index}.json", {"path": str(checkpoint)})
+    write_synced_json(staging / "manifest.json", {
         "paths": [{"path": str(p), "sha256": _digest(p)} for p in checkpoints],
     })
+    _fsync_directory(staging)
+    archive = quarantine / ("runner-checkpoints-" + staging.name.removeprefix(_CHECKPOINT_STAGING_PREFIX))
+    _publish_checkpoint_archive(staging, archive)
+    _fsync_directory(quarantine)
     # Recovery must know the archive before the first rename. A rollback must
     # restore these outcomes, not silently allow their actions to run again.
     journal = {**journal, "runner_checkpoint_archive": str(archive)}
@@ -983,6 +990,16 @@ def _quarantine_runner_checkpoints(workspace: Path, journal: dict) -> dict:
         _fsync_directory(destination.parent)
         _fsync_directory(checkpoint.parent)
     return journal
+
+
+_CHECKPOINT_STAGING_PREFIX = ".staging-runner-checkpoints-"
+
+
+def _publish_checkpoint_archive(staging: Path, archive: Path) -> None:
+    # POSIX rename silently replaces an empty destination directory.
+    if os.path.lexists(archive):
+        raise FileExistsError(f"runner checkpoint archive already exists: {archive}")
+    os.rename(staging, archive)
 
 
 def _restore_runner_checkpoints(workspace: Path, journal: dict) -> None:
@@ -1040,14 +1057,24 @@ def _completed_resume(workspace: Path, wait, journal: dict) -> bool:
         roots.add(root)
     candidates = [(p, None) for root in roots for p in root.glob("*/turn.json")]
     archives = set((state / "quarantine").glob("runner-checkpoints-*"))
+    referenced = None
     if journal.get("runner_checkpoint_archive"):
-        archives.add(Path(journal["runner_checkpoint_archive"]))
+        referenced = Path(journal["runner_checkpoint_archive"])
+        archives.add(referenced)
     for archive in archives:
         if archive.is_symlink() or not archive.resolve().is_relative_to(state / "quarantine"):
             raise ValueError("invalid runner checkpoint archive")
         manifest_path = archive / "manifest.json"
-        if not manifest_path.exists() and not any(archive.iterdir()):
-            continue  # An interrupted archive allocation has no checkpoints yet.
+        if not manifest_path.exists() and not manifest_path.is_symlink():
+            # The journal records an archive before any checkpoint moves, so a
+            # referenced archive may hold moved evidence even when it looks empty.
+            # An unreferenced allocation without checkpoint entries is an
+            # interrupted pre-manifest allocation from which nothing moved.
+            journaled = referenced is not None and archive.resolve() == referenced.resolve()
+            if journaled or any(entry.is_dir() or entry.name == "turn.json"
+                                for entry in archive.iterdir()):
+                raise ValueError(f"runner checkpoint archive is missing its manifest: {archive}")
+            continue
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         for index, entry in enumerate(manifest["paths"]):
             candidates.append((archive / str(index) / "turn.json", entry["sha256"]))
