@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS wake_claim_starts (
 );
 CREATE INDEX IF NOT EXISTS idx_leases_resource ON leases(resource);
 CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at);
+CREATE INDEX IF NOT EXISTS idx_leases_wake_tail ON leases(substr(resource, -20)) WHERE length(resource) >= 20;
+CREATE INDEX IF NOT EXISTS idx_wake_starts_tail ON wake_claim_starts(substr(resource, -20)) WHERE length(resource) >= 20;
 `)
 	if err != nil {
 		return nil, err
@@ -92,6 +94,26 @@ func (ls *LeaseStore) migrateLegacyResources() error {
 }
 
 func (ls *LeaseStore) reconcileLegacyResources(target string) error {
+	marker := string(filepath.Separator) + filepath.Join(".agentbus", "wake-locks") + string(filepath.Separator)
+	suffix := ""
+	if target != "" {
+		suffix = strings.TrimPrefix(target, ls.workspace)
+	}
+	if target != "" && len(suffix) >= 20 {
+		tail := suffix[len(suffix)-20:]
+		var hasCandidate int
+		if err := ls.db.QueryRow(`
+SELECT EXISTS(
+  SELECT 1 FROM leases WHERE length(resource) >= 20 AND substr(resource, -20) = ? AND resource != ?
+  UNION ALL
+  SELECT 1 FROM wake_claim_starts WHERE length(resource) >= 20 AND substr(resource, -20) = ? AND resource != ?
+)`, tail, target, tail, target).Scan(&hasCandidate); err != nil {
+			return err
+		}
+		if hasCandidate == 0 {
+			return nil
+		}
+	}
 	tx, err := ls.db.Begin()
 	if err != nil {
 		return err
@@ -103,14 +125,20 @@ func (ls *LeaseStore) reconcileLegacyResources(target string) error {
 	if err := tx.RequireDurableCapture(); err != nil {
 		return err
 	}
-	marker := string(filepath.Separator) + filepath.Join(".agentbus", "wake-locks") + string(filepath.Separator)
 	var raw string
-	suffix := ""
-	if target != "" {
-		suffix = strings.TrimPrefix(target, ls.workspace)
-	}
-	if err := tx.QueryRow(`SELECT json_group_array(resource) FROM (SELECT resource FROM leases UNION SELECT resource FROM wake_claim_starts) WHERE instr(resource, ?) > 0 AND (? = '' OR substr(resource, -length(?)) = ?)`, marker, suffix, suffix, suffix).Scan(&raw); err != nil {
-		return err
+	if target != "" && len(suffix) >= 20 {
+		tail := suffix[len(suffix)-20:]
+		if err := tx.QueryRow(`SELECT json_group_array(resource) FROM (
+  SELECT resource FROM leases WHERE length(resource) >= 20 AND substr(resource, -20) = ? AND resource != ?
+  UNION
+  SELECT resource FROM wake_claim_starts WHERE length(resource) >= 20 AND substr(resource, -20) = ? AND resource != ?
+)`, tail, target, tail, target).Scan(&raw); err != nil {
+			return err
+		}
+	} else {
+		if err := tx.QueryRow(`SELECT json_group_array(resource) FROM (SELECT resource FROM leases UNION SELECT resource FROM wake_claim_starts) WHERE instr(resource, ?) > 0 AND (? = '' OR substr(resource, -length(?)) = ?)`, marker, suffix, suffix, suffix).Scan(&raw); err != nil {
+			return err
+		}
 	}
 	var resources []string
 	if err := json.Unmarshal([]byte(raw), &resources); err != nil {

@@ -368,6 +368,9 @@ func TestReviewWebhookOnlySettledReceiptsAllowPeer(t *testing.T) {
 			if _, err := b.Once(); err != nil {
 				t.Fatal(err)
 			}
+			if got := hits.Load(); got != expected {
+				t.Fatalf("peer sent duplicate webhook requests=%d, want %d", got, expected)
+			}
 			if cur, _ := LoadCursor(b.cursorPath()); cur != ev.EventID {
 				t.Fatalf("peer cursor=%d", cur)
 			}

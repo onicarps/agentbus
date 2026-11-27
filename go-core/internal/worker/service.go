@@ -173,14 +173,17 @@ func (s *Service) drain() (int, error) {
 	}
 	now := time.Now().UTC()
 	matched := 0
-	upper, err := s.store.MaxEventID()
+	topics := map[string]struct{}{}
+	topicList := make([]string, 0, len(s.cfg.Subscribe))
+	for _, r := range s.cfg.Subscribe {
+		if _, ok := topics[r.Topic]; !ok {
+			topics[r.Topic] = struct{}{}
+			topicList = append(topicList, r.Topic)
+		}
+	}
+	upper, err := s.store.MaxPublishedUpper(topicList, cur)
 	if err != nil {
 		return 0, err
-	}
-
-	topics := map[string]struct{}{}
-	for _, r := range s.cfg.Subscribe {
-		topics[r.Topic] = struct{}{}
 	}
 	// Merge one page per topic in global event order. Advancing a shared
 	// cursor after a later topic must not hide an earlier topic on restart.

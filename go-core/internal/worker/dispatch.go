@@ -368,7 +368,7 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 					continue
 				}
 				if err := runExec(workspace, action.Exec, ev); err != nil {
-					progress.ExecError = fmt.Sprintf("exec action %d failed", index)
+					progress.ExecError = sanitizeExecError(index, err)
 				} else {
 					progress.Executed[key] = true
 				}
@@ -603,7 +603,16 @@ func postWebhookOnce(cfg *Config, ev store.Event, deliveryKey string, body []byt
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "agentbus-go-worker/0.13")
 	req.Header.Set("X-AgentBus-Event-Id", fmt.Sprintf("%d", ev.EventID))
-	req.Header.Set("X-AgentBus-Worker-Id", cfg.WorkerID)
+	headerWorkerID := cfg.WorkerID
+	var bodyMeta struct {
+		WorkerID string `json:"worker_id"`
+	}
+	if json.Unmarshal(body, &bodyMeta) == nil && bodyMeta.WorkerID != "" {
+		// Preserve the idempotent saved payload across takeover retries and keep
+		// X-AgentBus-Worker-Id consistent with the worker_id inside the body.
+		headerWorkerID = bodyMeta.WorkerID
+	}
+	req.Header.Set("X-AgentBus-Worker-Id", headerWorkerID)
 	req.Header.Set("Idempotency-Key", deliveryKey)
 	if tok := resolveWebhookToken(cfg); tok != "" {
 		req.Header.Set("X-AgentBus-Token", tok)
@@ -678,6 +687,26 @@ func writeWake(cfg *Config, workspace, rel string, ev store.Event) error {
 		return err
 	}
 	return syncWakeDir(filepath.Dir(path))
+}
+
+func sanitizeExecError(index int, err error) string {
+	const maxDetail = 512
+	var b strings.Builder
+	for _, r := range err.Error() {
+		if r == '\r' || r == '\n' || r == '\t' || r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	detail := strings.Join(strings.Fields(b.String()), " ")
+	if detail == "" {
+		return fmt.Sprintf("exec action %d failed", index)
+	}
+	if len(detail) > maxDetail {
+		detail = detail[:maxDetail-3] + "..."
+	}
+	return fmt.Sprintf("exec action %d failed: %s", index, detail)
 }
 
 func runExec(workspace string, ex *ExecAction, ev store.Event) error {

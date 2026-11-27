@@ -21,22 +21,48 @@ func TestPublicDispatchConcurrentSingleExecution(t *testing.T) {
 		t.Skip("POSIX command fixture")
 	}
 	ws := t.TempDir()
-	s := reviewService(t, ws, "owner", "wake", []OnTaskAction{{Exec: &ExecAction{Command: []string{"/bin/sh", "-c", "sleep 0.1; echo run >> effects"}}}})
+	entered := filepath.Join(ws, "entered")
+	release := filepath.Join(ws, "release")
+	effects := filepath.Join(ws, "effects")
+	s := reviewService(t, ws, "owner", "wake", []OnTaskAction{{
+		Exec: &ExecAction{Command: []string{
+			"/bin/sh", "-c",
+			`touch "$1"; while [ ! -f "$2" ]; do sleep 0.01; done; echo run >> "$3"`,
+			"sh", entered, release, effects,
+		}},
+	}})
 	ev := reviewEvent(t, s)
-	var wg sync.WaitGroup
 	errs := make(chan error, 2)
-	for i := 0; i < 2; i++ {
-		wg.Add(1)
-		go func() { defer wg.Done(); _, err := Dispatch(s.cfg, ws, ev); errs <- err }()
+	go func() { _, err := Dispatch(s.cfg, ws, ev); errs <- err }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(entered); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first dispatch did not reach exec")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	wg.Wait()
+	secondDone := make(chan error, 1)
+	go func() { _, err := Dispatch(s.cfg, ws, ev); secondDone <- err }()
+	// Let the overlapping second call reach the public dispatch lock before releasing.
+	select {
+	case err := <-secondDone:
+		t.Fatalf("overlapping dispatch completed while first held lock: %v", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+	if err := os.WriteFile(release, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	errs <- <-secondDone
 	close(errs)
 	for err := range errs {
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	body, err := os.ReadFile(filepath.Join(ws, "effects"))
+	body, err := os.ReadFile(effects)
 	if err != nil || string(body) != "run\n" {
 		t.Fatalf("effects %q: %v", body, err)
 	}

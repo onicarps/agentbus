@@ -1,8 +1,15 @@
 package worker
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/onicarps/agentbus-go/internal/store"
@@ -52,5 +59,139 @@ func TestLegacyMissingMarkerWithoutLeaseRetained(t *testing.T) {
 	}
 	if _, err := NewLeaseStore(s.store.DB(), ws); err == nil {
 		t.Fatal("unresolvable active lease accepted")
+	}
+}
+
+func TestWorkerCursorWaitsAtPendingApprovalBarrierUntilApproved(t *testing.T) {
+	ws := t.TempDir()
+	s := reviewService(t, ws, "worker", "wake", nil)
+	first, _, err := s.store.Publish(context.Background(), store.PublishRequest{
+		Topic:         "review/work",
+		ProducerID:    "prod",
+		SchemaVersion: "1.0",
+		Payload:       map[string]any{"n": 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.DB().Exec(`UPDATE events SET status='PENDING_APPROVAL' WHERE event_id=?`, first.EventID); err != nil {
+		t.Fatal(err)
+	}
+	high, _, err := s.store.Publish(context.Background(), store.PublishRequest{
+		Topic:         "review/work",
+		ProducerID:    "prod",
+		SchemaVersion: "1.0",
+		Payload:       map[string]any{"n": 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	matched, err := s.Once()
+	if err != nil || matched != 0 {
+		t.Fatalf("matched=%d err=%v, want 0 while event 1 pending approval", matched, err)
+	}
+	if cur, err := LoadCursor(s.cursorPath()); err != nil || cur != 0 {
+		t.Fatalf("cursor advanced past pending approval: cur=%d err=%v", cur, err)
+	}
+	if _, err := s.store.DB().Exec(`UPDATE events SET status='PUBLISHED' WHERE event_id=1`); err != nil {
+		t.Fatal(err)
+	}
+	matched, err = s.Once()
+	if err != nil || matched != 2 {
+		t.Fatalf("matched=%d err=%v, want 2 after approval", matched, err)
+	}
+	if cur, err := LoadCursor(s.cursorPath()); err != nil || cur != high.EventID {
+		t.Fatalf("cursor=%d want=%d err=%v", cur, high.EventID, err)
+	}
+}
+
+func TestLoadWakeProgressRejectsMissingIdentityOrExecuted(t *testing.T) {
+	ws := t.TempDir()
+	path := wakeProgressPath(ws, "owner", 7)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{`{"complete":true}`, `{"owner":"owner","event_id":7,"complete":true}`} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadWakeProgress(ws, "owner", 7); err == nil {
+			t.Fatalf("accepted partial checkpoint %s", raw)
+		}
+	}
+}
+
+func TestWebhookTakeoverAlignsHeaderWithBody(t *testing.T) {
+	ws := t.TempDir()
+	var mu sync.Mutex
+	var headers []string
+	var bodyIDs []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var wf WakeFile
+		if err := json.NewDecoder(r.Body).Decode(&wf); err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		headers = append(headers, r.Header.Get("X-AgentBus-Worker-Id"))
+		bodyIDs = append(bodyIDs, wf.WorkerID)
+		n := len(headers)
+		mu.Unlock()
+		if n <= webhookMaxTries {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+	a := reviewService(t, ws, "a", "unused", []OnTaskAction{})
+	a.cfg.WakeMode, a.cfg.WebhookUrl = "webhook", server.URL
+	_ = reviewEvent(t, a)
+	if _, err := a.store.DB().Exec(`CREATE TRIGGER reject_dead_letter BEFORE INSERT ON events WHEN NEW.topic='okf/dead-letter' BEGIN SELECT RAISE(ABORT, 'blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(ws, ".agentbus/dead-letter"), []byte("blocked"), 0o600)
+	_, _ = a.Once()
+	_, _ = a.store.DB().Exec("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'")
+	b := reviewService(t, ws, "b", "unused", []OnTaskAction{})
+	b.cfg.WakeMode, b.cfg.WebhookUrl = "webhook", server.URL
+	if _, err := b.Once(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for i := range headers {
+		if headers[i] != bodyIDs[i] {
+			t.Fatalf("attempt %d header=%q body=%q mismatch", i, headers[i], bodyIDs[i])
+		}
+	}
+}
+
+func TestExecErrorRetainsSanitizedDiagnostic(t *testing.T) {
+	ws := t.TempDir()
+	s := reviewService(t, ws, "a", "wake", []OnTaskAction{{
+		Exec: &ExecAction{Command: []string{"/nonexistent-agentbus-test-binary"}},
+	}})
+	ev := reviewEvent(t, s)
+	_, err := Dispatch(s.cfg, ws, ev)
+	if err == nil || !strings.Contains(err.Error(), "exec action 0 failed:") {
+		t.Fatalf("expected sanitized exec cause diagnostic, got %v", err)
+	}
+}
+
+func TestTraverseOnlyParentAllowedForExternalWakeDir(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX non-root chmod test")
+	}
+	root := t.TempDir()
+	tenant := filepath.Join(root, "tenant")
+	out := filepath.Join(tenant, "out")
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tenant, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(tenant, 0o700) })
+	target := filepath.Join(out, "sub", "WAKE.json")
+	if err := writeWakeBytes(target, []byte(`{}`)); err != nil {
+		t.Fatalf("external wake under traverse-only parent failed: %v", err)
 	}
 }

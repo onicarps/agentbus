@@ -2,6 +2,8 @@ package worker
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -88,8 +90,8 @@ func TestDirectionTakeoverReconcilesDisplacedExecution(t *testing.T) {
 					if !errors.As(err, &persistence) || !strings.Contains(err.Error(), "displaced owner a") {
 						t.Fatalf("uncertain takeover not refused: %v", err)
 					}
-					if cur, _ := LoadCursor(b.cursorPath()); cur != 0 {
-						t.Fatal("uncertain cursor advanced")
+					if cur, err := LoadCursor(b.cursorPath()); err != nil || cur != 0 {
+						t.Fatalf("uncertain cursor error=%v val=%d", err, cur)
 					}
 				} else if err != nil {
 					t.Fatal(err)
@@ -111,8 +113,12 @@ func TestDirectionTakeoverReconcilesDisplacedExecution(t *testing.T) {
 
 func TestDirectionUnsettledWebhookKeepsCursorAndPeerBlocked(t *testing.T) {
 	ws := t.TempDir()
+	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer failServer.Close()
 	s := reviewService(t, ws, "owner", "unused", []OnTaskAction{})
-	s.cfg.WakeMode, s.cfg.WebhookUrl = "webhook", "http://127.0.0.1:1/"
+	s.cfg.WakeMode, s.cfg.WebhookUrl = "webhook", failServer.URL
 	ev := reviewEvent(t, s)
 	// No store escalation is available through Dispatch, and spillover is blocked.
 	if err := os.WriteFile(filepath.Join(ws, ".agentbus/dead-letter"), []byte("blocked"), 0600); err != nil {
@@ -197,8 +203,8 @@ func TestDirectionLeaseLostDuringExecCannotFinalizeReceiptOrCursor(t *testing.T)
 			if err != nil || p.InFlight != "0" || p.Complete || p.Executed["0"] {
 				t.Fatalf("stale receipt finalized: %+v %v", p, err)
 			}
-			if cur, _ := LoadCursor(s.cursorPath()); cur != 0 {
-				t.Fatal("stale worker advanced cursor")
+			if cur, err := LoadCursor(s.cursorPath()); err != nil || cur != 0 {
+				t.Fatalf("stale worker cursor error=%v val=%d", err, cur)
 			}
 			if _, err := os.Stat(filepath.Join(ws, "wake")); !os.IsNotExist(err) {
 				t.Fatalf("stale worker wrote attention: %v", err)
@@ -209,8 +215,12 @@ func TestDirectionLeaseLostDuringExecCannotFinalizeReceiptOrCursor(t *testing.T)
 
 func TestUnsettledWebhookDoesNotAdvanceServiceCursor(t *testing.T) {
 	ws := t.TempDir()
+	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer failServer.Close()
 	s := reviewService(t, ws, "owner", "unused", []OnTaskAction{})
-	s.cfg.WakeMode, s.cfg.WebhookUrl = "webhook", "http://127.0.0.1:1/"
+	s.cfg.WakeMode, s.cfg.WebhookUrl = "webhook", failServer.URL
 	ev := reviewEvent(t, s)
 	if _, err := s.store.DB().Exec(`CREATE TRIGGER reject_dead_letter BEFORE INSERT ON events WHEN NEW.topic='okf/dead-letter' BEGIN SELECT RAISE(ABORT, 'blocked'); END`); err != nil {
 		t.Fatal(err)

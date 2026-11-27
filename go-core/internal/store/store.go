@@ -24,8 +24,9 @@ import (
 )
 
 const (
-	StatusPublished = "PUBLISHED"
-	genesisHash     = "0000000000000000000000000000000000000000000000000000000000000000"
+	StatusPublished       = "PUBLISHED"
+	StatusPendingApproval = "PENDING_APPROVAL"
+	genesisHash           = "0000000000000000000000000000000000000000000000000000000000000000"
 )
 
 var errCaptureRequiresDurableJournal = errors.New("inbox capture requires durable journaling; request was not written or replayed; retry Publish on this store or reopen to repair")
@@ -1083,6 +1084,32 @@ func (s *EventStore) MaxEventID() (int64, error) {
 	var maxID int64
 	err := s.DB().QueryRow(`SELECT COALESCE(MAX(event_id), 0) FROM events`).Scan(&maxID)
 	return maxID, err
+}
+
+// MaxPublishedUpper returns the highest event_id strictly below any pending
+// approval on topics above afterID, so shared cursors never skip an event that
+// can still transition from PENDING_APPROVAL to PUBLISHED.
+func (s *EventStore) MaxPublishedUpper(topics []string, afterID int64) (int64, error) {
+	upper, err := s.MaxEventID()
+	if err != nil || len(topics) == 0 || upper <= afterID {
+		return upper, err
+	}
+	placeholders := make([]string, len(topics))
+	args := make([]any, 0, len(topics)+2)
+	args = append(args, afterID, StatusPendingApproval)
+	for i, topic := range topics {
+		placeholders[i] = "?"
+		args = append(args, topic)
+	}
+	query := `SELECT COALESCE(MIN(event_id), 0) FROM events WHERE event_id > ? AND status = ? AND topic IN (` + strings.Join(placeholders, ",") + `)`
+	var pendingID int64
+	if err := s.DB().QueryRow(query, args...).Scan(&pendingID); err != nil {
+		return 0, err
+	}
+	if pendingID > 0 && pendingID-1 < upper {
+		upper = pendingID - 1
+	}
+	return upper, nil
 }
 
 // DB exposes managed database work for lease helpers (same events.db).

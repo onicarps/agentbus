@@ -38,21 +38,21 @@ func wakeProgressPath(workspace, owner string, eventID int64) string {
 }
 
 func loadWakeProgress(workspace, owner string, eventID int64) (*wakeProgress, error) {
-	p := &wakeProgress{Owner: owner, EventID: eventID, Executed: map[string]bool{}}
 	body, err := os.ReadFile(wakeProgressPath(workspace, owner, eventID))
 	if os.IsNotExist(err) {
-		return p, nil
+		return &wakeProgress{Owner: owner, EventID: eventID, Executed: map[string]bool{}}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(body, p); err != nil {
+	var p wakeProgress
+	if err := json.Unmarshal(body, &p); err != nil {
 		return nil, err
 	}
 	if p.Owner != owner || p.EventID != eventID || p.Executed == nil {
 		return nil, fmt.Errorf("invalid wake dispatch receipt event_id=%d", eventID)
 	}
-	return p, nil
+	return &p, nil
 }
 
 func saveWakeProgress(workspace string, p *wakeProgress) error {
@@ -83,10 +83,13 @@ func ownerWakesPersisted(workspace, owner string, eventID int64, events ...store
 	if p.InFlight != "" || !p.Complete || !p.deliverySettled() {
 		return false
 	}
+	if err := syncWakeDir(filepath.Dir(wakeProgressPath(workspace, owner, eventID))); err != nil {
+		return false
+	}
 	if len(p.Paths) == 0 {
 		// Exec-only completion or a settled webhook attempt, never the
 		// intermediate no-file state before POST.
-		return syncWakeDir(filepath.Dir(wakeProgressPath(workspace, owner, eventID))) == nil
+		return true
 	}
 	if !p.FilesPersisted {
 		return false

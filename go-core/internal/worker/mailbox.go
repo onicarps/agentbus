@@ -35,6 +35,21 @@ func ensureWakeDir(path string, mode os.FileMode) error {
 	return nil
 }
 
+func canOpenWakeDir(path string) (bool, error) {
+	if runtime.GOOS == "windows" {
+		return true, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsPermission(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	_ = f.Close()
+	return true, nil
+}
+
 func wakeDirAnchor(path string) (string, error) {
 	existing := ""
 	for current := path; ; current = filepath.Dir(current) {
@@ -55,6 +70,14 @@ func wakeDirAnchor(path string) (string, error) {
 		}
 		if filepath.Dir(current) != current {
 			if info, err := os.Stat(current); err == nil && info.IsDir() {
+				if ok, openErr := canOpenWakeDir(current); openErr != nil {
+					return "", openErr
+				} else if !ok {
+					if existing != "" {
+						return existing, nil
+					}
+					return "", os.ErrPermission
+				}
 				existing = current
 			}
 		}

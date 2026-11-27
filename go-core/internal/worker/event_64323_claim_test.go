@@ -533,7 +533,8 @@ func TestEvent64323Ordinal021StartedActionStaysFenced(t *testing.T) {
 			dir := filepath.Dir(wakeProgressPath(fx.ws, "a", 1))
 			// The action obstructs its own receipt directory, so its observed
 			// outcome cannot be recorded and the started claim stays on disk.
-			command := fmt.Sprintf("echo run >> effects; mv '%s' '%s.saved'; echo obstruction > '%s'", dir, dir, dir)
+			t.Setenv("AGENTBUS_TEST_RECEIPT_DIR", dir)
+			command := `echo run >> effects; mv "$AGENTBUS_TEST_RECEIPT_DIR" "$AGENTBUS_TEST_RECEIPT_DIR.saved"; echo obstruction > "$AGENTBUS_TEST_RECEIPT_DIR"`
 			fx.setOnPost(func() {
 				if err := os.Rename(dir, dir+".saved"); err != nil {
 					t.Error(err)
@@ -600,7 +601,8 @@ func TestEvent64323Ordinal021SuccessfulDispatchCommitsClaimBeforeStartAndAction(
 				}
 			}
 			receiptPath := wakeProgressPath(fx.ws, "a", 1)
-			command := fmt.Sprintf("cp '%s' observed.json && echo action >> sequence && echo run >> effects", receiptPath)
+			t.Setenv("AGENTBUS_TEST_RECEIPT_PATH", receiptPath)
+			command := `cp "$AGENTBUS_TEST_RECEIPT_PATH" observed.json && echo action >> sequence && echo run >> effects`
 			fx.setOnPost(func() {
 				body, err := os.ReadFile(receiptPath)
 				if err != nil {
