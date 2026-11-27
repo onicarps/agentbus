@@ -300,7 +300,10 @@ def _validate_restore_preflight(
     if any((state / name).exists() or (state / name).is_symlink()
            for name in (".rollback.staging", ".rollback")):
         raise ValueError("rollback artifacts already exist; move or archive them before restore")
-    events = (state / "events.db").resolve(strict=True)
+    events_path = state / "events.db"
+    if events_path.is_symlink() and not events_path.exists():
+        raise ValueError("events database must not be a symlink")
+    events = events_path.resolve(strict=True)
     inbox = Path(inbox_path).resolve(strict=True)
     if not events.is_relative_to(workspace):
         raise ValueError("events path must be inside the locked workspace")
@@ -1099,7 +1102,8 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
                     try:
                         payload = json.loads(row[1])
                         resume = payload.get("resume") if isinstance(payload, dict) else None
-                        exists = (row[0] == "agentbus" and payload.get("to") == current.producer_id
+                        exists = (row[0] == "agentbus" and isinstance(payload, dict)
+                                  and payload.get("to") == current.producer_id
                                   and isinstance(resume, dict)
                                   and resume.get("wait_id") == current.wait_id
                                   and resume.get("chain_key") == current.chain_key

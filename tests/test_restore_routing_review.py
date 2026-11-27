@@ -542,3 +542,23 @@ def test_restored_wait_reopens_only_without_matching_completed_resume(tmp_path, 
     current = waits.load("wait1")
     assert current.status == ("fulfilled" if identity in ("raw", "action") else "pending")
     assert current.resume_event_id == (42 if identity in ("raw", "action") else None)
+
+
+def test_restored_wait_reopens_when_resume_payload_is_not_an_object(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
+
+    waits = WaitStore(tmp_path)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        event, _ = store.publish(topic="test", producer_id="agentbus", schema_version="1.0",
+                                 payload={"summary": "resume"}, skip_rbac=True)
+        store._conn.execute("UPDATE events SET payload='[]' WHERE event_id=?", (event.event_id,))
+        store._conn.commit()
+        waits.save(WaitRegistration(
+            wait_id="wait1", runner_id="runner", producer_id="codex", chain_key="chain",
+            origin_event_id=1, suspended_at="", timeout_at="", reason="", predicate=WaitPredicate(),
+            status="fulfilled", resume_event_id=event.event_id, resume_published=True, intake_delivered=True,
+        ))
+        task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={})
+    current = waits.load("wait1")
+    assert current.status == "pending"
+    assert current.resume_event_id is None
