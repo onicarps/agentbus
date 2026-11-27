@@ -696,6 +696,175 @@ def test_restore_preflight_accepts_events_symlink_inside_locked_workspace(tmp_pa
     finally:
         release_restore_lock(fd)
 
+def _internal_events_alias_workspace(tmp_path):
+    inbox_path = tmp_path / "inbox.db"
+    state = tmp_path / ".agentbus"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        store.publish(topic="snapshot", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
+        with TaskInbox(inbox_path) as inbox:
+            inbox.enqueue(1, "codex", {"body": "snapshot"})
+        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        store.publish(topic="later", producer_id="codex", schema_version="1.0", payload={}, skip_rbac=True)
+    with TaskInbox(inbox_path) as inbox:
+        inbox.enqueue(2, "codex", {"body": "later"})
+    target = tmp_path / "data" / "internal-events.db"
+    target.parent.mkdir()
+    (state / "events.db").rename(target)
+    _symlink_or_skip(state / "events.db", target)
+    return state, inbox_path, backup, target
+
+
+def _assert_regular_canonical_events(state, inbox_path, topics, inbox_events):
+    import stat
+
+    canonical = state / "events.db"
+    assert stat.S_ISREG(canonical.lstat().st_mode)
+    with closing(EventStore(state.parent, auto_prune=False)) as store:
+        assert [row[0] for row in store._conn.execute("SELECT topic FROM events ORDER BY event_id")] == topics
+    with TaskInbox(inbox_path) as inbox:
+        assert [row["event_id"] for row in inbox.list_tasks()] == inbox_events
+    assert not (state / "restore_journal.json").exists()
+    assert not list(state.glob(".*staged_rst*")) and not list(state.glob(".events.db.*"))
+
+
+def _legacy_swapped_alias(state, target):
+    # Earlier releases swapped the resolved target and left the alias in place.
+    target.unlink()
+    (state / "events.db").rename(target)
+    _symlink_or_skip(state / "events.db", target)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore is disabled")
+@pytest.mark.parametrize("interrupt", [None, "events", "inbox", "SWAPPED"])
+def test_restore_materializes_internal_events_alias(tmp_path, monkeypatch, interrupt):
+    from agentbus import task_backup
+
+    state, inbox_path, backup, target = _internal_events_alias_workspace(tmp_path)
+    target_before = target.read_bytes()
+    if interrupt is None:
+        task_backup.restore_paired_databases(tmp_path, inbox_path, backup, actor="operator", reason="test")
+    else:
+        real_replace, real_advance = task_backup.os.replace, task_backup._advance_restore_journal
+
+        def replace(source, destination):
+            if str(source).endswith(f".{interrupt}.db.staged_rst"):
+                raise OSError("simulated interruption")
+            return real_replace(source, destination)
+
+        def advance(directory, journal, phase):
+            if phase == interrupt:
+                raise OSError("simulated interruption")
+            return real_advance(directory, journal, phase)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(task_backup.os, "replace", replace)
+            patch.setattr(task_backup, "_advance_restore_journal", advance)
+            with pytest.raises(OSError, match="simulated interruption"):
+                task_backup.restore_paired_databases(tmp_path, inbox_path, backup, actor="operator", reason="test")
+        assert json.loads((state / "restore_journal.json").read_text())["state"] == "SWAPPING"
+        assert task_backup.recover_interrupted_restore(tmp_path, inbox_path)
+    rolled_back = interrupt in ("events", "inbox")
+    _assert_regular_canonical_events(
+        state, inbox_path, ["snapshot", "later"] if rolled_back else ["snapshot"], [1, 2] if rolled_back else [1],
+    )
+    assert target.read_bytes() == target_before
+    assert not (state / ".rollback").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore is disabled")
+@pytest.mark.parametrize("phase", ["SWAPPING", "SWAPPED"])
+def test_recovery_materializes_swapped_events_alias(tmp_path, monkeypatch, phase):
+    from agentbus import task_backup
+
+    state, inbox_path, backup, target = _internal_events_alias_workspace(tmp_path)
+    real_advance = task_backup._advance_restore_journal
+
+    def advance(directory, journal, new_state):
+        if new_state == "SWAPPED":
+            raise OSError("interrupted after swap")
+        return real_advance(directory, journal, new_state)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_backup, "_advance_restore_journal", advance)
+        with pytest.raises(OSError, match="interrupted after swap"):
+            task_backup.restore_paired_databases(tmp_path, inbox_path, backup, actor="operator", reason="test")
+    _legacy_swapped_alias(state, target)
+    journal_path = state / "restore_journal.json"
+    journal_path.write_text(json.dumps({**json.loads(journal_path.read_text()), "state": phase}))
+    trace = []
+    real_sync, real_replace = task_backup._fsync_directory, task_backup.os.replace
+
+    def sync(directory):
+        trace.append(("sync", Path(directory)))
+        real_sync(directory)
+
+    def replace(source, destination):
+        trace.append(("replace", Path(destination)))
+        real_replace(source, destination)
+
+    def record(directory, journal, new_state):
+        trace.append(("phase", new_state))
+        return real_advance(directory, journal, new_state)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_backup, "_fsync_directory", sync)
+        patch.setattr(task_backup.os, "replace", replace)
+        patch.setattr(task_backup, "_advance_restore_journal", record)
+        assert task_backup.recover_interrupted_restore(tmp_path, inbox_path)
+    materialized = trace.index(("replace", state / "events.db"))
+    assert trace[materialized + 1] == ("sync", state)
+    assert materialized < trace.index(("phase", "CLEANUP"))
+    if phase == "SWAPPING":
+        assert trace.index(("phase", "SWAPPED")) < materialized
+    _assert_regular_canonical_events(state, inbox_path, ["snapshot"], [1])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore is disabled")
+@pytest.mark.parametrize("evidence", ["rollback_digest", "staged_digest"])
+def test_recovery_refuses_corrupt_evidence_without_materializing_alias(tmp_path, monkeypatch, evidence):
+    from agentbus import task_backup
+    from agentbus.restore_lock import DatabaseInconsistentError
+
+    state, inbox_path, backup, target = _internal_events_alias_workspace(tmp_path)
+    real_replace, real_advance = task_backup.os.replace, task_backup._advance_restore_journal
+
+    def replace(source, destination):
+        if evidence == "rollback_digest" and str(source).endswith(".events.db.staged_rst"):
+            raise OSError("simulated interruption")
+        return real_replace(source, destination)
+
+    def advance(directory, journal, new_state):
+        if evidence == "staged_digest" and new_state == "SWAPPED":
+            raise OSError("simulated interruption")
+        return real_advance(directory, journal, new_state)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_backup.os, "replace", replace)
+        patch.setattr(task_backup, "_advance_restore_journal", advance)
+        with pytest.raises(OSError, match="simulated interruption"):
+            task_backup.restore_paired_databases(tmp_path, inbox_path, backup, actor="operator", reason="test")
+    journal_path = state / "restore_journal.json"
+    journal = json.loads(journal_path.read_text())
+    if evidence == "rollback_digest":
+        journal["rollback_digests"]["events.db"] = "0" * 64
+        reason = "invalid rollback database"
+    else:
+        _legacy_swapped_alias(state, target)
+        journal["state"] = "SWAPPED"
+        journal["staged_digests"][0] = "0" * 64
+        reason = "invalid swapped database"
+    journal_path.write_text(json.dumps(journal))
+    target_before, inbox_before = target.read_bytes(), inbox_path.read_bytes()
+    rollback_before = {name: (state / ".rollback" / name).read_bytes() for name in ("events.db", "inbox.db")}
+    with pytest.raises(DatabaseInconsistentError, match="manual intervention"):
+        task_backup.recover_interrupted_restore(tmp_path, inbox_path)
+    assert json.loads((state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").read_text())["reason"] == reason
+    assert (state / "events.db").is_symlink() and (state / "events.db").resolve() == target
+    assert target.read_bytes() == target_before and inbox_path.read_bytes() == inbox_before
+    assert journal_path.exists()
+    assert {name: (state / ".rollback" / name).read_bytes() for name in rollback_before} == rollback_before
+    assert not list(state.glob(".events.db.*"))
+
 
 def test_recovery_rejects_external_journal_path(tmp_path):
     from agentbus.restore_lock import DatabaseInconsistentError

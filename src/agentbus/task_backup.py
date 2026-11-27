@@ -514,6 +514,32 @@ def _restore_rollback_pair(
         _check_standalone_database(target)
 
 
+def _materialize_canonical_events(canonical: Path, digest: str) -> None:
+    """Replace a verified in-workspace events alias with a durable regular copy.
+
+    EventStore refuses a symlinked database, so a recovered workspace must not
+    keep the alias. The caller holds the exclusive restore lock and has already
+    verified the alias target; the target itself is left untouched.
+    """
+    if not canonical.is_symlink():
+        return
+    source = canonical.resolve(strict=True)
+    fd, name = tempfile.mkstemp(prefix=f".{canonical.name}.materialize-", dir=canonical.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as output, source.open("rb") as original:
+            shutil.copyfileobj(original, output)
+            output.flush()
+            os.fsync(output.fileno())
+        _check_standalone_database(temporary)
+        if _digest(temporary) != digest:
+            raise ValueError("events alias target changed during recovery")
+        os.replace(temporary, canonical)
+        _fsync_directory(canonical.parent)
+    finally:
+        _remove_database_artifacts(temporary)
+
+
 def _check_standalone_database(path: Path) -> None:
     path = Path(path).resolve(strict=True)
     if any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
@@ -1245,7 +1271,11 @@ def restore_paired_databases(
         except OSError:
             live_workspace_id = None
         same_workspace = bool(live_workspace_id and manifest.get("workspace_id") == live_workspace_id)
-        staged = _restore_paths(events, inbox)
+        state = workspace / ".agentbus"
+        # Install at the canonical name: replacing an accepted in-workspace
+        # alias leaves a regular database that EventStore can open.
+        canonical_events = state / "events.db"
+        staged = _restore_paths(canonical_events, inbox)
         for path in staged:
             if any(Path(str(path) + suffix).exists() or Path(str(path) + suffix).is_symlink()
                    for suffix in ("", "-wal", "-shm", "-journal")):
@@ -1254,7 +1284,6 @@ def restore_paired_databases(
         for path in (events, inbox):
             _checkpoint_live_database(path)
         _validate_restore_inbox_mode(Path(snapshot_path).resolve(strict=True) / "inbox.db.bak", inbox)
-        state = workspace / ".agentbus"
         journal = {"state": "INITIALIZED", "inbox_path": str(inbox),
                    "keep_previous": keep_previous, "generation": manifest["snapshot_generation_id"],
                    "preserve_live_done": preserve_live_done, "allow_completed_replay": allow_completed_replay}
@@ -1285,10 +1314,10 @@ def restore_paired_databases(
         journal = _advance_restore_journal(state, journal, "RESTORE_STAGED")
         journal = _quarantine_runner_checkpoints(workspace, journal)
         journal = _advance_restore_journal(state, journal, "SWAPPING")
-        for source, target in zip(staged, (events, inbox), strict=True):
+        for source, target in zip(staged, (canonical_events, inbox), strict=True):
             os.replace(source, target)
             _fsync_directory(target.parent)
-        for path in (events, inbox):
+        for path in (canonical_events, inbox):
             _check_standalone_database(path)
         journal = _advance_restore_journal(state, journal, "SWAPPED")
         _reconcile_runner_checkpoints(workspace, journal)
@@ -1384,7 +1413,8 @@ def recover_interrupted_restore(
                 raise ValueError("invalid restore journal")
         except (ValueError, UnicodeError) as exc:
             _mark_restore_corrupt(state, "invalid restore journal", None, [str(exc)])
-        events = (state / "events.db").resolve()
+        canonical_events = state / "events.db"
+        events = canonical_events.resolve()
         inbox = Path(journal["inbox_path"]).resolve()
         if not events.is_relative_to(workspace):
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events path is outside locked workspace"])
@@ -1402,7 +1432,8 @@ def recover_interrupted_restore(
             raise ValueError("inbox path mismatch with restore journal")
         if events == inbox:
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events and inbox paths coincide"])
-        staged = _restore_paths(events, inbox)
+        # Earlier releases staged beside a resolved alias target.
+        staged = tuple(dict.fromkeys((*_restore_paths(canonical_events, inbox), *_restore_paths(events, inbox))))
         phase = journal["state"]
         if phase in ("INITIALIZED", "ROLLBACK_STAGING"):
             for live in (events, inbox):
@@ -1449,8 +1480,9 @@ def recover_interrupted_restore(
                             raise ValueError(f"rollback digest mismatch for {name}")
                 except (FileNotFoundError, ValueError, sqlite3.DatabaseError) as exc:
                     _mark_restore_corrupt(state, "invalid rollback database", journal, [str(exc)])
-                _restore_rollback_pair(events, inbox, rollback / "events.db", rollback / "inbox.db",
+                _restore_rollback_pair(canonical_events, inbox, rollback / "events.db", rollback / "inbox.db",
                                        digests=digests)
+                events = canonical_events
                 journal = _advance_restore_journal(state, journal, "CLEANUP")
         if journal["state"] == "SWAPPED":
             try:
@@ -1463,6 +1495,8 @@ def recover_interrupted_restore(
                         raise ValueError(f"staged digest mismatch for {live.name}")
             except (OSError, ValueError, sqlite3.DatabaseError) as exc:
                 _mark_restore_corrupt(state, "invalid swapped database", journal, [str(exc)])
+            _materialize_canonical_events(canonical_events, expected[0])
+            events = canonical_events
         if journal.get("recovering_rollback"):
             _restore_runner_checkpoints(workspace, journal)
         else:
