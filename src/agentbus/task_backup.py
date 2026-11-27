@@ -1400,6 +1400,29 @@ def _require_unambiguous_restore_domain(workspace: Path) -> None:
         raise ValueError("nested workspace restore requires explicit restore lock domain reconciliation")
 
 
+def _installed_digests(journal: dict, *, rollback: bool) -> list[str]:
+    """Return the role-ordered digests a post-swap journal promises are installed."""
+    if rollback:
+        digests = journal.get("rollback_digests")
+        if not isinstance(digests, dict) or set(digests) != {"events.db", "inbox.db"}:
+            raise ValueError("missing role-bound rollback digests")
+        expected = [digests["events.db"], digests["inbox.db"]]
+    else:
+        expected = journal.get("staged_digests")
+        if not isinstance(expected, list) or len(expected) != 2:
+            raise ValueError("missing role-bound staged digests")
+    if any(not isinstance(value, str) or len(value) != 64 for value in expected):
+        raise ValueError("invalid role-bound installed digests")
+    return expected
+
+
+def _verify_installed_pair(events: Path, inbox: Path, expected: list[str]) -> None:
+    for live, digest in zip((events, inbox), expected, strict=True):
+        _check_standalone_database(live)
+        if _digest(live) != digest:
+            raise ValueError(f"installed digest mismatch for {live.name}")
+
+
 def recover_interrupted_restore(
     workspace: Path, inbox_path: Path | None = None, *, lock_fd: int | None = None,
 ) -> bool:
@@ -1513,15 +1536,21 @@ def recover_interrupted_restore(
                 journal = _advance_restore_journal(state, journal, "CLEANUP")
         if journal["state"] == "SWAPPED":
             try:
-                expected = journal.get("staged_digests")
-                if not isinstance(expected, list) or len(expected) != 2:
-                    raise ValueError("missing role-bound staged digests")
-                for live, digest in zip((events, inbox), expected, strict=True):
-                    _check_standalone_database(live)
-                    if _digest(live) != digest:
-                        raise ValueError(f"staged digest mismatch for {live.name}")
+                expected = _installed_digests(journal, rollback=False)
+                _verify_installed_pair(events, inbox, expected)
             except (OSError, ValueError, sqlite3.DatabaseError) as exc:
                 _mark_restore_corrupt(state, "invalid swapped database", journal, [str(exc)])
+            _materialize_canonical_events(canonical_events, expected[0])
+            events = canonical_events
+        elif journal["state"] == "CLEANUP" and canonical_events.is_symlink():
+            # Earlier releases could durably reach CLEANUP with the installed
+            # pair behind the alias. Verify it against the journal's own
+            # evidence; rollback copies may already have been discarded.
+            try:
+                expected = _installed_digests(journal, rollback=bool(journal.get("recovering_rollback")))
+                _verify_installed_pair(events, inbox, expected)
+            except (OSError, ValueError, sqlite3.DatabaseError) as exc:
+                _mark_restore_corrupt(state, "invalid terminal database", journal, [str(exc)])
             _materialize_canonical_events(canonical_events, expected[0])
             events = canonical_events
         if journal.get("recovering_rollback"):
