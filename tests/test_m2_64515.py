@@ -1,0 +1,119 @@
+import json
+
+import pytest
+
+from agentbus.runner.budget import ChainBudget
+from agentbus.runner.wait_store import WaitPredicate, WaitStore
+from agentbus.runner.wait_tick import tick_waits
+
+
+def test_budget_incremental_compaction_and_replay(tmp_path):
+    path = tmp_path / "budget.json"
+    budget = ChainBudget(path, 1000, strict=True)
+    budget.record("chain", event_id=1)
+    initial = path.read_bytes()
+    for event in range(2, 501):
+        budget.record("chain", event_id=event)
+    assert path.read_bytes() == initial
+    recovered = ChainBudget(path, 1000, strict=True)
+    assert recovered.record("chain", event_id=2) == 500
+    recovered.record("chain", event_id=501)
+    snapshot = json.loads(path.read_text())
+    assert snapshot["ledger_sequence"] == 500
+    # A crash after snapshot replace but before WAL truncation is replay-safe.
+    wal = path.with_name(path.name + ".events.jsonl")
+    wal.write_text(json.dumps({"seq": 500, "chain": "chain", "count": 501, "event": "501"}) + "\n")
+    restored = ChainBudget(path, 1000, strict=True)
+    assert restored.record("chain", event_id=1) == 501
+    assert restored.record("chain", event_id=501) == 501
+    assert restored.record("chain", event_id=502) == 502
+
+
+def test_incomplete_budget_ledger_is_rejected(tmp_path):
+    path = tmp_path / "budget.json"
+    budget = ChainBudget(path, 10, strict=True)
+    budget.record("a", event_id=1)
+    path.with_name(path.name + ".events.jsonl").write_text('{"seq":')
+    with pytest.raises(ValueError, match="incremental ledger"):
+        ChainBudget(path, 10, strict=True)
+
+
+def test_wait_retry_cursor_stops_before_unclaimed_match(tmp_path, monkeypatch):
+    from agentbus.runner import wait_tick
+
+    waits = WaitStore(tmp_path)
+    wait = waits.create(runner_id="runner", producer_id="alice", chain_key="1",
+                        origin_event_id=1, predicate=WaitPredicate(topic="a", from_any=["bob"]))
+    calls = []
+
+    class Store:
+        def poll(self, topic, *, since_id, limit):
+            calls.append((since_id, limit))
+            return {"events": [{"event_id": 10, "topic": "a", "producer_id": "bob",
+                                "payload": {"from": "bob"}}], "latest_id": 20}
+
+    def interrupted(*args, **kwargs):
+        raise OSError("before claim")
+
+    monkeypatch.setattr(wait_tick, "fulfill_wait", interrupted)
+    tick_waits(tmp_path, Store(), waits=waits)
+    assert waits.load(wait.wait_id).scan_cursor == 9
+    tick_waits(tmp_path, Store(), waits=waits)
+    assert calls == [(1, 500), (9, 500)]
+    assert waits.load(wait.wait_id).scan_cursor == 9
+
+
+def test_cursor_update_does_not_replace_claim(tmp_path):
+    waits = WaitStore(tmp_path)
+    wait = waits.create(runner_id="runner", producer_id="alice", chain_key="1",
+                        origin_event_id=1, predicate=WaitPredicate(topic="a"))
+    waits.claim_fulfillment(wait.wait_id, fulfilled_by=2, resume_status="ok", reason="match")
+    waits.advance_scan_cursor(wait.wait_id, 100)
+    current = waits.load(wait.wait_id)
+    assert current.status == "fulfilling"
+    assert current.scan_cursor == 0
+
+
+def test_restore_clamps_wait_cursor(tmp_path):
+    import sqlite3
+
+    from agentbus.task_backup import _reconcile_restored_waits
+
+    waits = WaitStore(tmp_path)
+    wait = waits.create(runner_id="runner", producer_id="alice", chain_key="1",
+                        origin_event_id=1, predicate=WaitPredicate(topic="a"))
+    waits.advance_scan_cursor(wait.wait_id, 100)
+    with sqlite3.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE events (event_id INTEGER)")
+        connection.execute("INSERT INTO events VALUES (7)")
+        _reconcile_restored_waits(tmp_path, connection, journal={})
+    assert waits.load(wait.wait_id).scan_cursor == 7
+
+
+def test_budget_rejects_incremental_ledger_without_snapshot(tmp_path):
+    path = tmp_path / "budget.json"
+    path.with_name(path.name + ".events.jsonl").write_text("{}\n")
+    with pytest.raises(ValueError, match="snapshot missing"):
+        ChainBudget(path, 10)
+
+
+def test_budget_retry_after_ambiguous_append_is_idempotent(tmp_path, monkeypatch):
+    from agentbus.runner import budget as budget_module
+
+    path = tmp_path / "budget.json"
+    budget = ChainBudget(path, 10, strict=True)
+    budget.record("a", event_id=1)
+    real_sync = budget_module.sync_directory
+    calls = []
+
+    def interrupted(directory):
+        if not calls:
+            calls.append(True)
+            raise OSError("directory sync interrupted")
+        real_sync(directory)
+
+    monkeypatch.setattr(budget_module, "sync_directory", interrupted)
+    with pytest.raises(OSError, match="interrupted"):
+        budget.record("a", event_id=2)
+    assert budget.record("a", event_id=2) == 2
+    assert ChainBudget(path, 10, strict=True).record("a", event_id=2) == 2

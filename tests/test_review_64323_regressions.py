@@ -1054,8 +1054,9 @@ def test_paginated_wait_claim_failure_keeps_cursor_for_retry(tmp_path, monkeypat
         monkeypatch.setattr(store, "poll", small_page)
         monkeypatch.setattr(WaitStore, "claim_fulfillment", fail_claim)
         assert wait_tick.tick_waits(tmp_path, store, waits=waits) == []
-        assert len(pages) >= 2 and pages[0]["has_more"]
+        assert len(pages) == 1 and pages[0]["has_more"]
         assert waits.get_cursor() == 0 and waits.load(wait.wait_id).status == "pending"
+        assert waits.load(wait.wait_id).scan_cursor == origin
         monkeypatch.setattr(WaitStore, "claim_fulfillment", real_claim)
         result = wait_tick.tick_waits(tmp_path, store, waits=waits)
         assert [entry["wait_id"] for entry in result] == [wait.wait_id]

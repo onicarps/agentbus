@@ -412,109 +412,73 @@ def tick_waits(
         return results
 
     cursor = wait_store.get_cursor()
-    # Derive scan topics from the pending waits themselves so custom-topic waits
-    # actually resume; fall back to the default handoff topic.
-    if topics:
-        scan_topics = topics
-    else:
-        scan_topics = sorted(
-            {(w.predicate.topic or "okf/handoff") for w in pending}
-        ) or ["okf/handoff"]
-    # Also consider min origin so pre-cursor fulfillments for new waits resolve
-    min_origin = min((w.origin_event_id for w in pending), default=cursor)
-    since = min(cursor, max(0, min_origin - 1))
-
+    scan_topics = topics or sorted({w.predicate.topic or "okf/handoff" for w in pending})
     candidates: list[dict[str, Any]] = []
-    max_seen = cursor
+    topic_end: dict[str, int] = {}
     cursor_ceiling: int | None = None
-    poll_failed = False
-    for topic in scan_topics:
-        page_since = since
-        while True:
-            try:
-                polled = store.poll(topic, since_id=page_since, limit=500)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("poll %s failed during wait tick: %s", topic, exc)
-                poll_failed = True
-                break
-            barrier = polled.get("visibility_barrier")
-            if barrier is not None:
-                ceiling = int(barrier) - 1
-                cursor_ceiling = ceiling if cursor_ceiling is None else min(cursor_ceiling, ceiling)
-            for raw in polled.get("events") or []:
-                ev = _event_as_dict(raw)
-                try:
-                    eid = int(ev.get("event_id") or 0)
-                except (TypeError, ValueError):
-                    continue
-                if eid > max_seen:
-                    max_seen = eid
-                candidates.append(ev)
-            if barrier is not None or not polled.get("has_more"):
-                break
-            next_since = int(polled.get("latest_id", page_since))
-            if next_since <= page_since:
-                log.warning("poll %s returned a non-advancing page", topic)
-                poll_failed = True
-                break
-            page_since = next_since
-
-    if cursor_ceiling is not None:
-        candidates = [ev for ev in candidates if int(ev.get("event_id") or 0) <= cursor_ceiling]
-
-    # Stable order by event_id
-    candidates.sort(key=lambda e: int(e.get("event_id") or 0))
-
     cursor_blocked = False
-    for wait in pending:
-        if wait.is_terminal:
+    for topic in scan_topics:
+        relevant = [w for w in pending if (w.predicate.topic or "okf/handoff") == topic]
+        if not relevant:
             continue
-        # Skip if timed out mid-loop (already handled)
-        if wait_store.is_expired(wait, now=clock):
+        since = min(max(w.scan_from_event_id, w.scan_cursor)
+                    if w.scan_from_event_id or w.scan_cursor
+                    else min(cursor, max(0, w.origin_event_id - 1)) for w in relevant)
+        try:
+            polled = store.poll(topic, since_id=since, limit=500)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("poll %s failed during wait tick: %s", topic, exc)
+            cursor_blocked = True
             continue
-        for ev in candidates:
+        barrier = polled.get("visibility_barrier")
+        if barrier is not None:
+            ceiling = int(barrier) - 1
+            cursor_ceiling = ceiling if cursor_ceiling is None else min(cursor_ceiling, ceiling)
+        topic_end[topic] = max(since, int(polled.get("latest_id", since)))
+        for raw in polled.get("events") or []:
+            ev = _event_as_dict(raw)
             try:
-                eid = int(ev.get("event_id") or 0)
+                int(ev.get("event_id") or 0)
             except (TypeError, ValueError):
                 continue
-            # Enforce the per-wait scan boundary captured at suspend time so a
-            # from_any-only wait cannot fulfill from unrelated stale history.
-            # (Boundary 0 = unset → no lower bound, preserves legacy behavior.)
-            if wait.scan_from_event_id and eid <= wait.scan_from_event_id:
+            candidates.append(ev)
+
+    candidates.sort(key=lambda e: int(e.get("event_id") or 0))
+    for wait in pending:
+        topic = wait.predicate.topic or "okf/handoff"
+        if topic not in topic_end or wait_store.is_expired(wait, now=clock):
+            continue
+        end = topic_end[topic]
+        if cursor_ceiling is not None:
+            end = min(end, cursor_ceiling)
+        for ev in candidates:
+            eid = int(ev.get("event_id") or 0)
+            if eid > end or eid <= max(wait.scan_from_event_id, wait.scan_cursor):
                 continue
-            if not match_predicate(
-                wait.predicate, ev, waiter_producer_id=wait.producer_id
-            ):
+            if not match_predicate(wait.predicate, ev, waiter_producer_id=wait.producer_id):
                 continue
             try:
                 outcome = fulfill_wait(
-                    workspace,
-                    store,
-                    wait_store,
-                    wait,
-                    fulfilled_by=eid,
-                    status="ok",
-                    reason=(
-                        f"predicate matched event_id={eid} "
-                        f"from={(ev.get('payload') or {}).get('from')}"
-                    ),
+                    workspace, store, wait_store, wait, fulfilled_by=eid, status="ok",
+                    reason=f"predicate matched event_id={eid} from={(ev.get('payload') or {}).get('from')}",
                 )
             except Exception as exc:  # noqa: BLE001
-                log.warning(
-                    "wait fulfillment failed wait=%s event=%s: %s", wait.wait_id, eid, exc
-                )
-                # A pre-claim failure must not let the cursor advance past
-                # this wait's unclaimed matching event.
+                log.warning("wait fulfillment failed wait=%s event=%s: %s", wait.wait_id, eid, exc)
+                end = min(end, eid - 1)
                 cursor_blocked = True
             else:
                 if outcome:
                     results.append(outcome)
-            break  # one fulfillment attempt per wait
+            break
+        wait_store.advance_scan_cursor(wait.wait_id, end)
 
-    if cursor_ceiling is not None:
-        max_seen = min(max_seen, cursor_ceiling)
-    if max_seen > cursor and not cursor_blocked and not poll_failed:
-        wait_store.set_cursor(max_seen)
+    # Legacy global cursor is informational; per-wait cursors govern continuation.
+    if topic_end and not cursor_blocked:
+        max_seen = max(topic_end.values())
+        if cursor_ceiling is not None:
+            max_seen = min(max_seen, cursor_ceiling)
+        if max_seen > cursor:
+            wait_store.set_cursor(max_seen)
 
     return results
 

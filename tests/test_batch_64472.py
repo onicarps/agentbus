@@ -36,7 +36,7 @@ def test_invalid_fallback_cannot_escape_workspace(tmp_path):
         _confine_to_workspace(tmp_path, "../../bad", "../../fallback")
 
 
-def test_wait_tick_drains_pages_and_stops_at_barrier(tmp_path, monkeypatch):
+def test_wait_tick_continues_pages_and_stops_at_barrier(tmp_path, monkeypatch):
     from agentbus.runner import wait_tick
     from agentbus.runner.wait_store import WaitPredicate, WaitStore
 
@@ -48,7 +48,7 @@ def test_wait_tick_drains_pages_and_stops_at_barrier(tmp_path, monkeypatch):
     class Store:
         def poll(self, topic, *, since_id, limit):
             calls.append(since_id)
-            if since_id == 0:
+            if since_id == 1:
                 return {"events": [], "latest_id": 500, "has_more": True}
             return {"events": [{"event_id": 503, "topic": "a", "producer_id": "bob", "payload": {}}],
                     "latest_id": 503, "has_more": False, "visibility_barrier": 502}
@@ -56,7 +56,9 @@ def test_wait_tick_drains_pages_and_stops_at_barrier(tmp_path, monkeypatch):
     matched = []
     monkeypatch.setattr(wait_tick, "fulfill_wait", lambda *a, **kw: matched.append(kw["fulfilled_by"]) or {})
     wait_tick.tick_waits(tmp_path, Store(), waits=waits)
-    assert calls == [0, 500]
+    assert calls == [1]
+    wait_tick.tick_waits(tmp_path, Store(), waits=waits)
+    assert calls == [1, 500]
     assert matched == []
     assert waits.load(wait.wait_id).status == "pending"
 

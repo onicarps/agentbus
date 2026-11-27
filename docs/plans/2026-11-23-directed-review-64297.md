@@ -930,3 +930,13 @@ matching event beyond the barrier. This is a partial checkpoint: bounded wait
 scanning with durable per-wait/topic continuation and charged-event compaction
 that preserves restore replay remain open. Final candidate verification and
 fresh CodeRabbit reviews remain separate gates.
+
+### Runner continuation follow-up — event 64515
+
+Pending waits now retain a locked, durable per-wait scan cursor and scan at most
+one 500-event page per topic per tick. Visibility barriers and unclaimed match
+retries bound advancement, and restore reconciliation clamps cursors to the
+restored event head. Runner budgets append durable incremental charges and
+periodically compact them into a sequenced snapshot, retaining per-event
+identities for replay after restore. Candidate-wide checks and CodeRabbit
+reviews remain separate gates.

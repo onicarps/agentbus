@@ -1183,6 +1183,9 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
             if current.status == "pending" and current.scan_from_event_id > latest:
                 current.scan_from_event_id = latest
                 changed = True
+            if current.scan_cursor > latest:
+                current.scan_cursor = latest
+                changed = True
             if changed:
                 write_synced_json(path, current.to_dict())
     if waits.get_cursor() > latest:

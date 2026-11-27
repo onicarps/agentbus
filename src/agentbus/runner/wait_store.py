@@ -182,6 +182,7 @@ class WaitRegistration:
     # Defaults to origin_event_id (lost-wakeup window = events after the turn wake).
     # 0 = unset (no lower bound; legacy).
     scan_from_event_id: int = 0
+    scan_cursor: int = 0
     # Durable outbox progress (crash-safe claim → publish → intake → terminal).
     claim_resume_status: str = ""  # ok | timeout (set on claim)
     claim_reason: str = ""
@@ -211,6 +212,10 @@ class WaitRegistration:
         except (TypeError, ValueError):
             scan_from = 0
         try:
+            scan_cursor = max(0, int(data.get("scan_cursor") or 0))
+        except (TypeError, ValueError):
+            scan_cursor = 0
+        try:
             resume_eid = data.get("resume_event_id")
             resume_event_id = int(resume_eid) if resume_eid is not None else None
         except (TypeError, ValueError):
@@ -230,6 +235,7 @@ class WaitRegistration:
             status=str(data.get("status") or "pending"),
             fulfilled_by=fulfilled_by,
             scan_from_event_id=scan_from,
+            scan_cursor=scan_cursor,
             claim_resume_status=str(data.get("claim_resume_status") or ""),
             claim_reason=str(data.get("claim_reason") or ""),
             resume_event_id=resume_event_id,
@@ -578,6 +584,17 @@ class WaitStore:
         )
         self.save(wait)
         return wait
+
+    def advance_scan_cursor(self, wait_id: str, cursor: int) -> None:
+        """Advance only a still-pending wait without overwriting a claim."""
+        from agentbus.wake_queue import _resume_lock
+
+        path = self.path_for(wait_id)
+        with _resume_lock(path, suffix=".lock"):
+            current = self.load(wait_id)
+            if current is not None and current.status == "pending" and cursor > current.scan_cursor:
+                current.scan_cursor = cursor
+                write_synced_json(path, current.to_dict())
 
     def claim_fulfillment(
         self,
