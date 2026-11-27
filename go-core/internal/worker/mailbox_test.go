@@ -234,3 +234,30 @@ func TestTakeoverReusesPartialMailboxAndRejectsDifferentPayload(t *testing.T) {
 		}
 	}
 }
+
+func TestWakeSnapshotKeepsNewestConcurrentEvent(t *testing.T) {
+	ws := t.TempDir()
+	path := filepath.Join(ws, "wake.json")
+	var group sync.WaitGroup
+	for i := int64(1); i <= 40; i++ {
+		group.Add(1)
+		go func(id int64) {
+			defer group.Done()
+			if err := writeWake(DefaultConfig(), ws, path, store.Event{EventID: id}); err != nil {
+				t.Errorf("write %d: %v", id, err)
+			}
+		}(i)
+	}
+	group.Wait()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, err := wakeID(body); err != nil || id != 40 {
+		t.Fatalf("snapshot id=%d err=%v", id, err)
+	}
+	entries, err := os.ReadDir(path + ".d")
+	if err != nil || len(entries) != 40 {
+		t.Fatalf("entries=%d err=%v", len(entries), err)
+	}
+}

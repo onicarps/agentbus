@@ -25,6 +25,7 @@ class ChainBudget:
         self._charged: dict[str, str] = {}
         self._sequence = 0
         self._snapshot_needed = True
+        self._legacy_snapshot = False
         self._wal_entries = 0
         self._wal_path = path.with_name(path.name + ".events.jsonl")
         self._load()
@@ -57,6 +58,7 @@ class ChainBudget:
             raise ValueError(f"corrupt runner charged-event ledger {self.path}")
         self._charged = charged
         self._wal_entries = 0
+        self._legacy_snapshot = "charged_events" not in data or data.get("legacy_charged_events") is True
         self._snapshot_needed = "charged_events" not in data
         self._sequence = data.get("ledger_sequence", 0)
         if type(self._sequence) is not int or self._sequence < 0:
@@ -142,6 +144,8 @@ class ChainBudget:
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {"chains": self._counts, "charged_events": self._charged}
+        if self._legacy_snapshot:
+            payload["legacy_charged_events"] = True
         if self._sequence:
             payload["ledger_sequence"] = self._sequence
         write_synced_json(self.path, payload)
@@ -162,7 +166,11 @@ class ChainBudget:
         key = str(event_id) if event_id is not None else None
         if key in self._charged and self._charged[key] != chain_key:
             raise ValueError("runner completion chain mismatch")
-        if self._snapshot_needed:
+        if self._legacy_snapshot and duplicate_ack and (key is None or key not in self._charged):
+            if key is not None:
+                self._charged[key] = chain_key
+            self.save()
+        elif self._snapshot_needed:
             if key is None or key not in self._charged:
                 self._counts[chain_key] = self._counts.get(chain_key, 0) + 1
                 if key is not None:
@@ -178,4 +186,4 @@ class ChainBudget:
                 sync_directory(self._wal_path.parent)
             else:
                 self.save()
-        return self._counts[chain_key]
+        return self._counts.get(chain_key, 0)

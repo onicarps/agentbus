@@ -204,15 +204,15 @@ def test_restore_reconciles_matching_checkpoint_without_reexecution(tmp_path, mo
     assert eid in loop.load_done_ids(loop._done_path(tmp_path, cfg))
 
 
-def test_legacy_duplicate_ack_does_not_steal_unattributed_count(tmp_path):
+def test_legacy_duplicate_ack_preserves_existing_count(tmp_path):
     path = tmp_path / "budget.json"
     original = b'{"chains":{"17":1}}\n'
     path.write_bytes(original)
     budget = ChainBudget(path, 2, strict=True)
-    assert budget.record("17", event_id=42, duplicate_ack=True) == 2
-    assert budget.record("17", event_id=42, duplicate_ack=True) == 2
+    assert budget.record("17", event_id=42, duplicate_ack=True) == 1
+    assert budget.record("17", event_id=42, duplicate_ack=True) == 1
     assert json.loads(path.read_text())["charged_events"] == {"42": "17"}
-    assert budget.remaining("17") == 0
+    assert budget.remaining("17") == 1
 
 
 def test_modern_duplicate_ack_is_charged_once_after_bookkeeping_crash(tmp_path):
@@ -224,7 +224,7 @@ def test_modern_duplicate_ack_is_charged_once_after_bookkeeping_crash(tmp_path):
     assert resumed.record("17", event_id=43) == 2
 
 
-def test_legacy_budget_duplicate_ack_real_entrypoint_charges_without_proof(tmp_path):
+def test_legacy_budget_duplicate_ack_real_entrypoint_preserves_count(tmp_path):
     from agentbus.runner.config import runner_state_path
 
     cfg = setup(tmp_path)
@@ -236,7 +236,7 @@ def test_legacy_budget_duplicate_ack_real_entrypoint_charges_without_proof(tmp_p
     original = json.dumps({"chains": {str(eid): 1}}).encode()
     state.write_bytes(original)
     assert loop.run_once(tmp_path, cfg)[0]["duplicate_ack"]
-    assert json.loads(state.read_bytes())["chains"] == {str(eid): 2}
+    assert json.loads(state.read_bytes())["chains"] == {str(eid): 1}
     assert json.loads(state.read_bytes())["charged_events"] == {str(eid): str(eid)}
 
 

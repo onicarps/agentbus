@@ -2014,3 +2014,23 @@ def test_restore_reconciles_erased_wait_resumes(tmp_path):
     assert recovered.status == "pending"
     assert recovered.resume_event_id is None and not recovered.resume_published and not recovered.intake_delivered
     assert recovered.scan_from_event_id == waits.get_cursor() == event.event_id
+
+
+def test_early_recovery_materializes_events_alias(tmp_path):
+    from agentbus.task_backup import _write_restore_journal, recover_interrupted_restore
+
+    inbox_path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        with TaskInbox(inbox_path, workspace=tmp_path):
+            pass
+    state = tmp_path / ".agentbus"
+    canonical = state / "events.db"
+    alias_target = state / "legacy-events.db"
+    canonical.rename(alias_target)
+    canonical.symlink_to(alias_target.name)
+    _write_restore_journal(state, {"state": "INITIALIZED", "inbox_path": str(inbox_path), "keep_previous": False})
+    assert recover_interrupted_restore(tmp_path)
+    assert canonical.is_file() and not canonical.is_symlink()
+    assert alias_target.is_file()
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass

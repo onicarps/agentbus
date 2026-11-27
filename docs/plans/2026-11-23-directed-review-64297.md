@@ -957,3 +957,27 @@ The current partial checkpoint ran 137 selected Python tests under SQLite
 3.51.3 with the Go worker required, the full Go race suite, Windows cross-vet,
 Ruff 0.15.15, and the diff whitespace check. The worker binary was rebuilt.
 The wider review and full set of directed changes remain open.
+
+### Event 64523 closeout
+
+Wake snapshots now serialize updates with an OS file lock and retain a newer
+snapshot while recording older events in the mailbox. Early restore recovery
+materializes an accepted events alias before clearing the journal. Migrated
+legacy budgets retain their provenance so duplicate acknowledgements remain
+recognized across reloads; current-format budgets continue to use their event
+ledger. Waits preserve the distinction between an explicit zero boundary and a
+missing legacy boundary. Windows recovery no longer requires POSIX mode 0600
+on the workspace identity marker. Synced terminal writes and streamer unlock
+were already present at the start of this closeout. Regression coverage includes
+concurrent wake writes, legacy duplicate acknowledgements, zero-boundary scans,
+and early restore of an aliased database. The full candidate suite and fresh
+CodeRabbit review remain Agy's release-candidate gates.
+
+The legacy duplicate-ACK rule assumes the acknowledgement was already charged;
+legacy snapshots do not contain enough event identities to prove that attribution.
+Two prior tests expecting an extra charge were updated for this directed policy.
+The selected backup, wait, durable-wake and identity run completed with 241
+checks green under SQLite 3.51.3 with the Go worker required. The uncached Go
+race suite and Windows cross-vet completed cleanly; the worker was rebuilt.
+The budget and directed-review selection was rerun after updating the two policy
+expectations: 57 checks green. Ruff 0.15.15 and `git diff --check` were clean.

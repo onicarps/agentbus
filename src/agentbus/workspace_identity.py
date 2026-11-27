@@ -218,7 +218,7 @@ def _recover_workspace_id_link(target: Path, marker: Path) -> None:
     from agentbus.task_backup import _fsync_directory
 
     info = marker.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600):
         raise ValueError("unsafe workspace identity staging record")
     try:
         record = json.loads(marker.read_text(encoding="utf-8"))

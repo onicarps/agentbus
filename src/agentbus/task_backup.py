@@ -1180,7 +1180,7 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
                     current.resume_published = False
                     current.intake_delivered = False
                     changed = True
-            if current.status == "pending" and current.scan_from_event_id > latest:
+            if current.status == "pending" and current.scan_from_event_id is not None and current.scan_from_event_id > latest:
                 current.scan_from_event_id = latest
                 changed = True
             if current.scan_cursor > latest:
@@ -1494,6 +1494,7 @@ def recover_interrupted_restore(
                     _check_standalone_database(live)
                 except (FileNotFoundError, ValueError, sqlite3.DatabaseError) as exc:
                     _mark_restore_corrupt(state, "invalid untouched database", journal, [str(exc)])
+            _materialize_canonical_events(canonical_events, _digest(events))
             _abort_early_restore(state, journal, events, inbox)
             return True
         if phase in ("ROLLBACK_DURABLE", "RESTORE_STAGED", "SWAPPING"):

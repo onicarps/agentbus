@@ -657,10 +657,26 @@ func writeWake(cfg *Config, workspace, rel string, ev store.Event) error {
 	if err != nil {
 		return err
 	}
+	lock, err := os.OpenFile(path+".snapshot.lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := lockDispatchFile(lock); err != nil {
+		return err
+	}
+	defer unlockDispatchFile(lock)
 	if err := preserveLegacyWake(path); err != nil {
 		return err
 	}
 	if err := enqueueWake(path, b); err != nil {
+		return err
+	}
+	if current, err := os.ReadFile(path); err == nil {
+		if id, err := wakeID(current); err == nil && id > ev.EventID {
+			return nil
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")

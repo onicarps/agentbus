@@ -422,8 +422,8 @@ def tick_waits(
         relevant = [w for w in pending if (w.predicate.topic or "okf/handoff") == topic]
         if not relevant:
             continue
-        since = min(max(w.scan_from_event_id, w.scan_cursor)
-                    if w.scan_from_event_id or w.scan_cursor
+        since = min(max(w.scan_from_event_id or 0, w.scan_cursor)
+                    if w.scan_from_event_id is not None or w.scan_cursor
                     else min(cursor, max(0, w.origin_event_id - 1)) for w in relevant)
         try:
             polled = store.poll(topic, since_id=since, limit=500)
@@ -455,7 +455,7 @@ def tick_waits(
             end = min(end, topic_ceiling[topic])
         for ev in candidates:
             eid = int(ev.get("event_id") or 0)
-            if eid > end or eid <= max(wait.scan_from_event_id, wait.scan_cursor):
+            if eid > end or eid <= max(wait.scan_from_event_id or 0, wait.scan_cursor):
                 continue
             if not match_predicate(wait.predicate, ev, waiter_producer_id=wait.producer_id):
                 continue

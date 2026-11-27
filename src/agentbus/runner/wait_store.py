@@ -180,8 +180,8 @@ class WaitRegistration:
     task_snapshot: dict[str, Any] = field(default_factory=dict)
     # Lower event-id boundary: events at or below it are stale history.
     # Defaults to origin_event_id (lost-wakeup window = events after the turn wake).
-    # 0 = unset (no lower bound; legacy).
-    scan_from_event_id: int = 0
+    # None means the boundary is absent in a legacy registration.
+    scan_from_event_id: int | None = None
     scan_cursor: int = 0
     # Durable outbox progress (crash-safe claim → publish → intake → terminal).
     claim_resume_status: str = ""  # ok | timeout (set on claim)
@@ -208,9 +208,9 @@ class WaitRegistration:
         except (TypeError, ValueError):
             fulfilled_by = None
         try:
-            scan_from = int(data.get("scan_from_event_id") or 0)
+            scan_from = int(data["scan_from_event_id"]) if data.get("scan_from_event_id") is not None else None
         except (TypeError, ValueError):
-            scan_from = 0
+            scan_from = None
         try:
             scan_cursor = max(0, int(data.get("scan_cursor") or 0))
         except (TypeError, ValueError, OverflowError):
