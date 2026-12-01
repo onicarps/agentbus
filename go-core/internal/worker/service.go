@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,9 @@ type Service struct {
 	state     State
 	stopCh    chan struct{}
 	wakeCh    chan struct{}
+	// Internal synchronization observations used by deterministic fixtures.
+	beforeEvent func(store.Event)
+	lockAttempt func()
 }
 
 func NewService(workspace string, cfg *Config) (*Service, error) {
@@ -78,6 +82,22 @@ func (s *Service) loadState() error {
 
 func (s *Service) saveState() error {
 	path := s.statePath()
+	// Another command may have published a newer skip while this service's
+	// in-memory state was stale. Never overwrite its high-water mark.
+	var saved State
+	if body, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(body, &saved); err != nil {
+			return err
+		}
+		s.state.LastEventID = max(s.state.LastEventID, saved.LastEventID)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	cur, err := LoadCursor(s.cursorPath())
+	if err != nil {
+		return err
+	}
+	s.state.LastEventID = max(s.state.LastEventID, cur)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -94,6 +114,11 @@ func (s *Service) saveState() error {
 
 // Sleep pauses dispatch; cursor held (not advanced).
 func (s *Service) Sleep() error {
+	unlock, err := s.lockCursorDispatch()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state.Sleeping = true
@@ -104,6 +129,11 @@ func (s *Service) Sleep() error {
 
 // Wake resumes. skipBacklog=true fast-forwards cursor (PRD §14.1.1 default).
 func (s *Service) Wake(skipBacklog bool) error {
+	unlock, err := s.lockCursorDispatch()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if skipBacklog {
@@ -114,7 +144,7 @@ func (s *Service) Wake(skipBacklog bool) error {
 		if err := SaveCursor(s.cursorPath(), maxID); err != nil {
 			return err
 		}
-		s.state.LastEventID = maxID
+		s.state.LastEventID = max(s.state.LastEventID, maxID)
 	}
 	s.state.Sleeping = false
 	s.state.SleptAt = nil
@@ -137,6 +167,7 @@ func (s *Service) StatusJSON() ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, _ := LoadCursor(s.cursorPath())
+	s.state.LastEventID = max(s.state.LastEventID, cur)
 	maxID, _ := s.store.MaxEventID()
 	out := map[string]any{
 		"worker_id":             s.cfg.WorkerID,
@@ -219,89 +250,161 @@ func (s *Service) drain() (int, error) {
 		ev := *next
 		pages[nextTopic] = pages[nextTopic][1:]
 		cur = ev.EventID
-		if !Match(s.cfg, ev, now) {
-			if err := SaveCursor(s.cursorPath(), ev.EventID); err != nil {
-				return matched, err
-			}
-			continue
+		if s.beforeEvent != nil {
+			s.beforeEvent(ev)
 		}
-		matched++
-		s.mu.Lock()
-		s.state.MatchesTotal++
-		t := now
-		s.state.LastMatchAt = &t
-		s.mu.Unlock()
-
-		role := s.cfg.Role
-		if role == "" {
-			role = s.cfg.WorkerID
-		}
-		ok, leaseID, err := s.leases.TryAcquire(ev.Topic, ev.EventID, s.cfg.WorkerID, role, s.cfg.LeaseTTLSec, ev)
+		n, err := s.dispatchFetched(ev, now)
+		matched += n
 		if err != nil {
 			return matched, err
 		}
-		if !ok {
-			// A lease is not a persistence receipt. Its owner may have
-			// crashed before publishing the mailbox record.
-			owner, err := s.leases.Owner(ev.Topic, ev.EventID, role)
-			if err != nil || !ownerWakesPersisted(s.workspace, owner, ev.EventID, ev) {
-				return matched, fmt.Errorf("wake lease busy event_id=%d; cursor held", ev.EventID)
-			}
-			// Same-role peer owns it — advance so we do not stall.
+	}
+	return matched, nil
+}
+
+func (s *Service) lockCursorDispatch() (func(), error) {
+	path, err := resolveDestination(s.workspace, s.cfg.CursorPath)
+	if err != nil {
+		return nil, err
+	}
+	return lockDispatchPath(path+".dispatch.lock", s.lockAttempt)
+}
+
+// The OS lock spans admission, effects and cursor/state publication. Wake in
+// another CLI process waits for a started event, then excludes fetched events
+// at or below its committed skip cursor.
+func (s *Service) dispatchFetched(ev store.Event, now time.Time) (matched int, err error) {
+	unlock, err := s.lockCursorDispatch()
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	saved, err := LoadCursor(s.cursorPath())
+	if err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	s.state.LastEventID = max(s.state.LastEventID, saved)
+	s.mu.Unlock()
+	if ev.EventID <= saved {
+		return 0, nil
+	}
+	if !Match(s.cfg, ev, now) {
+		pending, err := s.hasEventProgress(ev)
+		if err != nil {
+			return 0, err
+		}
+		if !pending {
 			if err := SaveCursor(s.cursorPath(), ev.EventID); err != nil {
 				return matched, err
 			}
-			continue
+			return 0, nil
 		}
+	}
+	matched++
+	s.mu.Lock()
+	s.state.MatchesTotal++
+	t := now
+	s.state.LastMatchAt = &t
+	s.mu.Unlock()
 
-		// Non-persistence dispatch failures retain legacy poison-pill handling:
-		// log, advance cursor, keep lease as short tombstone (no early release
-		// on success — factory-droid CR #1 poison-pill + #3 crash window).
-		fence := func(work func() error) error {
-			return s.leases.withLease(ev.Topic, ev.EventID, s.cfg.WorkerID, role, leaseID, work)
+	role := s.cfg.Role
+	if role == "" {
+		role = s.cfg.WorkerID
+	}
+	ok, leaseID, err := s.leases.TryAcquire(ev.Topic, ev.EventID, s.cfg.WorkerID, role, s.cfg.LeaseTTLSec, ev)
+	if err != nil {
+		return matched, err
+	}
+	if !ok {
+		// A lease is not a persistence receipt. Its owner may have
+		// crashed before publishing the mailbox record.
+		owner, err := s.leases.Owner(ev.Topic, ev.EventID, role)
+		if err != nil || !ownerWakesPersisted(s.workspace, owner, ev.EventID, ev) {
+			return matched, fmt.Errorf("wake lease busy event_id=%d; cursor held", ev.EventID)
 		}
-		outcomeFence := func(work func() error) error {
-			return s.leases.withLeaseCommitOrRenew(ev.Topic, ev.EventID, s.cfg.WorkerID, role, leaseID, s.cfg.LeaseTTLSec, work)
+		// Same-role peer owns it — advance so we do not stall.
+		if err := SaveCursor(s.cursorPath(), ev.EventID); err != nil {
+			return matched, err
 		}
-		dres, err := dispatchWithFence(s.cfg, s.workspace, ev, s.store, fence, outcomeFence, leaseDispatchFences(s.leases, ev, s.cfg.WorkerID, role, leaseID))
-		if err != nil {
-			var persistence *wakePersistenceError
-			if errors.As(err, &persistence) {
-				// Keep the cursor and the same-owner lease retryable.
-				// A queued reference alone is not successful execution.
-				return matched, err
-			}
-			log.Printf("dispatch event_id=%d: %v (advancing cursor)", ev.EventID, err)
-			if err := fence(func() error { return SaveCursor(s.cursorPath(), ev.EventID) }); err != nil {
-				return matched, err
-			}
-			s.mu.Lock()
-			if dres.WebhookAttempted && !dres.WebhookOK {
-				s.state.WebhookFailTotal++
-				_ = s.saveState()
-			}
-			s.mu.Unlock()
-			_ = leaseID
-			continue
+		return matched, nil
+	}
+
+	// Non-persistence dispatch failures retain legacy poison-pill handling:
+	// log, advance cursor, keep lease as short tombstone (no early release
+	// on success — factory-droid CR #1 poison-pill + #3 crash window).
+	fence := func(work func() error) error {
+		return s.leases.withLease(ev.Topic, ev.EventID, s.cfg.WorkerID, role, leaseID, work)
+	}
+	outcomeFence := func(work func() error) error {
+		return s.leases.withLeaseCommitOrRenew(ev.Topic, ev.EventID, s.cfg.WorkerID, role, leaseID, s.cfg.LeaseTTLSec, work)
+	}
+	dres, err := dispatchWithFence(s.cfg, s.workspace, ev, s.store, fence, outcomeFence, leaseDispatchFences(s.leases, ev, s.cfg.WorkerID, role, leaseID))
+	if err != nil {
+		var persistence *wakePersistenceError
+		if errors.As(err, &persistence) {
+			// Keep the cursor and the same-owner lease retryable.
+			// A queued reference alone is not successful execution.
+			return matched, err
 		}
-		// Success: do NOT Release — lease TTL is dedupe tombstone until expiry.
+		log.Printf("dispatch event_id=%d: %v (advancing cursor)", ev.EventID, err)
 		if err := fence(func() error { return SaveCursor(s.cursorPath(), ev.EventID) }); err != nil {
 			return matched, err
 		}
 		s.mu.Lock()
-		s.state.Dispatches++
-		s.state.LastEventID = ev.EventID
-		if dres.WebhookAttempted {
-			if dres.WebhookOK {
-				s.state.WebhookSuccessTotal++
-			} else {
-				s.state.WebhookFailTotal++
-			}
+		if dres.WebhookAttempted && !dres.WebhookOK {
+			s.state.WebhookFailTotal++
+			_ = s.saveState()
 		}
-		_ = s.saveState()
 		s.mu.Unlock()
+		_ = leaseID
+		return matched, nil
 	}
+	// Success: do NOT Release — lease TTL is dedupe tombstone until expiry.
+	if err := fence(func() error { return SaveCursor(s.cursorPath(), ev.EventID) }); err != nil {
+		return matched, err
+	}
+	s.mu.Lock()
+	s.state.Dispatches++
+	s.state.LastEventID = max(s.state.LastEventID, ev.EventID)
+	if dres.WebhookAttempted {
+		if dres.WebhookOK {
+			s.state.WebhookSuccessTotal++
+		} else {
+			s.state.WebhookFailTotal++
+		}
+	}
+	_ = s.saveState()
+	s.mu.Unlock()
 	return matched, nil
+}
+
+// Inspect only this worker and the relevant role's lease owner. Mismatched
+// event identities have no reusable progress, while undecodable/legacy state
+// remains an explicit reconciliation hold rather than an age-filter bypass.
+func (s *Service) hasEventProgress(ev store.Event) (bool, error) {
+	role := s.cfg.Role
+	if role == "" {
+		role = s.cfg.WorkerID
+	}
+	owners := []string{s.cfg.WorkerID}
+	owner, err := s.leases.Owner(ev.Topic, ev.EventID, role)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if err == nil && owner != s.cfg.WorkerID {
+		owners = append(owners, owner)
+	}
+	for _, owner := range owners {
+		p, err := loadWakeProgress(s.workspace, owner, ev.EventID, ev)
+		if err != nil {
+			return false, &wakePersistenceError{err}
+		}
+		if p.Actions != "" || p.InFlight != "" || p.Complete || len(p.Executed) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // Run blocks until Close (fsnotify + poll fallback).

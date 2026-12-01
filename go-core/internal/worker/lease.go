@@ -97,7 +97,11 @@ func (ls *LeaseStore) reconcileLegacyResources(target string) error {
 	marker := string(filepath.Separator) + filepath.Join(".agentbus", "wake-locks") + string(filepath.Separator)
 	suffix := ""
 	if target != "" {
-		suffix = strings.TrimPrefix(target, ls.workspace)
+		rel, err := filepath.Rel(ls.workspace, target)
+		if err != nil {
+			return err
+		}
+		suffix = string(filepath.Separator) + rel
 	}
 	runes := []rune(suffix)
 	tail := ""
@@ -152,7 +156,7 @@ SELECT EXISTS(
 		if target != "" && !strings.HasSuffix(resource, suffix) {
 			continue
 		}
-		if strings.Count(resource, marker) == 1 && strings.HasPrefix(resource, ls.workspace+marker) {
+		if strings.Count(resource, marker) == 1 && strings.HasPrefix(resource, filepath.Join(ls.workspace, ".agentbus", "wake-locks")+string(filepath.Separator)) {
 			continue
 		}
 		var oldCount int
@@ -167,7 +171,7 @@ SELECT EXISTS(
 				break
 			}
 			i += start
-			oldWorkspace := resource[:i]
+			oldWorkspace := filepath.Clean(resource[:i] + string(filepath.Separator))
 			resolved, cached := resolvedPaths[oldWorkspace]
 			if !cached {
 				resolved, err = filepath.EvalSymlinks(oldWorkspace)
@@ -198,7 +202,7 @@ SELECT EXISTS(
 			}
 			continue
 		}
-		canonical := ls.workspace + resource[at:]
+		canonical := filepath.Join(ls.workspace, resource[at:])
 		if target != "" && canonical != target {
 			continue
 		}
@@ -344,6 +348,9 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 		return false, "", err
 	}
 	id := uuid.NewString()
+	// Receipt reconciliation can include slow filesystem durability barriers.
+	// It must not consume the lifetime of the token we are about to grant.
+	now = time.Now().UTC()
 	expires := now.Add(time.Duration(ttlSec) * time.Second)
 	_, err = tx.Exec(
 		`INSERT INTO leases (lease_id, resource, owner_id, acquired_at, expires_at) VALUES (?,?,?,?,?)

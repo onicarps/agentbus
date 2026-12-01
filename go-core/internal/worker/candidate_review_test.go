@@ -173,6 +173,9 @@ func TestReviewFileRetryDoesNotRepeatCompletedExec(t *testing.T) {
 	if _, err := s.Once(); err == nil {
 		t.Fatal("expected persistence failure")
 	}
+	if body, err := os.ReadFile(filepath.Join(ws, "effects")); err != nil || string(body) != "run\n" {
+		t.Fatalf("first exec must complete before failed write: effects=%q err=%v", body, err)
+	}
 	actions := s.cfg.OnTask
 	if err := s.Close(); err != nil {
 		t.Fatal(err)

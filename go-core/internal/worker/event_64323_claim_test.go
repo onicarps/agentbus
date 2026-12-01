@@ -681,15 +681,24 @@ func TestEvent64323ProductionStartMarkerVisibleAtAction(t *testing.T) {
 	ev := reviewEvent(t, s)
 	token := fx.acquire(s, ev)
 	observed := make(chan error, 1)
+	var observation sync.Once
+	record := func(err error) {
+		observation.Do(func() {
+			select {
+			case observed <- err:
+			default:
+			}
+		})
+	}
 	fx.setOnPost(func() {
 		p, err := readWakeProgress(fx.ws, "a", ev.EventID)
 		if err != nil {
-			observed <- err
+			record(err)
 			return
 		}
 		db, err := sql.Open("sqlite", filepath.Join(fx.ws, ".agentbus", "events.db"))
 		if err != nil {
-			observed <- err
+			record(err)
 			return
 		}
 		defer db.Close()
@@ -698,7 +707,7 @@ func TestEvent64323ProductionStartMarkerVisibleAtAction(t *testing.T) {
 		if err == nil && (p.ClaimPending || p.StartNonce == "" || p.StartResource == "" || count != 1) {
 			err = fmt.Errorf("started receipt or marker invalid: %+v count=%d", p, count)
 		}
-		observed <- err
+		record(err)
 	})
 	_, err := dispatchWithFence(s.cfg, fx.ws, ev, s.store, ord021Fence(fx, s, ev, token, nil), ord021OutcomeFence(s, ev, token), leaseDispatchFences(s.leases, ev, s.cfg.WorkerID, s.cfg.Role, token))
 	if err != nil {

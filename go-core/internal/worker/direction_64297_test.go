@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -165,6 +166,8 @@ func TestDirection64297SameIdentityConcurrentExecUsesFreshFencedClaim(t *testing
 	var mu sync.Mutex
 	arrived := 0
 	ready := make(chan struct{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	fence := func(work func() error) error {
 		mu.Lock()
 		arrived++
@@ -174,17 +177,43 @@ func TestDirection64297SameIdentityConcurrentExecUsesFreshFencedClaim(t *testing
 		}
 		mu.Unlock()
 		if n <= 2 {
-			<-ready
+			select {
+			case <-ready:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 		return s.leases.withLease(ev.Topic, ev.EventID, "a", s.cfg.Role, token, work)
 	}
 	done := make(chan error, 2)
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		joined := make(chan struct{})
+		go func() { workers.Wait(); close(joined) }()
+		select {
+		case <-joined:
+		case <-time.After(5 * time.Second):
+			t.Error("claim contenders did not join")
+		}
+	})
 	for range 2 {
-		go func() { _, err := dispatchWithFence(s.cfg, ws, ev, s.store, fence, fence); done <- err }()
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			_, err := dispatchWithFence(s.cfg, ws, ev, s.store, fence, fence)
+			done <- err
+		}()
 	}
 	completed := 0
 	for range 2 {
-		if err := <-done; err == nil {
+		var err error
+		select {
+		case err = <-done:
+		case <-ctx.Done():
+			t.Fatal("claim result deadline exceeded")
+		}
+		if err == nil {
 			completed++
 		} else {
 			var persistence *wakePersistenceError
@@ -192,6 +221,12 @@ func TestDirection64297SameIdentityConcurrentExecUsesFreshFencedClaim(t *testing
 				t.Fatalf("unexpected contender error: %v", err)
 			}
 		}
+	}
+	mu.Lock()
+	arrivals := arrived
+	mu.Unlock()
+	if arrivals < 2 {
+		t.Fatalf("only %d claim barrier arrivals", arrivals)
 	}
 	if completed < 1 {
 		t.Fatalf("expected at least one completed dispatch, got %d", completed)

@@ -32,8 +32,31 @@ func TestPublicDispatchConcurrentSingleExecution(t *testing.T) {
 		}},
 	}})
 	ev := reviewEvent(t, s)
+	secondAttempt := make(chan struct{})
+	var attempts atomic.Int32
+	publicDispatchLockAttempt = func() {
+		if attempts.Add(1) == 2 {
+			close(secondAttempt)
+		}
+	}
+	firstDone, secondDone := make(chan struct{}), make(chan struct{})
 	errs := make(chan error, 2)
-	go func() { _, err := Dispatch(s.cfg, ws, ev); errs <- err }()
+	secondStarted := false
+	t.Cleanup(func() {
+		_ = os.WriteFile(release, []byte("go"), 0600)
+		for _, done := range []chan struct{}{firstDone, secondDone} {
+			if done == secondDone && !secondStarted {
+				continue
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("dispatch cleanup did not join")
+			}
+		}
+		publicDispatchLockAttempt = nil
+	})
+	go func() { defer close(firstDone); _, err := Dispatch(s.cfg, ws, ev); errs <- err }()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, err := os.Stat(entered); err == nil {
@@ -44,22 +67,29 @@ func TestPublicDispatchConcurrentSingleExecution(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	secondDone := make(chan error, 1)
-	go func() { _, err := Dispatch(s.cfg, ws, ev); secondDone <- err }()
-	// Let the overlapping second call reach the public dispatch lock before releasing.
+	secondStarted = true
+	go func() { defer close(secondDone); _, err := Dispatch(s.cfg, ws, ev); errs <- err }()
 	select {
-	case err := <-secondDone:
-		t.Fatalf("overlapping dispatch completed while first held lock: %v", err)
-	case <-time.After(75 * time.Millisecond):
+	case <-secondAttempt:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second dispatch did not attempt lock")
+	}
+	select {
+	case <-secondDone:
+		t.Fatal("overlapping dispatch completed while first held lock")
+	default:
 	}
 	if err := os.WriteFile(release, []byte("go"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	errs <- <-secondDone
 	for i := 0; i < 2; i++ {
-		err := <-errs
-		if err != nil {
-			t.Fatal(err)
+		select {
+		case err := <-errs:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("dispatch did not finish")
 		}
 	}
 	body, err := os.ReadFile(effects)

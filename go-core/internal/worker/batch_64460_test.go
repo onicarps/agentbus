@@ -170,8 +170,8 @@ func TestWebhookTakeoverAlignsHeaderWithBody(t *testing.T) {
 		t.Fatalf("unexpected webhook attempts: %v", headers)
 	}
 	for i := range headers {
-		if headers[i] != bodyIDs[i] {
-			t.Fatalf("attempt %d header=%q body=%q mismatch", i, headers[i], bodyIDs[i])
+		if headers[i] != "a" || bodyIDs[i] != "a" {
+			t.Fatalf("attempt %d header=%q body=%q, want worker a on original and takeover", i, headers[i], bodyIDs[i])
 		}
 	}
 }

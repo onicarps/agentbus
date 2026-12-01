@@ -45,6 +45,12 @@ func TestLeaseAliasMigrationAndConflict(t *testing.T) {
 			if (count == 1) != conflict {
 				t.Fatalf("legacy lease count=%d", count)
 			}
+			if !conflict {
+				var id, owner string
+				if err := db.QueryRow(`SELECT lease_id,owner_id FROM leases WHERE resource=?`, canonical).Scan(&id, &owner); err != nil || id != "old" || owner != "owner" {
+					t.Fatalf("canonical lease id=%q owner=%q err=%v", id, owner, err)
+				}
+			}
 			if err := db.QueryRow(`SELECT count(*) FROM wake_claim_starts WHERE resource=?`, canonical).Scan(&count); err != nil {
 				t.Fatal(err)
 			}
