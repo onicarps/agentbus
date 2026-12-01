@@ -114,7 +114,7 @@ func (s *Service) saveState() error {
 
 // Sleep pauses dispatch; cursor held (not advanced).
 func (s *Service) Sleep() error {
-	unlock, err := s.lockCursorDispatch()
+	unlock, err := s.lockCursorDispatch(true)
 	if err != nil {
 		return err
 	}
@@ -129,7 +129,7 @@ func (s *Service) Sleep() error {
 
 // Wake resumes. skipBacklog=true fast-forwards cursor (PRD §14.1.1 default).
 func (s *Service) Wake(skipBacklog bool) error {
-	unlock, err := s.lockCursorDispatch()
+	unlock, err := s.lockCursorDispatch(true)
 	if err != nil {
 		return err
 	}
@@ -262,19 +262,19 @@ func (s *Service) drain() (int, error) {
 	return matched, nil
 }
 
-func (s *Service) lockCursorDispatch() (func(), error) {
+func (s *Service) lockCursorDispatch(exclusive bool) (func(), error) {
 	path, err := resolveDestination(s.workspace, s.cfg.CursorPath)
 	if err != nil {
 		return nil, err
 	}
-	return lockDispatchPath(path+".dispatch.lock", s.lockAttempt)
+	return lockDispatchPath(path+".dispatch.lock", s.lockAttempt, exclusive)
 }
 
-// The OS lock spans admission, effects and cursor/state publication. Wake in
-// another CLI process waits for a started event, then excludes fetched events
-// at or below its committed skip cursor.
+// Shared dispatch locks let same-role workers contend on SQLite leases without
+// blocking each other's hooks, while Sleep/Wake take an exclusive lock to pause
+// or skip backlog only after in-flight dispatches settle.
 func (s *Service) dispatchFetched(ev store.Event, now time.Time) (matched int, err error) {
-	unlock, err := s.lockCursorDispatch()
+	unlock, err := s.lockCursorDispatch(false)
 	if err != nil {
 		return 0, err
 	}

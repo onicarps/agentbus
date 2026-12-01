@@ -379,8 +379,15 @@ def test_backup_runtime_guard_precedes_both_live_reservations(tmp_path, monkeypa
 
     monkeypatch.setattr(task_backup, "_connect", observe)
     destination = tmp_path / "backup"
-    if runtime == "unsafe" and "WAL" in modes:
+    if modes[0] == "WAL" and runtime == "unsafe":
         with pytest.raises(sqlite_safety.UnsafeSQLiteRuntimeError, match="WAL-reset"):
+            task_backup.backup_paired_databases(events_path, path, destination)
+        assert not any(action == sqlite3.SQLITE_TRANSACTION and operation == "BEGIN"
+                       for _, action, operation in operations)
+        assert not destination.exists()
+        assert not list(tmp_path.glob(".agentbus-backup-*"))
+    elif modes != ("WAL", "WAL"):
+        with pytest.raises(ValueError, match="requires WAL"):
             task_backup.backup_paired_databases(events_path, path, destination)
         assert not any(action == sqlite3.SQLITE_TRANSACTION and operation == "BEGIN"
                        for _, action, operation in operations)
@@ -394,16 +401,17 @@ def test_backup_runtime_guard_precedes_both_live_reservations(tmp_path, monkeypa
 
 
 def test_backup_rechecks_runtime_if_journal_changes_after_preflight(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
     path = tmp_path / "inbox.db"
     with EventStore(tmp_path, auto_prune=False) as store:
         events_path = store.db_path
         publish(store)
     with TaskInbox(path, workspace=tmp_path):
         pass
-    with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
-    monkeypatch.setattr(sqlite_safety.sqlite3, "sqlite_version_info", (3, 51, 2))
+    for db_path in (events_path, path):
+        with closing(sqlite3.connect(db_path)) as conn:
+            assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    monkeypatch.setattr(sqlite_safety.sqlite3, "sqlite_version_info", (3, 51, 3))
     monkeypatch.delenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", raising=False)
     connect, switched = task_backup._connect, []
 
@@ -414,8 +422,7 @@ def test_backup_rechecks_runtime_if_journal_changes_after_preflight(tmp_path, mo
             return getattr(self.conn, name)
         def execute(self, sql, *args):
             if sql.upper() == "BEGIN IMMEDIATE" and not switched:
-                with closing(sqlite3.connect(events_path)) as writer:
-                    assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+                monkeypatch.setattr(sqlite_safety.sqlite3, "sqlite_version_info", (3, 51, 2))
                 switched.append(True)
             return self.conn.execute(sql, *args)
 

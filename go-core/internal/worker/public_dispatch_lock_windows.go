@@ -7,9 +7,13 @@ import (
 	"os"
 )
 
-func lockDispatchFile(f *os.File) error {
+func lockDispatchMode(f *os.File, exclusive bool) error {
 	var o windows.Overlapped
-	return windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &o)
+	var flags uint32
+	if exclusive {
+		flags = windows.LOCKFILE_EXCLUSIVE_LOCK
+	}
+	return windows.LockFileEx(windows.Handle(f.Fd()), flags, 0, 1, 0, &o)
 }
 func unlockDispatchFile(f *os.File) {
 	var o windows.Overlapped

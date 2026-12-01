@@ -407,5 +407,9 @@ def test_damaged_archive_manifest_isolated_by_checkpoint_identity(tmp_path):
     with pytest.raises(ValueError, match="matching checkpoint"):
         _recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "runner")
     entry.write_text("{")
-    with pytest.raises(ValueError, match="unreadable archived"):
+    # Unidentifiable archive damage is retained without blocking unrelated wakes.
+    _recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "runner")
+    assert entry.read_text() == "{"
+    (archive / "owner-0.json").write_text(json.dumps({"path": str(checkpoint)}))
+    with pytest.raises(ValueError, match="matching checkpoint has damaged archive manifest"):
         _recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "runner")

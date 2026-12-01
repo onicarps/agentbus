@@ -10,12 +10,14 @@ import (
 // the lock domain. The OS releases the lock if the process exits.
 var publicDispatchLockAttempt func()
 
+func lockDispatchFile(f *os.File) error { return lockDispatchMode(f, true) }
+
 func lockPublicDispatch(workspace, owner string, eventID int64) (func(), error) {
 	path := wakeProgressPath(workspace, owner, eventID) + ".lock"
-	return lockDispatchPath(path, publicDispatchLockAttempt)
+	return lockDispatchPath(path, publicDispatchLockAttempt, true)
 }
 
-func lockDispatchPath(path string, attempting func()) (func(), error) {
+func lockDispatchPath(path string, attempting func(), exclusive bool) (func(), error) {
 	if err := ensureWakeDir(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
@@ -26,7 +28,7 @@ func lockDispatchPath(path string, attempting func()) (func(), error) {
 	if attempting != nil {
 		attempting()
 	}
-	if err := lockDispatchFile(f); err != nil {
+	if err := lockDispatchMode(f, exclusive); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("lock dispatch: %w", err)
 	}
