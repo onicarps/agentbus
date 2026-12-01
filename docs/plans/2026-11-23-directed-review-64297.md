@@ -1158,3 +1158,141 @@ protocol or hold policy changed. Ordinal 37, Ordinal 13 Option 1, the intentiona
 committed-delivery return, Windows paired restore/recovery ENOTSUP, RELEASE HOLD
 v0.29.0, MERGE HOLD v0.30.0 and WINDOWS RESTORE DURABILITY HOLD remain.
 No push, merge, tag, publication or release occurred.
+
+## Python src review continuation, 2026-12-01: outbox source lifetime
+
+Finding **21** (source-log order, baseline `7a9a0f2`) is valid. Filename equality
+in `route_pending` could accept a raw connection opened before a completed
+restore, and acquiring shared exclusion only when routing began was too late.
+`install_capture` likewise accepted an unproven connection.
+
+The bounded repair introduces `agentbus.source_connection.open_source_connection`.
+It acquires the existing startup/shared restore exclusion **before** SQLite
+connects and returns a registered connection bound to that owner and workspace.
+EventStore reuses the same owner for its existing lifetime exclusion, including
+pre-connect identity setup and constructor cleanup. Both outbox entry points
+require that actual registered connection, not a proxy, caller Boolean, supplied
+descriptor or filename/schema-version assertion. Installation infers the owning
+workspace and also accepts an optional explicit workspace for mismatch refusal.
+Routing retains its destination/path checks and nonblocking router mutex.
+
+Supported raw use is:
+
+```python
+from contextlib import closing
+from agentbus.source_connection import open_source_connection
+from agentbus.task_outbox import install_capture, route_pending
+
+with closing(open_source_connection(workspace, autocommit=True)) as source:
+    install_capture(source, [("codex", "agy")], workspace=workspace)
+    route_pending(source, workspace / "inbox.db", workspace=workspace)
+```
+
+SQLite's own connection context manager only commits/rolls back, so it is not a
+substitute for `closing` or explicit `close`. The opener targets canonical
+workspace `events.db` and does not initialize an EventStore schema. Existing
+source connections cannot be retroactively enrolled; close them and reopen with
+the guarded API. Arbitrary forwarding proxies are intentionally not capabilities.
+Existing raw Python installation/routing/autocommit/runtime-safety callers were
+migrated. Fault injection now instruments the actual owned connection or its
+physical-close boundary rather than passing an unproven proxy.
+
+Close serializes with protected routing/installation. It first closes tracked
+cursors/blobs, then physically closes SQLite, and only then releases exclusion.
+This matters because Python's underlying `sqlite3_close_v2` can otherwise return
+with a zombie connection whose outstanding cursor still holds native locks.
+A close exception keeps ownership and exclusion available for a retry; setup
+cleanup cannot unwind a later unlock callback past a failed SQLite close.
+Native backup handles also retain the operation barrier; reentrant close from a
+routing/backup callback refuses rather than unlocking underneath that operation.
+There is no deadline unlock or new persistent generation protocol.
+
+New `tests/test_m1_src_source_lifetime.py` covers unproven/stale refusal at both
+entry points, an actual paired restore replacing the inode beneath an idle raw
+connection, managed/guarded successful capture and routing, wrong-workspace and
+proxy-attestation refusal, pre-open and physical-close exclusion, real restore
+contention, constructor/close-failure cleanup, active cursors/blobs checked by a
+separate SQLite process, collection and close-versus-routing serialization.
+The final focused module has **26 cases**, including concurrent/reentrant native
+backup and routing close controls.
+
+### Executed development checks
+
+Commands run from the implementation worktree with inherited workspace, Python
+path and telemetry keys unset. Init asserted SQLite **3.51.3**. Final pytest
+environment:
+
+```bash
+env -u AGENTBUS_WORKSPACE -u PYTHONPATH \
+  -u POSTHOG_API_KEY -u POSTHOG_PROJECT_API_KEY \
+  LD_LIBRARY_PATH=/tmp/agentbus-64315-sqlite3513 \
+  PATH=/home/oni/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.8.linux-amd64/bin:/home/oni/okf_agent_workspace/projects/agentbus-codex-02e41cf/.venv/bin:$PATH \
+  GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off AGENTBUS_REQUIRE_GO_WORKER=1 \
+  .venv/bin/python -m pytest -q -ra <selection>
+```
+
+- Existing outbox/autocommit baseline reached 125 passing cases before the
+  120-second command limit; this was incomplete, not counted as a passing suite.
+- Initial compatibility run correctly refused an old raw installer, which was
+  migrated to the guarded opener. An intermediate migrated selection passed
+  **206 tests in 146.04s** before cursor/blob handling was added.
+- Initial stale-restore fixture incorrectly retained a WAL connection, causing
+  SQLite's independent journal-mode conversion refusal. The corrected fixture
+  takes its online snapshot in WAL, then opens the stale source in idle DELETE
+  mode, which can genuinely span a restore. Initial focused coverage then passed
+  **19 tests in 6.57s**.
+- A broad combined compatibility attempt reached 551 cases before its 480-second
+  limit and exposed four EventStore close-observer factory conflicts. Observers
+  were migrated to the physical-close boundary without changing their
+  close-before-unlock assertions. A follow-up restore/SLA/completion/Windows-gate
+  selection passed **132 tests, 2 native-Windows skips and 3 subtests in 63.68s**.
+- Before the last backup/reentrant-close controls, the core selection passed
+  **341 tests, 2 skips and 3 subtests in 253.06s**.
+- Final core selection `tests/test_m1_src_source_lifetime.py
+  tests/test_task_outbox.py tests/test_outbox_autocommit.py
+  tests/test_sqlite_safety.py tests/test_sla.py tests/test_restore_lock.py
+  tests/test_restore_completion_safety.py tests/test_windows_restore_gate.py`:
+  **343 passed, 2 skipped, 3 subtests passed in 243.43s**, exit 0.
+- Existing compatibility selection `tests/test_task_shadow.py
+  tests/test_task_cli.py tests/test_retained_review_edges.py
+  tests/test_retained_review_backlog.py tests/test_review_safety_64180.py
+  tests/test_review_64323_regressions.py tests/test_durable_inbox_chaos.py
+  tests/test_inbox_capacity.py tests/test_m1_src_store.py tests/test_m1_src_locking.py
+  tests/test_store.py tests/test_store_windows.py tests/test_store_hash_chain.py
+  tests/test_rc_core_store_ordering.py`: **353 passed in 306.93s**, exit 0.
+  This evidence predates only the backup/reentrant-close barrier addition, which
+  is separately covered by the final core run.
+- A further required-worker/backup run found two existing backup tests still
+  routing raw source connections: **160 passed, 2 failed in 124.89s**, exit 1.
+  Those callers and the remaining Python crash/subprocess/install fixtures were
+  migrated without weakening their delivery, commit or identity assertions.
+- Final migration/Go-worker integration selection `tests/test_durable_wakes.py
+  tests/test_task_broker.py::test_broker_returns_committed_delivery_even_after_concurrent_requeue
+  tests/test_task_backup.py tests/test_task_soak.py
+  tests/test_review_publication_safety.py tests/test_restore_routing_review.py
+  tests/test_durable_delivery_integrity.py`: **300 passed, 1 skipped in 223.07s**,
+  exit 0. The skip is the existing same-store/no-separate-shadow combination.
+  Required Go-worker execution was enabled, and the intentional broker test is
+  unchanged. Full Go-source integration suites were not run.
+- A local variable naming mistake in the added backup test initially produced
+  **25 passed, 1 failed in 9.72s**. It was corrected; the standalone focused rerun
+  passed **26 tests in 10.64s**, followed by the final core run above.
+- Ruff on all changed Python files and `git diff --check` passed, exit 0.
+
+These are scoped implementer development checks, not independent QA or release
+certification. Native Windows execution is unavailable; the two native-only
+Windows-gate cases remain skipped. The updated native cleanup observer preserves
+its assertions but was not run on Windows. The pytest-asyncio unset loop-scope
+warning remains. No Go source changes, full release matrix or fresh audit is
+claimed. Go-source integration fixtures containing embedded Python raw installers
+are outside this Python-only edit scope and will need guarded-opener migration
+before their later Go milestone run. The complete milestone gate remains assigned
+to the final handoff worker. Whole-workspace hostile mutation and deliberate bypass of private Python
+internals are not a new supported threat boundary. A failed physical close may
+retain exclusion until explicit retry/process exit, never a deadline.
+
+Ordinal 37, Ordinal 13 Option 1, destination-intent-before-enqueue and
+receipt-before-source-ACK ordering, the intentional committed-delivery return,
+Windows paired restore/recovery ENOTSUP, WINDOWS RESTORE DURABILITY HOLD,
+RELEASE HOLD v0.29.0 and MERGE HOLD v0.30.0 remain. No push, merge, tag,
+publication or release occurred.

@@ -9,7 +9,7 @@ import os
 import sqlite3
 import weakref
 from collections.abc import Callable
-from contextlib import ExitStack, closing
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -155,22 +155,18 @@ class EventStore:
         ensure_state_directory(self.workspace)
         db_dir = self.workspace / ".agentbus"
         self.db_path = db_dir / "events.db"
-        from agentbus.restore_lock import acquire_startup_restore_lock, release_restore_lock
+        from agentbus.source_connection import SourceLifetime
 
-        self._restore_lock_fd = acquire_startup_restore_lock(self.workspace)
-        resources = ExitStack()
-        resources.callback(release_restore_lock, self._restore_lock_fd)
-        # Neither the stack nor its callbacks retain this EventStore. finalize
-        # invokes the stack at most once, even when close calls overlap.
-        self._resource_finalizer = weakref.finalize(self, resources.close)
+        self._source_lifetime = SourceLifetime(self.workspace)
+        self._restore_lock_fd = self._source_lifetime.fd
+        self._resource_finalizer = weakref.finalize(self, self._source_lifetime.close)
         try:
             from agentbus.workspace_identity import ensure_workspace_id
 
             ensure_workspace_id(self.workspace)
             if self.db_path.is_symlink():
                 raise ValueError("events database must not be a symlink")
-            self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-            resources.callback(self._conn.close)
+            self._conn = self._source_lifetime.connect(check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
             if self._schema_current():
                 self._configure_pragmas(allow_unsafe_sqlite=allow_unsafe_sqlite)
@@ -599,10 +595,9 @@ class EventStore:
         )
 
     def close(self) -> None:
-        try:
-            self._resource_finalizer()
-        finally:
-            self._restore_lock_fd = None
+        self._source_lifetime.close()
+        self._resource_finalizer.detach()
+        self._restore_lock_fd = None
 
     def __enter__(self) -> Self:
         return self

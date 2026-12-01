@@ -14,6 +14,7 @@ import pytest
 from agentbus import store as store_module, task_backup, task_inbox
 from agentbus.identity import bootstrap_workspace_identity, enroll_identity
 from agentbus.store import EventStore, STATUS_PENDING
+from agentbus.source_connection import open_source_connection
 from agentbus.task_inbox import InboxConflict, TaskInbox
 from agentbus.task_outbox import (
     adopt_quarantined, install_capture, redrive_quarantined, route_pending,
@@ -141,7 +142,7 @@ def test_status_and_notice_commit_together(tmp_path, monkeypatch, operation, fai
             store._conn.commit()
         before = dict(store._conn.execute("SELECT name,value FROM counters"))
         if failure == "stale_capture":
-            with closing(sqlite3.connect(store.db_path)) as installer:
+            with closing(open_source_connection(tmp_path)) as installer:
                 install_capture(installer, [("codex", "agy")])
         else:
             store._conn.execute("CREATE TRIGGER block_notice BEFORE INSERT ON events "
@@ -199,7 +200,7 @@ def test_retention_rechecks_late_capture_durability(tmp_path, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(store_module, "datetime", OldDatetime)
             publish(store)
-        with closing(sqlite3.connect(store.db_path)) as installer:
+        with closing(open_source_connection(tmp_path)) as installer:
             install_capture(installer, [("codex", "agy")])
         with pytest.raises(RuntimeError, match="durable"):
             store.prune_expired()

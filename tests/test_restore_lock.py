@@ -206,8 +206,19 @@ def test_resource_owner_closes_sqlite_before_unlock(tmp_path, monkeypatch, expli
             super().close()
             closed.append(True)
 
-    monkeypatch.setattr(sqlite3, "connect",
-                        lambda *a, **kw: real_connect(*a, **kw, factory=TrackedConnection))
+    if owner == "events":
+        from agentbus import source_connection
+
+        physical_close = source_connection._physical_close
+        def tracked_close(connection):
+            with pytest.raises(OSError):
+                acquire_exclusive_restore_lock(tmp_path)
+            physical_close(connection)
+            closed.append(True)
+        monkeypatch.setattr(source_connection, "_physical_close", tracked_close)
+    else:
+        monkeypatch.setattr(sqlite3, "connect",
+                            lambda *a, **kw: real_connect(*a, **kw, factory=TrackedConnection))
     instance = (TaskInbox(tmp_path / ".agentbus" / "task_inbox.db") if owner == "inbox"
                 else EventStore(tmp_path, auto_prune=False))
     connection = instance._conn

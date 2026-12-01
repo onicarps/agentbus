@@ -1,10 +1,10 @@
 import os
-import sqlite3
 from contextlib import closing
 
 import pytest
 
 from agentbus.sqlite_safety import UnsafeSQLiteRuntimeError, require_safe_sqlite, sqlite_runtime_safe
+from agentbus.source_connection import open_source_connection
 
 
 @pytest.mark.parametrize("operation", ["install", "route", "adopt"])
@@ -19,11 +19,10 @@ def test_outbox_checks_source_runtime_before_writes(tmp_path, monkeypatch, opera
     with EventStore(tmp_path, auto_prune=False) as store:
         if operation != "install":
             install_capture(store._conn, [("codex", "agy")])
-        source = store.db_path
     path = tmp_path / "inbox.db"
     with TaskInbox(path):
         pass
-    with closing(sqlite3.connect(source)) as connection:
+    with closing(open_source_connection(tmp_path)) as connection:
         assert connection.execute(f"PRAGMA journal_mode={mode}").fetchone()[0].upper() == mode
         connection.execute("PRAGMA synchronous=NORMAL")
         before = list(connection.iterdump())

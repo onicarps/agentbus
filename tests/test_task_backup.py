@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from agentbus.store import EventStore
+from agentbus.source_connection import open_source_connection
 from agentbus.task_backup import (
     _prepare_restored_inbox,
     _validate_restore_preflight,
@@ -1880,7 +1881,7 @@ def test_restore_keeps_pending_destination_and_committed_task_identity(tmp_path,
     assert [p.read_bytes() for p in (events, original, other)] == before
     assert not (events.parent / "restore_journal.json").exists()
     restore_paired_databases(tmp_path, original, snapshot, actor="op", reason="same target")
-    with closing(sqlite3.connect(events)) as source:
+    with closing(open_source_connection(tmp_path)) as source:
         assert source.execute("SELECT inbox_path FROM inbox_outbox_destinations").fetchone() == (str(original),)
         assert route_pending(source, original, workspace=tmp_path) == 1
     with TaskInbox(original) as inbox:

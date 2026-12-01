@@ -11,6 +11,7 @@ from contextlib import closing
 import pytest
 
 from agentbus.store import EventStore
+from agentbus.source_connection import open_source_connection
 from agentbus.identity import bootstrap_workspace_identity, enroll_identity
 from agentbus.task_backup import backup_paired_databases
 from agentbus.task_inbox import TaskInbox
@@ -174,7 +175,7 @@ def test_raw_capture_install_finalizes_explicit_transaction(tmp_path, monkeypatc
 
     with EventStore(tmp_path, auto_prune=False) as store:
         path = store.db_path
-    with closing(sqlite3.connect(path, autocommit=autocommit)) as conn:
+    with closing(open_source_connection(tmp_path, autocommit=autocommit)) as conn:
         if fail:
             def reject(_conn):
                 raise RuntimeError("injected install interruption")
@@ -203,7 +204,7 @@ def test_raw_autocommit_router_finalizes_all_reservations(tmp_path):
         )
         assert event.verification_status == "verified"
         path = store.db_path
-    with closing(sqlite3.connect(path, autocommit=True)) as conn:
+    with closing(open_source_connection(tmp_path, autocommit=True)) as conn:
         assert route_pending(conn, tmp_path / "inbox.db", workspace=tmp_path) == 1
         assert not conn.in_transaction
         with closing(sqlite3.connect(path, timeout=0)) as other:

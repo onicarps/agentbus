@@ -18,29 +18,24 @@ class WindowsRestoreGateTests(unittest.TestCase):
     def test_native_distill_and_event_store_ordered_cleanup(self):
         import sqlite3
 
-        from agentbus import distill, restore_lock
+        from agentbus import distill, restore_lock, source_connection
         from agentbus.scaffold import scaffold_workspace
         from agentbus.store import EventStore
 
         self.assertIsNone(distill.fcntl)
         self.assertIs(distill.msvcrt, __import__("msvcrt"))
-        real_connect = sqlite3.connect
+        physical_close = source_connection._physical_close
         real_unlock = restore_lock._unlock
         connections = []
         cleanup = []
         case = self
 
-        class TrackedConnection(sqlite3.Connection):
-            def close(self):
-                with case.assertRaises(OSError):
-                    restore_lock.acquire_exclusive_restore_lock(root)
-                super().close()
-                cleanup.append("sqlite")
-
-        def connect(*args, **kwargs):
-            connection = real_connect(*args, **kwargs, factory=TrackedConnection)
+        def close(connection):
+            with case.assertRaises(OSError):
+                restore_lock.acquire_exclusive_restore_lock(root)
+            physical_close(connection)
             connections.append(connection)
-            return connection
+            cleanup.append("sqlite")
 
         def unlock(fd):
             os.fstat(fd)
@@ -55,7 +50,7 @@ class WindowsRestoreGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name, patch.dict(os.environ, {"AGENTBUS_ALLOW_DRVFS": "1"}):
             root = Path(name)
             scaffold_workspace(root)
-            with patch.object(sqlite3, "connect", connect), patch.object(restore_lock, "_unlock", unlock):
+            with patch.object(source_connection, "_physical_close", close), patch.object(restore_lock, "_unlock", unlock):
                 with EventStore(root, auto_prune=False) as store:
                     fd = store._restore_lock_fd
                     store.publish(

@@ -23,6 +23,7 @@ from pathlib import Path
 from agentbus.canonical import canonical_json
 from agentbus.task_inbox import InboxConflict, TaskInbox
 from agentbus.sqlite_safety import require_safe_sqlite
+from agentbus.source_connection import source_operation
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _CONTROL_ENVELOPE = (
@@ -256,7 +257,7 @@ def _require_delivered_bindings(connection: sqlite3.Connection) -> None:
 
 
 def install_capture(
-    connection: sqlite3.Connection, routes: Iterable[tuple[str, str]]
+    connection: sqlite3.Connection, routes: Iterable[tuple[str, str]], *, workspace: Path | None = None,
 ) -> None:
     """Install immutable routes for future eligible events in a quiesced store.
 
@@ -272,17 +273,9 @@ def install_capture(
         raise ValueError("broadcast recipients are not supported")
     if connection.in_transaction:
         raise ValueError("capture installation requires no active transaction")
-    from contextlib import nullcontext
-    from pathlib import Path
-
     from agentbus.restore_lock import event_store_initialization_lock
 
-    database = next((row[2] for row in connection.execute("PRAGMA database_list")
-                     if row[1] == "main"), "")
-    path = Path(database).resolve() if database else None
-    lock = (event_store_initialization_lock(path.parent.parent)
-            if path is not None and path.parent.name == ".agentbus" else nullcontext())
-    with lock:
+    with source_operation(connection, workspace) as selected, event_store_initialization_lock(selected):
         _install_capture_locked(connection, items)
 
 
@@ -567,25 +560,27 @@ def route_pending(
 
     A concurrent router receives a nonblocking lock error and may retry.
     """
-    from agentbus.restore_lock import _lock, acquire_shared_restore_lock, release_restore_lock
+    with source_operation(connection, workspace):
+        return _route_owned_source(connection, inbox_path, limit=limit,
+                                   high_water_mark=high_water_mark, workspace=workspace)
+
+
+def _route_owned_source(connection, inbox_path, *, limit, high_water_mark, workspace):
+    from agentbus.restore_lock import _lock
 
     workspace = _validate_source_workspace(connection, workspace)
     directory = workspace / ".agentbus"
     directory.mkdir(parents=True, exist_ok=True)
-    restore_fd = acquire_shared_restore_lock(workspace)
+    fd = os.open(directory / "outbox_router.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        fd = os.open(directory / "outbox_router.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError("unsafe outbox router lock")
-            _lock(fd, exclusive=True)
-            return _route_pending_locked(connection, inbox_path, limit=limit,
-                                         high_water_mark=high_water_mark, workspace=workspace)
-        finally:
-            os.close(fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("unsafe outbox router lock")
+        _lock(fd, exclusive=True)
+        return _route_pending_locked(connection, inbox_path, limit=limit,
+                                     high_water_mark=high_water_mark, workspace=workspace)
     finally:
-        release_restore_lock(restore_fd)
+        os.close(fd)
 
 
 def _require_operational_inbox(inbox: TaskInbox) -> None:

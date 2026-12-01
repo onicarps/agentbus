@@ -43,9 +43,11 @@ def test_capture_installation_cannot_leave_unsafe_python_publisher(tmp_path, mon
         def install():
             subprocess.run(
                 [sys.executable, "-c",
-                 "import sqlite3,sys; from agentbus.task_outbox import install_capture; "
-                 "c=sqlite3.connect(sys.argv[1]); install_capture(c,[('codex','agy')]); c.close()",
-                 str(stale.db_path)],
+                 "import sys; from pathlib import Path; "
+                 "from agentbus.source_connection import open_source_connection; "
+                 "from agentbus.task_outbox import install_capture; "
+                 "c=open_source_connection(Path(sys.argv[1])); install_capture(c,[('codex','agy')]); c.close()",
+                 str(tmp_path)],
                 check=True, timeout=20,
             )
         if late_install:

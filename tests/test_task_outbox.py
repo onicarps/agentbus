@@ -10,6 +10,7 @@ import pytest
 
 from agentbus.identity import bootstrap_workspace_identity, enroll_identity
 from agentbus.store import STATUS_PENDING, EventStore
+from agentbus.source_connection import open_source_connection
 from agentbus.task_inbox import InboxConflict, TaskInbox
 from agentbus.task_outbox import (
     adopt_quarantined, discard_quarantined, install_capture, redrive_quarantined, route_pending,
@@ -44,7 +45,7 @@ def test_review_preexisting_unsafe_python_writer_refuses_capture(tmp_path, monke
             # OFF overrides are normalized; an uncooperative raw caller can
             # still change this connection and must be refused before writing.
             stale._conn.execute("PRAGMA journal_mode=OFF")
-        with closing(sqlite3.connect(stale.db_path)) as installer:
+        with closing(open_source_connection(tmp_path)) as installer:
             install_capture(installer, [("codex", "agy")])
         assert stale._conn.execute("PRAGMA journal_mode").fetchone()[0].upper() == journal
         before = stale._conn.execute("SELECT count(*) FROM events").fetchone()[0]
@@ -434,20 +435,21 @@ def test_destination_binding_commit_precedes_enqueue_and_uses_durable_sync(tmp_p
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox_destinations").fetchone()[0] == 0
         store._conn.execute("PRAGMA synchronous=NORMAL")
         source = store._conn
+        execute = source.execute
         class InterruptedCommit:
-            def __getattr__(self, name):
-                return getattr(source, name)
             def execute(self, sql, *args):
                 if sql == "COMMIT":
-                    binding = source.execute("SELECT inbox_path FROM inbox_outbox_destinations").fetchone()
+                    binding = execute("SELECT inbox_path FROM inbox_outbox_destinations").fetchone()
                     if binding is not None:
                         assert binding[0] == str(path)
                         with closing(sqlite3.connect(path)) as reader:
                             assert reader.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
                         raise OSError("binding commit interrupted")
-                return source.execute(sql, *args)
+                return execute(sql, *args)
+        source.execute = InterruptedCommit().execute
         with pytest.raises(OSError, match="binding commit interrupted"):
-            route_pending(InterruptedCommit(), path, workspace=tmp_path)
+            route_pending(source, path, workspace=tmp_path)
+        source.execute = execute
         assert not store._conn.in_transaction
         assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 3
         assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
@@ -500,7 +502,6 @@ def test_router_holds_restore_lock_across_raw_source_snapshot_and_ack(tmp_path, 
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         install_capture(store._conn, [("codex", "agy")])
         publish(store, "raw caller still excludes restore")
-        db = store.db_path
     initialized = []
     original = TaskInbox.__init__
 
@@ -519,19 +520,18 @@ def test_router_holds_restore_lock_across_raw_source_snapshot_and_ack(tmp_path, 
         original(self, *args, **kwargs)
 
     monkeypatch.setattr(task_outbox.TaskInbox, "__init__", open_inbox)
-    with closing(sqlite3.connect(db)) as raw:
+    with closing(open_source_connection(tmp_path)) as raw:
         observed = []
+        execute = raw.execute
         class CheckLock:
-            def __getattr__(self, name):
-                return getattr(raw, name)
-
             def execute(self, sql, *args):
                 if sql == "BEGIN" or sql.startswith("UPDATE inbox_outbox SET state='DELIVERED'"):
                     assert_restore_locked()
                     observed.append(sql)
-                return raw.execute(sql, *args)
+                return execute(sql, *args)
 
-        assert route_pending(CheckLock(), tmp_path / "inbox.db", workspace=tmp_path) == 1
+        raw.execute = CheckLock().execute
+        assert route_pending(raw, tmp_path / "inbox.db", workspace=tmp_path) == 1
         assert len(observed) == 2
         assert raw.execute("SELECT state FROM inbox_outbox").fetchone() == ("DELIVERED",)
     assert initialized == [True]
@@ -656,21 +656,20 @@ def test_router_metadata_errors_rollback_only_uncommitted_metadata(tmp_path, mon
             )
             store._conn.commit()
 
+        execute = store._conn.execute
         class LockMetadata:
             armed = True
 
-            def __getattr__(self, name):
-                return getattr(store._conn, name)
-
             def execute(self, sql, *args):
-                cursor = store._conn.execute(sql, *args)
+                cursor = execute(sql, *args)
                 if self.armed and failure == "busy_commit" and sql.startswith("INSERT") and table in sql:
                     self.armed = False
                     reader.execute("BEGIN")
                     reader.execute("SELECT count(*) FROM events").fetchone()
                 return cursor
 
-        connection = LockMetadata()
+        connection = store._conn
+        connection.execute = LockMetadata().execute
         error = sqlite3.OperationalError if failure == "busy_commit" else sqlite3.IntegrityError
         with pytest.raises(error, match="locked|metadata interrupted"):
             route_pending(connection, workspace=tmp_path, inbox_path=inbox_path, high_water_mark=1)

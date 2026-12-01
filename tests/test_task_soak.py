@@ -29,8 +29,10 @@ def test_kill_after_inbox_commit_before_source_ack(tmp_path: Path, signed_handof
     try:
         install_capture(store._conn, [("codex", "agy")])
         _insert(store, 1)
-        code = '''import os, signal, sqlite3, sys
+        code = '''import os, signal, sys
 from pathlib import Path
+from contextlib import closing
+from agentbus.source_connection import open_source_connection
 from agentbus.task_inbox import TaskInbox
 from agentbus.task_outbox import route_pending
 original = TaskInbox.enqueue
@@ -39,7 +41,7 @@ def kill_after_commit(self, *args, **kwargs):
     os.kill(os.getpid(), signal.SIGKILL)
     return result
 TaskInbox.enqueue = kill_after_commit
-with sqlite3.connect(sys.argv[1]) as source:
+with closing(open_source_connection(Path(sys.argv[1]).parent.parent)) as source:
     route_pending(source, Path(sys.argv[2]), workspace=Path(sys.argv[2]).parent)
 '''
         inbox_path = tmp_path / "inbox.db"

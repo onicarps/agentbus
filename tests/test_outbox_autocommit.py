@@ -8,6 +8,7 @@ from contextlib import closing
 import pytest
 
 from agentbus.store import EventStore
+from agentbus.source_connection import open_source_connection
 from agentbus.identity import bootstrap_workspace_identity, enroll_identity
 from agentbus.task_inbox import InboxConflict, TaskInbox
 from agentbus.task_outbox import (
@@ -35,7 +36,7 @@ def test_raw_autocommit_conflict_recovery_is_committed_and_unlocked(tmp_path, de
         source = store.db_path
     with TaskInbox(inbox_path) as inbox:
         inbox.enqueue(event_id, "codex", {"wrong": True})
-    with closing(sqlite3.connect(source, autocommit=True)) as raw:
+    with closing(open_source_connection(tmp_path, autocommit=True)) as raw:
         with pytest.raises(InboxConflict):
             route_pending(raw, inbox_path, workspace=tmp_path)
         assert not raw.in_transaction
