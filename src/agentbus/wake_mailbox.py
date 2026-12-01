@@ -95,15 +95,11 @@ def quarantine_legacy_wake(path: Path, body: bytes) -> None:
     digest = hashlib.sha256(body).hexdigest()
     # Leave room for the suffix on filesystems with NAME_MAX=255 while keeping
     # a stable source identifier and the complete content digest.
-    limit = 255 - len(".invalid-") - len(digest)
-    raw_name = os.fsencode(path.name)[:max(1, limit)]
-    while raw_name:
-        try:
-            prefix = os.fsdecode(raw_name)
-            break
-        except UnicodeDecodeError:
-            raw_name = raw_name[:-1]
-    else:
+    limit = max(1, 255 - len(".invalid-") - len(digest))
+    prefix = path.name
+    while len(prefix) > 1 and len(os.fsencode(prefix)) > limit:
+        prefix = prefix[:-1]
+    if len(os.fsencode(prefix)) > limit:
         prefix = "wake"
     destination = path.with_name(prefix + ".invalid-" + digest)
     ensure_directory(path.parent)
