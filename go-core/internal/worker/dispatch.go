@@ -132,14 +132,14 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 		special = &options[0]
 	}
 
-	progress, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
+	progress, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID, ev)
 	if err != nil {
 		return res, &wakePersistenceError{err}
 	}
 	if special != nil && progress.InFlight != "" && !progress.ClaimPending && progress.StartNonce != "" {
 		err = special.token(func(tx *store.Transaction) error {
 			var e error
-			progress, e = loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
+			progress, e = loadWakeProgress(workspace, cfg.WorkerID, ev.EventID, ev)
 			if e != nil {
 				return e
 			}
@@ -166,11 +166,11 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 	progress.Actions = digest
 	persistWith := func(commit func(func() error) error) error {
 		return commit(func() error {
-			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
+			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID, ev)
 			if err != nil {
 				return err
 			}
-			if current.Revision != progress.Revision {
+			if current.Revision != progress.Revision || current.receiptIdentity != progress.receiptIdentity {
 				// Another process with this WorkerID made progress. This is
 				// ordinary contention, not proof of corrupt execution state.
 				return &wakePersistenceError{fmt.Errorf("wake lease busy event_id=%d; receipt changed, retry with fresh state", ev.EventID)}
@@ -186,11 +186,11 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 	// revision it wrote is eligible, so a successor's receipt is never erased.
 	release := func(key string, revision uint64, pending, attempted bool) {
 		cleanup := func(tx *store.Transaction) error {
-			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
+			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID, ev)
 			if err != nil {
 				return err
 			}
-			if current.Revision != revision || current.InFlight != key || current.ClaimPending != pending {
+			if current.receiptIdentity != progress.EventIdentity || current.Revision != revision || current.InFlight != key || current.ClaimPending != pending {
 				return nil
 			}
 			if !pending && current.StartNonce != "" && special != nil {
@@ -229,7 +229,7 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 	claim := func(key string) (bool, error) {
 		var claimed uint64
 		claimWork := func(tx *store.Transaction) error {
-			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
+			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID, ev)
 			if err != nil {
 				return err
 			}
@@ -299,11 +299,11 @@ func dispatchWithFence(cfg *Config, workspace string, ev store.Event, es *store.
 			return fence(work)
 		}
 		err = start(func() error {
-			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID)
+			current, err := loadWakeProgress(workspace, cfg.WorkerID, ev.EventID, ev)
 			if err != nil {
 				return err
 			}
-			if current.Revision != claimed || current.InFlight != key || !current.ClaimPending {
+			if current.receiptIdentity != progress.EventIdentity || current.Revision != claimed || current.InFlight != key || !current.ClaimPending {
 				return &wakePersistenceError{fmt.Errorf("wake claim displaced event_id=%d; retry with fresh state", ev.EventID)}
 			}
 			attempted = current.Result.WebhookAttempted
@@ -476,7 +476,8 @@ func webhookDeliveryKey(workspace string, cfg *Config, ev store.Event) string {
 	if role == "" {
 		role = cfg.WorkerID
 	}
-	body, _ := json.Marshal([]any{namespace, role, ev.Topic, ev.EventID, cfg.WebhookUrl})
+	identity, _ := eventIdentity(ev)
+	body, _ := json.Marshal([]any{namespace, role, identity, cfg.WebhookUrl})
 	return fmt.Sprintf("agentbus:%x", sha256.Sum256(body))
 }
 
@@ -675,6 +676,10 @@ func writeWake(cfg *Config, workspace, rel string, ev store.Event) error {
 	}
 	if err := checkWakeWorkspace(current, workspaceID); err != nil {
 		return err
+	}
+	if id, err := wakeID(current); err == nil && id == ev.EventID &&
+		wakeWorkspaceMatches(current, workspaceID) && !equivalentTakeoverWake(current, b) {
+		return fmt.Errorf("conflicting wake snapshot event_id=%d; reconciliation required", ev.EventID)
 	}
 	if err := bindWakeMailbox(path, workspaceID); err != nil {
 		return err

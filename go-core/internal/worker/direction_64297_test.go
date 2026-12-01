@@ -57,7 +57,7 @@ func TestDirection64297PeerRequiresCompleteDispatchEvenWithFiles(t *testing.T) {
 	if _, err := Dispatch(s.cfg, ws, ev); err != nil {
 		t.Fatal(err)
 	}
-	p, err := loadWakeProgress(ws, "a", ev.EventID)
+	p, err := readWakeProgress(ws, "a", ev.EventID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestDirection64297LiveExecOutcomeRenewsCurrentToken(t *testing.T) {
 		if _, err := s.Once(); err != nil {
 			t.Fatal(err)
 		}
-		p, err := loadWakeProgress(ws, "a", ev.EventID)
+		p, err := readWakeProgress(ws, "a", ev.EventID)
 		if err != nil || p.InFlight != "" || !p.Complete {
 			t.Fatalf("known outcome lost: %+v %v", p, err)
 		}
@@ -200,7 +200,7 @@ func TestDirection64297SameIdentityConcurrentExecUsesFreshFencedClaim(t *testing
 	if string(body) != "run\n" {
 		t.Fatalf("same identity repeated command: %q", body)
 	}
-	progress, err := loadWakeProgress(ws, "a", ev.EventID)
+	progress, err := readWakeProgress(ws, "a", ev.EventID)
 	if err != nil || !progress.Complete || !progress.Executed["0"] || progress.InFlight != "" {
 		t.Fatalf("winning execution receipt incomplete: %+v %v", progress, err)
 	}
@@ -247,6 +247,10 @@ func TestPendingUnstartedTakeoverAllowsNewActions(t *testing.T) {
 		t.Fatalf("initial lease: %v %v", ok, err)
 	}
 	p := &wakeProgress{Owner: "a", EventID: ev.EventID, Actions: "old-actions", Executed: map[string]bool{}, InFlight: "0", ClaimPending: true}
+	p.EventIdentity, err = eventIdentity(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := saveWakeProgress(ws, p); err != nil {
 		t.Fatal(err)
 	}

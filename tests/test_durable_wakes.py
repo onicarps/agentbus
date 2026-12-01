@@ -141,6 +141,76 @@ def test_worker_workspace_binding_survives_runner_intake(tmp_path, worker_binary
     assert binding.read_bytes() == expected
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows paired restore remains disabled")
+@pytest.mark.parametrize("publication", [False, True])
+def test_restore_rewind_changed_event_cannot_inherit_worker_receipt(tmp_path, worker_binary, publication):
+    from agentbus import task_backup
+    from agentbus.task_inbox import TaskInbox
+
+    # Current restore preserves the sequence high water. Import a real paired
+    # backup from an earlier divergent history to exercise changed content at an
+    # already-used ID, without weakening that protection or faking the restore.
+    source, workspace = tmp_path / "earlier", tmp_path / "live"
+    source.mkdir()
+    workspace.mkdir()
+    setup(source)
+    restored_id = publish(source, "earlier history")
+    with EventStore(source) as store, TaskInbox(source / "inbox.db", workspace=source):
+        snapshot = task_backup.backup_paired_databases(
+            store.db_path, source / "inbox.db", tmp_path / "snapshot",
+        )
+    setup(workspace)
+    config_path = workspace / ".agentbus/worker.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    config["on_task"] = [{"exec": {"command": ["/bin/sh", "-c", "echo run >> effects"]}}]
+    if publication:
+        config["on_task"].insert(0, {"write": {"path": ".agentbus/WAKE.hermes.json"}})
+    config_path.write_text(yaml.safe_dump(config))
+    old_id = publish(workspace, "later history")
+    assert old_id == restored_id
+    publish(workspace, "later tail", topic="test/unobserved")
+    with TaskInbox(workspace / "inbox.db", workspace=workspace):
+        pass
+    dispatch(worker_binary, workspace)
+    cursor = workspace / ".agentbus/test.cursor"
+    receipt_path, = (workspace / ".agentbus/wake-dispatch").glob("*/*.json")
+    original = receipt_path.read_bytes()
+    old_receipt = json.loads(original)
+    assert old_receipt["complete"] and old_receipt["event_identity"].startswith("v1:")
+    assert (workspace / "effects").read_text() == "run\n"
+    # Explicit operator cursor rewind, matching event, must not repeat exec.
+    cursor.unlink()
+    dispatch(worker_binary, workspace)
+    assert (workspace / "effects").read_text() == "run\n"
+    assert receipt_path.read_bytes() == original
+    task_backup.restore_paired_databases(
+        workspace, workspace / "inbox.db", snapshot, actor="test-operator",
+        reason="restore earlier divergent event history", allow_cross_workspace_restore=True,
+    )
+    assert receipt_path.read_bytes() == original
+    with EventStore(workspace) as store:
+        row = store._conn.execute("SELECT event_id, payload FROM events ORDER BY event_id").fetchall()
+        assert len(row) == 1 and row[0][0] == old_id
+        assert json.loads(row[0][1])["summary"] == "earlier history"
+    # Cursor files are outside the database pair and intentionally operator-owned.
+    cursor.unlink()
+    result = dispatch(worker_binary, workspace, check=False)
+    if publication:
+        assert result.returncode != 0 and "conflicting wake" in result.stderr
+        assert not cursor.exists()
+        assert receipt_path.read_bytes() == original
+        assert (workspace / "effects").read_text() == "run\n"
+        snapshot_body = json.loads((workspace / ".agentbus/WAKE.hermes.json").read_text())
+        assert snapshot_body["payload"]["summary"] == "later history"
+    else:
+        assert result.returncode == 0, result.stderr
+        fresh = json.loads(receipt_path.read_bytes())
+        assert fresh["event_identity"] != old_receipt["event_identity"]
+        assert fresh["complete"] and fresh["executed"] == {"0": True}
+        assert (workspace / "effects").read_text() == "run\nrun\n"
+        assert int(cursor.read_text()) == restored_id
+
+
 def runner_process(workspace, *, crash=False):
     program = """
 import json, os, sys

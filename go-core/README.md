@@ -34,6 +34,16 @@ agentbus worker sleep|wake|status
 
 See [docs/WAKE.md](../docs/WAKE.md).
 
+Wake receipts under `.agentbus/wake-dispatch` bind progress to a versioned hash
+of immutable event metadata and canonical JSON payload, not just the event ID.
+After a database restore, retained receipts for changed events supply no prior
+action or webhook progress; fresh progress replaces them under the existing
+lease fences. Matching events retain completed actions and webhook delivery
+identity, with no mandatory replay of byte-identical restored events. Unbound
+legacy receipts, unsupported receipt identities, and conflicting snapshot or
+mailbox records require explicit operator reconciliation and hold the cursor.
+Restore does not automatically rewind operator-owned worker cursor files.
+
 ## Scope
 
 | Implemented | Not yet |

@@ -275,7 +275,7 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 			return curOwner == owner, leaseID, nil
 		}
 		if curOwner != owner {
-			displaced, err := loadWakeProgress(ls.workspace, curOwner, eventID)
+			displaced, err := loadWakeProgress(ls.workspace, curOwner, eventID, events...)
 			if err != nil {
 				return false, "", &wakePersistenceError{err}
 			}
@@ -300,7 +300,7 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 				unusedClaim = unusedClaim && !executed
 			}
 			if displaced.Actions != "" && !unusedClaim {
-				own, err := loadWakeProgress(ls.workspace, owner, eventID)
+				own, err := loadWakeProgress(ls.workspace, owner, eventID, events...)
 				if err != nil {
 					return false, "", &wakePersistenceError{err}
 				}
@@ -326,7 +326,7 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 				}
 			}
 		} else {
-			current, err := loadWakeProgress(ls.workspace, owner, eventID)
+			current, err := loadWakeProgress(ls.workspace, owner, eventID, events...)
 			if err != nil {
 				return false, "", &wakePersistenceError{err}
 			}

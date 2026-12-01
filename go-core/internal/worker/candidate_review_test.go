@@ -260,7 +260,7 @@ func TestReviewUncertainExecReceiptRequiresReconciliation(t *testing.T) {
 	if err != nil || string(body) != "run\n" {
 		t.Fatalf("effects=%q err=%v", body, err)
 	}
-	p, err := loadWakeProgress(ws, "a", ev.EventID)
+	p, err := readWakeProgress(ws, "a", ev.EventID)
 	if err != nil || p.InFlight != "0" {
 		t.Fatalf("progress=%+v err=%v", p, err)
 	}
@@ -303,7 +303,7 @@ func TestReviewWebhookOnlyPeerWaitsForSettledOwnerReceipt(t *testing.T) {
 	if _, err := b.Once(); err == nil {
 		t.Fatal("peer advanced before only delivery channel settled")
 	}
-	p, err := loadWakeProgress(ws, "a", ev.EventID)
+	p, err := readWakeProgress(ws, "a", ev.EventID)
 	if err != nil || p.FilesPersisted || p.Complete {
 		t.Fatalf("premature receipt=%+v err=%v", p, err)
 	}
@@ -351,7 +351,7 @@ func TestReviewWebhookOnlySettledReceiptsAllowPeer(t *testing.T) {
 			if _, err := a.Once(); err != nil {
 				t.Fatal(err)
 			}
-			p, err := loadWakeProgress(ws, "a", ev.EventID)
+			p, err := readWakeProgress(ws, "a", ev.EventID)
 			if err != nil || !p.Complete || p.FilesPersisted ||
 				(status == http.StatusOK && !p.Result.WebhookOK) ||
 				(status != http.StatusOK && !p.Result.DeadLetterOK) {

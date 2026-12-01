@@ -68,7 +68,7 @@ func TestDirectionTakeoverReconcilesDisplacedExecution(t *testing.T) {
 			if err := os.Remove(filepath.Join(ws, "wake")); err != nil {
 				t.Fatal(err)
 			}
-			p, err := loadWakeProgress(ws, "a", ev.EventID)
+			p, err := readWakeProgress(ws, "a", ev.EventID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -102,7 +102,7 @@ func TestDirectionTakeoverReconcilesDisplacedExecution(t *testing.T) {
 				t.Fatalf("repeated displaced execution: %q %v", body, err)
 			}
 			if !uncertain {
-				inherited, err := loadWakeProgress(ws, "b", ev.EventID)
+				inherited, err := readWakeProgress(ws, "b", ev.EventID)
 				if err != nil || !inherited.Executed["0"] {
 					t.Fatalf("completed exec not inherited: %+v %v", inherited, err)
 				}
@@ -134,7 +134,7 @@ func TestDirectionUnsettledWebhookKeepsCursorAndPeerBlocked(t *testing.T) {
 			t.Fatal("peer accepted unsettled webhook")
 		}
 		// Also refuse old false-complete receipts, not only newly written ones.
-		p, err := loadWakeProgress(ws, s.cfg.WorkerID, ev.EventID)
+		p, err := readWakeProgress(ws, s.cfg.WorkerID, ev.EventID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,7 +186,7 @@ func TestDirectionLeaseLostDuringExecCannotFinalizeReceiptOrCursor(t *testing.T)
 				if err != nil {
 					t.Fatalf("current-token observed outcome could not renew: %v", err)
 				}
-				p, err := loadWakeProgress(ws, "a", ev.EventID)
+				p, err := readWakeProgress(ws, "a", ev.EventID)
 				if err != nil || p.InFlight != "" || !p.Complete || !p.Executed["0"] {
 					t.Fatalf("known outcome not finalized: %+v %v", p, err)
 				}
@@ -199,7 +199,7 @@ func TestDirectionLeaseLostDuringExecCannotFinalizeReceiptOrCursor(t *testing.T)
 			if !errors.As(err, &persistence) || !strings.Contains(err.Error(), "lease lost or expired") {
 				t.Fatalf("stale finalization accepted: %v", err)
 			}
-			p, err := loadWakeProgress(ws, "a", ev.EventID)
+			p, err := readWakeProgress(ws, "a", ev.EventID)
 			if err != nil || p.InFlight != "0" || p.Complete || p.Executed["0"] {
 				t.Fatalf("stale receipt finalized: %+v %v", p, err)
 			}

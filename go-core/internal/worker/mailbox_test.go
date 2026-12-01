@@ -144,6 +144,11 @@ func TestOwnerWakeReceiptRequiresMatchingEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := &wakeProgress{Owner: "owner", EventID: 7, Executed: map[string]bool{}, Paths: []string{path}, FilesPersisted: true, Complete: true}
+	identity, err := eventIdentity(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.EventIdentity = identity
 	if err := saveWakeProgress(ws, p); err != nil {
 		t.Fatal(err)
 	}

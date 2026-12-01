@@ -104,7 +104,7 @@ func (fx *ord021Fixture) effects() int {
 
 func (fx *ord021Fixture) receipt(owner string, eventID int64) *wakeProgress {
 	fx.t.Helper()
-	p, err := loadWakeProgress(fx.ws, owner, eventID)
+	p, err := readWakeProgress(fx.ws, owner, eventID)
 	if err != nil {
 		fx.t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func ord021Fence(fx *ord021Fixture, s *Service, ev store.Event, token string, fa
 			if fault == nil || fault.injected {
 				return nil
 			}
-			p, err := loadWakeProgress(fx.ws, owner, ev.EventID)
+			p, err := readWakeProgress(fx.ws, owner, ev.EventID)
 			if err != nil {
 				return err
 			}
@@ -379,7 +379,7 @@ func TestEvent64323Ordinal021FailedCleanupKeepsPendingClaimRecoverable(t *testin
 								if phase != "claim" || fault.injected {
 									return nil
 								}
-								p, err := loadWakeProgress(fx.ws, a.cfg.WorkerID, ev.EventID)
+								p, err := readWakeProgress(fx.ws, a.cfg.WorkerID, ev.EventID)
 								if err != nil {
 									return err
 								}
@@ -407,7 +407,7 @@ func TestEvent64323Ordinal021FailedCleanupKeepsPendingClaimRecoverable(t *testin
 								if phase != "start" || fault.injected {
 									return nil
 								}
-								p, err := loadWakeProgress(fx.ws, a.cfg.WorkerID, ev.EventID)
+								p, err := readWakeProgress(fx.ws, a.cfg.WorkerID, ev.EventID)
 								if err != nil {
 									return err
 								}
@@ -682,7 +682,7 @@ func TestEvent64323ProductionStartMarkerVisibleAtAction(t *testing.T) {
 	token := fx.acquire(s, ev)
 	observed := make(chan error, 1)
 	fx.setOnPost(func() {
-		p, err := loadWakeProgress(fx.ws, "a", ev.EventID)
+		p, err := readWakeProgress(fx.ws, "a", ev.EventID)
 		if err != nil {
 			observed <- err
 			return

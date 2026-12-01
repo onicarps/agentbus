@@ -13,6 +13,7 @@ import (
 // Progress records checkpoint observed action results, not external exactly-once
 // effects. A crash between exec and this receipt still needs reconciliation.
 type wakeProgress struct {
+	EventIdentity              string          `json:"event_identity,omitempty"`
 	WebhookBody                json.RawMessage `json:"webhook_body,omitempty"`
 	WebhookDeliveryKey         string          `json:"webhook_delivery_key,omitempty"`
 	Owner                      string          `json:"owner"`
@@ -30,6 +31,8 @@ type wakeProgress struct {
 	FilesPersisted             bool            `json:"files_persisted"`
 	Complete                   bool            `json:"complete"`
 	Result                     DispatchResult  `json:"result"`
+	receiptIdentity            string
+	receiptExists              bool
 }
 
 func wakeProgressPath(workspace, owner string, eventID int64) string {
@@ -37,7 +40,9 @@ func wakeProgressPath(workspace, owner string, eventID int64) string {
 		fmt.Sprintf("%x", sha256.Sum256([]byte(owner))), fmt.Sprintf("%020d.json", eventID))
 }
 
-func loadWakeProgress(workspace, owner string, eventID int64) (*wakeProgress, error) {
+// readWakeProgress only decodes the on-disk record. Production consumers must
+// use loadWakeProgress, which binds all reusable state to the requested event.
+func readWakeProgress(workspace, owner string, eventID int64) (*wakeProgress, error) {
 	body, err := os.ReadFile(wakeProgressPath(workspace, owner, eventID))
 	if os.IsNotExist(err) {
 		return &wakeProgress{Owner: owner, EventID: eventID, Executed: map[string]bool{}}, nil
@@ -52,7 +57,45 @@ func loadWakeProgress(workspace, owner string, eventID int64) (*wakeProgress, er
 	if p.Owner != owner || p.EventID != eventID || p.Executed == nil {
 		return nil, fmt.Errorf("invalid wake dispatch receipt event_id=%d", eventID)
 	}
+	p.receiptIdentity, p.receiptExists = p.EventIdentity, true
 	return &p, nil
+}
+
+// eventIdentity v1 includes every immutable Event field, not mutable status or
+// retry/wake time. encoding/json sorts payload object keys (including nested
+// maps), so object insertion order does not change the identity.
+func eventIdentity(ev store.Event) (string, error) {
+	ev.Status = ""
+	body, err := json.Marshal(ev)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("v1:%x", sha256.Sum256(body)), nil
+}
+
+func loadWakeProgress(workspace, owner string, eventID int64, events ...store.Event) (*wakeProgress, error) {
+	if len(events) != 1 || events[0].EventID != eventID {
+		return nil, fmt.Errorf("wake receipt requires event identity event_id=%d; reconciliation required", eventID)
+	}
+	identity, err := eventIdentity(events[0])
+	if err != nil {
+		return nil, err
+	}
+	p, err := readWakeProgress(workspace, owner, eventID)
+	if err != nil {
+		return nil, err
+	}
+	if p.receiptExists && (p.EventIdentity == "" || len(p.EventIdentity) != len(identity) || p.EventIdentity[:3] != "v1:") {
+		return nil, fmt.Errorf("unbound or unsupported wake receipt event_id=%d; reconciliation required", eventID)
+	}
+	if p.EventIdentity != identity {
+		// Retain only CAS bookkeeping, never action/delivery progress. A
+		// mismatched record is lazily replaced under the existing lease fence.
+		p = &wakeProgress{Owner: owner, EventID: eventID, EventIdentity: identity,
+			Revision: p.Revision, receiptIdentity: p.receiptIdentity,
+			receiptExists: p.receiptExists, Executed: map[string]bool{}}
+	}
+	return p, nil
 }
 
 func saveWakeProgress(workspace string, p *wakeProgress) error {
@@ -60,7 +103,11 @@ func saveWakeProgress(workspace string, p *wakeProgress) error {
 	if err != nil {
 		return err
 	}
-	return writeWakeBytes(wakeProgressPath(workspace, p.Owner, p.EventID), body)
+	if err := writeWakeBytes(wakeProgressPath(workspace, p.Owner, p.EventID), body); err != nil {
+		return err
+	}
+	p.receiptIdentity, p.receiptExists = p.EventIdentity, true
+	return nil
 }
 
 func (p *wakeProgress) execError() error {
@@ -76,7 +123,7 @@ func (p *wakeProgress) deliverySettled() bool {
 }
 
 func ownerWakesPersisted(workspace, owner string, eventID int64, events ...store.Event) bool {
-	p, err := loadWakeProgress(workspace, owner, eventID)
+	p, err := loadWakeProgress(workspace, owner, eventID, events...)
 	if err != nil {
 		return false
 	}

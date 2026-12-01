@@ -114,7 +114,7 @@ func TestLoadWakeProgressRejectsMissingIdentityOrExecuted(t *testing.T) {
 		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := loadWakeProgress(ws, "owner", 7); err == nil {
+		if _, err := readWakeProgress(ws, "owner", 7); err == nil {
 			t.Fatalf("accepted partial checkpoint %s", raw)
 		}
 	}
