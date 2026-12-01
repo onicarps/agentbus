@@ -797,6 +797,9 @@ class StreamLock:
 
 
 def run_stream(workspace: Path, config: PostHogConfig, *, once: bool = False) -> None:
+    from agentbus.state_directory import require_state_directory
+
+    require_state_directory(workspace)
     stop_event = threading.Event()
 
     def stop(_signum: int, _frame: Any) -> None:

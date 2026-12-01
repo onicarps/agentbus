@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from agentbus.runner.config import default_queue_path, validate_runtime
+from agentbus.runner.config import validate_runtime
 from agentbus.runner.wait_store import (
     WaitRegistration,
     WaitStore,
@@ -92,9 +92,11 @@ def deliver_resume_intake(
     # sufficient, but it must not manufacture an unsafe compatibility wake.
     wake_default = f".agentbus/WAKE.{path_runtime}.json" if path_runtime else None
     wake_hint = hint.get("wake_file")
-    if hint.get("explicit_wake_file") is not True and not producer_runtime:
-        if not runtime or wake_hint == f".agentbus/WAKE.{producer}.json":
-            wake_hint = None
+    if (hint.get("explicit_wake_file") is not True and not producer_runtime
+            and wake_hint == f".agentbus/WAKE.{producer}.json"):
+        # This is the old generated producer default. Do not discard an old
+        # custom path merely because it predates explicit_wake_file.
+        wake_hint = None
     paths = []
     if wake_default or hint.get("explicit_wake_file") is True or mode == "wake_file":
         paths.append(_confine_to_workspace(workspace, wake_hint, wake_default))
@@ -106,7 +108,9 @@ def deliver_resume_intake(
             )
             qpath = _confine_to_workspace(workspace, hint["queue_path"], queue_default)
         elif path_runtime:
-            qpath = default_queue_path(workspace, path_runtime)
+            qpath = _confine_to_workspace(
+                workspace, None, f".agentbus/ingress/{path_runtime}_wake_queue.jsonl"
+            )
         else:
             raise ValueError("resume queue requires an explicit path or valid runtime")
     wake_body = {
@@ -502,7 +506,7 @@ def tick_waits(
             break
         try:
             wait_store.advance_scan_cursor(wait.wait_id, end)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             log.warning("scan cursor persistence failed wait=%s: %s", wait.wait_id, exc)
             cursor_blocked = True
 

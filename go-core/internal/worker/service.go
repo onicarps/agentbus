@@ -137,6 +137,11 @@ func (s *Service) Wake(skipBacklog bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if skipBacklog {
+		// Refuse a malformed persisted state before committing an irreversible
+		// cursor skip; the next drain must still be able to see that backlog.
+		if err := s.loadState(); err != nil {
+			return err
+		}
 		maxID, err := s.store.MaxEventID()
 		if err != nil {
 			return err
@@ -289,6 +294,15 @@ func (s *Service) dispatchFetched(ev store.Event, now time.Time) (matched int, e
 	if ev.EventID <= saved {
 		return 0, nil
 	}
+	// Sleep may have won while this fetch waited for the cursor lock.
+	s.mu.Lock()
+	sleeping := s.state.Sleeping
+	s.mu.Unlock()
+	if sleeping {
+		return 0, nil
+	}
+	// Age eligibility is an admission decision, not a fetch-time snapshot.
+	now = time.Now().UTC()
 	if !Match(s.cfg, ev, now) {
 		pending, err := s.hasEventProgress(ev)
 		if err != nil {

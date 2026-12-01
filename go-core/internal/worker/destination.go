@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // Do not Join/Clean the input before walking: link/.. means the parent of
@@ -84,44 +86,28 @@ func normalizeWakePath(workspace, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if runtime.GOOS != "windows" {
-		dir := path
-		for {
-			info, statErr := os.Stat(dir)
-			if statErr == nil {
-				if !info.IsDir() {
-					dir = filepath.Dir(dir)
-				}
-				insensitive, err := directoryCaseInsensitive(dir)
-				if err != nil {
-					return "", err
-				}
-				if insensitive {
-					return strings.ToLower(path), nil
-				}
-				return path, nil
-			}
-			if !os.IsNotExist(statErr) && !errors.Is(statErr, syscall.ENOTDIR) {
-				return "", statErr
-			}
-			next := filepath.Dir(dir)
-			if next == dir {
-				return "", statErr
-			}
-			dir = next
-		}
-	}
 	volume := filepath.VolumeName(path)
 	parent := volume + string(filepath.Separator)
 	key := strings.ToLower(volume) + string(filepath.Separator)
 	insensitive, err := directoryCaseInsensitive(parent)
 	if err != nil {
-		return "", err
+		if runtime.GOOS == "windows" {
+			// Windows normally folds names; a volume that cannot report its
+			// flag must not reject an otherwise usable wake destination.
+			insensitive = true
+		} else if os.IsPermission(err) {
+			// Root can be traversable but not writable, so it cannot host the
+			// temporary case probe. Descendant directory probes still refine the
+			// key before any workspace-controlled component is admitted.
+			insensitive = false
+		} else {
+			return "", err
+		}
 	}
 	for _, part := range pathComponents(strings.TrimPrefix(path, volume)) {
 		component := part
 		if insensitive {
-			component = strings.ToLower(component)
+			component = strings.ToLower(norm.NFC.String(component))
 		}
 		key = filepath.Join(key, component)
 		parent = filepath.Join(parent, part)
@@ -135,7 +121,13 @@ func normalizeWakePath(workspace, name string) (string, error) {
 		if info.IsDir() {
 			insensitive, err = directoryCaseInsensitive(parent)
 			if err != nil {
-				return "", fmt.Errorf("inspect write.path directory %q: %w", parent, err)
+				if runtime.GOOS == "windows" {
+					insensitive = true
+				} else if os.IsPermission(err) {
+					// Keep the inherited rule for a traversal-only ancestor.
+				} else {
+					return "", fmt.Errorf("inspect write.path directory %q: %w", parent, err)
+				}
 			}
 		}
 	}

@@ -790,11 +790,14 @@ class EventStore:
 
     @staticmethod
     def _rejection_notice_payload(event: Event, reason: str) -> dict:
+        original_summary = event.payload.get("summary", "")
+        if not isinstance(original_summary, str):
+            original_summary = ""
         return {
             "from": "hitl", "to": event.producer_id,
             "summary": (
                 f"REJECTED event {event.event_id} on {event.topic}: {reason}. "
-                f"Original: {event.payload.get('summary', '')[:200]}"
+                f"Original: {original_summary[:200]}"
             ),
             "links": [f"event://{event.event_id}"],
         }

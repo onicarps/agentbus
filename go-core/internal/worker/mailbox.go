@@ -241,8 +241,14 @@ func bindWakeMailbox(path, workspace string) error {
 		if err != nil {
 			return err
 		}
-		if err := checkWakeWorkspace(body, workspace); err != nil {
-			return err
+		var ref map[string]json.RawMessage
+		if json.Unmarshal(body, &ref) == nil {
+			if tagged, ok := ref["workspace"]; ok {
+				var owner string
+				if json.Unmarshal(tagged, &owner) == nil && owner != workspace {
+					return fmt.Errorf("wake mailbox belongs to another workspace")
+				}
+			}
 		}
 	}
 	return writeWakeBytes(marker, []byte(workspace+"\n"))

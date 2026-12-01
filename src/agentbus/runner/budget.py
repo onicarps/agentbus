@@ -46,7 +46,9 @@ class ChainBudget:
                 raise ValueError(f"corrupt runner chain budget {self.path}")
             return
         chains = data.get("chains") if isinstance(data, dict) else None
-        if self.strict and (
+        # Once an incremental ledger exists, its snapshot must be complete:
+        # otherwise a malformed base can silently undercount untouched chains.
+        if (self.strict or self._wal_path.exists()) and (
             not isinstance(chains, dict)
             or any(type(v) is not int or v < 0 for v in chains.values())
         ):
@@ -63,7 +65,7 @@ class ChainBudget:
         self._sequence = data.get("ledger_sequence", 0)
         if type(self._sequence) is not int or self._sequence < 0:
             raise ValueError(f"corrupt runner chain budget {self.path}")
-        if self.strict:
+        if self.strict or self._wal_path.exists():
             if any(self._counts.get(chain, 0) < count for chain, count in Counter(charged.values()).items()):
                 raise ValueError(f"inconsistent runner charged-event ledger {self.path}")
 

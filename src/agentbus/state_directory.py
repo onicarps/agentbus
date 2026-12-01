@@ -7,7 +7,7 @@ import stat
 import sys
 import uuid
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
@@ -142,7 +142,8 @@ class StateEntry:
     """One child of a pinned directory; deliberately not os.PathLike."""
 
     def __init__(self, parent: StateDirectory, name: str):
-        if not name or name in (".", "..") or "/" in name or "\\" in name:
+        if (not name or name in (".", "..") or "/" in name or "\\" in name
+                or Path(name).drive or PureWindowsPath(name).drive):
             raise ValueError("state entry must be a single filename")
         self.parent, self.name = parent, name
 

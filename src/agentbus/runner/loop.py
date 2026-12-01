@@ -375,7 +375,7 @@ def _recover_archived_checkpoint(
                            or not isinstance(entry.get("sha256"), str)
                            for entry in archive["paths"])):
                 raise ValueError("malformed archive manifest")
-        except (OSError, ValueError, UnicodeError):
+        except (OSError, ValueError, UnicodeError, RecursionError):
             # A damaged manifest cannot authenticate a matching outcome, but an
             # unknown/unrelated archive must not stop every future turn.
             log.warning("damaged runner archive manifest retained: %s", manifest)
@@ -553,6 +553,14 @@ def process_envelope(
         remaining = budget.remaining(chain)
         turn_started = time.perf_counter()
         try:
+            # Check again at the last point before external effects. Durable
+            # checkpoint setup may have consumed the remaining SLA window.
+            event = _event_headers(wake)
+            deadline = _parse_iso_utc(str(event.get("sla_deadline") or ""))
+            if (deadline is not None and not event.get("sla_cleared")
+                    and deadline < datetime.now(timezone.utc)):
+                store.expire_sla_breaches(_defer_notice_errors=True)
+                return {"event_id": wake.event_id, "status": "sla_expired"}
             adapter_options = dict(cfg.adapter.options)
             # Runner-owned fields cannot be overridden by adapter configuration.
             # This keeps all adapter artifacts and loop result records together.
@@ -870,7 +878,9 @@ def run_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
 
 def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
     done_path = _done_path(workspace, cfg)
-    done = load_done_ids(done_path, strict=cfg.intake.mode == "wake_file")
+    # Both intake modes use the same durable ledger. A webhook queue must not
+    # promote an unterminated append into a completed event ID.
+    done = load_done_ids(done_path, strict=True)
     budget = ChainBudget(
         runner_state_path(workspace, cfg.runner_id),
         cfg.budget.max_turns_per_chain,
@@ -909,7 +919,8 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
                     continue
                 done.discard(wake.event_id)
                 replay_markers[wake.event_id] = marker
-                if not any(candidate.event_id == wake.event_id for candidate in pending):
+                if not any(candidate.event_id == wake.event_id and candidate.to in cfg.accept_to
+                           for candidate in pending):
                     pending.append(wake)
             except (ValueError, TypeError, KeyError, OSError):
                 log.exception("invalid restored runner checkpoint marker %s", marker)

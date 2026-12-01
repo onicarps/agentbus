@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"encoding/hex"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -87,6 +88,11 @@ func loadWakeProgress(workspace, owner string, eventID int64, events ...store.Ev
 	}
 	if p.receiptExists && (p.EventIdentity == "" || len(p.EventIdentity) != len(identity) || p.EventIdentity[:3] != "v1:") {
 		return nil, fmt.Errorf("unbound or unsupported wake receipt event_id=%d; reconciliation required", eventID)
+	}
+	if p.receiptExists {
+		if _, err := hex.DecodeString(p.EventIdentity[3:]); err != nil || len(p.EventIdentity[3:]) != 64 {
+			return nil, fmt.Errorf("invalid wake receipt identity event_id=%d; reconciliation required", eventID)
+		}
 	}
 	if p.EventIdentity != identity {
 		// Retain only CAS bookkeeping, never action/delivery progress. A

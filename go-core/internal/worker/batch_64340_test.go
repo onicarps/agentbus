@@ -140,7 +140,10 @@ func TestWebhookKeySurvivesWorkspaceIDCreation(t *testing.T) {
 	keys = append([]string(nil), keys...)
 	bodies = append([][]byte(nil), bodies...)
 	keysMu.Unlock()
-	if len(keys) != webhookMaxTries+1 || keys[0] == "" {
+	// Dispatch now opens its own store for dead-letter escalation. The first
+	// retry-exhausted delivery is therefore settled by that durable event, so a
+	// later call reuses the receipt instead of posting a fourth webhook.
+	if len(keys) != webhookMaxTries || keys[0] == "" {
 		t.Fatalf("keys: %v", keys)
 	}
 	for _, body := range bodies {

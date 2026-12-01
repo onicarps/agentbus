@@ -272,9 +272,11 @@ def _validate_snapshot_destinations(snapshot_events: Path, inbox: Path) -> None:
 
 
 def _validate_restore_inbox_mode(snapshot_inbox: Path, live_inbox: Path) -> None:
-    """Compare modes only after live crash recovery and sidecar validation."""
+    """Compare modes and audit schema only after live crash recovery and sidecar validation."""
     with closing(sqlite3.connect(f"{snapshot_inbox.as_uri()}?mode=ro&immutable=1", uri=True)) as snapshot, \
          closing(sqlite3.connect(f"{live_inbox.as_uri()}?mode=ro&immutable=1", uri=True)) as live:
+        if live.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_audit'").fetchone() is None:
+            raise ValueError("legacy live inbox requires TaskInbox migration before restore")
         query = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_shadow_mode'"
         if bool(snapshot.execute(query).fetchone()) != bool(live.execute(query).fetchone()):
             raise ValueError("snapshot and destination inbox shadow modes differ")
@@ -1418,6 +1420,7 @@ def restore_paired_databases(
         _reconcile_runner_checkpoints(workspace, journal)
         journal = _advance_restore_journal(state, journal, "CLEANUP")
         _cleanup_restore_artifacts(state, journal, staged)
+        owned_staging = ()
         return manifest["snapshot_generation_id"]
     finally:
         try:
@@ -1551,7 +1554,11 @@ def recover_interrupted_restore(
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events and inbox paths coincide"])
         try:
             staged = _validated_restore_staging(state, journal)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+        except OSError:
+            # Transient staging inspection failures retain the journal and are
+            # retryable; only established malformed ownership is terminal.
+            raise
+        except (ValueError, KeyError, TypeError) as exc:
             _mark_restore_corrupt(state, "invalid restore staging ownership", journal, [str(exc)])
         phase = journal["state"]
         if phase in ("INITIALIZED", "ROLLBACK_STAGING"):

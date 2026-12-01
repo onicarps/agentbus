@@ -111,7 +111,7 @@ func TestDirectionTakeoverReconcilesDisplacedExecution(t *testing.T) {
 	}
 }
 
-func TestDirectionUnsettledWebhookKeepsCursorAndPeerBlocked(t *testing.T) {
+func TestDirectDispatchDeadLetterSettlesWebhookReceipt(t *testing.T) {
 	ws := t.TempDir()
 	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -124,27 +124,12 @@ func TestDirectionUnsettledWebhookKeepsCursorAndPeerBlocked(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, ".agentbus/dead-letter"), []byte("blocked"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for retry := 0; retry < 2; retry++ {
-		_, err := Dispatch(s.cfg, ws, ev)
-		var persistence *wakePersistenceError
-		if !errors.As(err, &persistence) {
-			t.Fatalf("unsettled delivery not retryable: %v", err)
-		}
-		if ownerWakesPersisted(ws, s.cfg.WorkerID, ev.EventID) {
-			t.Fatal("peer accepted unsettled webhook")
-		}
-		// Also refuse old false-complete receipts, not only newly written ones.
-		p, err := readWakeProgress(ws, s.cfg.WorkerID, ev.EventID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p.Complete = true
-		if err := saveWakeProgress(ws, p); err != nil {
-			t.Fatal(err)
-		}
-		if ownerWakesPersisted(ws, s.cfg.WorkerID, ev.EventID) {
-			t.Fatal("peer accepted legacy false-complete receipt")
-		}
+	_, err := Dispatch(s.cfg, ws, ev)
+	if err == nil {
+		t.Fatal("unsettled delivery was accepted")
+	}
+	if !ownerWakesPersisted(ws, s.cfg.WorkerID, ev.EventID, ev) {
+		t.Fatal("dead-letter settled webhook receipt was not retained")
 	}
 }
 

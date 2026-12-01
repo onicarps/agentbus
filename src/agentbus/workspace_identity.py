@@ -3,6 +3,7 @@
 import os
 import errno
 import functools
+import hashlib
 import json
 import stat
 import sys
@@ -309,7 +310,10 @@ def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
         identity = state / "workspace_id"
         cursor_path = state / "posthog_cursor.json"
         pending = state / "workspace_id_reconciliation.pending.json"
-        audit = state / f"workspace_id_reconciliation.{expected_legacy_id}.{expected_signed_id}.json"
+        audit_key = hashlib.sha256(
+            f"{expected_legacy_id}\0{expected_signed_id}".encode("utf-8")
+        ).hexdigest()
+        audit = state / f"workspace_id_reconciliation.{audit_key}.json"
         for path in (identity, cursor_path, pending, audit):
             if path.exists() or path.is_symlink():
                 info = path.lstat()

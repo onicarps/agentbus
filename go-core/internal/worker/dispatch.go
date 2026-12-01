@@ -97,7 +97,7 @@ func DispatchWithStore(cfg *Config, workspace string, ev store.Event, es *store.
 	outcome := func(work func() error) error {
 		return leases.withLeaseCommitOrRenew(ev.Topic, ev.EventID, cfg.WorkerID, role, token, cfg.LeaseTTLSec, work)
 	}
-	return dispatchWithFence(cfg, workspace, ev, es, fence, outcome, leaseDispatchFences(leases, ev, cfg.WorkerID, role, token))
+	return dispatchWithFence(cfg, workspace, ev, leaseEvents, fence, outcome, leaseDispatchFences(leases, ev, cfg.WorkerID, role, token))
 }
 
 type dispatchFences struct {

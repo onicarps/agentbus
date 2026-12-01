@@ -631,6 +631,7 @@ def run_observer_experiment(
         not transition["first_snapshot"]["includes_event"]
         and transition["later_snapshot"]["includes_event"]
         == bool(manifest["expected_transition_later_snapshot"])
+        and transition["first_snapshot"]["excluded_reason"] == str(manifest["expected_transition_first_snapshot"])
         and transition["first_snapshot"]["excluded_reason_count"] == 1
         and transition["unscanned_transition"]["applied"]
         and transition["unscanned_transition"]["first_includes_event"]

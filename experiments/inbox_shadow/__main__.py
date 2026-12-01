@@ -73,7 +73,7 @@ def _error_report(mode: str, status: str, code: str) -> dict:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
-    mode = "all"
+    mode = "unknown"
     try:
         args = parser.parse_args(list(argv) if argv is not None else None)
         mode = args.mode

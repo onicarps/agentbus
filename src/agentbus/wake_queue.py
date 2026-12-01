@@ -156,7 +156,14 @@ def _indexed_match(path: Path, stream, record: dict[str, Any], matches) -> bool:
             raise ValueError("resume index must be a private regular file")
     finally:
         os.close(fd)
-    conn = sqlite3.connect(index_path)
+    try:
+        conn = sqlite3.connect(index_path)
+    except sqlite3.DatabaseError:
+        # The index is only an acceleration sidecar. Under the queue lock,
+        # discard corrupt bytes and fall back to the authoritative JSONL.
+        os.unlink(index_path)
+        stream.seek(0)
+        return any(matches(item) for item in _complete_records(stream.read()))
     try:
         conn.execute("PRAGMA synchronous=FULL")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -196,8 +203,13 @@ def _indexed_match(path: Path, stream, record: dict[str, Any], matches) -> bool:
             return any(matches(item) for item in _complete_records(stream.read()))
         return any(matches(json.loads(row[0])) for row in conn.execute(
             "SELECT body FROM records WHERE key=?", (key,)))
+    except sqlite3.DatabaseError:
+        os.unlink(index_path)
+        stream.seek(0)
+        return any(matches(item) for item in _complete_records(stream.read()))
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def repair_resume_queue(path: Path) -> None:

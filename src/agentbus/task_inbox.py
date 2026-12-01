@@ -887,11 +887,24 @@ class TaskInbox(_TaskInspection):
                 # The marker's FULL commit can itself consume the lease.
                 # Only an expired, still-owned grant is ours to retire. A peer
                 # requeue after commit must still return the committed capability.
-                row = self._conn.execute(
-                    "SELECT status,owner,fence,lease_until_ms,"
-                    "(SELECT high_water_ms FROM task_clock WHERE id=1) "
-                    "FROM task_inbox WHERE task_id=?", (claim.task_id,),
-                ).fetchone()
+                try:
+                    row = self._conn.execute(
+                        "SELECT status,owner,fence,lease_until_ms,"
+                        "(SELECT high_water_ms FROM task_clock WHERE id=1) "
+                        "FROM task_inbox WHERE task_id=?", (claim.task_id,),
+                    ).fetchone()
+                except sqlite3.Error:
+                    # No caller received this capability. Undo the marker only
+                    # for the same generation so expiry is not misclassified
+                    # as a worker crash, while never touching a successor.
+                    def undo_delivery_marker() -> None:
+                        self._conn.execute(
+                            "UPDATE task_inbox SET delivered=0 WHERE task_id=? "
+                            "AND status='CLAIMED' AND owner=? AND fence=?",
+                            (claim.task_id, claim.owner, claim.fence),
+                        )
+                    self._write(undo_delivery_marker)
+                    raise
                 now = int(time.time() * 1000) if now_ms is None else now_ms
                 if (row is None or tuple(row[:3]) != ("CLAIMED", claim.owner, claim.fence)
                         or row[3] > max(now, row[4])):

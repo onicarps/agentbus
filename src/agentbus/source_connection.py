@@ -32,7 +32,9 @@ class SourceLifetime:
         self.connection = None
         self.active_operations = 0
         self.cursors = weakref.WeakSet()
-        self.blobs = set()
+        # Blob lifetime is normally owned by its caller. Strong tracking here
+        # would keep abandoned native handles alive for the whole connection.
+        self.blobs = weakref.WeakSet()
         self.fd = acquire_startup_restore_lock(self.workspace)
 
     def connect(self, **kwargs) -> sqlite3.Connection:
@@ -64,7 +66,7 @@ class SourceLifetime:
                 # cursor/blob still owns a statement, including SQLite locks.
                 for cursor in list(self.cursors):
                     cursor.close()
-                for blob in self.blobs:
+                for blob in list(self.blobs):
                     blob.close()
                 _physical_close(self.connection)
                 _owners.pop(self.connection, None)
@@ -135,13 +137,16 @@ def open_source_connection(workspace: Path, **kwargs) -> sqlite3.Connection:
 
 
 @contextmanager
-def source_operation(connection: sqlite3.Connection, workspace: Path | None = None):
+def source_operation(connection: sqlite3.Connection, workspace: Path | None = None,
+                     *, nonblocking: bool = False):
     """Borrow a minted live owner, serializing physical close with the operation."""
     reference = _owners.get(connection) if isinstance(connection, _SourceConnection) else None
     owner = reference() if reference is not None else None
     if owner is None:
         raise ValueError("source connection requires lifetime ownership; use EventStore or open_source_connection")
-    with owner.mutex:
+    if not owner.mutex.acquire(blocking=not nonblocking):
+        raise RuntimeError("source connection operation is already active")
+    try:
         if owner.connection is not connection or owner.fd is None:
             raise ValueError("source connection lifetime ownership is closed")
         if workspace is not None and Path(workspace).resolve() != owner.workspace:
@@ -151,3 +156,5 @@ def source_operation(connection: sqlite3.Connection, workspace: Path | None = No
             yield owner.workspace
         finally:
             owner.active_operations -= 1
+    finally:
+        owner.mutex.release()

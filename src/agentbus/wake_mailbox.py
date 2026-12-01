@@ -92,7 +92,11 @@ def ensure_directory(path: Path, *, mode: int = 0o755) -> None:
 
 def quarantine_legacy_wake(path: Path, body: bytes) -> None:
     """Retain invalid bytes without renaming a concurrently replaced slot."""
-    destination = path.with_name(path.name + ".invalid-" + hashlib.sha256(body).hexdigest())
+    digest = hashlib.sha256(body).hexdigest()
+    # Leave room for the suffix on filesystems with NAME_MAX=255 while keeping
+    # a stable source identifier and the complete content digest.
+    limit = 255 - len(".invalid-") - len(digest)
+    destination = path.with_name(path.name[:max(1, limit)] + ".invalid-" + digest)
     ensure_directory(path.parent)
     fd, name = tempfile.mkstemp(prefix=".wake-", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
@@ -138,6 +142,8 @@ def enqueue_wake(path: Path, body: dict[str, Any], *, workspace: Path | None = N
 
 
 def preserve_legacy_wake(path: Path, *, workspace: Path | None = None) -> None:
+    if workspace is not None and not path.resolve().is_relative_to(workspace.resolve()):
+        raise ValueError("legacy wake escapes workspace")
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -273,7 +279,7 @@ def _read_mailbox_entry(path: Path, entry: Path) -> dict[str, Any] | None:
             marker = _quarantine_marker(path, entry)
             try:
                 saved = json.loads(marker.read_text(encoding="utf-8"))
-            except (FileNotFoundError, ValueError):
+            except (FileNotFoundError, ValueError, RecursionError):
                 saved = None
             state = {"filename": entry.name, "sha256": quarantined[1],
                      "size": info.st_size, "mtime_ns": info.st_mtime_ns}

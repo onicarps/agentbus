@@ -122,7 +122,11 @@ else:
         raise OSError("database header probe timed out") from None
     except (OSError, subprocess.CalledProcessError):
         raise OSError("database header probe failed") from None
-    size, header = json.loads(result.stdout)
+    try:
+        lines = [line for line in result.stdout.splitlines() if line.strip()]
+        size, header = json.loads(lines[-1])
+    except (IndexError, TypeError, ValueError) as exc:
+        raise OSError("database header probe returned invalid data") from exc
     return size <= 0, bytes.fromhex(header)
 
 

@@ -364,6 +364,9 @@ func (ls *LeaseStore) TryAcquire(topic string, eventID int64, owner, role string
 	if err := tx.Commit(); err != nil {
 		return false, "", err
 	}
+	if !time.Now().UTC().Before(expires) {
+		return false, "", nil
+	}
 	return true, id, nil
 }
 

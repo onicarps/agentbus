@@ -560,7 +560,7 @@ def route_pending(
 
     A concurrent router receives a nonblocking lock error and may retry.
     """
-    with source_operation(connection, workspace):
+    with source_operation(connection, workspace, nonblocking=True):
         return _route_owned_source(connection, inbox_path, limit=limit,
                                    high_water_mark=high_water_mark, workspace=workspace)
 

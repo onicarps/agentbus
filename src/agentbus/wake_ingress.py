@@ -76,12 +76,12 @@ class IngressStore:
     def mark_and_enqueue(self, event_id: int, record: dict[str, Any]) -> bool:
         """Return True if newly enqueued, False if deduped."""
         with self._lock:
-            # Repair any torn tail before the seen check so even a dedupe
-            # hit leaves the shared queue newline-terminated.
-            repair_resume_queue(self.queue_path)
             if self._conn.execute(
                 "SELECT 1 FROM seen WHERE event_id=?", (event_id,)
             ).fetchone():
+                # New appends repair under their own shared lock. A duplicate
+                # has no append path, so it alone must repair a torn tail.
+                repair_resume_queue(self.queue_path)
                 return False
             # Durably append under the shared resume lock before committing
             # seen: a failed append must not mark the event seen, and a

@@ -1194,12 +1194,16 @@ def _task_child_workspace(ctx: click.Context, workspace: str | None, path: Path 
 def task_backup(ctx: click.Context, inbox_path: Path | None, output_path: Path, workspace: str | None) -> None:
     """Create a coordinated point-in-time snapshot of the two stores."""
     from agentbus.task_backup import backup_paired_databases
+    from agentbus.workspace_identity import ensure_workspace_id
 
     path = inbox_path or ctx.obj["inbox_path"]
     if path is None:
         raise click.UsageError("--inbox is required")
     try:
         target_workspace = _task_child_workspace(ctx, workspace, path)
+        # A bare init can have events.db before its first normal EventStore
+        # open. Bind the final workspace, not its temporary init staging area.
+        ensure_workspace_id(target_workspace)
         result = backup_paired_databases(target_workspace / ".agentbus" / "events.db", path, output_path)
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
