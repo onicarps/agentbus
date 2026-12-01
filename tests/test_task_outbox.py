@@ -110,8 +110,9 @@ def test_review_expired_work_never_becomes_claimable(tmp_path, monkeypatch, prio
         if late_timeout:
             bind = task_outbox._bind_delivery_destination
             def expire_after_snapshot(*args, **kwargs):
-                bind(*args, **kwargs)
+                created = bind(*args, **kwargs)
                 expire()
+                return created
             monkeypatch.setattr(task_outbox, "_bind_delivery_destination", expire_after_snapshot)
         else:
             expire()

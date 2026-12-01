@@ -1296,3 +1296,91 @@ receipt-before-source-ACK ordering, the intentional committed-delivery return,
 Windows paired restore/recovery ENOTSUP, WINDOWS RESTORE DURABILITY HOLD,
 RELEASE HOLD v0.29.0 and MERGE HOLD v0.30.0 remain. No push, merge, tag,
 publication or release occurred.
+
+## Python src review continuation, 2026-12-01: destination binding and delivery expiry
+
+Findings **15 and 18** (source-log order) remain valid at historical baseline
+`7a9a0f2` and the worker's starting commit `849df69`. Finding 15 retained a
+new destination even after an inbox definitively returned no receipt because
+of capacity. Finding 18 checked expiry before the delivery-marker transaction
+but returned immediately after its FULL commit, which could consume the lease.
+The historical `7cdc422` committed-return correction is intentional and retained:
+concurrent revocation after a successful marker commit does not retroactively
+erase the committed capability, although subsequent completion remains fenced.
+
+Bounded implementation:
+
+- Destination reservation now returns whether its INSERT created the binding.
+  A definitive enqueue `None` removes only that attempt-created binding, in
+  the same source transaction as `BACKPRESSURE_PAUSED`. Pre-existing bindings,
+  existing receipts and exceptions (including possibly committed inbox writes)
+  retain intent. Source ACK still follows committed inbox receipt, ordinary
+  recipient blocking and control ordering remain unchanged.
+- The router rechecks intent under the writer reservation used for enqueue/ACK.
+  If another router removed its newly created intent in the commit-to-lock gap,
+  routing recommits intent before retrying, rather than enqueueing with absent
+  or merely uncommitted intent. Destination mismatch still refuses.
+- After successful marker commit, handoff rereads the committed owner, fence,
+  lease and persisted clock high-water value and samples effective current time.
+  Only an expired still-owned generation enters conditional retirement. Cleanup
+  rechecks expiry under its writer lock, resets `delivered=0`, fences the old
+  grant and makes it READY with a `claim_undelivered` audit, without incrementing
+  crash/unknown counts. Concurrent renewal or successor state is not changed.
+  Changed/requeued state observed immediately after marker commit still returns
+  the committed grant, with no extra write in that compatibility path.
+- Added `tests/test_m1_src_delivery.py` (13 cases): A-full/B-success versus
+  prebound-A retention, full-A existing receipt, cleanup/backpressure atomic
+  rollback, intent disappearance/recommit, before/after-commit uncertain enqueue,
+  wall/high-water/explicit-clock expiry and renewal/successor cleanup races.
+  One existing SLA race observer now forwards the reservation helper's return
+  value; its expiry assertions are unchanged.
+
+### Executed development checks
+
+Init asserted SQLite **3.51.3**. Commands ran in this implementation worktree
+with the preceding section's isolated pytest environment, including unset
+workspace/Python/telemetry variables, supplied SQLite library, cached Go 1.26.8
+and required-worker setting for final integration runs.
+
+- Existing baseline `tests/test_task_inbox.py tests/test_task_broker.py
+  tests/test_task_outbox.py tests/test_inbox_capacity.py
+  tests/test_outbox_autocommit.py` reached 257 passing progress markers before
+  the 180-second command timeout. This was incomplete, not a passing baseline.
+- Test-first new module: **6 failed, 5 passed in 6.53s**, exit 1, exposing
+  retained newly created bindings and missing post-marker expiry retirement.
+  After the initial repair, new module plus existing broker suite:
+  **37 passed in 13.68s**, exit 0.
+- Final expanded selection, `.venv/bin/python -m pytest -q -ra
+  tests/test_m1_src_delivery.py tests/test_task_inbox.py
+  tests/test_task_broker.py tests/test_task_outbox.py
+  tests/test_inbox_capacity.py tests/test_outbox_autocommit.py
+  tests/test_broker_error_boundaries.py tests/test_m1_src_source_lifetime.py`:
+  **330 passed in 250.09s**, exit 0.
+- Existing delivery/required-Go integration selection,
+  `.venv/bin/python -m pytest -q -ra
+  tests/test_durable_delivery_integrity.py
+  tests/test_durable_wakes.py::test_busy_runner_keeps_intermediate_arrivals
+  tests/test_durable_wakes.py::test_worker_crash_before_cursor_then_runner_restart`:
+  **15 passed in 21.99s**, exit 0. The fixture rebuilt the actual Go worker.
+- Programmatic comparison of
+  `test_broker_returns_committed_delivery_even_after_concurrent_requeue` against
+  `git show 7a9a0f2:tests/test_task_broker.py` found byte-for-byte equality,
+  including `assert calls == 2`. That unchanged test passed in the final
+  330-test selection.
+- `/home/oni/.local/bin/ruff check src/agentbus/task_inbox.py
+  src/agentbus/task_outbox.py tests/test_m1_src_delivery.py
+  tests/test_task_outbox.py`: all checks passed, exit 0.
+  `git diff --check`: clean, exit 0.
+
+This is implementer development evidence, not independent QA or release
+certification. The existing pytest-asyncio loop-scope warning remains unrelated.
+Native Windows, full Go-source suites, the full release matrix and fresh audits
+were not run; the final milestone gate remains the handoff worker's assignment.
+The previously disclosed embedded-Python Go-installer migration is unchanged
+and out of scope. No new persistent generation protocol or external exactly-once
+claim is introduced. There are no unresolved assigned findings.
+
+Ordinal 37, Ordinal 13 Option 1, Windows paired restore/recovery ENOTSUP,
+WINDOWS RESTORE DURABILITY HOLD, RELEASE HOLD v0.29.0 and MERGE HOLD v0.30.0
+remain unchanged. No push, merge, tag, publication, release or live bus operation
+occurred.

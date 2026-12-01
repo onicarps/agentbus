@@ -884,12 +884,23 @@ class TaskInbox(_TaskInspection):
                 return marked[0] if marked else None
             lease = self._write(mark_delivered)
             if lease is not None:
-                return replace(claim, lease_until_ms=lease)
+                # The marker's FULL commit can itself consume the lease.
+                # Only an expired, still-owned grant is ours to retire. A peer
+                # requeue after commit must still return the committed capability.
+                row = self._conn.execute(
+                    "SELECT status,owner,fence,lease_until_ms,"
+                    "(SELECT high_water_ms FROM task_clock WHERE id=1) "
+                    "FROM task_inbox WHERE task_id=?", (claim.task_id,),
+                ).fetchone()
+                now = int(time.time() * 1000) if now_ms is None else now_ms
+                if (row is None or tuple(row[:3]) != ("CLAIMED", claim.owner, claim.fence)
+                        or row[3] > max(now, row[4])):
+                    return replace(claim, lease_until_ms=lease)
 
         def retire_undelivered() -> None:
             current = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
             changed = self._conn.execute(
-                "UPDATE task_inbox SET status='READY',owner=NULL,lease_until_ms=NULL,"
+                "UPDATE task_inbox SET status='READY',owner=NULL,lease_until_ms=NULL,delivered=0,"
                 "available_ms=?,fence=fence+1 WHERE task_id=? AND status='CLAIMED' "
                 "AND owner=? AND fence=? AND lease_until_ms<=?",
                 (current, claim.task_id, claim.owner, claim.fence, current),

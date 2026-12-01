@@ -592,12 +592,13 @@ def _require_operational_inbox(inbox: TaskInbox) -> None:
 
 def _bind_delivery_destination(
     connection: sqlite3.Connection, event_id: int, recipient: str, inbox_path: Path,
-) -> None:
-    """Commit the retry destination before any possibly committed inbox write."""
+) -> bool:
+    """Commit retry intent and return whether this attempt created the binding."""
     connection.execute("BEGIN IMMEDIATE")
     try:
-        _bind_delivery_destination_transaction(connection, event_id, recipient, inbox_path)
+        created = _bind_delivery_destination_transaction(connection, event_id, recipient, inbox_path)
         _commit(connection)
+        return created
     except BaseException:
         _rollback(connection)
         raise
@@ -605,22 +606,23 @@ def _bind_delivery_destination(
 
 def _bind_delivery_destination_transaction(
     connection: sqlite3.Connection, event_id: int, recipient: str, inbox_path: Path,
-) -> None:
+) -> bool:
     """Bind under the caller's source writer reservation, without committing."""
     connection.execute(
         "CREATE TABLE IF NOT EXISTS inbox_outbox_destinations ("
         "event_id INTEGER NOT NULL, recipient TEXT NOT NULL, inbox_path TEXT NOT NULL, "
         "PRIMARY KEY(event_id,recipient))"
     )
-    connection.execute(
+    created = connection.execute(
         "INSERT OR IGNORE INTO inbox_outbox_destinations VALUES(?,?,?)",
         (event_id, recipient, str(inbox_path)),
-    )
+    ).rowcount == 1
     if connection.execute(
         "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
         (event_id, recipient),
     ).fetchone()[0] != str(inbox_path):
         raise DeliveryDestinationConflict("delivery is already bound to a different inbox")
+    return created
 
 
 def _record_destination_conflict(connection: sqlite3.Connection, event_id: int, recipient: str) -> None:
@@ -825,11 +827,25 @@ def _route_pending_locked(
                                      canonical, digest, "artifact_digest_mismatch")
                 continue
             try:
-                _bind_delivery_destination(connection, event_id, recipient, destination)
                 # The snapshot's SLA status may already be stale. Hold the
                 # source writer reservation through inbox commit and ACK, so a
                 # committed timeout cannot race this last eligibility decision.
-                connection.execute("BEGIN IMMEDIATE")
+                while True:
+                    created_binding = _bind_delivery_destination(connection, event_id, recipient, destination)
+                    connection.execute("BEGIN IMMEDIATE")
+                    bound = connection.execute(
+                        "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                        (event_id, recipient),
+                    ).fetchone()
+                    if bound is not None:
+                        if bound[0] != str(destination):
+                            raise DeliveryDestinationConflict("delivery is already bound to a different inbox")
+                        break
+                    # Another router can definitively refuse and remove its
+                    # new intent between our commit and writer acquisition.
+                    # Recommit intent before any inbox write, never just insert
+                    # it into the still-uncommitted ACK transaction.
+                    _rollback(connection)
                 expired = _source_timed_out(connection, event_id, recipient) and not control
                 exempt = control or expired
                 task_id = inbox.enqueue(
@@ -839,6 +855,14 @@ def _route_pending_locked(
                 if task_id is None:
                     blocked_recipients.add(recipient)
                     try:
+                        if created_binding:
+                            # None proves there is no receipt. Exceptions may
+                            # follow a committed inbox write and never undo intent.
+                            connection.execute(
+                                "DELETE FROM inbox_outbox_destinations "
+                                "WHERE event_id=? AND recipient=? AND inbox_path=?",
+                                (event_id, recipient, str(destination)),
+                            )
                         connection.execute(
                             "INSERT OR IGNORE INTO inbox_outbox_backpressure VALUES (?,?,'BACKPRESSURE_PAUSED')",
                             (event_id, recipient),
