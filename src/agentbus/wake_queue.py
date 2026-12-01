@@ -13,6 +13,7 @@ import logging
 import os
 import sqlite3
 import stat
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,6 +22,29 @@ from typing import Any, Callable, Iterator
 from agentbus.wake_mailbox import quarantine_legacy_wake, sync_directory
 
 log = logging.getLogger("agentbus.runner.wait_tick")
+
+
+def _open_queue(path: Path, *, create: bool) -> int:
+    """Open without following aliases or blocking on special-file entries."""
+    flags = os.O_RDWR | (os.O_CREAT if create else 0)
+    if sys.platform == "win32":
+        from agentbus.workspace_identity import _open_private_file_windows
+
+        # CreateFileW opens the reparse point itself; validate before converting
+        # its handle. Never use CREATE_ALWAYS/TRUNCATE_EXISTING for a queue.
+        return _open_private_file_windows(path, flags)
+    fd = os.open(
+        path, flags | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+        0o600,
+    )
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("resume queue must be a regular file without hard links")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 @contextmanager
@@ -179,10 +203,16 @@ def _indexed_match(path: Path, stream, record: dict[str, Any], matches) -> bool:
 def repair_resume_queue(path: Path) -> None:
     """Repair a torn tail even when no append is needed (seen/dedupe hits)."""
     with _resume_lock(path):
-        if not path.exists():
+        try:
+            fd = _open_queue(path, create=False)
+        except FileNotFoundError:
             return
-        with path.open("r+b") as stream:
+        with os.fdopen(fd, "r+b") as stream:
             _repair_locked(path, stream)
+            # An earlier truncate may be visible despite a failed durability
+            # barrier. Complete/empty queues must confirm durability too.
+            os.fsync(stream.fileno())
+            sync_directory(path.parent)
 
 
 def append_resume_record(
@@ -199,7 +229,7 @@ def append_resume_record(
     of duplicating it.
     """
     with _resume_lock(path):
-        with path.open("a+b") as stream:
+        with os.fdopen(_open_queue(path, create=True), "r+b") as stream:
             _repair_locked(path, stream)
             if indexed_identity:
                 found = _indexed_match(path, stream, record, matches)
@@ -211,6 +241,7 @@ def append_resume_record(
                 os.fsync(stream.fileno())
                 sync_directory(path.parent)
                 return False
+            stream.seek(0, os.SEEK_END)
             stream.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())

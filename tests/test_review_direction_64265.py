@@ -83,7 +83,7 @@ def test_corrupt_mailbox_is_durably_quarantined_without_blocking_valid_work(tmp_
     assert [row["event_id"] for row in loop.run_once(tmp_path, cfg)] == [first]
 
 
-def test_quarantine_barrier_error_remains_blocking_until_retry(tmp_path, monkeypatch):
+def test_quarantine_barrier_error_retains_evidence_without_blocking_other_work(tmp_path, monkeypatch):
     cfg = setup(tmp_path)
     eid = publish(tmp_path, "valid following work")
     path = tmp_path / ".agentbus/WAKE.hermes.json"
@@ -100,12 +100,17 @@ def test_quarantine_barrier_error_remains_blocking_until_retry(tmp_path, monkeyp
         sync(target)
 
     monkeypatch.setattr(mailbox, "sync_directory", interrupted)
-    for _ in range(2):
-        assert loop.run_once(tmp_path, cfg) == []
-    assert not loop._done_path(tmp_path, cfg).exists()
-    assert b"{torn" in [p.read_bytes() for p in directory.iterdir()]
-    blocked[0] = False
     assert [row["event_id"] for row in loop.run_once(tmp_path, cfg)] == [eid]
+    assert loop.run_once(tmp_path, cfg) == []
+    assert loop.load_done_ids(loop._done_path(tmp_path, cfg)) == {eid}
+    quarantine = next(directory.glob(bad.name + ".corrupt-*"))
+    assert quarantine.read_bytes() == b"{torn"
+    marker = mailbox._quarantine_marker(path, quarantine)
+    assert not marker.exists()  # The failed barrier cannot be recorded as synced.
+    blocked[0] = False
+    assert loop.run_once(tmp_path, cfg) == []
+    assert marker.exists()
+    assert quarantine.read_bytes() == b"{torn"
 
 
 @pytest.mark.parametrize("value", [True, 0, -1, 1.5, float("inf"), float("nan"), 2**63, str(2**63)])

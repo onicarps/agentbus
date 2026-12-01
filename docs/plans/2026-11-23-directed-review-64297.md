@@ -1482,3 +1482,105 @@ Ordinal 37, Ordinal 13 Option 1 physical-close exclusion, the intentional
 committed-delivery return contract, Windows paired restore/recovery ENOTSUP,
 WINDOWS RESTORE DURABILITY HOLD, RELEASE HOLD v0.29.0 and MERGE HOLD v0.30.0
 are unchanged.
+
+## Python src review continuation, 2026-12-01: queue and mailbox isolation
+
+Source-log findings **9, 23 and 25** are valid at historical base `7a9a0f2`
+and this worker's starting commit `90d3427`. Earlier shared-queue work in
+`02e41cf` and subsequent tail/index repairs did not validate queue descriptors
+or repeat repair-only barriers for complete files. The prior lane-level
+intake handling still discarded earlier readable records when one entry
+raised an IO error. The inherited anchoring support from `b4e805f` is preserved.
+
+- **9, repaired:** `read_mailbox` isolates `OSError` around each entry's
+  read/stat/quarantine work. A transient failure is logged, not interpreted as
+  malformed JSON; original bytes or already-moved quarantine evidence remain
+  retryable. Earlier and later entries, and the other intake lane, remain
+  available. Quarantine markers are not recorded as synced after failed
+  barriers; subsequent reads finish the existing quarantine protocol.
+- **23, repaired:** repair-only success syncs the validated queue descriptor
+  and parent even for empty/newline-complete files. A retry after visible
+  truncate and failed file or parent fsync cannot report success without
+  repeating both barriers, including ingress seen-hit repair. Missing queues
+  remain uncreated and have no queue/parent sync. The existing stable mutex
+  behavior is unchanged.
+- **25, repaired:** repair and append share a validated descriptor opener.
+  POSIX opens use `O_NOFOLLOW | O_NONBLOCK`, then require regular/single-link
+  metadata before reading, scanning or truncating. Windows reuses the existing
+  identity/restore private-file handle validator, with OPEN_REPARSE_POINT and
+  non-truncating dispositions, rejecting reparse/directory/non-disk/multilink
+  handles before transfer. Rejected handles/descriptors close. Append seeks
+  to EOF under the existing shared resume mutex; dedupe, indexing and torn-tail
+  quarantine semantics remain supported. No initialization mutex was weakened.
+
+Added `tests/test_m1_src_queues.py`, **58 cases** covering the unsafe-entry
+matrix, descriptor flags/cleanup, Windows rejection/failure/valid controls,
+file/parent durability retries with empty/newline tails and ingress seen hits,
+normal append/dedupe/index controls, and both mailbox lanes with read/stat/
+quarantine faults before and after rename.
+
+One existing test in `tests/test_review_direction_64265.py` explicitly expected
+a quarantine barrier failure to block unrelated readable mail. It was narrowly
+updated to the assigned per-entry contract: real runner processing completes the
+unrelated event once while corrupt evidence remains unmarked/retained, then a
+retry completes the quarantine barrier without replaying the processed event.
+No unrelated assertions or broker committed-return test were changed.
+
+### Executed development checks
+
+All pytest commands ran in this worktree with `AGENTBUS_WORKSPACE`, `PYTHONPATH`,
+`POSTHOG_API_KEY` and `POSTHOG_PROJECT_API_KEY` unset and
+`LD_LIBRARY_PATH=/tmp/agentbus-64315-sqlite3513`; mission init verified SQLite
+**3.51.3**. The manifest's cached Go **1.26.8**, `GOTOOLCHAIN=local`,
+`GOPROXY=off`, `GOSUMDB=off`, and `AGENTBUS_REQUIRE_GO_WORKER=1` were supplied
+for baseline and integration selections.
+
+- Existing baseline `.venv/bin/python -m pytest -q tests/test_wake_ingress.py
+  tests/test_durable_wakes.py`: **50 passed in 79.23s**, exit 0.
+- Test-first `.venv/bin/python -m pytest -q tests/test_m1_src_queues.py`:
+  **38 failed, 7 passed in 8.58s**, exit 1
+  (`/tmp/agentbus-m1-queues-before.log`). This genuinely reproduced alias
+  acceptance, missing retry barriers, absent Windows validation and discarded
+  mailbox records. Existing FIFO/directory rejection and normal controls passed.
+- Initial repaired new module: **45 passed in 6.24s**, exit 0; expanded final
+  new module: **58 passed in 8.53s**, exit 0.
+- Expanded integration before correcting the explicit old blocking expectation:
+  **1 failed, 207 passed, 153 deselected in 106.19s**, exit 1
+  (`/tmp/agentbus-m1-queues-integration.log`). The single failure was the
+  expected unrelated-mail starvation assertion described above. Its focused
+  updated runner check then returned **1 passed in 1.91s**, exit 0.
+- Final exact selection:
+
+  ```sh
+  .venv/bin/python -m pytest -q -ra \
+    tests/test_m1_src_queues.py tests/test_wake_ingress.py \
+    tests/test_durable_wakes.py tests/test_async_suspend.py \
+    tests/test_review_direction_64265.py tests/test_review_64323_regressions.py \
+    tests/test_review_direction_64297.py tests/test_final_py_a_regressions.py \
+    tests/test_review_64332_partial.py tests/test_review_64392_partial.py \
+    tests/test_candidate_review_64247.py tests/test_review_direction_64279.py \
+    tests/test_batch_64444.py tests/test_batch_64472.py \
+    -k 'queue or mailbox or wake or quarantine or resume or suspend'
+  ```
+
+  **208 passed, 153 deselected in 106.42s**, exit 0
+  (`/tmp/agentbus-m1-queues-final.log`). This includes the entire new module,
+  ingress, async-suspend and durable-wake modules. The durable-wake fixture
+  rebuilt and exercised the actual required Go worker, with no skips.
+- `/home/oni/.local/bin/ruff check src/agentbus/wake_queue.py
+  src/agentbus/wake_mailbox.py tests/test_m1_src_queues.py
+  tests/test_review_direction_64265.py`: all checks passed, exit 0.
+  `git diff --check`: clean, exit 0.
+
+This is scoped implementer development evidence, not independent QA or release
+certification. Native Windows execution, full Go suites, the full release matrix
+and fresh audits were not run. The full milestone gate remains the final handoff
+worker's assignment. Native directory durability limitations and the disclosed
+out-of-scope embedded-Python Go-installer migration are unchanged. The unrelated
+pytest-asyncio loop-scope warning remains. No unresolved assigned finding remains.
+
+Ordinal 37, Ordinal 13 Option 1 physical-close exclusion, intentional committed
+delivery return, Windows paired restore/recovery ENOTSUP, WINDOWS RESTORE
+DURABILITY HOLD, RELEASE HOLD v0.29.0 and MERGE HOLD v0.30.0 remain unchanged.
+No Go source changes, persistent services, live bus operations, push, merge, tag,
+publication or release occurred.

@@ -243,88 +243,93 @@ def read_mailbox(
         if match and int(match.group(1)) in skip_ids:
             continue
         try:
-            if not stat.S_ISREG(entry.lstat().st_mode):
-                log.warning("Skipping non-regular wake mailbox entry %s", entry)
-                continue
+            data = _read_mailbox_entry(path, entry)
         except FileNotFoundError:
+            # A peer can quarantine an entry after our directory listing.
             continue
-        quarantined = re.fullmatch(r".+\.corrupt-([0-9a-f]{64})", entry.name)
-        if quarantined:
-            fd = _acquire_quarantine_lock(path)
-            try:
-                try:
-                    info = entry.lstat()
-                except FileNotFoundError:
-                    continue
-                marker = _quarantine_marker(path, entry)
-                try:
-                    saved = json.loads(marker.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    saved = None
-                state = {"filename": entry.name, "sha256": quarantined[1],
-                         "size": info.st_size, "mtime_ns": info.st_mtime_ns}
-                if saved == state:
-                    continue
-                raw = entry.read_bytes()
-                if hashlib.sha256(raw).hexdigest() != quarantined[1]:
-                    log.error("damaged wake quarantine retained: %s", entry)
-                    continue
-                _sync_quarantine(entry)
-                ensure_directory(marker.parent)
-                write_synced_json(marker, state)
-            finally:
-                _release_quarantine_lock(fd)
+        except OSError as exc:
+            # IO failure is not malformed input. Retain the original entry (or
+            # its already-moved quarantine) for retry, without losing this lane.
+            log.warning("wake mailbox entry is temporarily unreadable: %s (%s)",
+                        entry, type(exc).__name__)
             continue
-        try:
-            raw = entry.read_bytes()
-        except FileNotFoundError:
-            continue  # A peer quarantined the entry after our directory listing.
-        try:
-            data = json.loads(raw, parse_constant=reject_json_constant)
-            if entry.name != f"{_event_id(data):020d}.json":
-                raise ValueError("wake filename does not match event_id")
-        except (ValueError, TypeError, OverflowError, UnicodeError, RecursionError):
-            suffix = ".corrupt-" + hashlib.sha256(raw).hexdigest()
-            prefix = entry.name
-            if len(os.fsencode(prefix + suffix)) > 255:
-                prefix = hashlib.sha256(os.fsencode(entry.name)).hexdigest()
-            destination = entry.with_name(prefix + suffix)
-            # Mailbox entries are immutable. Unlike the replaceable legacy
-            # slot, this exact entry can be atomically moved out of intake.
-            # Serialize the move across the runners sharing this mailbox and
-            # act only on the exact corrupt bytes this reader validated.
-            fd = _acquire_quarantine_lock(path)
-            try:
-                try:
-                    current = entry.read_bytes()
-                except FileNotFoundError:
-                    continue
-                if current != raw:
-                    # A peer already quarantined the corrupt bytes and a
-                    # producer linked a replacement; never move fresh content
-                    # under a quarantine name derived from the stale read.
-                    continue
-                if destination.exists() and destination.read_bytes() != raw:
-                    log.error("conflicting wake quarantine retained: %s", destination)
-                    continue
-                os.replace(entry, destination)
-                log.error(
-                    "wake mailbox corruption quarantined: %s -> %s", entry, destination,
-                    extra={"alert": "wake_mailbox_corruption", "corrupt_path": str(entry),
-                           "quarantine_path": str(destination)},
-                )
-                _sync_quarantine(destination)
-                info = destination.lstat()
-                marker = _quarantine_marker(path, destination)
-                ensure_directory(marker.parent)
-                write_synced_json(marker, {"filename": destination.name,
-                                  "sha256": hashlib.sha256(raw).hexdigest(),
-                                  "size": info.st_size, "mtime_ns": info.st_mtime_ns})
-            finally:
-                _release_quarantine_lock(fd)
-            continue
-        records.append(data)
+        if data is not None:
+            records.append(data)
     return records
+
+
+def _read_mailbox_entry(path: Path, entry: Path) -> dict[str, Any] | None:
+    """Read/quarantine one entry; the caller isolates retryable IO failures."""
+    if not stat.S_ISREG(entry.lstat().st_mode):
+        log.warning("Skipping non-regular wake mailbox entry %s", entry)
+        return None
+    quarantined = re.fullmatch(r".+\.corrupt-([0-9a-f]{64})", entry.name)
+    if quarantined:
+        fd = _acquire_quarantine_lock(path)
+        try:
+            info = entry.lstat()
+            marker = _quarantine_marker(path, entry)
+            try:
+                saved = json.loads(marker.read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                saved = None
+            state = {"filename": entry.name, "sha256": quarantined[1],
+                     "size": info.st_size, "mtime_ns": info.st_mtime_ns}
+            if saved == state:
+                return None
+            raw = entry.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != quarantined[1]:
+                log.error("damaged wake quarantine retained: %s", entry)
+                return None
+            _sync_quarantine(entry)
+            ensure_directory(marker.parent)
+            write_synced_json(marker, state)
+        finally:
+            _release_quarantine_lock(fd)
+        return None
+    raw = entry.read_bytes()
+    try:
+        data = json.loads(raw, parse_constant=reject_json_constant)
+        if entry.name != f"{_event_id(data):020d}.json":
+            raise ValueError("wake filename does not match event_id")
+    except (ValueError, TypeError, OverflowError, UnicodeError, RecursionError):
+        suffix = ".corrupt-" + hashlib.sha256(raw).hexdigest()
+        prefix = entry.name
+        if len(os.fsencode(prefix + suffix)) > 255:
+            prefix = hashlib.sha256(os.fsencode(entry.name)).hexdigest()
+        destination = entry.with_name(prefix + suffix)
+        # Mailbox entries are immutable. Unlike the replaceable legacy
+        # slot, this exact entry can be atomically moved out of intake.
+        # Serialize the move across the runners sharing this mailbox and
+        # act only on the exact corrupt bytes this reader validated.
+        fd = _acquire_quarantine_lock(path)
+        try:
+            current = entry.read_bytes()
+            if current != raw:
+                # A peer already quarantined the corrupt bytes and a
+                # producer linked a replacement; never move fresh content
+                # under a quarantine name derived from the stale read.
+                return None
+            if destination.exists() and destination.read_bytes() != raw:
+                log.error("conflicting wake quarantine retained: %s", destination)
+                return None
+            os.replace(entry, destination)
+            log.error(
+                "wake mailbox corruption quarantined: %s -> %s", entry, destination,
+                extra={"alert": "wake_mailbox_corruption", "corrupt_path": str(entry),
+                       "quarantine_path": str(destination)},
+            )
+            _sync_quarantine(destination)
+            info = destination.lstat()
+            marker = _quarantine_marker(path, destination)
+            ensure_directory(marker.parent)
+            write_synced_json(marker, {"filename": destination.name,
+                              "sha256": hashlib.sha256(raw).hexdigest(),
+                              "size": info.st_size, "mtime_ns": info.st_mtime_ns})
+        finally:
+            _release_quarantine_lock(fd)
+        return None
+    return data
 
 
 def _sync_quarantine(path: Path) -> None:
