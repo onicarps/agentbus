@@ -37,6 +37,17 @@ class DiscrepancyReport:
 
 def _publish_noreplace(source: Path, target: Path) -> None:
     """Move one complete inode atomically, without a link/unlink crash window."""
+    from agentbus.state_directory import StateEntry
+
+    directory_fd = -100  # AT_FDCWD for ordinary pathname callers.
+    if isinstance(source, StateEntry):
+        if not isinstance(target, StateEntry) or source.parent is not target.parent:
+            raise ValueError("state publication crosses directories")
+        if source.parent.fd is None:  # Windows directory is pinned against rename.
+            source, target = source.parent.path / source.name, target.parent.path / target.name
+        else:
+            directory_fd = source.parent.fd
+            source, target = source.name, target.name
     if sys.platform == "win32":
         # Unlike POSIX rename, Windows rename refuses an existing destination.
         os.rename(source, target)
@@ -47,11 +58,13 @@ def _publish_noreplace(source: Path, target: Path) -> None:
     if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
         rename = libc.renameat2
         rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        args = (-100, os.fsencode(source), -100, os.fsencode(target), 1)  # RENAME_NOREPLACE
-    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
-        rename = libc.renamex_np
-        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-        args = (os.fsencode(source), os.fsencode(target), 4)  # RENAME_EXCL
+        args = (directory_fd, os.fsencode(source), directory_fd, os.fsencode(target), 1)  # RENAME_NOREPLACE
+    elif sys.platform == "darwin" and hasattr(libc, "renameatx_np"):
+        rename = libc.renameatx_np
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        # Darwin's AT_FDCWD differs from Linux's.
+        directory_fd = -2 if directory_fd == -100 else directory_fd
+        args = (directory_fd, os.fsencode(source), directory_fd, os.fsencode(target), 4)  # RENAME_EXCL
     else:
         raise OSError(errno.ENOTSUP, "atomic no-replace shadow publication is unsupported")
     rename.restype = ctypes.c_int

@@ -101,6 +101,35 @@ def _lock(fd: int, *, exclusive: bool) -> None:
         fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
 
 
+def _open_restore_mutex(path: Path, *, create: bool) -> int:
+    """No-follow, validated final-entry open for both writers and inspectors."""
+    flags = (os.O_RDWR | os.O_CREAT) if create else os.O_RDONLY
+    try:
+        if sys.platform == "win32":
+            from agentbus.workspace_identity import _open_private_file_windows
+
+            try:
+                return _open_private_file_windows(path, flags)
+            except ValueError as exc:
+                raise UnsafeRestoreLockError("restore lock must be a private regular file, not a reparse point") from exc
+        fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise UnsafeRestoreLockError("restore lock must not be a symlink") from exc
+        if exc.errno == errno.EISDIR:
+            raise UnsafeRestoreLockError("restore lock must be a regular file without hard links") from exc
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise UnsafeRestoreLockError("restore lock must be a regular file without hard links")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _acquire(workspace: Path, *, exclusive: bool) -> int:
     # Path() consults os.name, which callers may mock independently of the host.
     from agentbus.state_directory import ensure_state_directory
@@ -108,20 +137,8 @@ def _acquire(workspace: Path, *, exclusive: bool) -> int:
     native_path = WindowsPath if sys.platform == "win32" else PosixPath
     ensure_state_directory(native_path(workspace))
     directory = native_path(workspace) / ".agentbus"
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = _open_restore_mutex(directory / "restore.lock", create=True)
     try:
-        fd = os.open(directory / "restore.lock", os.O_RDWR | os.O_CREAT | nofollow, 0o600)
-    except OSError as exc:
-        # O_NOFOLLOW rejects a final-component symlink with ELOOP (Linux) or
-        # EMLINK (BSD/macOS). Classify it like a hard-linked mutex so recovery
-        # records the manual-intervention marker instead of leaking the errno.
-        if nofollow and exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
-            raise UnsafeRestoreLockError("restore lock must not be a symlink") from exc
-        raise
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise UnsafeRestoreLockError("restore lock must be a regular file without hard links")
         _lock(fd, exclusive=exclusive)
         if not exclusive and any((directory / name).exists() for name in (
             "restore_journal.json", "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION"
@@ -257,11 +274,11 @@ def acquire_startup_restore_lock(workspace: Path, inbox_path: Path | None = None
         raise DatabaseLockedError("workspace restore in progress") from exc
 
 
-def inspect_restore_lock(workspace: Path) -> int | None:
+def inspect_restore_lock(workspace: Path) -> int:
     """Hold a shared restore lock for read-only inspection without creating state.
 
-    Returns ``None`` when the workspace has no restore lock file, since no
-    restore can have run there yet. Unresolved restore state is refused
+    A missing lock requires explicit workspace initialization, never an
+    unprotected SQLite open. Unresolved restore state is refused
     rather than recovered, so inspection never writes to the workspace.
     """
     from agentbus.state_directory import require_state_directory
@@ -277,20 +294,11 @@ def inspect_restore_lock(workspace: Path) -> int | None:
             raise RuntimeError("Unresolved restore state requires recovery; run `agentbus task restore --recover` before inspection")
 
     refuse_unresolved()
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        # O_NONBLOCK keeps a FIFO from blocking the open before fstat rejects it.
-        fd = os.open(state / "restore.lock", os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | nofollow)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        if nofollow and exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
-            raise UnsafeRestoreLockError("restore lock must not be a symlink") from exc
-        raise
+        fd = _open_restore_mutex(state / "restore.lock", create=False)
+    except FileNotFoundError as exc:
+        raise ValueError("workspace restore lock is missing; initialize the workspace with `agentbus init` before inspection") from exc
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise UnsafeRestoreLockError("restore lock must be a regular file without hard links")
         try:
             _lock(fd, exclusive=False)
         except OSError as exc:

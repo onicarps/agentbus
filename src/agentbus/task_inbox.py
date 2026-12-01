@@ -1172,8 +1172,7 @@ class TaskInboxReader(_TaskInspection):
         try:
             if self.workspace is not None:
                 fd = inspect_restore_lock(self.workspace)
-                if fd is not None:
-                    self._resources.callback(release_restore_lock, fd)
+                self._resources.callback(release_restore_lock, fd)
             self._check_sidecars(path)
             self._check_metadata(path)
             self._conn = sqlite3.connect(

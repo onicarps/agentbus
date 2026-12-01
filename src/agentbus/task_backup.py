@@ -607,6 +607,11 @@ def _checkpoint_live_database(path: Path) -> None:
 
 
 def _fsync_directory(directory: Path) -> None:
+    from agentbus.state_directory import StateDirectory
+
+    if isinstance(directory, StateDirectory):
+        directory.sync()
+        return
     # Windows cannot open directories through os.open for fsync.
     if os.name == "nt":
         return

@@ -23,7 +23,7 @@ def test_workspace_id_retry_requires_directory_sync(tmp_path, monkeypatch):
     observed = []
 
     def fail(directory):
-        observed.append(directory)
+        observed.append(getattr(directory, "path", directory))
         raise OSError("directory sync interrupted")
 
     with monkeypatch.context() as patch:

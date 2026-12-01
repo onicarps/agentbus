@@ -349,17 +349,17 @@ def _record_durability_order(monkeypatch, sequence: list, fail: str | None = Non
         real_fsync(fd)
 
     def sync_directory(path):
-        sequence.append(("dir", Path(path).name))
+        sequence.append(("dir", Path(str(path)).name))
         if fail == "directory":
             raise OSError("pending journal directory sync interrupted")
         real_dir(path)
 
     def write(path, body):
-        sequence.append(("write", Path(path).name))
+        sequence.append(("write", Path(str(path)).name))
         real_write(path, body)
 
     def replace(path, value):
-        sequence.append(("identity", Path(path).name))
+        sequence.append(("identity", Path(str(path)).name))
         real_replace(path, value)
 
     monkeypatch.setattr(os, "fsync", fsync)
@@ -495,7 +495,7 @@ def test_ord_056_streamer_resolves_identity_only_after_stream_lock(tmp_path, mon
         return real_workspace_id(workspace)
 
     def recording_load(cls, path, expected):
-        if Path(path) == cursor_path:
+        if Path(str(path)) == cursor_path:
             entered.append(("cursor_load", _streamer_lock_held(pid_path)))
         return real_load(cls, path, expected)
 

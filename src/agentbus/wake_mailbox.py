@@ -34,6 +34,11 @@ def positive_int64(value: Any) -> int:
 
 
 def sync_directory(path: Path) -> None:
+    from agentbus.state_directory import StateDirectory
+
+    if isinstance(path, StateDirectory):
+        path.sync()
+        return
     if os.name == "nt":
         return  # Directory fsync is not exposed by Python on Windows.
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
@@ -151,15 +156,24 @@ def preserve_legacy_wake(path: Path, *, workspace: Path | None = None) -> None:
 
 def write_synced_json(path: Path, body: dict[str, Any]) -> None:
     """Atomically replace a JSON snapshot and sync its file and directory."""
-    ensure_directory(path.parent)
-    fd, name = tempfile.mkstemp(prefix=".wake-", suffix=".tmp", dir=path.parent)
-    temporary = Path(name)
+    from agentbus.state_directory import StateEntry
+
+    anchored = isinstance(path, StateEntry)
+    if anchored:
+        fd, temporary = path.parent.temporary(".wake-")
+    else:
+        ensure_directory(path.parent)
+        fd, name = tempfile.mkstemp(prefix=".wake-", suffix=".tmp", dir=path.parent)
+        temporary = Path(name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(body, fh, ensure_ascii=False, allow_nan=False)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(temporary, path)
+        if anchored:
+            temporary.replace(path)
+        else:
+            os.replace(temporary, path)
         sync_directory(path.parent)
     finally:
         temporary.unlink(missing_ok=True)

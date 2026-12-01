@@ -981,3 +981,102 @@ checks green under SQLite 3.51.3 with the Go worker required. The uncached Go
 race suite and Windows cross-vet completed cleanly; the worker was rebuilt.
 The budget and directed-review selection was rerun after updating the two policy
 expectations: 57 checks green. Ruff 0.15.15 and `git diff --check` were clean.
+
+## Python src review continuation, 2026-12-01: locking and identity
+
+This section numbers findings by their order in the supplied
+`coderabbit-8d41291-src-vs-main.log`, not the older ordinals above.
+Historical baseline: `7a9a0f2`; implementation is the local commit titled
+**Anchor workspace identity lifecycle and harden restore mutex access**.
+All inherited Feature 1 edits, including the previously untracked
+`tests/test_m1_src_locking.py`, were inspected, preserved and freshly exercised.
+No historical test-first result is claimed.
+
+| Finding | Verified disposition and implementation | Focused development evidence |
+| --- | --- | --- |
+| 1 | Valid: a workspace reader previously accepted a missing mutex. Inspection now refuses with an initialization diagnostic before SQLite, without creating state; initialized readers retain shared exclusion through physical close. CLI list/show preserve genuinely standalone inspection rather than inventing a workspace from its parent directory. | `test_workspace_reader_missing_mutex_refuses_before_sqlite`, `test_reader_holds_exclusion_through_close_and_standalone_still_works`, `test_standalone_cli_inspection_does_not_invent_workspace` |
+| 2 | Valid: final-entry protection depended on POSIX `O_NOFOLLOW`. Acquisition and inspection now share a safe opener: nonblocking no-follow regular/single-link validation on POSIX, `CreateFileW(OPEN_REPARSE_POINT)` plus handle type/attributes/link validation on Windows. Failure closes descriptors/handles. Existing symlink recovery diagnostic is preserved. | POSIX unsafe-entry matrix; `test_windows_restore_entry_rejection_closes_handle`, `test_windows_restore_open_failure_and_valid_control` |
+| 5 | Valid: plain malformed-UUID `ValueError` escaped `identity init`. Convert it to a Click diagnostic before trust initialization. | `test_identity_cli_malformed_uuid_is_click_error_without_trust` |
+| 14 | Valid under the stated writable-workspace-entry threat: repeated `lstat` was not a capability. `StateDirectory` pins a no-follow, descriptor-validated directory; UUID lock/read/temp/no-replace publication/link fallback/recovery marker/cleanup/sync use relative directory operations throughout. Windows pins a verified non-reparse directory without delete sharing. Shared backup/shadow/mailbox helpers accept anchored entries without converting POSIX child IO back to pathnames. Existing durable no-replace and interrupted hard-link recovery remain. | `test_uuid_directory_swap_cannot_redirect_child_io`; six-stage `test_uuid_fallback_lifecycle_stays_on_pinned_directory` (temp, marker, link, cleanup, sync, interrupted recovery); descriptor cleanup and Windows directory-pin branches |
+| 24 | Valid: reconciliation formerly omitted the normal-open init mutex. It now owns that same stable byte-zero mutex through final journal rename and directory sync. Order is restore, streamer, identity init; ordinary opens wait, then see the completed ID or reject the pending journal. Cursor contents survive adoption and interrupted retry. | `test_reconciliation_owns_init_mutex_through_final_sync`, `test_interrupted_reconciliation_blocks_opens_then_preserves_cursor_on_retry`; existing `test_review_64323_regressions.py` streamer/durability/cursor controls |
+| 26 | Valid; actual implementation is `posthog.StreamLock`, not the review's file attribution. Seek to zero before Windows `msvcrt.locking`, preserving prior PID contents and closing the handle on failed acquisition. | `test_windows_stream_mutex_uses_byte_zero_and_preserves_failed_pid` |
+
+Existing durability-observer tests were adapted only to recognize the anchored
+directory/entry objects; their sync ordering and state-preservation assertions
+remain. Two CLI schema fixtures now explicitly initialize restore exclusion
+before their read-only snapshot, so they still test the original schema and
+no-mutation guarantees rather than the newly required missing-mutex refusal.
+The intentional committed-delivery broker test is unchanged.
+
+### Executed development checks
+
+Commands ran in the isolated implementation worktree, using the manifest
+environment below (no live workspace, sequential pytest, no xdist):
+
+```bash
+env -u AGENTBUS_WORKSPACE -u PYTHONPATH \
+  -u POSTHOG_API_KEY -u POSTHOG_PROJECT_API_KEY \
+  LD_LIBRARY_PATH=/tmp/agentbus-64315-sqlite3513 \
+  PATH=/home/oni/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.8.linux-amd64/bin:/home/oni/okf_agent_workspace/projects/agentbus-codex-02e41cf/.venv/bin:$PATH \
+  GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off AGENTBUS_REQUIRE_GO_WORKER=1 \
+  .venv/bin/python -m pytest -q -ra <modules below>
+```
+
+- Fresh inherited baseline: focused locking plus existing restore-lock,
+  workspace-identity, 64323 and historical-integrity suites yielded
+  **168 passed, 1 failed** in 61.71s. The failure caught a changed symlink-lock
+  diagnostic; implementation restored the existing diagnostic, not the test.
+- Added lifecycle cases: **53 passed** in 3.21s before CLI additions.
+- An overlarge combined selection hit its 240-second command limit before
+  producing final failure details. A narrow rerun exposed standalone CLI
+  workspace inference and missing-mutex schema-fixture assumptions.
+  A subsequent task-CLI/focused rerun yielded **114 passed, 1 failed** in
+  15.74s, identifying the remaining schema fixture; corrected as described above.
+- Final successful modules: `tests/test_m1_src_locking.py`,
+  `tests/test_restore_lock.py`, `tests/test_workspace_identity.py`,
+  `tests/test_review_64323_regressions.py`,
+  `tests/test_historical_integrity_review.py`, `tests/test_identity.py`,
+  `tests/test_identity_platform.py`, `tests/test_identity_ceremony.py`,
+  `tests/test_identity_phase4.py`, `tests/test_posthog.py`,
+  `tests/test_task_backup.py`, `tests/test_task_cli.py`:
+  **426 passed** in **182.48s**, exit 0.
+- Additional existing CLI/hold/barrier modules: `tests/test_cli.py`,
+  `tests/test_cli_lock.py`, `tests/test_rc_core_state_identity.py`,
+  `tests/test_windows_restore_gate.py`, `tests/test_restore_completion_safety.py`,
+  `tests/test_restore_timeout_mission.py`, `tests/test_inbox_shadow_cli.py`:
+  **195 passed, 2 skipped, 3 subtests passed** in **117.97s**, exit 0.
+  Both skips require native Windows APIs.
+- Shared-helper and unchanged broker compatibility:
+  `tests/test_task_shadow.py`, `tests/test_durable_wakes.py`,
+  `tests/test_task_broker.py`: **86 passed** in **82.13s**, exit 0.
+  The final successful selections total **707 passed, 2 skipped** plus
+  **3 successful subtests**, including all **55** new focused cases.
+- Changed-file Ruff (all nine changed source files and all five changed/new
+  Python test files) passed. `git diff --check` passed.
+  The exact lint/check commands were:
+
+```bash
+/home/oni/.local/bin/ruff check \
+  src/agentbus/cli.py src/agentbus/posthog.py src/agentbus/restore_lock.py \
+  src/agentbus/state_directory.py src/agentbus/task_backup.py \
+  src/agentbus/task_inbox.py src/agentbus/task_shadow.py \
+  src/agentbus/wake_mailbox.py src/agentbus/workspace_identity.py \
+  tests/test_historical_integrity_review.py tests/test_review_64323_regressions.py \
+  tests/test_workspace_identity.py tests/test_task_cli.py tests/test_m1_src_locking.py
+git diff --check
+```
+
+These are scoped implementer development checks, not independent QA or release
+certification. Native Windows and macOS execution are unavailable; Windows
+handle/no-follow/offset branches are deterministic fault-injection evidence,
+not native-platform certification. Windows directory fsync durability is not
+claimed. Trusted workspace ancestors and ordinary same-directory child access
+remain deployment boundaries; this does not claim whole-workspace protection
+against an arbitrary hostile writer.
+
+No broader release matrix or new CodeRabbit audit ran. Later src findings
+remain assigned to their own features; helper changes here do not claim their
+resolution. Ordinal 37's no-pre-adapter-intent exclusion, Ordinal 13 Option 1's
+physical-close barrier/no deadline unlock, Windows paired restore/recovery
+ENOTSUP, RELEASE HOLD v0.29.0, MERGE HOLD v0.30.0 and WINDOWS RESTORE DURABILITY
+HOLD remain unchanged. Nothing was pushed, published, merged, tagged or released.

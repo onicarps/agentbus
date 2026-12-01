@@ -62,6 +62,7 @@ def test_workspace_id_retries_parent_directory_sync_without_replacing_id(tmp_pat
 
     synced = []
     def sync(path):
+        path = getattr(path, "path", path)  # pinned directory capability
         synced.append(path)
         if path == tmp_path and synced.count(path) == 1:
             raise OSError("parent sync interrupted")

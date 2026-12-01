@@ -771,6 +771,7 @@ class StreamLock:
             if os.name == "nt":
                 import msvcrt
 
+                self.handle.seek(0)
                 msvcrt.locking(self.handle.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl

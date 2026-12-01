@@ -6,24 +6,20 @@ import functools
 import json
 import stat
 import sys
-import tempfile
 import uuid
 from pathlib import Path
+from contextlib import ExitStack
+
+from agentbus.state_directory import StateDirectory, StateEntry
 
 
 def ensure_workspace_id(workspace: Path, *, preferred: str | None = None) -> str:
-    from agentbus.state_directory import ensure_state_directory
-    from agentbus.wake_queue import _resume_lock
-
-    ensure_state_directory(workspace)
-    state = workspace / ".agentbus"
-    with _resume_lock(state / "workspace_id", suffix=".init.lock"):
-        return _ensure_workspace_id_locked(workspace, preferred=preferred)
+    with StateDirectory(workspace) as state, state.identity_lock():
+        return _ensure_workspace_id_locked(workspace, state=state, preferred=preferred)
 
 
-def _ensure_workspace_id_locked(workspace: Path, *, preferred: str | None) -> str:
+def _ensure_workspace_id_locked(workspace: Path, *, state: StateDirectory, preferred: str | None) -> str:
     from agentbus.identity import configured, load_trust_state
-    from agentbus.state_directory import ensure_state_directory
     from agentbus.task_shadow import _publish_noreplace
 
     if preferred is not None:
@@ -31,11 +27,10 @@ def _ensure_workspace_id_locked(workspace: Path, *, preferred: str | None) -> st
             uuid.UUID(preferred)
         except (ValueError, TypeError, AttributeError) as exc:
             raise ValueError("workspace_id must be a valid UUID") from exc
+    state.require_current()
     trusted = load_trust_state(workspace).workspace_id if configured(workspace) else None
     if trusted is not None and preferred is not None and preferred != trusted:
         raise ValueError("preferred workspace_id does not match configured trust state")
-    ensure_state_directory(workspace)
-    state = workspace / ".agentbus"
     target = state / "workspace_id"
     if (state / "workspace_id_reconciliation.pending.json").exists():
         raise ValueError("workspace identity reconciliation interrupted; rerun doctor --reconcile-workspace-id")
@@ -48,7 +43,7 @@ def _ensure_workspace_id_locked(workspace: Path, *, preferred: str | None) -> st
             uuid.UUID(value)
         except (ValueError, TypeError, AttributeError) as exc:
             raise ValueError("workspace_id must be a valid UUID") from exc
-        fd, name = tempfile.mkstemp(prefix=".workspace-id-", dir=state)
+        fd, name = state.temporary(".workspace-id-")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 stream.write(value + "\n")
@@ -56,22 +51,21 @@ def _ensure_workspace_id_locked(workspace: Path, *, preferred: str | None) -> st
                 os.fsync(stream.fileno())
             try:
                 try:
-                    _publish_noreplace(Path(name), target)
+                    _publish_noreplace(name, target)
                 except OSError as exc:
                     if exc.errno not in (errno.ENOTSUP, errno.ENOSYS, errno.EINVAL):
                         raise
                     # Record the exact staging inode before publishing its link.
                     from agentbus.wake_mailbox import write_synced_json
 
-                    info = os.stat(name, follow_symlinks=False)
-                    write_synced_json(marker, {"name": Path(name).name,
+                    info = name.lstat()
+                    write_synced_json(marker, {"name": name.name,
                                                "dev": info.st_dev, "ino": info.st_ino})
-                    os.link(name, target)
+                    name.link(target)
             except FileExistsError:
                 pass
         finally:
-            if os.path.exists(name):
-                os.unlink(name)
+            name.unlink(missing_ok=True)
             if marker.exists():
                 from agentbus.task_backup import _fsync_directory
 
@@ -121,7 +115,7 @@ def _open_workspace_id_posix(target: Path) -> int:
     # the opened descriptor is then validated before any read.
     flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(target, flags)
+        fd = target.open_fd() if isinstance(target, StateEntry) else os.open(target, flags)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.EMLINK):
             raise ValueError(_PRIVATE_IDENTITY_ERROR) from exc
@@ -177,26 +171,38 @@ def _windows_kernel32():
     return kernel
 
 
-def _open_osfhandle(handle: int) -> int:
+def _open_osfhandle(handle: int, flags: int = os.O_RDONLY) -> int:
     import msvcrt
 
-    return msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    return msvcrt.open_osfhandle(handle, flags)
 
 
 def _windows_error(action: str, target: Path) -> OSError:
     import ctypes
 
     code = getattr(ctypes, "get_last_error", lambda: 0)()
+    if code in (2, 3):
+        return FileNotFoundError(errno.ENOENT, f"{action} failed for workspace identity", str(target))
+    if code in (80, 183):
+        return FileExistsError(errno.EEXIST, f"{action} failed for workspace identity", str(target))
     return OSError(None, f"{action} failed for workspace identity", str(target), code)
 
 
 def _open_workspace_id_windows(target: Path) -> int:
     """Open without following reparse points and validate the opened handle."""
+    return _open_private_file_windows(target, os.O_RDONLY)
+
+
+def _open_private_file_windows(target: Path, flags: int, *, private: bool = True) -> int:
+    """Validated final-entry open shared by identity and restore mutexes."""
     import ctypes
 
     kernel = _windows_kernel32()
-    handle = kernel.CreateFileW(str(target), _GENERIC_READ, _FILE_SHARE_READ_WRITE_DELETE, None,
-                                _OPEN_EXISTING, _FILE_FLAG_OPEN_REPARSE_POINT, None)
+    writable = flags & (os.O_RDWR | os.O_WRONLY)
+    access = _GENERIC_READ | (0x40000000 if writable else 0)
+    disposition = 1 if flags & os.O_EXCL else 4 if flags & os.O_CREAT else _OPEN_EXISTING
+    handle = kernel.CreateFileW(str(target), access, _FILE_SHARE_READ_WRITE_DELETE, None,
+                                disposition, _FILE_FLAG_OPEN_REPARSE_POINT, None)
     if handle is None or handle == ctypes.c_void_p(-1).value:
         raise _windows_error("CreateFileW", target)
     try:
@@ -206,9 +212,32 @@ def _open_workspace_id_windows(target: Path) -> int:
         if not kernel.GetFileInformationByHandle(handle, ctypes.byref(info)):
             raise _windows_error("GetFileInformationByHandle", target)
         if (info.dwFileAttributes & (_FILE_ATTRIBUTE_DIRECTORY | _FILE_ATTRIBUTE_REPARSE_POINT)
-                or info.nNumberOfLinks != 1):
+                or (private and info.nNumberOfLinks != 1)):
             raise ValueError(_PRIVATE_IDENTITY_ERROR)
-        return _open_osfhandle(handle)
+        return _open_osfhandle(handle, flags & (os.O_RDWR | os.O_WRONLY)) if writable else _open_osfhandle(handle)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+
+
+def _open_state_directory_windows(target: Path) -> int:
+    import ctypes
+    from agentbus.state_directory import UnsafeStateDirectoryError
+
+    kernel = _windows_kernel32()
+    handle = kernel.CreateFileW(str(target), _GENERIC_READ, 0x1 | 0x2, None,
+                                _OPEN_EXISTING, _FILE_FLAG_OPEN_REPARSE_POINT | 0x02000000, None)
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        raise _windows_error("CreateFileW", target)
+    try:
+        info = _by_handle_file_information()()
+        if not kernel.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise _windows_error("GetFileInformationByHandle", target)
+        if (kernel.GetFileType(handle) != _FILE_TYPE_DISK
+                or not info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY
+                or info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT):
+            raise UnsafeStateDirectoryError("workspace state directory must be a non-reparse directory")
+        return handle
     except BaseException:
         kernel.CloseHandle(handle)
         raise
@@ -259,17 +288,21 @@ def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
         uuid.UUID(value)
     require_state_directory(workspace)
     fd = acquire_exclusive_restore_lock(workspace)
+    resources = ExitStack()
     streamer_fd = None
     streamer_locked = False
     try:
-        state = workspace / ".agentbus"
-        streamer_fd = os.open(state / "posthog_streamer.pid",
-                              os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        state = resources.enter_context(StateDirectory(workspace))
+        streamer_fd = (state / "posthog_streamer.pid").open_fd(os.O_RDWR | os.O_CREAT)
         info = os.fstat(streamer_fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("unsafe PostHog streamer lock")
         _lock(streamer_fd, exclusive=True)
         streamer_locked = True
+        # Streamer takes its mutex before ensure_workspace_id's init mutex.
+        # Keep this order and hold init through the final journal durability.
+        resources.enter_context(state.identity_lock())
+        state.require_current()
         trust = load_trust_state(workspace)
         if trust.workspace_id != expected_signed_id:
             raise ValueError("expected signed workspace identity does not match verified trust state")
@@ -333,20 +366,23 @@ def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
         if pending.exists():
             if audit.exists() and json.loads(audit.read_text(encoding="utf-8")) != journal:
                 raise ValueError("conflicting workspace identity reconciliation audit")
-            os.replace(pending, audit)
+            pending.replace(audit)
         _fsync_directory(state)
         return {"workspace_id": expected_signed_id, "legacy_workspace_id": expected_legacy_id,
                 "cursor_preserved": True, "audit": str(audit)}
     finally:
         try:
-            if streamer_fd is not None:
-                try:
-                    if streamer_locked:
-                        _unlock(streamer_fd)
-                finally:
-                    os.close(streamer_fd)
+            resources.close()
         finally:
-            release_restore_lock(fd)
+            try:
+                if streamer_fd is not None:
+                    try:
+                        if streamer_locked:
+                            _unlock(streamer_fd)
+                    finally:
+                        os.close(streamer_fd)
+            finally:
+                release_restore_lock(fd)
 
 
 def _migrated_cursor(raw: str | None, signed_id: str) -> dict | None:
@@ -374,7 +410,7 @@ def _require_cursor_snapshot(raw: object, legacy_id: str) -> None:
 
 def _fsync_file(path: Path) -> None:
     flags = (os.O_RDWR if os.name == "nt" else os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags)
+    fd = path.open_fd(flags) if isinstance(path, StateEntry) else os.open(path, flags)
     try:
         os.fsync(fd)
     finally:
@@ -384,13 +420,13 @@ def _fsync_file(path: Path) -> None:
 def _replace_workspace_id(path: Path, value: str) -> None:
     from agentbus.task_backup import _fsync_directory
 
-    fd, name = tempfile.mkstemp(prefix=".workspace-id-reconcile-", dir=path.parent)
+    fd, name = path.parent.temporary(".workspace-id-reconcile-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(value + "\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, path)
+        name.replace(path)
         _fsync_directory(path.parent)
     finally:
-        Path(name).unlink(missing_ok=True)
+        name.unlink(missing_ok=True)

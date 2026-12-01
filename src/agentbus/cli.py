@@ -1270,7 +1270,10 @@ def task_list(ctx: click.Context, recipient: str | None, status: str | None, aft
     from agentbus.task_inbox import TaskInboxReader
 
     try:
-        with TaskInboxReader(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
+        # Without an explicit workspace, let the reader distinguish a real
+        # workspace inbox from a standalone file, just as the writer does.
+        workspace = ctx.obj["workspace"] if ctx.obj["explicit_workspace"] else None
+        with TaskInboxReader(ctx.obj["inbox_path"], workspace=workspace) as inbox:
             rows = inbox.list_tasks(recipient=recipient, status=status, after_id=after_id, limit=limit)
         click.echo(json.dumps(rows))
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
@@ -1286,7 +1289,8 @@ def task_show(ctx: click.Context, task_id: int, show_envelope: bool) -> None:
     from agentbus.task_inbox import TaskInboxReader
 
     try:
-        with TaskInboxReader(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
+        workspace = ctx.obj["workspace"] if ctx.obj["explicit_workspace"] else None
+        with TaskInboxReader(ctx.obj["inbox_path"], workspace=workspace) as inbox:
             row = inbox.task_details(task_id)
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
@@ -3308,7 +3312,7 @@ def identity_init(
             )
             return
         state = bootstrap_workspace_identity(ws, mode=mode.lower())
-    except (_identity_error(), OSError) as exc:
+    except (_identity_error(), OSError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(
         json.dumps(

@@ -215,6 +215,7 @@ def test_command_inbox_override_selects_and_checks_workspace(tmp_path, monkeypat
     inbox.parent.mkdir(parents=True)
     inbox.write_bytes(b"not a sqlite database")
     inbox.chmod(0o600)
+    release_restore_lock(acquire_exclusive_restore_lock(root))
     checked = []
     calls = []
     monkeypatch.delenv("AGENTBUS_WORKSPACE", raising=False)
@@ -329,6 +330,9 @@ def test_task_inspection_refuses_unsupported_inbox_without_mutation(tmp_path, ki
     workspace = tmp_path / "workspace"
     path = workspace / ".agentbus" / "task_inbox.db"
     _unsupported_inbox(path, kind, journal_mode)
+    # Initialize exclusion first so this fixture reaches schema validation.
+    # A workspace missing its mutex now refuses before any SQLite open.
+    release_restore_lock(acquire_exclusive_restore_lock(workspace))
     before = _tree(workspace)
     result = _runner().invoke(main, ["task", "--inbox", str(path)] + command)
     assert result.exit_code == 1, result.output
