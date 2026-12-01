@@ -142,6 +142,17 @@ def _index_key(event_id: Any, target: Any) -> str | None:
         return None
 
 
+def _discard_corrupt_index(index_path: str, conn: sqlite3.Connection | None) -> None:
+    if conn is not None:
+        conn.close()
+    try:
+        os.unlink(index_path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logging.getLogger(__name__).warning("failed to unlink corrupt resume index %s", index_path, exc_info=True)
+
+
 def _indexed_match(path: Path, stream, record: dict[str, Any], matches) -> bool:
     """Index complete queue records, replaying bytes committed after the index.
 
@@ -156,15 +167,9 @@ def _indexed_match(path: Path, stream, record: dict[str, Any], matches) -> bool:
             raise ValueError("resume index must be a private regular file")
     finally:
         os.close(fd)
+    conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(index_path)
-    except sqlite3.DatabaseError:
-        # The index is only an acceleration sidecar. Under the queue lock,
-        # discard corrupt bytes and fall back to the authoritative JSONL.
-        os.unlink(index_path)
-        stream.seek(0)
-        return any(matches(item) for item in _complete_records(stream.read()))
-    try:
         conn.execute("PRAGMA synchronous=FULL")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version != 1:
@@ -204,7 +209,8 @@ def _indexed_match(path: Path, stream, record: dict[str, Any], matches) -> bool:
         return any(matches(json.loads(row[0])) for row in conn.execute(
             "SELECT body FROM records WHERE key=?", (key,)))
     except sqlite3.DatabaseError:
-        os.unlink(index_path)
+        _discard_corrupt_index(index_path, conn)
+        conn = None
         stream.seek(0)
         return any(matches(item) for item in _complete_records(stream.read()))
     finally:

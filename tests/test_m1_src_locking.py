@@ -1,7 +1,6 @@
 """Bounded M1 locking regressions, not native Windows certification."""
 
 import os
-import hashlib
 import sys
 import types
 import uuid
@@ -401,8 +400,7 @@ def test_reconciliation_owns_init_mutex_through_final_sync(tmp_path, monkeypatch
         locking(fd, **kwargs)
 
     def final_sync(directory):
-        audit_key = hashlib.sha256(f"{legacy}\0{signed}".encode("utf-8")).hexdigest()
-        if (tmp_path / ".agentbus" / f"workspace_id_reconciliation.{audit_key}.json").exists():
+        if wi.reconciliation_audit_path(tmp_path / ".agentbus", legacy, signed).exists():
             reached.set()
             assert release.wait(10)
         sync(directory)

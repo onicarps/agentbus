@@ -274,6 +274,13 @@ def _recover_workspace_id_link(target: Path, marker: Path) -> None:
     marker.unlink()
     _fsync_directory(target.parent)
 
+def reconciliation_audit_path(state_dir: Path, expected_legacy_id: str, expected_signed_id: str) -> Path:
+    audit_key = hashlib.sha256(
+        f"{expected_legacy_id}\0{expected_signed_id}".encode("utf-8")
+    ).hexdigest()
+    return state_dir / f"workspace_id_reconciliation.{audit_key}.json"
+
+
 def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
                            expected_signed_id: str) -> dict:
     """Explicit offline adoption of a verified signed UUID, never a cursor reset."""
@@ -310,10 +317,7 @@ def reconcile_workspace_id(workspace: Path, *, expected_legacy_id: str,
         identity = state / "workspace_id"
         cursor_path = state / "posthog_cursor.json"
         pending = state / "workspace_id_reconciliation.pending.json"
-        audit_key = hashlib.sha256(
-            f"{expected_legacy_id}\0{expected_signed_id}".encode("utf-8")
-        ).hexdigest()
-        audit = state / f"workspace_id_reconciliation.{audit_key}.json"
+        audit = reconciliation_audit_path(state, expected_legacy_id, expected_signed_id)
         for path in (identity, cursor_path, pending, audit):
             if path.exists() or path.is_symlink():
                 info = path.lstat()

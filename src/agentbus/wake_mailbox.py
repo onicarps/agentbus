@@ -96,7 +96,16 @@ def quarantine_legacy_wake(path: Path, body: bytes) -> None:
     # Leave room for the suffix on filesystems with NAME_MAX=255 while keeping
     # a stable source identifier and the complete content digest.
     limit = 255 - len(".invalid-") - len(digest)
-    destination = path.with_name(path.name[:max(1, limit)] + ".invalid-" + digest)
+    raw_name = os.fsencode(path.name)[:max(1, limit)]
+    while raw_name:
+        try:
+            prefix = os.fsdecode(raw_name)
+            break
+        except UnicodeDecodeError:
+            raw_name = raw_name[:-1]
+    else:
+        prefix = "wake"
+    destination = path.with_name(prefix + ".invalid-" + digest)
     ensure_directory(path.parent)
     fd, name = tempfile.mkstemp(prefix=".wake-", suffix=".tmp", dir=path.parent)
     temporary = Path(name)

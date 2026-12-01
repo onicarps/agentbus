@@ -260,12 +260,17 @@ func (s *Service) drain() (int, error) {
 		}
 		n, err := s.dispatchFetched(ev, now)
 		matched += n
+		if errors.Is(err, errWorkerSleeping) {
+			return matched, nil
+		}
 		if err != nil {
 			return matched, err
 		}
 	}
 	return matched, nil
 }
+
+var errWorkerSleeping = errors.New("worker sleeping")
 
 func (s *Service) lockCursorDispatch(exclusive bool) (func(), error) {
 	path, err := resolveDestination(s.workspace, s.cfg.CursorPath)
@@ -299,7 +304,7 @@ func (s *Service) dispatchFetched(ev store.Event, now time.Time) (matched int, e
 	sleeping := s.state.Sleeping
 	s.mu.Unlock()
 	if sleeping {
-		return 0, nil
+		return 0, errWorkerSleeping
 	}
 	// Age eligibility is an admission decision, not a fetch-time snapshot.
 	now = time.Now().UTC()

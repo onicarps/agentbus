@@ -551,16 +551,16 @@ def process_envelope(
         )
     else:
         remaining = budget.remaining(chain)
+        # Check again at the last point before external effects. Durable
+        # checkpoint setup may have consumed the remaining SLA window.
+        event = _event_headers(wake)
+        deadline = _parse_iso_utc(str(event.get("sla_deadline") or ""))
+        if (deadline is not None and not event.get("sla_cleared")
+                and deadline < datetime.now(timezone.utc)):
+            store.expire_sla_breaches(_defer_notice_errors=True)
+            return {"event_id": wake.event_id, "status": "sla_expired"}
         turn_started = time.perf_counter()
         try:
-            # Check again at the last point before external effects. Durable
-            # checkpoint setup may have consumed the remaining SLA window.
-            event = _event_headers(wake)
-            deadline = _parse_iso_utc(str(event.get("sla_deadline") or ""))
-            if (deadline is not None and not event.get("sla_cleared")
-                    and deadline < datetime.now(timezone.utc)):
-                store.expire_sla_breaches(_defer_notice_errors=True)
-                return {"event_id": wake.event_id, "status": "sla_expired"}
             adapter_options = dict(cfg.adapter.options)
             # Runner-owned fields cannot be overridden by adapter configuration.
             # This keeps all adapter artifacts and loop result records together.

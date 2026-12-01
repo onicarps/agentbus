@@ -106,8 +106,11 @@ func normalizeWakePath(workspace, name string) (string, error) {
 	}
 	for _, part := range pathComponents(strings.TrimPrefix(path, volume)) {
 		component := part
+		if runtime.GOOS == "darwin" {
+			component = norm.NFC.String(component)
+		}
 		if insensitive {
-			component = strings.ToLower(norm.NFC.String(component))
+			component = strings.ToLower(component)
 		}
 		key = filepath.Join(key, component)
 		parent = filepath.Join(parent, part)

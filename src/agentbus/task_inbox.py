@@ -903,7 +903,12 @@ class TaskInbox(_TaskInspection):
                             "AND status='CLAIMED' AND owner=? AND fence=?",
                             (claim.task_id, claim.owner, claim.fence),
                         )
-                    self._write(undo_delivery_marker)
+                    try:
+                        self._write(undo_delivery_marker)
+                    except Exception:
+                        logging.getLogger(__name__).exception(
+                            "failed to roll back delivery marker for task_id=%s", claim.task_id,
+                        )
                     raise
                 now = int(time.time() * 1000) if now_ms is None else now_ms
                 if (row is None or tuple(row[:3]) != ("CLAIMED", claim.owner, claim.fence)
