@@ -1297,6 +1297,132 @@ Windows paired restore/recovery ENOTSUP, WINDOWS RESTORE DURABILITY HOLD,
 RELEASE HOLD v0.29.0 and MERGE HOLD v0.30.0 remain. No push, merge, tag,
 publication or release occurred.
 
+## Python src review continuation, 2026-12-01: durable wait registration and scans
+
+Source-log findings **6, 7, 10 and 12** are valid at historical base `7a9a0f2`
+and this worker's starting commit `b31ee14`. The prior `8d41291` change
+distinguished absent scan boundaries from explicit zero for polling, but the
+candidate matcher still used zero for absent boundaries. Existing progress
+durability and runner completion checkpoints did not make the initial
+`WaitStore.create` or the existing-ID registration return path durable.
+
+- **6, repaired:** an `OSError` from an individual wait's scan-cursor write is
+  logged with the wait ID and blocks the global cursor update for that tick.
+  Later waits still match and finish from the same batch. The failed wait
+  retains its pending/retry state.
+- **7, repaired:** an accepted explicit, workspace-confined queue works with
+  producer `team:worker` and no runtime. Producer IDs are not automatically
+  runtime path components. Resume delivery resolves paths before writing,
+  skips unsafe producer-derived compatibility wakes, and refuses an escaping
+  explicit path when there is no safe default. Explicit runtime values and
+  runtime-derived defaults remain validated; safe legacy producer/runtime
+  compatibility delivery is preserved.
+- **10, repaired:** initial creation takes the existing per-wait mutex,
+  checks for an existing registration under that lock, and uses the shared
+  synced JSON writer (file, replacement, parent-directory barriers).
+  `register_wait_from_await_drop` now confirms an existing ID by reloading under
+  the same mutex, merging only a missing intake hint and repeating durability
+  even when no hint changes. It never saves an unlocked stale progress object.
+  The existing runner checkpoint preserves the wait ID across uncertainty:
+  registration IO failures prevent suspend ACK/done, while retries do not
+  invoke the adapter again. Concurrent cursor, fulfillment, publication and
+  terminal progress survive confirmation.
+- **12, repaired:** effective per-wait boundaries are computed once and reused
+  for topic polling and candidate matching. Explicit zero remains distinct
+  from an absent legacy boundary. Legacy origin 100/global cursor 99 cannot
+  cross-match event 50 merely because a same-topic explicit-zero wait requested
+  it; the later eligible event remains reachable through bounded pagination.
+  Existing topic-specific visibility ceilings and retry barriers are retained.
+
+Added `tests/test_m1_src_waits.py`, **13 cases**: real runner file/directory
+fsync failures and repeated retry before ACK/done, stable wait ID/one adapter
+turn, locked registration with and without a hint while a peer advances to
+fulfilling or terminal, explicit-queue structured-producer round-trip to a
+terminal wait, safe runtime compatibility and unsafe-default refusals, actual
+cursor JSON-write failure with later fulfillment/global-cursor preservation
+and successful retry, and a real 550-event mixed-boundary/pagination fixture.
+POSIX file/directory fsync cases are explicitly platform-scoped; native Windows
+directory fsync is not exposed by Python.
+
+### Executed wait development checks
+
+All pytest commands used this worktree with `AGENTBUS_WORKSPACE`, `PYTHONPATH`,
+`POSTHOG_API_KEY` and `POSTHOG_PROJECT_API_KEY` unset and
+`LD_LIBRARY_PATH=/tmp/agentbus-64315-sqlite3513`. Mission init verified SQLite
+**3.51.3**. Baseline/core/expanded integration runs supplied the manifest's
+cached Go **1.26.8**, `GOTOOLCHAIN=local`, `GOPROXY=off`, `GOSUMDB=off` and
+`AGENTBUS_REQUIRE_GO_WORKER=1`.
+
+- Existing baseline `.venv/bin/python -m pytest -q -ra
+  tests/test_async_suspend.py tests/test_m2_64515.py`:
+  **33 passed in 12.04s**, exit 0.
+- Initial new regression run: **7 failed, 3 passed in 12.03s**, exit 1.
+  It exposed missing registration locking, explicit-queue refusal, cursor-error
+  starvation and stale cross-matching. The first fsync injectors also reached
+  cursor persistence after unsynced registration; they were subsequently
+  narrowed to registration itself to isolate the ACK/done durability contract.
+  The initial repaired 10-case module passed in **20.84s**, exit 0.
+- Initial core integration selection (same six modules as the final command
+  below, before the additional terminal/compatibility cases):
+  **137 passed in 104.02s**, exit 0.
+- Exploratory expanded selection included generic `cursor`-named tests:
+  **2 failed, 85 passed, 303 deselected in 35.73s**, exit 1.
+  Both failures were the unrelated existing
+  `test_review_direction_64297.py::test_expiry_cursor_reopen_error_does_not_break_reads`
+  parameters, whose raw SQLite connection passed to `install_capture` is
+  correctly refused by Feature 3's lifetime-ownership contract. No wait code
+  occurs in that failing setup. These extra cases are outside the declared
+  milestone gate; no capability weakening or unrelated fixture edits were made.
+  A later fixture migration should use `open_source_connection`.
+- A portability refinement of the fsync test initially inspected a not-yet-created
+  wait directory outside registration: **2 failed, 138 passed in 113.32s**,
+  exit 1. Scoping metadata inspection to registration fixed the test helper;
+  its focused rerun was **2 passed, 11 deselected in 3.43s**, exit 0.
+- Final affected extended selection:
+
+  ```sh
+  .venv/bin/python -m pytest -q -ra tests/test_m1_src_waits.py \
+    tests/test_batch_64384.py tests/test_review_64344.py \
+    tests/test_review_64323_regressions.py tests/test_final_py_a_regressions.py \
+    tests/test_batch_64472.py tests/test_review_direction_64297.py \
+    tests/test_review_64392_partial.py tests/test_restore_routing_review.py \
+    tests/test_review_direction_64279.py tests/test_slice_64404.py \
+    tests/test_task_backup.py \
+    -k 'wait or resume or suspend or runtime or fallback'
+  ```
+
+  **78 passed, 312 deselected in 33.40s**, exit 0. Existing safe runtime/path
+  controls, per-topic barriers, pagination, restored-wait cursor handling and
+  wait recovery remain intact. Unrelated generic cursor cases are not claimed
+  as passing.
+- Final core development selection, including the completed 13-case new module:
+
+  ```sh
+  .venv/bin/python -m pytest -q -ra tests/test_m1_src_waits.py \
+    tests/test_async_suspend.py tests/test_m2_64515.py \
+    tests/test_durable_wakes.py tests/test_runner.py \
+    tests/test_candidate_review_64247.py
+  ```
+
+  **140 passed in 124.06s**, exit 0, no skips. The required durable-wake fixture
+  rebuilt and exercised the real Go worker. No Go source was changed.
+- `/home/oni/.local/bin/ruff check src/agentbus/runner/wait_store.py
+  src/agentbus/runner/wait_tick.py tests/test_m1_src_waits.py`:
+  all checks passed, exit 0. `git diff --check`: clean, exit 0.
+
+This is scoped implementer development evidence, not independent QA or release
+certification. Native Windows, full Go/release suites and fresh audits were not
+run. The complete milestone gate is the final handoff worker's assignment.
+The unrelated pytest-asyncio loop-scope warning remains. Assigned wait findings
+are resolved; the separate Python fixture follow-up above and previously
+disclosed embedded-Python Go fixture migration remain outside this feature.
+No temporary helpers or persistent processes were left behind.
+
+Ordinal 37, Ordinal 13 Option 1 physical-close exclusion, intentional committed
+delivery return, Windows paired restore/recovery ENOTSUP, WINDOWS RESTORE
+DURABILITY HOLD, RELEASE HOLD v0.29.0 and MERGE HOLD v0.30.0 remain unchanged.
+No live bus operations, push, merge, tag, publication or release occurred.
+
 ## Python src review continuation, 2026-12-01: destination binding and delivery expiry
 
 Findings **15 and 18** (source-log order) remain valid at historical baseline

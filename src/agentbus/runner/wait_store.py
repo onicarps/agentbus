@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agentbus.runner.types import WakeEnvelope
-from agentbus.wake_mailbox import write_synced_json
+from agentbus.wake_mailbox import ensure_directory, sync_directory, write_synced_json
 
 log = logging.getLogger("agentbus.runner.wait_store")
 
@@ -552,12 +552,6 @@ class WaitStore:
         hours = timeout_hours_from(None, timeout_hours)
         timeout_at = utc_now_iso(now_dt + timedelta(hours=hours))
         wid = wait_id or new_wait_id()
-        # Do not silently reopen or replace an existing wait (pending or
-        # terminal). Callers that legitimately resume an existing wait must go
-        # through load()/save(); create() is strictly for new registrations.
-        existing = self.load(wid)
-        if existing is not None:
-            raise ValueError(f"wait already exists: {wid}")
         origin = int(origin_event_id)
         # Default scan boundary = origin wake when caller omits it (direct
         # create / tests). Runner path must pass store.latest_event_id() at
@@ -582,8 +576,39 @@ class WaitStore:
             intake_hint=dict(intake_hint or {}),
             task_snapshot=dict(task_snapshot or {}),
         )
-        self.save(wait)
+        from agentbus.wake_queue import _resume_lock
+
+        ensure_directory(self.waits_dir)
+        path = self.path_for(wid)
+        with _resume_lock(path, suffix=".lock"):
+            # Creation must not replace progress from another registration.
+            if self.load(wid) is not None:
+                raise ValueError(f"wait already exists: {wid}")
+            write_synced_json(path, wait.to_dict())
         return wait
+
+    def confirm_registration(
+        self, wait_id: str, *, intake_hint: dict[str, Any] | None = None,
+    ) -> WaitRegistration | None:
+        """Repeat uncertain registration durability without rewriting stale progress."""
+        from agentbus.wake_queue import _resume_lock
+
+        ensure_directory(self.waits_dir)
+        path = self.path_for(wait_id)
+        with _resume_lock(path, suffix=".lock"):
+            current = self.load(wait_id)
+            if current is None:
+                return None
+            if intake_hint and not current.intake_hint:
+                current.intake_hint = dict(intake_hint)
+                write_synced_json(path, current.to_dict())
+            else:
+                # A visible file, even a terminal one, does not prove a prior
+                # replace or its directory entry reached durable storage.
+                with path.open("r+b") as stream:
+                    os.fsync(stream.fileno())
+                sync_directory(path.parent)
+            return current
 
     def advance_scan_cursor(self, wait_id: str, cursor: int) -> None:
         """Advance only a still-pending wait without overwriting a claim."""

@@ -31,10 +31,12 @@ log = logging.getLogger("agentbus.runner.wait_tick")
 Clock = Callable[[], datetime]
 
 
-def _confine_to_workspace(workspace: Path, rel: str | None, default_rel: str) -> Path:
+def _confine_to_workspace(workspace: Path, rel: str | None, default_rel: str | None) -> Path:
     """Resolve an intake path hint, falling back to a trusted default if the
     hint is absolute or escapes the workspace (path-traversal guard)."""
     root = workspace.resolve()
+    if not rel and not default_rel:
+        raise ValueError("intake path requires an explicit path or valid runtime")
     candidate = Path(rel) if rel else Path(default_rel)
     if not candidate.is_absolute():
         candidate = root / candidate
@@ -42,6 +44,8 @@ def _confine_to_workspace(workspace: Path, rel: str | None, default_rel: str) ->
     try:
         resolved.relative_to(root)
     except ValueError:
+        if default_rel is None:
+            raise ValueError("intake path escapes workspace without a safe default") from None
         resolved = (root / default_rel).resolve()
         if not resolved.is_relative_to(root):
             raise ValueError("default intake path escapes workspace")
@@ -73,10 +77,38 @@ def deliver_resume_intake(
     """Write wake file and/or queue so the waiting runner can pick up the resume."""
     hint = wait.intake_hint or {}
     producer = wait.producer_id
-    if hint.get("runtime") is not None:
-        validate_runtime(hint["runtime"])
-    elif hint.get("explicit_wake_file") is not True:
-        validate_runtime(producer)
+    runtime = hint.get("runtime")
+    producer_runtime = None
+    try:
+        producer_runtime = validate_runtime(producer)
+    except ValueError:
+        pass  # Producer IDs need not be safe runtime path components.
+    if runtime is not None:
+        runtime = validate_runtime(runtime)
+    path_runtime = runtime or producer_runtime
+    mode = hint.get("mode")
+
+    # Resolve every path before writing. An explicit queue is independently
+    # sufficient, but it must not manufacture an unsafe compatibility wake.
+    wake_default = f".agentbus/WAKE.{path_runtime}.json" if path_runtime else None
+    wake_hint = hint.get("wake_file")
+    if hint.get("explicit_wake_file") is not True and not producer_runtime:
+        if not runtime or wake_hint == f".agentbus/WAKE.{producer}.json":
+            wake_hint = None
+    paths = []
+    if wake_default or hint.get("explicit_wake_file") is True or mode == "wake_file":
+        paths.append(_confine_to_workspace(workspace, wake_hint, wake_default))
+    qpath = None
+    if mode != "wake_file":
+        if hint.get("queue_path"):
+            queue_default = (
+                f".agentbus/ingress/{path_runtime}_wake_queue.jsonl" if path_runtime else None
+            )
+            qpath = _confine_to_workspace(workspace, hint["queue_path"], queue_default)
+        elif path_runtime:
+            qpath = default_queue_path(workspace, path_runtime)
+        else:
+            raise ValueError("resume queue requires an explicit path or valid runtime")
     wake_body = {
         "event_id": resume_event_id,
         "topic": "okf/handoff",
@@ -88,24 +120,19 @@ def deliver_resume_intake(
         "received_at": utc_now_iso(),
     }
 
-    # Always write classical WAKE.<producer>.json (wake_file runners + fallback)
-    wake_path = _confine_to_workspace(
-        workspace, hint.get("wake_file"), f".agentbus/WAKE.{hint.get('runtime') or producer}.json"
-    )
-    paths = [wake_path]
     if (hint.get("explicit_wake_file") is not True
-            and hint.get("mode") == "wake_file" and hint.get("runtime")
-            and hint["runtime"] != producer
+            and mode == "wake_file" and runtime and producer_runtime
+            and runtime != producer
             and hint.get("wake_file") == f".agentbus/WAKE.{producer}.json"):
         # Older registrations saved the producer default even when their
         # reader used runtime. Keep that path and also deliver to the reader.
         runtime_path = _confine_to_workspace(
-            workspace, None, f".agentbus/WAKE.{hint['runtime']}.json"
+            workspace, None, f".agentbus/WAKE.{runtime}.json"
         )
         if runtime_path not in paths:
             paths.append(runtime_path)
     for path in paths:
-        if hint.get("mode") == "wake_file":
+        if mode == "wake_file":
             enqueue_wake(path, wake_body, workspace=workspace)
             try:
                 preserve_legacy_wake(path, workspace=workspace)
@@ -114,20 +141,12 @@ def deliver_resume_intake(
                 continue
         write_synced_json(path, wake_body)
 
-    # Append queue record when runtime known (webhook_queue runners)
-    runtime = hint.get("runtime") or producer
-    mode = hint.get("mode")
-    if mode != "wake_file" and (mode == "webhook_queue" or hint.get("queue_path") or runtime):
-        if hint.get("queue_path"):
-            default_rel = f".agentbus/ingress/{runtime}_wake_queue.jsonl"
-            qpath = _confine_to_workspace(workspace, hint["queue_path"], default_rel)
-        else:
-            qpath = default_queue_path(workspace, str(runtime))
+    if qpath is not None:
         qpath.parent.mkdir(parents=True, exist_ok=True)
         rec = {
             "received_at": utc_now_iso(),
             "event_id": resume_event_id,
-            "runtime": runtime,
+            "runtime": runtime or producer,
             "from": "agentbus",
             "to": producer,
             "summary": payload.get("summary"),
@@ -418,13 +437,19 @@ def tick_waits(
     topic_ceiling: dict[str, int] = {}
     cursor_ceiling: int | None = None
     cursor_blocked = False
+    boundaries = {
+        w.wait_id: max(
+            w.scan_cursor,
+            w.scan_from_event_id if w.scan_from_event_id is not None
+            else min(cursor, max(0, w.origin_event_id - 1)),
+        )
+        for w in pending
+    }
     for topic in scan_topics:
         relevant = [w for w in pending if (w.predicate.topic or "okf/handoff") == topic]
         if not relevant:
             continue
-        since = min(max(w.scan_from_event_id or 0, w.scan_cursor)
-                    if w.scan_from_event_id is not None or w.scan_cursor
-                    else min(cursor, max(0, w.origin_event_id - 1)) for w in relevant)
+        since = min(boundaries[w.wait_id] for w in relevant)
         try:
             polled = store.poll(topic, since_id=since, limit=500)
         except Exception as exc:  # noqa: BLE001
@@ -455,7 +480,7 @@ def tick_waits(
             end = min(end, topic_ceiling[topic])
         for ev in candidates:
             eid = int(ev.get("event_id") or 0)
-            if eid > end or eid <= max(wait.scan_from_event_id or 0, wait.scan_cursor):
+            if eid > end or eid <= boundaries[wait.wait_id]:
                 continue
             if not match_predicate(wait.predicate, ev, waiter_producer_id=wait.producer_id):
                 continue
@@ -475,7 +500,11 @@ def tick_waits(
                     end = min(end, eid - 1)
                     cursor_blocked = True
             break
-        wait_store.advance_scan_cursor(wait.wait_id, end)
+        try:
+            wait_store.advance_scan_cursor(wait.wait_id, end)
+        except OSError as exc:
+            log.warning("scan cursor persistence failed wait=%s: %s", wait.wait_id, exc)
+            cursor_blocked = True
 
     # Legacy global cursor is informational; per-wait cursors govern continuation.
     if topic_end and not cursor_blocked:
@@ -506,11 +535,8 @@ def register_wait_from_await_drop(
     store = waits or WaitStore(workspace)
     wait_id = str(await_data.get("wait_id") or "")
     if wait_id:
-        existing = store.load(wait_id)
+        existing = store.confirm_registration(wait_id, intake_hint=intake_hint)
         if existing is not None:
-            if intake_hint and not existing.intake_hint:
-                existing.intake_hint = dict(intake_hint)
-                store.save(existing)
             return existing
 
     pred_raw = await_data.get("predicate")
