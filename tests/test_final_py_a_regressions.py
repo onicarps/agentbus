@@ -156,8 +156,9 @@ def test_corrupt_archives_are_isolated_by_recorded_owner_path(tmp_path):
     wake = WakeEnvelope(42, "okf/handoff", "agy", "codex", "work", {}, "wake_file")
     _recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "one")
     owner.write_text(json.dumps({"path": str(checkpoint)}))
-    with pytest.raises(ValueError, match="unreadable archived"):
+    with pytest.raises(ValueError, match="damaged archive manifest"):
         _recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "one")
     owner.write_text("{")
-    with pytest.raises(ValueError, match="unreadable archived"):
-        _recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "one")
+    # Unidentifiable corruption is retained but cannot block unrelated work.
+    _recover_archived_checkpoint(tmp_path, checkpoint, wake, "workspace", "one")
+    assert (archive / "0/turn.json").read_text() == "{"

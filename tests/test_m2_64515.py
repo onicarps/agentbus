@@ -186,13 +186,15 @@ def test_legacy_duplicate_ack_does_not_charge_again(tmp_path):
     path = tmp_path / "budget.json"
     path.write_text(json.dumps({"chains": {"chain": 2}}))
     budget = ChainBudget(path, 10, strict=True)
-    assert budget.record("chain", event_id=9, duplicate_ack=True) == 2
-    assert ChainBudget(path, 10, strict=True).record("chain", event_id=9) == 2
-    assert ChainBudget(path, 10, strict=True).record("chain", event_id=10, duplicate_ack=True) == 2
-    assert ChainBudget(path, 10, strict=True).record("chain", event_id=11, duplicate_ack=True) == 3
+    original = path.read_bytes()
+    for event_id in (9, 10, 11):
+        with pytest.raises(ValueError, match="explicit reconciliation"):
+            budget.record("chain", event_id=event_id, duplicate_ack=True)
+        assert path.read_bytes() == original
+    # New-chain and empty legacy snapshots still charge once (105b054).
     assert ChainBudget(path, 10, strict=True).record("new", event_id=42, duplicate_ack=True) == 1
     reloaded = ChainBudget(path, 10, strict=True)
-    assert reloaded.remaining("chain") == 7 and reloaded.remaining("new") == 9
+    assert reloaded.remaining("chain") == 8 and reloaded.remaining("new") == 9
 
     empty = tmp_path / "empty_legacy.json"
     empty.write_text(json.dumps({"chains": {}}))

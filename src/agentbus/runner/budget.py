@@ -176,10 +176,10 @@ class ChainBudget:
                 1 for chain in self._charged.values() if chain == chain_key
             )
         if unassigned > 0:
-            if key is not None:
-                self._charged[key] = chain_key
-            self.save()
-        elif self._snapshot_needed:
+            # Anonymous historical counts cannot identify this ACK's event.
+            # Refuse before changing memory, snapshot or incremental ledger.
+            raise ValueError("legacy runner budget requires explicit reconciliation before charging duplicate ACK")
+        if self._snapshot_needed:
             if key is None or key not in self._charged:
                 self._counts[chain_key] = self._counts.get(chain_key, 0) + 1
                 if key is not None:

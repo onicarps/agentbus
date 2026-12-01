@@ -369,39 +369,51 @@ def _recover_archived_checkpoint(
         manifest = directory / "manifest.json"
         try:
             archive = json.loads(manifest.read_text(encoding="utf-8"))
-            if not isinstance(archive, dict) or not isinstance(archive.get("paths"), list):
+            if (not isinstance(archive, dict) or not isinstance(archive.get("paths"), list)
+                    or any(not isinstance(entry, dict)
+                           or not isinstance(entry.get("path"), str)
+                           or not isinstance(entry.get("sha256"), str)
+                           for entry in archive["paths"])):
                 raise ValueError("malformed archive manifest")
         except (OSError, ValueError, UnicodeError):
             # A damaged manifest cannot authenticate a matching outcome, but an
-            # unrelated archive must not stop every future turn.
-            for source in manifest.parent.glob("*/turn.json"):
+            # unknown/unrelated archive must not stop every future turn.
+            log.warning("damaged runner archive manifest retained: %s", manifest)
+            sources = {source.parent.name: source for source in directory.glob("*/turn.json")}
+            indices = set(sources) | {
+                owner.stem.removeprefix("owner-") for owner in directory.glob("owner-*.json")
+                if owner.stem.removeprefix("owner-").isdecimal()
+            }
+            for index in sorted(indices):
+                owner_path = directory / f"owner-{index}.json"
+                owned = None
                 try:
-                    owner_path = manifest.parent / f"owner-{source.parent.name}.json"
                     if owner_path.is_file() and not owner_path.is_symlink():
                         owner = json.loads(owner_path.read_text(encoding="utf-8"))
-                        owned = Path(owner["path"])
-                        if (owned.is_absolute() and owned.name == "turn.json"
-                                and owned.resolve().is_relative_to(workspace.resolve())
-                                and owned.resolve() != checkpoint.resolve()):
-                            continue
+                        candidate = Path(owner["path"])
+                        if (candidate.is_absolute() and candidate.name == "turn.json"
+                                and candidate.resolve().is_relative_to(workspace.resolve())):
+                            owned = candidate.resolve()
+                except (OSError, ValueError, UnicodeError, TypeError, KeyError):
+                    log.warning("unreadable runner archive ownership retained: %s", owner_path)
+                if owned == checkpoint.resolve():
+                    raise ValueError("matching checkpoint has damaged archive manifest")
+                if owned is not None:
+                    continue
+                source = sources.get(index)
+                if source is None:
+                    continue
+                try:
                     if source.is_symlink() or not source.resolve().is_relative_to(workspace):
                         raise ValueError("unsafe archived runner checkpoint")
                     saved = json.loads(source.read_text(encoding="utf-8"))
-                    if not isinstance(saved, dict) or not all(
-                        isinstance(saved.get(key), str)
-                        for key in ("runner_id", "workspace_id", "wake_digest")
-                    ):
+                    if not isinstance(saved, dict):
                         raise ValueError("malformed archived runner checkpoint")
-                    result = saved.get("result")
-                    if (not isinstance(result, dict)
-                            or result.get("status") not in {"ok", "error", "suspended"}
-                            or not isinstance(result.get("summary"), str)
-                            or type(saved.get("scan_from_event_id")) is not int
-                            or _wake_digest(WakeEnvelope(**saved["wake"])) != saved["wake_digest"]):
-                        raise ValueError("invalid archived runner checkpoint")
                 except (OSError, ValueError, UnicodeError, TypeError, KeyError) as exc:
-                    raise ValueError("unreadable archived runner checkpoint") from exc
-                if (saved["runner_id"], saved["workspace_id"], saved["wake_digest"]) == (
+                    log.warning("unidentified runner archive checkpoint retained: %s (%s)",
+                                source, type(exc).__name__)
+                    continue
+                if (saved.get("runner_id"), saved.get("workspace_id"), saved.get("wake_digest")) == (
                     runner_id, workspace_id, _wake_digest(wake)
                 ):
                     raise ValueError("matching checkpoint has damaged archive manifest")
@@ -415,11 +427,16 @@ def _recover_archived_checkpoint(
                 continue
             if source.is_symlink() or not source.resolve().is_relative_to(workspace):
                 raise ValueError("unsafe archived runner checkpoint")
-            body = source.read_bytes()
+            try:
+                body = source.read_bytes()
+            except OSError as exc:
+                raise ValueError("unreadable matching archived runner checkpoint") from exc
             if hashlib.sha256(body).hexdigest() != entry["sha256"]:
                 raise ValueError("invalid archived runner checkpoint digest")
             intact.add(entry["sha256"])
             saved = json.loads(body)
+            if not isinstance(saved, dict):
+                raise ValueError("malformed archived runner checkpoint")
             if (saved.get("runner_id") == runner_id
                     and saved.get("workspace_id") == workspace_id
                     and saved.get("wake_digest") == _wake_digest(wake)
@@ -477,7 +494,7 @@ def process_envelope(
     else:
         if not isinstance(completed, dict):
             raise ValueError("malformed runner completion checkpoint")
-    if resume_only and completed is None:
+    if (resume_only or _event_headers(wake).get("status", "PUBLISHED") != "PUBLISHED") and completed is None:
         return {"event_id": wake.event_id, "status": "pending_checkpoint"}
     if completed is not None:
         result_data = completed.get("result")
@@ -906,12 +923,25 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
             resume_only = checkpoint.is_file()
             try:
                 try:
-                    wake = rehydrate_wake(workspace, store, candidate, allow_ineligible=resume_only)
+                    # Authenticate first. Non-PUBLISHED events may only resume
+                    # validated live/archived outcomes, never start a new turn.
+                    wake = rehydrate_wake(workspace, store, candidate, allow_ineligible=True)
                 except OSError:
                     log.exception("unavailable runner candidate event_id=%s", candidate.event_id)
                     continue
                 if wake is None:
                     continue
+                if not resume_only and _event_headers(wake).get("status", "PUBLISHED") != "PUBLISHED":
+                    from agentbus.workspace_identity import ensure_workspace_id
+
+                    _recover_archived_checkpoint(
+                        workspace, checkpoint, wake, ensure_workspace_id(workspace), cfg.runner_id,
+                    )
+                    if not checkpoint.is_file():
+                        log.error("non-executable runner candidate has no matching checkpoint event_id=%s",
+                                  candidate.event_id)
+                        continue
+                    resume_only = True
                 result = process_envelope(
                     workspace, cfg, wake, store=store, budget=budget,
                     done_path=done_path, done=done, resume_only=resume_only,

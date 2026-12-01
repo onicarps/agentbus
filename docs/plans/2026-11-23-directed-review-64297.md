@@ -1710,3 +1710,112 @@ delivery return, Windows paired restore/recovery ENOTSUP, WINDOWS RESTORE
 DURABILITY HOLD, RELEASE HOLD v0.29.0 and MERGE HOLD v0.30.0 remain unchanged.
 No Go source changes, persistent services, live bus operations, push, merge, tag,
 publication or release occurred.
+
+## Python src review continuation, 2026-12-01: archives and legacy accounting
+
+Source-log findings **8, 11 and 13** were rechecked at starting commit
+`72d5717` against the original review and historical budget changes.
+The local implementation commit is titled **Scope archive recovery failures and refuse ambiguous legacy budget attribution**.
+
+| Finding | Verified disposition and bounded repair | Focused evidence |
+| --- | --- | --- |
+| 8 | Valid: unreadable/unidentifiable contents under a damaged manifest globally blocked fresh wakes. Damaged manifests and unknown ownership now log and retain evidence without refusing unrelated work. Independent existing `owner-N.json` paths are examined even when the turn is missing; a known matching owner or readable matching checkpoint identity still refuses closed. Known unrelated owners are skipped. Malformed matching checkpoint structures/read failures become candidate refusals. | Owner/source failure matrix, missing-source matching owner, matching/unrelated checkpoint identity without owner, existing archive relocation and lost-checkpoint controls. |
+| 11 | Partially fixed historically, now repaired: `105b054` fixed empty/new-chain strict-loader failure; `7a9a0f2` moved charged-event scanning off the ordinary modern path. Neither proved attribution for a same-chain legacy anonymous count. Restored `2059b5f` Claim 33's explicit reconciliation refusal before memory/snapshot/WAL mutation for unrecorded duplicate ACKs with anonymous historical count. No automatic attribution or double charge. Recorded events stay idempotent; zero/empty/new chains charge once. | Actual same-chain new turn publishes ACK, injected crash occurs before budget charge, two restarts refuse without adapter/done/success or budget change; unit memory/snapshot/existing-WAL preservation; recorded/zero/new-chain and modern no-scan controls. |
+| 13 | Valid: archived-only EXPIRED outcomes were rejected before discovery. Event rehydration/authentication now precedes archived bookkeeping discovery. A non-PUBLISHED candidate requires a matching validated completion; processing cannot enter a fresh adapter turn if evidence is absent, mismatched, corrupt, malformed or disappears. Existing pending-source rejection and disappeared-live-checkpoint behavior remain compatible. | Protected-mode EXPIRED archive completes ACK/budget/done with zero adapter calls; negative evidence matrix and authentication-before-discovery test. |
+
+Added `tests/test_m1_src_runner_recovery.py`, **32 cases**. Existing tests that
+specifically encoded arbitrary legacy attribution were narrowly corrected in
+`test_review_direction_64297.py` and `test_m2_64515.py`; empty/new-chain and
+modern accounting controls remain. The recorded-owner archive regression in
+`test_final_py_a_regressions.py` still refuses matching damage, but no longer
+expects unidentifiable damage to block unrelated work.
+
+The orchestrator-assigned Feature 3 Python fixture repair is complete:
+`test_expiry_cursor_reopen_error_does_not_break_reads[poll,review_pending]`
+uses `closing(open_source_connection(tmp_path))` in place of raw SQLite connect.
+All assertions remain intact. The shared `test_sla_cursor_consistency.capture`
+helper already supports managed/guarded connections and required no change.
+Production source ownership is unchanged. The embedded-Python **Go-file**
+installers remain out of scope and untouched.
+
+### Executed archive/accounting development checks
+
+All pytest commands ran from this worktree with `AGENTBUS_WORKSPACE`,
+`PYTHONPATH`, `POSTHOG_API_KEY` and `POSTHOG_PROJECT_API_KEY` unset and
+`LD_LIBRARY_PATH=/tmp/agentbus-64315-sqlite3513`. Init and an explicit runtime
+probe reported SQLite **3.51.3**. Required-worker runs used the manifest's
+cached Go **1.26.8**, `GOTOOLCHAIN=local`, `GOPROXY=off`, `GOSUMDB=off`,
+and `AGENTBUS_REQUIRE_GO_WORKER=1`.
+
+- Fresh existing baseline `tests/test_review_direction_64297.py
+  tests/test_m2_64515.py`: **2 failed, 55 passed in 26.30s**, exit 1.
+  Both failures were the assigned raw-source fixtures, before polling/review.
+- Initial new 27-case module: **11 failed, 16 passed in 12.29s**, exit 1.
+  Ten failures exposed archive global blocking, missing matching-owner handling,
+  archived EXPIRED rejection and legacy attribution. One was a new authentication
+  test's missing trust bootstrap, corrected before relying on that case.
+- Initial repaired focused/existing selection: **84 passed in 38.33s**, exit 0.
+  Protected-mode strengthening and absent-evidence coverage then passed
+  **28 tests in 14.62s**, exit 0.
+- An oversized 349-case exploratory combined run hit its **240-second limit**
+  after reporting one failure, so it is not passing-suite evidence. Isolation
+  identified the existing pending-status rejection now returning an extra
+  `pending_checkpoint` result. The runner was corrected to preserve the original
+  empty-result behavior without weakening its no-adapter check. The focused
+  recovery/historical rejection/owner controls then passed **88 tests in
+  75.90s**, exit 0.
+- A separate broad runner/shared-helper exploration stopped with **1 failed,
+  83 passed in 89.72s**, exit 1:
+  `test_sla_cursor_consistency.py::test_restore_requires_matching_shadow_mode[True-False]`
+  creates a DELETE-mode shadow inbox and now receives Feature 5's intentional
+  WAL-only online backup refusal. This is outside the assigned raw-source
+  fixture repair and was left unchanged for the orchestrator's scope decision.
+  It is not claimed as a passing full SLA module.
+- The two repaired expiry parameters plus affected shared capture controls
+  (`future_uncleared_captured`, `definite_ineligible_adoption`,
+  `claim_checks_observed`, `expired_tampered`, `adoption_crash`,
+  `legacy_unknown_binding`, `definite_adoption_cleanup`):
+  **23 passed, 21 deselected in 38.96s**, exit 0. Original receipt, cursor,
+  transaction, retention and fencing assertions remain.
+- Existing `test_review_direction_64279.py test_runner.py test_async_suspend.py
+  test_durable_wakes.py test_task_backup.py`: **220 passed in 274.83s**, exit 0,
+  with the real required Go worker rebuilt/exercised. The final combined rerun
+  below also covers the later malformed-checkpoint guard.
+- Final combined selection on the shipped code, **340 passed in 254.95s**,
+  exit 0, no skips:
+
+  ```sh
+  .venv/bin/python -m pytest -q --tb=short \
+    tests/test_m1_src_runner_recovery.py tests/test_review_direction_64297.py \
+    tests/test_m2_64515.py tests/test_review_direction_64279.py \
+    tests/test_runner.py tests/test_async_suspend.py tests/test_durable_wakes.py \
+    tests/test_task_backup.py tests/test_final_py_a_regressions.py \
+    tests/test_candidate_review_64247.py::test_checkpoint_removed_during_resume_never_starts_rejected_candidate \
+    tests/test_sla_cursor_consistency.py::test_future_uncleared_captured_sla_pins_retention_until_resolution \
+    tests/test_sla_cursor_consistency.py::test_definite_ineligible_adoption_releases_only_new_binding \
+    tests/test_sla_cursor_consistency.py::test_claim_checks_observed_source_deadline_at_final_clock \
+    tests/test_sla_cursor_consistency.py::test_expired_tampered_row_does_not_pin_protected_consumer \
+    tests/test_sla_cursor_consistency.py::test_adoption_crash_retains_binding_and_replays_exact_receipt \
+    tests/test_sla_cursor_consistency.py::test_legacy_unknown_binding_provenance_is_never_reclaimed \
+    tests/test_sla_cursor_consistency.py::test_definite_adoption_cleanup_is_one_atomic_source_transaction
+  ```
+
+  This includes all 32 new cases, both guarded expiry fixtures, the unchanged
+  capture-helper controls, existing archive/restore and pending-source controls,
+  and the rebuilt required Go-worker integration flows.
+- `/home/oni/.local/bin/ruff check src/agentbus/runner/loop.py
+  src/agentbus/runner/budget.py tests/test_m1_src_runner_recovery.py
+  tests/test_review_direction_64297.py tests/test_m2_64515.py
+  tests/test_final_py_a_regressions.py`: all checks passed, exit 0.
+  `git diff --check`: clean, exit 0.
+
+These are scoped implementer development checks, not independent QA or release
+certification. The full milestone gate remains the final handoff worker's
+assignment. Native Windows execution, full Go/release matrices and fresh audits
+were not run. The unrelated pytest-asyncio loop-scope warning remains.
+No new pre-adapter execution-intent file, attribution registry or migration
+protocol was introduced. Ordinal 37, Ordinal 13 Option 1 physical-close
+exclusion, intentional committed-delivery return, Windows paired restore/recovery
+ENOTSUP, WINDOWS RESTORE DURABILITY HOLD, RELEASE HOLD v0.29.0 and
+MERGE HOLD v0.30.0 remain unchanged. No live bus, persistent service, Go source
+edit, push, merge, tag, publication or release occurred.

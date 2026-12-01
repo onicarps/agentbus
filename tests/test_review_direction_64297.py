@@ -14,6 +14,7 @@ from agentbus.runner import loop, wait_tick
 from agentbus.runner.budget import ChainBudget
 from agentbus.runner.intake import read_file_intake
 from agentbus.runner.wait_store import WaitPredicate, WaitStore
+from agentbus.source_connection import open_source_connection
 from agentbus.store import EventStore
 from agentbus.wake_mailbox import enqueue_wake
 from test_durable_wakes import publish, setup
@@ -97,7 +98,7 @@ def test_expiry_cursor_reopen_error_does_not_break_reads(tmp_path, monkeypatch, 
                             (json.dumps({"from": "hitl", "to": "codex", "summary": "queued"}),))
         store._set_meta("hitl_expiry_retry_cursor", "7")
         store._conn.commit()
-        with closing(sqlite3.connect(store.db_path)) as other:
+        with closing(open_source_connection(tmp_path)) as other:
             capture(tmp_path, type("Store", (), {"_conn": other})())
         for _ in range(2):
             if entry == "poll":
@@ -209,9 +210,11 @@ def test_legacy_duplicate_ack_preserves_existing_count(tmp_path):
     original = b'{"chains":{"17":1}}\n'
     path.write_bytes(original)
     budget = ChainBudget(path, 2, strict=True)
-    assert budget.record("17", event_id=42, duplicate_ack=True) == 1
-    assert budget.record("17", event_id=42, duplicate_ack=True) == 1
-    assert json.loads(path.read_text())["charged_events"] == {"42": "17"}
+    for _ in range(2):
+        with pytest.raises(ValueError, match="explicit reconciliation"):
+            budget.record("17", event_id=42, duplicate_ack=True)
+        assert path.read_bytes() == original
+        assert budget._charged == {}
     assert budget.remaining("17") == 1
 
 
@@ -235,9 +238,9 @@ def test_legacy_budget_duplicate_ack_real_entrypoint_preserves_count(tmp_path):
     state = runner_state_path(tmp_path, cfg.runner_id)
     original = json.dumps({"chains": {str(eid): 1}}).encode()
     state.write_bytes(original)
-    assert loop.run_once(tmp_path, cfg)[0]["duplicate_ack"]
-    assert json.loads(state.read_bytes())["chains"] == {str(eid): 1}
-    assert json.loads(state.read_bytes())["charged_events"] == {str(eid): str(eid)}
+    assert loop.run_once(tmp_path, cfg) == []
+    assert state.read_bytes() == original
+    assert eid not in loop.load_done_ids(loop._done_path(tmp_path, cfg))
 
 
 def test_operator_reconciles_signed_workspace_uuid_without_resetting_cursor(tmp_path):
