@@ -9,10 +9,11 @@ import os
 import platform
 import shutil
 import sqlite3
-import stat
 import struct
+import subprocess
 import sys
 import tempfile
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -92,6 +93,39 @@ def check_workspace(workspace: Path) -> DiagnosticCheck:
     return DiagnosticCheck("workspace", "OK", "workspace resolution and filesystem are usable")
 
 
+def _read_database_header(db: Path) -> tuple[bool, bytes]:
+    # POSIX closes release *all* of a process's record locks on that inode.
+    # Even a short raw read must therefore run outside any SQLite owner's
+    # process. Read only 20 bytes, reject special files without blocking, and
+    # bound child lifetime. Immutable SQLite PRAGMAs cannot report WAL mode.
+    program = """
+import json, os, stat, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+except FileNotFoundError:
+    print(json.dumps([-1, ""]))
+else:
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("database is not a regular file")
+        print(json.dumps([info.st_size, os.read(fd, 20).hex()]))
+    finally:
+        os.close(fd)
+"""
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", program, str(db)],
+            capture_output=True, text=True, check=True, timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        raise OSError("database header probe timed out") from None
+    except (OSError, subprocess.CalledProcessError):
+        raise OSError("database header probe failed") from None
+    size, header = json.loads(result.stdout)
+    return size <= 0, bytes.fromhex(header)
+
+
 def check_sqlite_runtime(workspace: Path | None = None) -> DiagnosticCheck:
     from agentbus.sqlite_safety import sqlite_runtime_safe
 
@@ -103,18 +137,9 @@ def check_sqlite_runtime(workspace: Path | None = None) -> DiagnosticCheck:
     empty = workspace is None
     if workspace is not None:
         try:
-            fd = os.open(workspace / ".agentbus" / "events.db", os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-            try:
-                info = os.fstat(fd)
-                if stat.S_ISREG(info.st_mode):
-                    empty = info.st_size == 0
-                    header = os.read(fd, 20)
-                    if len(header) == 20:
-                        journal = "WAL" if header[18:20] == b"\x02\x02" else "non-WAL"
-            finally:
-                os.close(fd)
-        except FileNotFoundError:
-            empty = True
+            empty, header = _read_database_header(workspace / ".agentbus" / "events.db")
+            if len(header) == 20:
+                journal = "WAL" if header[18:20] == b"\x02\x02" else "non-WAL"
         except OSError:
             pass
     configured = os.getenv("AGENTBUS_SQLITE_JOURNAL", "").strip().upper()
@@ -135,24 +160,23 @@ def check_database(workspace: Path) -> DiagnosticCheck:
     if not db.is_file():
         return DiagnosticCheck("database", "WARN", "events.db is not initialized", {"path": str(db)})
     try:
-        conn = sqlite3.connect(
+        _, header = _read_database_header(db)
+        with closing(sqlite3.connect(
             f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=5
-        )
-        integrity = [row[0] for row in conn.execute("PRAGMA integrity_check").fetchall()]
-        header = db.read_bytes()[:20]
+        )) as conn:
+            integrity = [row[0] for row in conn.execute("PRAGMA integrity_check").fetchall()]
+            tables = {
+                row[0] for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
         journal = "WAL" if header[18:20] == b"\x02\x02" else "ROLLBACK"
         try:
             configured_busy = int(os.environ.get("AGENTBUS_SQLITE_BUSY_TIMEOUT") or "0")
         except ValueError:
             configured_busy = 0
         busy = configured_busy if configured_busy > 0 else (10000 if os.name == "nt" else 5000)
-        tables = {
-            row[0] for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-        }
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
-        conn.close()
     except (OSError, sqlite3.Error) as exc:
         return DiagnosticCheck("database", "FAIL", f"database inspection failed: {exc}")
     required_columns = {

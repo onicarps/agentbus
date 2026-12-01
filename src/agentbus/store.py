@@ -672,7 +672,7 @@ class EventStore:
                     except sqlite3.OperationalError as exc:
                         if "Could not decode to UTF-8" not in str(exc):
                             raise
-                        logging.getLogger(__name__).warning("Retention chain barrier at event %s: %s", event_id, exc)
+                        logging.getLogger(__name__).warning("Retention chain barrier at event %s: malformed_text", event_id)
                         break
                     event_id = int(row["event_id"])
                     if row["timestamp"] >= cutoff_str or (pinned is not None and event_id >= pinned):
@@ -886,20 +886,24 @@ class EventStore:
                     # Reconcile a retained pre-upgrade notice (or concurrent
                     # idempotency winner) without inserting a second event.
                     self._conn.execute("BEGIN IMMEDIATE")
-                    self._require_durable_capture()
-                    # The key alone proves neither delivery nor notice identity.
-                    # Re-read and authenticate under the ACK writer reservation.
-                    retained = self._conn.execute(
-                        "SELECT * FROM events WHERE event_id=?", (event.event_id,),
-                    ).fetchone()
-                    notice = self._authoritative_event_from_row(retained) if retained is not None else None
-                    if (notice is None or notice.topic != "okf/handoff" or notice.producer_id != "hitl"
-                            or notice.schema_version != row["schema_version"]
-                            or notice.causation_id != row["event_id"] or notice.payload != payload
-                            or notice.status != STATUS_PUBLISHED):
-                        raise _ExpiryNoticeConflict
-                    acknowledge(row["event_id"])
-                    self._conn.commit()
+                    try:
+                        self._require_durable_capture()
+                        # The key alone proves neither delivery nor notice identity.
+                        # Re-read and authenticate under the ACK writer reservation.
+                        retained = self._conn.execute(
+                            "SELECT * FROM events WHERE event_id=?", (event.event_id,),
+                        ).fetchone()
+                        notice = self._authoritative_event_from_row(retained) if retained is not None else None
+                        if (notice is None or notice.topic != "okf/handoff" or notice.producer_id != "hitl"
+                                or notice.schema_version != row["schema_version"]
+                                or notice.causation_id != row["event_id"] or notice.payload != payload
+                                or notice.status != STATUS_PUBLISHED):
+                            raise _ExpiryNoticeConflict
+                        acknowledge(row["event_id"])
+                        self._conn.commit()
+                    except BaseException:
+                        self._conn.rollback()
+                        raise
             except _NoticeAlreadyAcknowledged:
                 self._conn.rollback()
             except Exception as exc:
@@ -1961,7 +1965,7 @@ class EventStore:
                 if "Could not decode to UTF-8" not in str(exc):
                     raise
                 anchor = None
-                divergence = {"event_id": checkpoint_id, "reason": "malformed_text", "detail": str(exc)}
+                divergence = {"event_id": checkpoint_id, "reason": "malformed_text", "detail": "invalid UTF-8 text"}
             if anchor is not None:
                 recomputed_anchor = event_digest(
                     GENESIS_HASH,
@@ -1991,7 +1995,7 @@ class EventStore:
                 except sqlite3.OperationalError as exc:
                     if "Could not decode to UTF-8" not in str(exc):
                         raise
-                    malformed = {"event_id": event_id, "reason": "malformed_text", "detail": str(exc)}
+                    malformed = {"event_id": event_id, "reason": "malformed_text", "detail": "invalid UTF-8 text"}
                     break
         expected_prev = checkpoint_hash
         expected_id = checkpoint_id + 1

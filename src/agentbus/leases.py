@@ -106,6 +106,8 @@ class LeaseStore:
             fd = acquire_startup_restore_lock(self.workspace)
             resources.callback(release_restore_lock, fd)
             self.db_path = self.workspace / ".agentbus" / "events.db"
+            if self.db_path.is_symlink():
+                raise ValueError("events database must not be a symlink")
             fresh = not self.db_path.exists() or self.db_path.stat().st_size == 0
             self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
             resources.callback(self._conn.close)

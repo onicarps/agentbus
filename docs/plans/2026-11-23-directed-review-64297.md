@@ -1080,3 +1080,81 @@ resolution. Ordinal 37's no-pre-adapter-intent exclusion, Ordinal 13 Option 1's
 physical-close barrier/no deadline unlock, Windows paired restore/recovery
 ENOTSUP, RELEASE HOLD v0.29.0, MERGE HOLD v0.30.0 and WINDOWS RESTORE DURABILITY
 HOLD remain unchanged. Nothing was pushed, published, merged, tagged or released.
+
+## Python src review continuation, 2026-12-01: store, leases and doctor
+
+Findings below use the same `coderabbit-8d41291-src-vs-main.log` order and
+historical baseline `7a9a0f2`. Local implementation commit title:
+**Preserve SQLite locks during doctor probes and harden store failure paths**.
+Recovery inherited uncommitted changes in `doctor.py`, `leases.py`, `store.py`
+and `tests/test_m1_src_store.py` from an interrupted worker. Those changes were
+inspected and preserved, then freshly validated and extended with four cases.
+No previous-worker validation or historical failing regression is claimed.
+Feature 1 commit `b4e805f` remains intact.
+
+| Finding | Verified disposition and implementation | Focused development evidence |
+| --- | --- | --- |
+| 3 | Valid: closing a raw DB descriptor can drop another SQLite connection's POSIX process-owned locks. Both doctor header reads now run in an isolated Python child, read at most 20 bytes, validate a regular file after a nonblocking open, and have a five-second subprocess timeout. Mode still comes from the actual header, not immutable SQLite's misleading `journal_mode`. The existing immutable read-only integrity/schema inspection is explicitly closed even on error. | `test_doctor_preserves_parent_sqlite_locks`: both probes preserve IMMEDIATE and EXCLUSIVE rollback-journal transactions against a real separate-process writer, with an unlocked control after rollback. Header DELETE/WAL byte-preservation, missing/corrupt, timeout-injection and actual FIFO controls also pass. |
+| 4 | Valid: LeaseStore previously followed final `events.db` symlinks before connection/schema initialization. Reject both target and dangling final symlinks before `sqlite3.connect`; the existing ExitStack/finalizer releases startup restore exclusion on constructor failure. | `test_lease_store_rejects_final_symlink_before_connect_and_releases_lock`: no connect, unchanged target bytes/nonexistence, successful exclusive restore acquisition afterward. Ordinary acquire/release and failure-free close remain supported. |
+| 17 | Valid residual despite `bc5d8bf`'s other interruption guards: duplicate expiry-notice reconciliation omitted a BaseException rollback guard. The ACK transaction now rolls back and re-raises interruptions during receipt deletion or commit. Notice authentication remains under the same writer reservation. | Four `test_duplicate_notice_ack_rolls_back_interruptions` cases inject KeyboardInterrupt/SystemExit after DELETE or before underlying COMMIT. Each preserves the receipt/events, clears `in_transaction`, permits a subsequent publish and successful retry, and leaves exactly one notice with a valid chain. Existing abrupt-restart before/after-commit and conflict/authentication controls pass unchanged. |
+| 19 | Valid: raw SQLite UTF-8 decode exception strings can contain payload prefixes. Retention logs and legacy-anchor/forward-chain results now emit fixed `malformed_text` diagnostics plus the event ID, never the decode exception. | Invalid-UTF8 private-marker fixtures verify absence from captured retention logs and serialized chain results. Retention prunes only the valid prefix, preserves the malformed row and suffix, and refuses to advance again. Legacy/forward classification and earlier readable hash-divergence priority remain intact. |
+
+### Executed development checks
+
+All pytest commands ran from the implementation worktree, with inherited
+workspace, Python path and telemetry keys unset, and SQLite 3.51.3:
+
+```bash
+env -u AGENTBUS_WORKSPACE -u PYTHONPATH \
+  -u POSTHOG_API_KEY -u POSTHOG_PROJECT_API_KEY \
+  LD_LIBRARY_PATH=/tmp/agentbus-64315-sqlite3513 \
+  PATH=/home/oni/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.8.linux-amd64/bin:/home/oni/okf_agent_workspace/projects/agentbus-codex-02e41cf/.venv/bin:$PATH \
+  GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off AGENTBUS_REQUIRE_GO_WORKER=1 \
+  .venv/bin/python -m pytest -v -ra <selection below>
+```
+
+- Initialization script succeeded and asserted SQLite **3.51.3**.
+- Existing-suite baseline: `tests/test_doctor.py tests/test_leases.py
+  tests/test_store.py tests/test_store_hash_chain.py`, using `-q -ra`
+  and the same unsets/library path (without the Go environment additions):
+  **38 passed in 9.46s**, exit 0.
+- Fresh inherited focused module, likewise without the Go additions:
+  **17 passed in 6.65s**, exit 0.
+- Final focused and affected selection: `tests/test_m1_src_store.py
+  tests/test_doctor.py tests/test_leases.py tests/test_lease_timing.py
+  tests/test_store.py tests/test_store_hash_chain.py tests/test_store_windows.py
+  tests/test_rc_core_store_ordering.py`:
+  **92 passed in 24.41s**, exit 0, including all **21** focused cases.
+- Existing compatibility selection: `tests/test_sla_cursor_consistency.py
+  tests/test_notice_fence_64221.py -k 'not restore and not absent_fence'`:
+  **56 passed, 21 deselected in 32.31s**, exit 0.
+  Deselected cases concern unrelated restore/fence-history behavior.
+- No failures occurred in this recovery worker's executed checks. The interrupted
+  worker's results are unknown, not silently counted as successes.
+- Changed-file Ruff and patch whitespace validation passed, exit 0:
+
+```bash
+/home/oni/.local/bin/ruff check \
+  src/agentbus/doctor.py src/agentbus/leases.py src/agentbus/store.py \
+  tests/test_m1_src_store.py
+git diff --check
+```
+
+These **148 final passing cases** are scoped implementer development evidence,
+not independent QA or release certification. The existing pytest-asyncio unset
+loop-scope warning remains. No Go source/runtime-worker path changed; the required
+Go environment was enabled for final selections, but no new Go fixture or rebuild
+was needed. The complete milestone gate and broader release matrix did not run
+here and remain assigned to the final handoff worker/supervisor respectively.
+Native Windows/macOS execution was unavailable. POSIX lock/FIFO tests and Windows
+pragma branch simulation do not establish native-platform certification.
+
+The symlink check matches EventStore's final-entry policy; it does not claim to
+exclude a hostile actor swapping entries after the check. Doctor retains its
+existing immutable integrity/schema snapshot behavior, not a new live-WAL
+consistency guarantee; only the small raw header read moved out of the SQLite
+owner process. No restore exclusion deadlines, pre-adapter intent, persistence
+protocol or hold policy changed. Ordinal 37, Ordinal 13 Option 1, the intentional
+committed-delivery return, Windows paired restore/recovery ENOTSUP, RELEASE HOLD
+v0.29.0, MERGE HOLD v0.30.0 and WINDOWS RESTORE DURABILITY HOLD remain.
+No push, merge, tag, publication or release occurred.
