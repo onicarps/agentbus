@@ -4,7 +4,7 @@ Optional high-performance control plane: SQLite event store + MCP stdio serve.
 
 ## Build
 
-Requires Go 1.22+:
+Requires Go 1.26+:
 
 ```bash
 export PATH="$HOME/.local/go/bin:$PATH"   # if installed to user prefix

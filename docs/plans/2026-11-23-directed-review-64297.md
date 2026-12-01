@@ -1965,3 +1965,61 @@ is supported, while later completion is fenced. A programmatic `git diff
   dependencies, persistent services, fixed ports, live-workspace operations or
   coordination-file writes were needed. No bus polling/publication, push, merge,
   tag, release or supervisory coordination update was performed.
+
+
+## Go core review final development handoff, 2026-12-01
+
+This appendix consolidates **all 32 findings in source-log order** from
+`coderabbit-8d41291-gocore-vs-main.log` plus migration of the embedded Python
+raw-source installers in `go-core/internal/store/init_lock_integration_test.go`
+and `go-core/internal/store/task_outbox_integration_test.go` to
+`agentbus.source_connection.open_source_connection`. Baseline after Milestone 1
+docs commit is `766569f`.
+
+### Local implementation commit index
+
+| Key | Exact local commit | Scope |
+| --- | --- | --- |
+| G1 | `d919e1d3c320d3fb8b08e4098fdfe6202134f89d` | Lazy query pointer/byte snapshots, journal `Rows.Close` propagation, failed-rollback session quarantine |
+| G2 | `3c8988eb5e5dd661c8b856b365a78dda91a908b2` | SQL fixture stop cleanup, init retry handshake, Windows lock hardening, source-owned integration fixtures |
+| G3 | `eabb151273564e1fbba1f9f53bb787127cef0c4a` | Symlink `..` resolution, Windows directory case rules, snapshot-lock reservation, external config admission, role-unique worker IDs |
+| G4 | `a8667e2190db9677bb756a02005abfc81d16f7fa` | Mailbox workspace binding, foreign-snapshot refusal, legacy slot upgrade, ancestor directory durability |
+| G5 | `65b1edfb...` (`65b1edf`) | Immutable event-bound wake progress, webhook identity across restore rewinds, legacy hold preservation |
+| G6 | `e8931bda3d76dcc6d593997fb49ad9ca88cfa283` | Root-aware lease keys, fresh acquisition TTL, age-filter progress hold, monotonic `Wake(true)` skip coordination, test hygiene |
+
+### Complete 32-finding `go-core/` disposition
+
+| Finding | Source file & issue | Disposition & concrete verification |
+| --- | --- | --- |
+| 1 | `cmd/agentbus-go-worker/main_test.go:24` (bound helper subprocess lifetime) | G3: bounded `exec.CommandContext` with test deadline (`TestWorkerCommandHelper` + `admission_test.go`) |
+| 2 | `internal/store/database.go:102-110` (preserve original defined pointer type in `Row` cloning) | G1: `TestLazyRowPreservesDefinedAndDirectPointerValuers` (`query_snapshots_regression_test.go`) |
+| 3 | `internal/store/database.go:94-95` (copy bytes inside valid `sql.Null[[]byte]`) | G1: `TestLazyRowSnapshotsNullableBytes` (`query_snapshots_regression_test.go`) |
+| 4 | `internal/store/event_64323_driver_test.go:33-35` (fixture stop channel for cleanup) | G2: `TestSQLFixtureStopReleasesBackgroundCallbackBeforeClose` (`fixture_cleanup_regression_test.go`) |
+| 5 | `internal/store/init_lock_windows.go:18` (remove `FILE_SHARE_DELETE` on Windows init lock) | G2: `TestWindowsInitLockPreventsRenameAndAllowsContenders` (`lock_windows_test.go`; cross-vetted; native Windows unrun on WSL) |
+| 6 | `internal/store/restore_lock_windows.go:14` (reject Windows reparse points & hard links at `restore.lock`) | G2: `TestWindowsRestoreLockRejectsAliases`, `TestWindowsRestoreLockSharedHoldersUseSeparateFile` (`lock_windows_test.go`) |
+| 7 | `internal/store/sqlite_connector.go:160` (propagate `Rows.Close` error in journal helper) | G1: `TestJournalInitializationClosesRowsOnceAndPropagatesError` (`journal_completion_regression_test.go`) |
+| 8 | `internal/store/sqlite_connector.go:250` (discard connection when failed rollback leaves `autocommit` off) | G1: `TestOrdinaryRollbackFailureDiscardsOpenTransaction` (`rollback_quarantine_regression_test.go`) |
+| 9 | `internal/worker/batch_64460_test.go:172-175` (assert explicit worker `a` on original & takeover) | G6: updated `TestWebhookTakeoverAlignsHeaderWithBody` (`headers[i] == "a" && bodyIDs[i] == "a"`) |
+| 10 | `internal/worker/batch_64340_test.go:52` (register overlap release/join cleanup before first dispatch) | G6: registered `t.Cleanup` releasing and joining both dispatch goroutines |
+| 11 | `internal/store/startup_busy_timeout_test.go:122` (deterministic lock contention signal + budget) | G2: `TestInitializationLockRetryAndContext` |
+| 12 | `internal/worker/batch_64340_test.go:49-54` (synchronize on second dispatch lock attempt, not 75ms wait) | G6: `publicDispatchLockAttempt` channel handshake in `TestPublicDispatchConcurrentSingleExecution` |
+| 13 | `internal/store/store.go:838-840` (keep unfinished `requireDurableCapture` rejection tx out of pool) | G1: `TestCaptureRejectionRollbackFailureDiscardsAndRecovers` (`rollback_quarantine_regression_test.go`) |
+| 14 | `internal/worker/candidate_review_test.go:173-175` (assert `effects == "run\n"` before obstruction removal) | G6: strengthened `TestReviewFileRetryDoesNotRepeatCompletedExec` |
+| 15 | `internal/worker/direction_64297_test.go:71` (pass `ev` to negative `ownerWakesPersisted` check) | G6 verified already fixed at line 71 (`!ownerWakesPersisted(ws, "a", ev.EventID, ev)` preserved) |
+| 16 | `internal/worker/direction_64297_test.go:176-177` (bound `ready` barrier in concurrent claim test) | G6: context deadline select in `TestDirection64297SameIdentityConcurrentExecUsesFreshFencedClaim` |
+| 17 | `internal/worker/config.go:352` (resolve symlink components before `filepath.Clean` on `..`) | G3: `TestSymlinkDotDotMissingSuffixDispatch` (`destination_test.go`) |
+| 18 | `internal/worker/config.go:264` (reserve `<path>.snapshot.lock` in collision checks) | G3: `TestSnapshotLockLaunchOrderings` (`admission_test.go`) |
+| 19 | `internal/worker/config.go:177-178` (respect Windows destination directory case sensitivity) | G3: `TestWindowsDestinationDirectoryCaseRules` (`destination_windows_test.go`; cross-vetted on WSL) |
+| 20 | `internal/worker/event_64323_claim_test.go:701` (nonblocking first webhook observation) | G6: `sync.Once` + nonblocking `observed <- err` in `TestEvent64323ProductionStartMarkerVisibleAtAction` |
+| 21 | `internal/worker/config.go:318` (validate active worker configs including external `--config` launches) | G3: workspace admission registry (`admission.go`), `TestExternalActiveConfigAdmissionAndCrashRelease`, `TestConcurrentExternalLaunchAdmission` |
+| 22 | `internal/worker/dispatch.go:676-677` (inspect snapshot workspace before higher-ID skip in `writeWake`) | G4: `TestForeignSnapshotRejectedBeforeEnqueue`, `TestMailboxSimultaneousWorkspaceFirstWriters` (`mailbox_ownership_test.go`) |
+| 23 | `internal/worker/dispatch.go:135` (reject shared `worker_id` across distinct roles) | G3: enforced unique active/configured `worker_id` across roles (`admission_test.go`, `config_workspace_test.go`) |
+| 24 | `internal/worker/lease_alias_test.go:45-47` (assert canonical `lease_id == "old"` and `owner_id == "owner"`) | G6: strengthened `TestLeaseAliasMigrationAndConflict` |
+| 25 | `internal/worker/lease.go:264` (sample fresh timestamp before upsert after receipt reconciliation) | G6: `TestSlowReconciliationDoesNotConsumeAcquiredLeaseTTL` (`lease_reconciliation_unix_test.go`) |
+| 26 | `internal/worker/lease.go:155` (root `/` canonical lease keys via `filepath.Join`) | G6: `TestRootWorkspaceLeaseReconciliation` (`cursor_lease_regression_test.go`) |
+| 27 | `internal/worker/mailbox.go:56-57` (anchor dir sync outside created chain & always sync parents) | G4: `TestWakeDirectoryBarriersCoverCreatedAncestorsAndRetry`, `TestWakeDirectoryRetryCannotWaiveWritableSearchOnlyParent`, `TestWakeDirectoryBarrierErrorsAreNotWaived` |
+| 28 | `internal/worker/mailbox.go:231` (bind mailbox workspace under snapshot lock before enqueue) | G4: `TestMailboxRejectsDifferentWorkspace`, `TestMailboxBindingSurvivesMissingSnapshot`, `TestMailboxUpgradeRefusesForeignExistingRecord` |
+| 29 | `internal/worker/service.go:222-223` (hold cursor across `max_event_age` when progress needs reconciliation) | G6: `TestAgedProgressResumesWithoutRepeatingExec`, `TestAgedProgressConfigurationAndPeerReconciliation`, `TestAgedNeverDispatchedAndMismatchedProgressAreFilterable` |
+| 30 | `internal/worker/service.go:288` (stop active `drain` from dispatching `Wake(true)` skipped events & keep `LastEventID` monotonic) | G6: `TestWakeSkipsAlreadyFetchedEvents`, `TestWakeWaitsForStartedEffectsBeforeCommittingSkip`, `TestIndependentCLIBacklogSkipExcludesFetchedPage` |
+| 31 | `go-core/internal/worker/wake_progress.go:52` (bind wake receipts to immutable event identity across restore rewinds) | G5: `TestChangedEventCannotInheritProgress`, `TestChangedEventPeerCursorAndTakeover`, `TestChangedEventWebhookGetsFreshDeliveryIdentity`, `TestLegacyAndPublicationConflictsRemainHeld`, `test_restore_rewind_changed_event_cannot_inherit_worker_receipt` |
+| 32 | `internal/worker/dispatch.go:676` (upgrade untagged legacy snapshot after archiving instead of blocking older wake) | G4: `TestNewerLegacySnapshotUpgradedButTaggedSnapshotRetained` (`mailbox_ownership_test.go`) |
