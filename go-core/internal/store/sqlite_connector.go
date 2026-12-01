@@ -125,7 +125,7 @@ func (c *trackingConnector) enableJournalInit(requested, dir string) {
 	c.initMu.Lock()
 	defer c.initMu.Unlock()
 	c.initConn = func(ctx context.Context, conn driver.Conn) error {
-		query := func(q string) (driver.Value, error) {
+		query := func(q string) (value driver.Value, queryErr error) {
 			var rows driver.Rows
 			var err error
 			if queryer, ok := conn.(driver.QueryerContext); ok {
@@ -157,7 +157,9 @@ func (c *trackingConnector) enableJournalInit(requested, dir string) {
 			if err != nil {
 				return nil, err
 			}
-			defer rows.Close()
+			defer func() {
+				queryErr = errors.Join(queryErr, rows.Close())
+			}()
 			values := make([]driver.Value, len(rows.Columns()))
 			if err := rows.Next(values); err != nil {
 				return nil, err
@@ -244,8 +246,14 @@ func (t *completingTx) Commit() error {
 
 func (t *completingTx) Rollback() error {
 	err := t.tx.Rollback()
-	if errors.Is(err, driver.ErrBadConn) {
+	if err != nil {
+		// ResetSession/IsValid need not check whether a failed rollback
+		// left a transaction open. Force database/sql to discard this
+		// uncertain physical session, retaining the driver's error.
 		t.done.bad.Store(true)
+		if !errors.Is(err, driver.ErrBadConn) {
+			err = errors.Join(err, driver.ErrBadConn)
+		}
 	}
 	t.conn.endTx(t.done)
 	return err

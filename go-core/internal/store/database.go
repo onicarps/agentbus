@@ -85,6 +85,10 @@ func cloneRowArgDepth(arg any, depth int) any {
 		copy(copyOfB, b)
 		return copyOfB
 	}
+	if nullable, ok := arg.(sql.Null[[]byte]); ok {
+		nullable.V = cloneRowArgDepth(nullable.V, depth+1).([]byte)
+		return nullable
+	}
 	rv := reflect.ValueOf(arg)
 	if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 && !rv.IsNil() {
 		cloned := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
@@ -103,11 +107,11 @@ func cloneRowArgDepth(arg any, depth int) any {
 	if cloned != nil {
 		if cv := reflect.ValueOf(cloned); cv.Type().AssignableTo(elem.Type()) {
 			copyPtr.Elem().Set(cv)
-			return copyPtr.Interface()
+			return copyPtr.Convert(rv.Type()).Interface()
 		}
 	}
 	copyPtr.Elem().Set(elem)
-	return copyPtr.Interface()
+	return copyPtr.Convert(rv.Type()).Interface()
 }
 
 func (r *Row) Scan(dest ...any) error {

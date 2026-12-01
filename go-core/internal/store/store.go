@@ -827,7 +827,11 @@ func (s *EventStore) handlePublish(req PublishRequest) {
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+			if _, err := conn.ExecContext(ctx, `ROLLBACK`); err != nil {
+				// A failed rollback may leave BEGIN IMMEDIATE active.
+				// Discard before Close can return this session to the pool.
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
 		}
 	}()
 
