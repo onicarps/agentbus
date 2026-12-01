@@ -1819,3 +1819,36 @@ exclusion, intentional committed-delivery return, Windows paired restore/recover
 ENOTSUP, WINDOWS RESTORE DURABILITY HOLD, RELEASE HOLD v0.29.0 and
 MERGE HOLD v0.30.0 remain unchanged. No live bus, persistent service, Go source
 edit, push, merge, tag, publication or release occurred.
+
+## Python src review continuation, 2026-12-01: final affected-fixture compatibility
+
+This is the orchestrator-authorized completion of Feature 5's Python fixture
+compatibility, not a change to the WAL-only backup policy or Go edit scope.
+At starting commit `1f8822a`, the entire existing parameterized
+`tests/test_sla_cursor_consistency.py::test_restore_requires_matching_shadow_mode`
+was run with SQLite 3.51.3 and workspace/Python/telemetry environment unset:
+**2 failed, 2 passed in 4.54s**, exit 1. Both `[True-False]` and `[True-True]`
+initialized a DELETE-mode shadow inbox and failed during snapshot setup with
+`online paired backup requires WAL for both sources; found delete`, before
+any restore assertions. The earlier Feature 8 run stopped after the first case;
+its historical failure record above remains unchanged.
+
+The shadow fixture now explicitly sets and asserts WAL after shadow
+initialization and before online snapshot. All shadow mismatch refusal,
+unchanged destination bytes, absent restore journal, matching-mode restore and
+shadow claim refusal assertions remain intact. No product or Go code changed.
+The entire parameterized test then passed: **4 passed in 4.28s**, exit 0.
+
+The requested full-module check next exposed a separate affected Python fixture:
+**1 failed, 41 passed in 27.69s**, exit 1.
+`test_backup_rejects_capacity_paused_binding_to_another_inbox` relied on a newly
+created destination intent surviving definitive capacity refusal, contrary to
+finding 15's repaired contract. The fixture now explicitly commits a pre-existing
+binding before routing and asserts that exact retained row. This preserves its
+original different-inbox backup refusal, no published snapshot/staging and
+unchanged binding assertions, rather than weakening the router.
+Final full `tests/test_sla_cursor_consistency.py`: **42 passed in 24.89s**,
+exit 0, no skips. Commands used `.venv/bin/python -m pytest -q -ra` with the
+four variable unsets and SQLite library path documented above. The existing
+pytest-asyncio unset loop-scope warning remains. These are existing tests with
+narrow fixture updates, not newly invented regressions or release evidence.

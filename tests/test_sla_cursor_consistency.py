@@ -281,6 +281,8 @@ def test_restore_requires_matching_shadow_mode(tmp_path, snapshot_shadow, destin
     with EventStore(tmp_path, auto_prune=False) as store:
         if snapshot_shadow:
             initialize_shadow(path, workspace=tmp_path)
+            with closing(sqlite3.connect(path)) as conn:
+                assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
         else:
             with TaskInbox(path, workspace=tmp_path):
                 pass
@@ -316,8 +318,11 @@ def test_backup_rejects_capacity_paused_binding_to_another_inbox(tmp_path):
             pass
         with TaskInbox(other, workspace=tmp_path) as inbox:
             inbox.enqueue(event.event_id + 1, "codex", {})
+        # Definitive capacity refusal releases new intent, but retains prior intent.
+        assert task_outbox._bind_delivery_destination(store._conn, event.event_id, "codex", other)
         assert route_pending(store._conn, other, workspace=tmp_path, high_water_mark=1) == 0
         before = [tuple(row) for row in store._conn.execute("SELECT * FROM inbox_outbox_destinations")]
+        assert before == [(event.event_id, "codex", str(other))]
         with pytest.raises(ValueError, match="bound to a different inbox"):
             task_backup.backup_paired_databases(store.db_path, first, tmp_path / "invalid")
         assert not (tmp_path / "invalid").exists()
