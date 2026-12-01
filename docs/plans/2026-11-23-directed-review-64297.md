@@ -1852,3 +1852,116 @@ exit 0, no skips. Commands used `.venv/bin/python -m pytest -q -ra` with the
 four variable unsets and SQLite library path documented above. The existing
 pytest-asyncio unset loop-scope warning remains. These are existing tests with
 narrow fixture updates, not newly invented regressions or release evidence.
+
+## Python src review final development handoff, 2026-12-01
+
+This appendix consolidates **all 26 findings in source-log order** from
+`coderabbit-8d41291-src-vs-main.log`. It does not renumber or supersede the older
+directed-review ordinals, erase their historical results, or certify a release.
+Historical baseline is `7a9a0f231fc490485bfe878299167104cc67463b`.
+The eight implementation sections above retain their exact successful,
+failed, timed-out and unrun checks; their overlapping test counts must not be
+summed as unique coverage. Inherited Feature 1 work was preserved and freshly
+validated, not represented as clean-start or historical test-first evidence.
+
+### Local implementation commit index
+
+| Key | Exact local commit | Scope |
+| --- | --- | --- |
+| L | `b4e805f0844d0c5bf9e59e5624cd8aa862752569` | Anchored identity lifecycle, restore mutex, read-only inspection, reconciliation and streamer locking |
+| S | `f5f1dd7fc9350581b60eabfdc638cfc4a9c87932` | Doctor, lease symlink refusal, notice rollback and redaction |
+| O | `849df69ce95398702a8ae3df11fdb092af086ed1` | Source lifetime ownership and Python caller migration |
+| D | `b7ad4b9124d056970d8556a8a9fefd245ea78f49` | Destination-binding provenance and post-commit expiry retirement |
+| B | `90d342779eacd20daf3d7054afedf18a43c59739` | Owned restore staging, WAL-only online backups and checkpoint runtime gate |
+| Q | `b31ee14f3bfd00c81775d7edcef62d86a6374571` | Validated queue descriptors, retry durability and mailbox isolation |
+| W | `72d57171b8e3b3cdf0b50d5594562d0fe5b69864` | Durable wait registration, explicit queues and isolated per-wait scanning |
+| R | `1f8822a3dea473f13fc2d5a726bbc2af8fd0b9f9` | Ownership-scoped archive recovery, authenticated bookkeeping and legacy budget refusal |
+| F | `23ef1d0` | Final authorized SLA Python fixture compatibility; failures and repair recorded separately immediately above |
+
+This appendix and the root README operating notes are committed locally as
+**Consolidate all source findings and scoped development handoff**. Its exact
+commit ID is in the worker handoff and local Git history, avoiding a self-referential
+commit hash in its own contents. No commits were pushed or published.
+
+### Complete finding disposition
+
+All findings were valid at the historical baseline, except that finding 11
+was **partially fixed**, not wholly unfixed or wholly resolved. Every residual
+assigned defect is now repaired within the stated boundaries. Test names below
+are in `tests/test_m1_src_<area>.py`; the full area modules are included in the
+final gate. The earlier area sections retain additional controls and history.
+
+| Finding | History and final disposition | Commit key; area and concrete regression |
+| --- | --- | --- |
+| 1 | Missing workspace restore mutex formerly allowed read-only SQLite open. Refuse actionably without creating state; initialized readers hold shared exclusion through close; standalone inspection remains supported. | L; locking: `test_workspace_reader_missing_mutex_refuses_before_sqlite`, `test_reader_holds_exclusion_through_close_and_standalone_still_works` |
+| 2 | POSIX-only no-follow protection left Windows reparse opens unsafe. Shared acquisition/inspection opener validates regular single-link entries and closes rejected descriptors/handles. | L; locking: `test_restore_mutex_rejects_unsafe_entries`, `test_windows_restore_entry_rejection_closes_handle` |
+| 3 | Raw doctor descriptor close could release the owner's SQLite process locks. Bounded isolated-child header probes preserve actual journal diagnostics and live locks. | S; store: `test_doctor_preserves_parent_sqlite_locks`, real cross-process writer controls |
+| 4 | LeaseStore followed final DB symlinks. Refuse target/dangling links before connect/schema work and release constructor exclusion on failure. | S; store: `test_lease_store_rejects_final_symlink_before_connect_and_releases_lock` |
+| 5 | Malformed UUID ValueError escaped CLI conversion. Return Click error without creating trust files or changing malformed ID. | L; locking: `test_identity_cli_malformed_uuid_is_click_error_without_trust` |
+| 6 | One cursor-write OSError starved later waits. Log/retain failed wait, block global advance for that tick, still process later waits. | W; waits: `test_cursor_oserror_isolates_wait_and_blocks_global_advance` |
+| 7 | Valid explicit queue with producer `team:worker` was rejected as a runtime component. Resolve explicit queue first, validate runtime-derived defaults and avoid unsafe compatibility paths. | W; waits: `test_explicit_queue_structured_producer_runner_round_trip`, unsafe-default controls |
+| 8 | Unknown archive corruption under damaged manifest blocked unrelated work. Scope refusal to independently known matching owner/checkpoint identity; log and retain unknown evidence. | R; runner_recovery: `test_damaged_manifest_isolates_unknown_ownership`, `test_checkpoint_identity_scopes_damaged_manifest_without_owner` |
+| 9 | One mailbox entry IO error discarded a readable lane. Isolate read/stat/quarantine errors per entry and repeat failed barriers on retry. | Q; queues: `test_mailbox_entry_errors_retain_other_entries_and_retry`, `test_existing_quarantine_io_failure_does_not_discard_readable_entries` |
+| 10 | Visible wait registration was not necessarily durable, including uncertain retries. Sync registration under per-wait lock before ACK/done and reload concurrent progress on confirmation, without rerunning adapter. | W; waits: `test_runner_registration_retries_durability_before_ack_done`, `test_registration_retry_locks_and_preserves_concurrent_progress` |
+| 11 | **Historically partially fixed:** `105b054` fixed empty/new-chain strict-loader behavior; `7a9a0f2` restored ordinary O(1). Residual same-chain anonymous legacy attribution was unsafe. R restores explicit reconciliation refusal before mutation/persistence, retaining checkpoint and no adapter/done; recorded/zero/new-chain controls remain. | R; runner_recovery: `test_legacy_ack_before_charge_crash_requires_unchanged_reconciliation`, `test_legacy_refusal_preserves_memory_snapshot_and_existing_wal`, `test_modern_record_does_not_scan_charged_events` |
+| 12 | Earlier absent-versus-zero polling fix did not cover matching. Compute one effective boundary per wait and use it for both, preserving conservative topic/page barriers. | W; waits: `test_mixed_legacy_and_explicit_zero_boundaries_use_real_store` |
+| 13 | Archived-only non-PUBLISHED/EXPIRED completion was rejected before discovery. Authenticate event first; require matching valid archived completion for bookkeeping only, never fresh adapter execution. | R; runner_recovery: `test_expired_archived_outcome_only_resumes_bookkeeping`, `test_authentication_precedes_archived_discovery` |
+| 14 | Repeated path checks did not anchor identity operations. Pin verified directory for complete UUID lock/read/temp/publication/recovery/cleanup/sync lifecycle, retaining publication recovery. | L; locking: `test_uuid_directory_swap_cannot_redirect_child_io`, `test_uuid_fallback_lifecycle_stays_on_pinned_directory` |
+| 15 | Definitive capacity refusal retained new binding. Remove only attempt-created intent atomically with pause; preserve prior/receipt/uncertain intent and recommit vanished intent before enqueue. | D; delivery: `test_capacity_refusal_releases_only_attempt_created_binding`, `test_uncertain_enqueue_retains_durable_destination`; F preserves backup-conflict fixture with prior binding |
+| 16 | Canonical-install history did not prove ownership of alias staging. Journal versioned role-bound owned paths before creation; validate exact domain/layout before cleanup, retain unproven legacy files/sidecars. | B; backup: `test_recovery_cleans_only_initial_journal_owned_staging`, `test_legacy_journal_does_not_guess_staging_ownership`, invalid-path matrix |
+| 17 | Other transaction guards did not protect duplicate notice ACK interruptions. Roll back BaseException during DELETE/commit and preserve receipt/retry. | S; store: `test_duplicate_notice_ack_rolls_back_interruptions` |
+| 18 | Delivery-marker commit could consume lease. Conditionally retire only expired still-owned generation without crash charge. Preserve renewals/successors and intentional committed return after concurrent requeue. | D; delivery: `test_delivery_commit_expiry_retires_without_crash`, `test_post_commit_cleanup_preserves_renewal_and_successor`; unchanged broker regression below |
+| 19 | UTF-8 decode exception details leaked payload prefixes. Fixed `malformed_text` plus event ID diagnostics preserve retention barriers and earliest divergence. | S; store: `test_chain_malformed_text_redacts_payload`, `test_retention_malformed_text_is_redacted_and_remains_a_barrier` |
+| 20 | Long rollback readers could block live publisher commits. Restrict online paired backup to both sources WAL, checked before/under reservations; refuse without conversion, preserve common cut and live publisher busy budget. | B; backup: `test_online_backup_refuses_rollback_modes_without_conversion`, `test_paused_wal_copy_keeps_live_publish_within_busy_budget_and_common_cut`; F migrates shadow fixture |
+| 21 | Filename equality did not prove connection lifetime exclusion. Managed/guarded capabilities acquire exclusion before connect through physical close; reject stale/raw/proxy/wrong-workspace connections. | O; source_lifetime: `test_raw_connection_open_before_real_restore_cannot_install_or_deliver`, `test_exclusion_precedes_sqlite_open_and_survives_until_physical_close`, active cursor/blob/backup controls |
+| 22 | No-sidecar checkpoint branch bypassed WAL runtime gate. Query actual mode and gate before exclusive access, preserving safe-runtime/explicit override/DELETE controls. | B; backup: `test_checkpoint_runtime_gate_precedes_exclusive_probe` |
+| 23 | Retry after visible truncate and failed fsync falsely succeeded on complete tail. Repair-only success repeats queue and parent barriers, including ingress seen-hit; missing queue stays absent. | Q; queues: `test_repair_retry_repeats_barriers_after_visible_truncate`, missing-queue control |
+| 24 | Reconciliation omitted UUID init mutex. Hold it through final journal sync, ordered restore then streamer then init; preserve cursor/interruption recovery. | L; locking: `test_reconciliation_owns_init_mutex_through_final_sync`, `test_interrupted_reconciliation_blocks_opens_then_preserves_cursor_on_retry` |
+| 25 | Queue pathname opens followed aliases. Validate no-follow nonblocking regular single-link descriptors before repair/append, including Windows handle branches; preserve dedupe/torn-tail behavior. | Q; queues: `test_queue_rejects_unsafe_entries_without_mutation`, `test_windows_queue_rejects_unsafe_handles`, normal controls |
+| 26 | Review file attribution was wrong; actual StreamLock in posthog needed byte-zero seek before Windows lock. Failed acquisition retains PID bytes and closes handle. | L; locking: `test_windows_stream_mutex_uses_byte_zero_and_preserves_failed_pid` |
+
+The intentional
+`test_broker_returns_committed_delivery_even_after_concurrent_requeue` in
+`tests/test_task_broker.py` remains byte-for-byte identical to historical base,
+including `assert calls == 2`, as checked programmatically during finalization.
+It is not a missed defect: committed capability return after concurrent requeue
+is supported, while later completion is fenced. A programmatic `git diff
+7a9a0f2 -- go-core` check was also empty; no Go files changed in this mission.
+
+### Residual risks, explicit exclusions and supervisor follow-ups
+
+- This Linux/WSL development evidence is **not independent QA or release
+  certification**. Native Windows/macOS execution and power-loss guarantees
+  remain unverified. Deterministic Windows API/no-follow/byte-offset tests do
+  not certify native directory durability. Paired Windows restore/recovery
+  remains ENOTSUP and WINDOWS RESTORE DURABILITY HOLD remains.
+- **RELEASE HOLD v0.29.0 and MERGE HOLD v0.30.0 remain.** The supervisor owns the
+  later full RC/release matrix, native-platform work, Go remediation, full Go
+  suite/race/Windows vet, JS checks and any fresh CodeRabbit audits. None were
+  run or represented as passing here.
+- Required Python Go-worker fixtures are development integration evidence, not
+  full Go validation. Embedded Python raw-source installers in
+  `go-core/internal/store/init_lock_integration_test.go` and
+  `go-core/internal/store/task_outbox_integration_test.go` still need guarded
+  `open_source_connection` migration in a later authorized Go milestone.
+  Do not weaken the source API to accommodate them. No Go edits or full-Go
+  expansion were authorized.
+- Preserve **Ordinal 37**, no pre-adapter execution-intent file, and
+  **Ordinal 13 Option 1**, physical connection completion and close-before-unlock
+  barrier with no deadline unlock. A failed physical close can retain exclusion
+  until retry/process exit. No evidence registry, immutable seal, anonymous-event
+  attribution or new persistent migration/generation protocol was added.
+- Trusted workspace ancestors and non-hostile ordinary child access remain
+  deployment boundaries, not whole-workspace hostile-writer protection.
+  LeaseStore final-entry checks do not promise to defeat arbitrary post-check
+  path swaps. Doctor retains its existing immutable integrity-view limitations.
+- Online paired backups are WAL-only on a safe SQLite runtime; no mode
+  auto-conversion or offline backup API was added. Legacy unproven staging is
+  retained for inspection, not guessed/deleted. Preserve crash/reconciliation
+  evidence on refusal. Anonymous same-chain legacy budget counts still require
+  explicit reconciliation, intentionally unchanged-state rather than guessed
+  accounting.
+- Existing pytest-asyncio unset loop-scope warnings remain unrelated. No new
+  dependencies, persistent services, fixed ports, live-workspace operations or
+  coordination-file writes were needed. No bus polling/publication, push, merge,
+  tag, release or supervisory coordination update was performed.
