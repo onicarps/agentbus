@@ -39,8 +39,10 @@ func TestCaptureInstallerSerializesUnsafeJournalInit(t *testing.T) {
 			defer db.Close()
 			db.SetMaxOpenConns(1)
 			s := &EventStore{db: db, dbPath: dbPath}
-			script := `import contextlib, os, sqlite3, sys
+			script := `import sys
+from pathlib import Path
 from agentbus import restore_lock
+from agentbus.source_connection import open_source_connection
 from agentbus.task_outbox import install_capture
 original = restore_lock._lock
 reported = False
@@ -53,13 +55,16 @@ def observed(fd, *, exclusive):
    print('contended', flush=True); reported = True
   raise
 restore_lock._lock = observed
-conn = sqlite3.connect(sys.argv[1])
-install_capture(conn, [('codex', 'agy')])
+conn = open_source_connection(Path(sys.argv[1]))
+try:
+ install_capture(conn, [('codex', 'agy')])
+finally:
+ conn.close()
 print('installed', flush=True)
 `
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, python, "-c", script, dbPath)
+			cmd := exec.CommandContext(ctx, python, "-c", script, ws)
 			root, err := filepath.Abs("../../..")
 			if err != nil {
 				t.Fatal(err)

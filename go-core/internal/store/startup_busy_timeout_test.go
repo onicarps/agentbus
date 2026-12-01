@@ -137,20 +137,31 @@ func TestInitializationLockRetryAndContext(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 500*time.Millisecond {
 		t.Fatalf("cancellation: %v", err)
 	}
+	t.Setenv("AGENTBUS_SQLITE_BUSY_TIMEOUT", "5000")
 	contended := make(chan struct{}, 1)
+	ownerReleased := make(chan struct{})
+	released := false
 	onInitLockContention = func() {
 		select {
 		case contended <- struct{}{}:
 		default:
 		}
+		<-ownerReleased
 	}
 	result := make(chan error, 1)
 	contenderCtx, cancelContender := context.WithCancel(context.Background())
 	joined := false
 	defer func() {
 		cancelContender()
+		if !released {
+			close(ownerReleased)
+		}
 		if !joined {
-			<-result
+			select {
+			case <-result:
+			case <-time.After(5 * time.Second):
+				t.Error("init lock contender cleanup timed out")
+			}
 		}
 		onInitLockContention = nil
 	}()
@@ -168,6 +179,8 @@ func TestInitializationLockRetryAndContext(t *testing.T) {
 	}
 	unlock()
 	unlock = nil
+	close(ownerReleased)
+	released = true
 	select {
 	case err := <-result:
 		joined = true

@@ -11,9 +11,26 @@ import (
 )
 
 func acquireRestoreLock(dir string) (*os.File, error) {
-	file, err := os.OpenFile(filepath.Join(dir, "restore.lock"), os.O_RDWR|os.O_CREATE, 0600)
+	path := filepath.Join(dir, "restore.lock")
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, fmt.Errorf("restore lock path: %w", err)
+	}
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_ALWAYS,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open restore lock: %w", err)
+	}
+	file := os.NewFile(uintptr(handle), path)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("inspect restore lock: %w", err)
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 || info.NumberOfLinks != 1 {
+		_ = file.Close()
+		return nil, fmt.Errorf("restore lock must be a regular file without hard links")
 	}
 	var overlap windows.Overlapped
 	if err := windows.LockFileEx(windows.Handle(file.Fd()), windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlap); err != nil {

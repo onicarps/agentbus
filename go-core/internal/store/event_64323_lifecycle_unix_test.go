@@ -66,6 +66,7 @@ func TestEvent64323Ordinal008ParentCancellationReachesTransactionSQL(t *testing.
 				t.Fatal(err)
 			}
 			defer func() {
+				d.stopSQL()
 				done := make(chan error, 1)
 				go func() { done <- s.Close() }()
 				select {
@@ -138,6 +139,7 @@ func TestEvent64323Ordinal008ShutdownCancellationReachesTransactionSQL(t *testin
 				t.Fatal(err)
 			}
 			defer func() {
+				d.stopSQL()
 				done := make(chan struct{})
 				go func() { _ = s.Close(); close(done) }()
 				select {
@@ -235,6 +237,7 @@ func TestEvent64323Ordinal009CancellationRollbackRetainsBorrowerUntilDriverRollb
 	closed := make(chan error, 1)
 	closing := false
 	defer func() {
+		d.stopSQL()
 		if !closing {
 			_ = s.Close()
 			return
@@ -337,7 +340,7 @@ func TestEvent64323Ordinal009PooledTransactionsDoNotAwaitPhysicalClose(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { d.stopSQL(); _ = s.Close() }()
 	if _, err := s.DB().Exec("CREATE TABLE ord9_pooled(value INTEGER)"); err != nil {
 		t.Fatal(err)
 	}
@@ -489,6 +492,7 @@ func TestEvent64323Ordinal013InProgressConnectAndQueuedOpenersCannotEscapeShutdo
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		d.stopSQL()
 		done := make(chan struct{})
 		go func() { _ = s.Close(); close(done) }()
 		select {

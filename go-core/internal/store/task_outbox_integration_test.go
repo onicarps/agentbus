@@ -274,9 +274,11 @@ WHERE name!='idx_events_hash' ORDER BY type,name`)
 
 func runPythonCapture(t *testing.T, path string, expectLocked bool) {
 	t.Helper()
-	runPythonStore(t, path, `import sqlite3, sys
+	runPythonStore(t, filepath.Dir(filepath.Dir(path)), `import sqlite3, sys
+from pathlib import Path
+from agentbus.source_connection import open_source_connection
 from agentbus.task_outbox import install_capture
-connection = sqlite3.connect(sys.argv[1], timeout=0)
+connection = open_source_connection(Path(sys.argv[1]), timeout=0)
 try:
     install_capture(connection, [("codex", "agy")])
 except sqlite3.OperationalError as error:
@@ -334,30 +336,34 @@ func TestPythonCaptureInstallFailureKeepsStartupAtomic(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := schemaSnapshot(t, db)
-			runPythonStore(t, path, `import sqlite3, sys
+			runPythonStore(t, filepath.Dir(filepath.Dir(path)), `import sqlite3, sys
+from pathlib import Path
+from agentbus.source_connection import open_source_connection
 from agentbus.task_outbox import install_capture
-connection = sqlite3.connect(sys.argv[1], timeout=0)
+connection = open_source_connection(Path(sys.argv[1]), timeout=0)
 denied = []
 def authorize(action, *args):
     if action == sqlite3.SQLITE_CREATE_TRIGGER:
         denied.append(action)
         return sqlite3.SQLITE_DENY
     return sqlite3.SQLITE_OK
-connection.set_authorizer(authorize)
 try:
-    install_capture(connection, [("codex", "agy")])
-except sqlite3.DatabaseError as error:
-    if error.sqlite_errorcode != sqlite3.SQLITE_AUTH:
-        raise AssertionError("unexpected installation error") from error
-else:
-    raise AssertionError("capture installation did not hit denied DDL")
+    connection.set_authorizer(authorize)
+    try:
+        install_capture(connection, [("codex", "agy")])
+    except sqlite3.DatabaseError as error:
+        if error.sqlite_errorcode != sqlite3.SQLITE_AUTH:
+            raise AssertionError("unexpected installation error") from error
+    else:
+        raise AssertionError("capture installation did not hit denied DDL")
+    finally:
+        connection.set_authorizer(None)
+    if not denied or connection.in_transaction:
+        raise AssertionError("failed installation did not roll back")
+    if connection.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE 'inbox_%'").fetchone()[0] != 0:
+        raise AssertionError("failed installation left inbox schema")
 finally:
-    connection.set_authorizer(None)
-if not denied or connection.in_transaction:
-    raise AssertionError("failed installation did not roll back")
-if connection.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE 'inbox_%'").fetchone()[0] != 0:
-    raise AssertionError("failed installation left inbox schema")
-connection.close()
+    connection.close()
 `)
 			if after := schemaSnapshot(t, db); !reflect.DeepEqual(before, after) {
 				t.Fatalf("failed Python installation changed schema: %v %v", before, after)

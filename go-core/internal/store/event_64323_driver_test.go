@@ -31,7 +31,11 @@ func init() {
 			ctx := d.longCtx
 			d.mu.Unlock()
 			if ctx != nil {
-				<-ctx.Done()
+				select {
+				case <-ctx.Done():
+				case <-d.stop:
+					return nil, errors.New("SQL fixture stopped")
+				}
 			}
 		}
 		return int64(1), nil
@@ -70,6 +74,8 @@ type event64323GatedSQLite struct {
 	rollbackGate *event64323Gate
 	longCtx      context.Context
 	statements   chan string
+	stop         chan struct{}
+	stopOnce     sync.Once
 	invalid      atomic.Bool
 	opened       atomic.Int64
 	live         atomic.Int64
@@ -81,10 +87,14 @@ func newEvent64323GatedSQLite(t *testing.T) *event64323GatedSQLite {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &event64323GatedSQLite{id: event64323DriverIDs.Add(1), base: base, statements: make(chan string, 16)}
+	d := &event64323GatedSQLite{id: event64323DriverIDs.Add(1), base: base, statements: make(chan string, 16), stop: make(chan struct{})}
 	event64323Drivers.Store(d.id, d)
-	t.Cleanup(func() { event64323Drivers.Delete(d.id) })
+	t.Cleanup(func() { d.stopSQL(); event64323Drivers.Delete(d.id) })
 	return d
+}
+
+func (d *event64323GatedSQLite) stopSQL() {
+	d.stopOnce.Do(func() { close(d.stop) })
 }
 
 func (d *event64323GatedSQLite) arm(slot **event64323Gate) *event64323Gate {
