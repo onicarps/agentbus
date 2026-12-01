@@ -237,6 +237,8 @@ def read_mailbox(
         return []
     records = []
     for entry in entries:
+        if entry.name == ".workspace":
+            continue  # Permanent Go-writer mailbox binding, not an attention receipt.
         if entry.name.startswith(".wake-") and entry.name.endswith(".tmp"):
             continue  # Uncommitted files left by interrupted writers.
         match = re.fullmatch(r"([0-9]{20})\.json", entry.name) if skip_ids else None

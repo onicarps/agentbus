@@ -108,8 +108,13 @@ func TestMailboxRejectsDifferentWorkspace(t *testing.T) {
 	if err := writeWake(cfg, ws1, path, ev); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeWake(cfg, ws2, path, ev); err == nil {
+	foreign := ev
+	foreign.EventID++
+	if err := writeWake(cfg, ws2, path, foreign); err == nil {
 		t.Fatal("accepted wake from another workspace")
+	}
+	if _, err := os.Stat(filepath.Join(path+".d", "00000000000000000002.json")); !os.IsNotExist(err) {
+		t.Fatalf("foreign event enqueued: %v", err)
 	}
 	cfg.OnTask = []OnTaskAction{{Write: &WriteAction{Path: path}}}
 	if !fileWakesPersisted(cfg, ws1, 1, nil) {
@@ -162,7 +167,7 @@ func TestMailboxPreservesLegacyBeforeReplacement(t *testing.T) {
 	if err := writeWake(DefaultConfig(), filepath.Dir(path), path, store.Event{EventID: 2}); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := os.ReadDir(path + ".d")
+	entries, err := filepath.Glob(filepath.Join(path+".d", "*.json"))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("entries=%v err=%v", entries, err)
 	}
@@ -256,7 +261,7 @@ func TestWakeSnapshotKeepsNewestConcurrentEvent(t *testing.T) {
 	if id, err := wakeID(body); err != nil || id != 40 {
 		t.Fatalf("snapshot id=%d err=%v", id, err)
 	}
-	entries, err := os.ReadDir(path + ".d")
+	entries, err := filepath.Glob(filepath.Join(path+".d", "*.json"))
 	if err != nil || len(entries) != 40 {
 		t.Fatalf("entries=%d err=%v", len(entries), err)
 	}

@@ -126,6 +126,21 @@ def test_persistence_error_holds_worker_cursor(tmp_path, worker_binary):
     assert [r["event_id"] for r in run_once(tmp_path, cfg)] == [eid]
 
 
+def test_worker_workspace_binding_survives_runner_intake(tmp_path, worker_binary):
+    cfg = setup(tmp_path)
+    eid = publish(tmp_path, "retain mailbox ownership")
+    dispatch(worker_binary, tmp_path)
+    mailbox = tmp_path / ".agentbus/WAKE.hermes.json.d"
+    binding = mailbox / ".workspace"
+    expected = binding.read_bytes()
+    assert len(expected) == 65 and expected.endswith(b"\n")
+    assert [r["event_id"] for r in run_once(tmp_path, cfg)] == [eid]
+    assert binding.read_bytes() == expected
+    assert not list(mailbox.glob(".workspace.corrupt-*"))
+    assert run_once(tmp_path, cfg) == []
+    assert binding.read_bytes() == expected
+
+
 def runner_process(workspace, *, crash=False):
     program = """
 import json, os, sys

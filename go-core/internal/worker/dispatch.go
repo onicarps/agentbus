@@ -669,18 +669,26 @@ func writeWake(cfg *Config, workspace, rel string, ev store.Event) error {
 		return err
 	}
 	defer unlockDispatchFile(lock)
+	current, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := checkWakeWorkspace(current, workspaceID); err != nil {
+		return err
+	}
+	if err := bindWakeMailbox(path, workspaceID); err != nil {
+		return err
+	}
 	if err := preserveLegacyWake(path); err != nil {
 		return err
 	}
 	if err := enqueueWake(path, b); err != nil {
 		return err
 	}
-	if current, err := os.ReadFile(path); err == nil {
-		if id, err := wakeID(current); err == nil && id > ev.EventID {
-			return nil
-		}
-	} else if !os.IsNotExist(err) {
-		return err
+	// Only tagged, same-workspace snapshots can supersede this delivery.
+	// An untagged legacy slot has been archived and must now be upgraded.
+	if id, err := wakeID(current); err == nil && id > ev.EventID && wakeWorkspaceMatches(current, workspaceID) {
+		return syncWakeFile(path)
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {

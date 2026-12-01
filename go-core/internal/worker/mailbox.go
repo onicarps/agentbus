@@ -14,6 +14,10 @@ import (
 )
 
 func ensureWakeDir(path string, mode os.FileMode) error {
+	return ensureWakeDirWithSync(path, mode, syncWakeDir)
+}
+
+func ensureWakeDirWithSync(path string, mode os.FileMode, syncDir func(string) error) error {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return err
@@ -28,7 +32,7 @@ func ensureWakeDir(path string, mode os.FileMode) error {
 	// Complete uncertain barriers from earlier interrupted attempts too.
 	for current := path; current != anchor; current = filepath.Dir(current) {
 		parent := filepath.Dir(current)
-		if err := syncWakeDir(parent); err != nil {
+		if err := syncDir(parent); err != nil {
 			return err
 		}
 	}
@@ -53,26 +57,35 @@ func canOpenWakeDir(path string) (bool, error) {
 func wakeDirAnchor(path string) (string, error) {
 	existing := ""
 	for current := path; ; current = filepath.Dir(current) {
-		if filepath.Base(current) == ".agentbus" {
-			return filepath.Dir(current), nil
-		}
-		for _, marker := range []string{".agentbus", ".git"} {
-			if _, err := os.Stat(filepath.Join(current, marker)); err == nil {
-				return current, nil
-			} else if os.IsPermission(err) {
-				if existing != "" {
-					return existing, nil
-				}
+		if _, err := os.Stat(filepath.Join(current, ".agentbus")); err == nil {
+			// An existing marker can be an uncertain previous MkdirAll,
+			// not proof that this directory's own entry was persisted.
+			if ok, err := canOpenWakeDir(current); err != nil {
 				return "", err
-			} else if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
-				return "", err
+			} else if !ok {
+				return "", os.ErrPermission
 			}
+		} else if os.IsPermission(err) {
+			if existing != "" {
+				return existing, nil
+			}
+			return "", err
+		} else if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+			return "", err
 		}
 		if filepath.Dir(current) != current {
 			if info, err := os.Stat(current); err == nil && info.IsDir() {
 				if ok, openErr := canOpenWakeDir(current); openErr != nil {
 					return "", openErr
 				} else if !ok {
+					// A writable ancestor could contain entries created by an
+					// interrupted attempt. Its barrier cannot be waived merely
+					// because opening it now fails. A traversal-only ancestor
+					// cannot admit new entries, so its existing readable child
+					// remains a supported external durability boundary.
+					if filepath.Base(current) == ".agentbus" || info.Mode().Perm()&0222 != 0 {
+						return "", os.ErrPermission
+					}
 					if existing != "" {
 						return existing, nil
 					}
@@ -165,6 +178,74 @@ func wakeWorkspaceMatches(body []byte, workspace string) bool {
 		Workspace string `json:"workspace"`
 	}
 	return json.Unmarshal(body, &ref) == nil && ref.Workspace == workspace
+}
+
+func checkWakeWorkspace(body []byte, workspace string) error {
+	var ref map[string]json.RawMessage
+	// Invalid legacy snapshots are archived by preserveLegacyWake. Corrupt
+	// mailbox entries are still refused by enqueueWake when their turn comes;
+	// unrelated future corruption must not prevent earlier valid deliveries.
+	if json.Unmarshal(body, &ref) != nil || ref["workspace"] == nil {
+		return nil
+	}
+	var tag string
+	if err := json.Unmarshal(ref["workspace"], &tag); err != nil {
+		return err
+	}
+	if tag != "" && tag != workspace {
+		return fmt.Errorf("wake belongs to another workspace")
+	}
+	return nil
+}
+
+func syncWakeFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	err = f.Sync()
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return syncWakeDir(filepath.Dir(path))
+}
+
+// Called only under the snapshot lock, before any enqueue. The permanent marker
+// survives removal/consumption of records and the replaceable snapshot.
+func bindWakeMailbox(path, workspace string) error {
+	dir := path + ".d"
+	marker := filepath.Join(dir, ".workspace")
+	if body, err := os.ReadFile(marker); err == nil {
+		if string(body) != workspace+"\n" {
+			return fmt.Errorf("wake mailbox belongs to another workspace or has an invalid binding")
+		}
+		// Finish a previous uncertain marker publication before trusting it.
+		return syncWakeFile(marker)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	// Upgrade mailboxes predating bindings without adopting foreign records.
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) != ".json" {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return err
+		}
+		if err := checkWakeWorkspace(body, workspace); err != nil {
+			return err
+		}
+	}
+	return writeWakeBytes(marker, []byte(workspace+"\n"))
 }
 
 // equivalentWake compares the entire receipt apart from its retry timestamp.
