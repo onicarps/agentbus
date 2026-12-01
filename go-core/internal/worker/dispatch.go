@@ -643,7 +643,10 @@ func resolveWebhookToken(cfg *Config) string {
 }
 
 func writeWake(cfg *Config, workspace, rel string, ev store.Event) error {
-	path := ResolvePath(workspace, rel)
+	path, err := resolveDestination(workspace, rel)
+	if err != nil {
+		return err
+	}
 	if err := ensureWakeDir(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}

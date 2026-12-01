@@ -301,7 +301,11 @@ func fileWakesPersisted(cfg *Config, workspace string, eventID int64, expected [
 		if action.Write == nil {
 			continue
 		}
-		dir := ResolvePath(workspace, action.Write.Path) + ".d"
+		snapshot, err := resolveDestination(workspace, action.Write.Path)
+		if err != nil {
+			return false
+		}
+		dir := snapshot + ".d"
 		body, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("%020d.json", eventID)))
 		if err != nil {
 			return false
@@ -315,7 +319,6 @@ func fileWakesPersisted(cfg *Config, workspace string, eventID int64, expected [
 		if err := syncWakeDir(dir); err != nil {
 			return false
 		}
-		snapshot := ResolvePath(workspace, action.Write.Path)
 		f, err := os.OpenFile(snapshot, os.O_RDWR, 0)
 		if err != nil {
 			return false

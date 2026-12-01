@@ -1,13 +1,10 @@
 package worker
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -171,110 +168,48 @@ func loadConfigFile(path string) (*Config, error) {
 	return cfg, nil
 }
 
-// directoryCaseInsensitive tests the filesystem containing a destination. A failure
-// to probe is an error: silently guessing could permit two workers to share a wake.
-func directoryCaseInsensitive(dir string) (bool, error) {
-	if runtime.GOOS == "windows" {
-		return true, nil
-	}
-	f, err := os.CreateTemp(dir, ".agentbus-case-probe-a")
-	if err != nil {
-		return false, err
-	}
-	name := f.Name()
-	defer os.Remove(name)
-	if err := f.Close(); err != nil {
-		return false, err
-	}
-	original, err := os.Stat(name)
-	if err != nil {
-		return false, err
-	}
-	alternate, err := os.Stat(filepath.Join(dir, strings.ToUpper(filepath.Base(name))))
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return os.SameFile(original, alternate), nil
-}
-
-// normalizeWakePath resolves symlinks, including existing final components, and
-// normalizes case using the filesystem containing the nearest existing ancestor.
-func normalizeWakePath(workspace, name string) (string, error) {
-	path, err := filepath.Abs(ResolvePath(workspace, name))
-	if err != nil {
-		return "", err
-	}
-	parent := path
-	var suffix []string
-	for {
-		resolved, err := filepath.EvalSymlinks(parent)
-		if err == nil {
-			info, err := os.Stat(resolved)
-			if err != nil {
-				return "", err
-			}
-			probeDir := resolved
-			if !info.IsDir() {
-				probeDir = filepath.Dir(resolved)
-			}
-			insensitive, err := directoryCaseInsensitive(probeDir)
-			if err != nil {
-				return "", fmt.Errorf("probe write.path %q: %w", path, err)
-			}
-			for i := len(suffix) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, suffix[i])
-			}
-			if insensitive {
-				resolved = strings.ToLower(resolved)
-			}
-			return resolved, nil
-		}
-		if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
-			return "", fmt.Errorf("resolve write.path %q: %w", path, err)
-		}
-		next := filepath.Dir(parent)
-		if next == parent {
-			return "", fmt.Errorf("resolve write.path %q: %w", path, err)
-		}
-		suffix = append(suffix, filepath.Base(parent))
-		parent = next
-	}
-}
-
 // ValidateWorkspaceWorkerConfigs rejects conflicting destinations across roles.
 func ValidateWorkspaceWorkerConfigs(workspace string, configs ...*Config) error {
 	type destination struct {
-		path, owner string
-		mailbox     bool
+		path, owner, snapshot string
+		kind                  int
 	}
 	var paths []destination
+	workers := map[string]string{}
 	for _, cfg := range configs {
 		owner := cfg.Role
 		if owner == "" {
 			owner = cfg.WorkerID
 		}
+		if prior, ok := workers[cfg.WorkerID]; ok && prior != owner {
+			return fmt.Errorf("worker_id %q shared across roles %q and %q", cfg.WorkerID, prior, owner)
+		}
+		workers[cfg.WorkerID] = owner
 		for _, action := range cfg.OnTask {
 			if action.Write == nil || action.Write.Path == "" {
 				continue
 			}
-			resolved := ResolvePath(workspace, action.Write.Path)
-			for index, name := range []string{resolved, resolved + ".d"} {
+			resolved, err := resolveDestination(workspace, action.Write.Path)
+			if err != nil {
+				return err
+			}
+			snapshot, err := normalizeWakePath(workspace, resolved)
+			if err != nil {
+				return err
+			}
+			for index, name := range []string{resolved, resolved + ".d", resolved + ".snapshot.lock"} {
 				candidate, err := normalizeWakePath(workspace, name)
 				if err != nil {
 					return err
 				}
-				mailbox := index == 1
 				for _, prior := range paths {
 					same := candidate == prior.path
 					ancestor := strings.HasPrefix(candidate, prior.path+string(filepath.Separator)) || strings.HasPrefix(prior.path, candidate+string(filepath.Separator))
-					if (same && (prior.owner != owner || prior.mailbox != mailbox)) || ancestor {
+					if (same && (prior.owner != owner || prior.kind != index || prior.snapshot != snapshot)) || ancestor {
 						return fmt.Errorf("duplicate write.path or mailbox %q for workers/roles %q and %q", candidate, prior.owner, owner)
 					}
 				}
-				paths = append(paths, destination{candidate, owner, mailbox})
+				paths = append(paths, destination{candidate, owner, snapshot, index})
 			}
 		}
 	}
@@ -305,26 +240,34 @@ func LoadConfig(path string) (*Config, error) {
 
 // ValidateWorkspaceSiblingConfigs compares a loaded config with all workspace workers.
 func ValidateWorkspaceSiblingConfigs(workspace string, cfg *Config) error {
-	dir := filepath.Join(workspace, ".agentbus")
-	files, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return ValidateWorkspaceWorkerConfigs(workspace, cfg)
-	}
+	configs, err := workspaceSiblingConfigs(workspace)
 	if err != nil {
 		return err
 	}
-	configs := []*Config{cfg}
+	return ValidateWorkspaceWorkerConfigs(workspace, append(configs, cfg)...)
+}
+
+func workspaceSiblingConfigs(workspace string) ([]*Config, error) {
+	dir := filepath.Join(workspace, ".agentbus")
+	files, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var configs []*Config
 	for _, entry := range files {
 		match, err := filepath.Match("worker*.yaml", entry.Name())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !match {
 			continue
 		}
 		info, err := os.Stat(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !info.Mode().IsRegular() {
 			continue
@@ -332,11 +275,11 @@ func ValidateWorkspaceSiblingConfigs(workspace string, cfg *Config) error {
 		sibling := filepath.Join(dir, entry.Name())
 		other, err := loadConfigFile(sibling)
 		if err != nil {
-			return fmt.Errorf("load sibling worker config %q: %w", sibling, err)
+			return nil, fmt.Errorf("load sibling worker config %q: %w", sibling, err)
 		}
 		configs = append(configs, other)
 	}
-	return ValidateWorkspaceWorkerConfigs(workspace, configs...)
+	return configs, nil
 }
 
 func (c *Config) MaxEventAge() time.Duration {
@@ -348,10 +291,11 @@ func (c *Config) MaxEventAge() time.Duration {
 }
 
 func ResolvePath(workspace, rel string) string {
-	if filepath.IsAbs(rel) {
-		return filepath.Clean(rel)
+	if path, err := resolveDestination(workspace, rel); err == nil {
+		return path
 	}
-	return filepath.Join(workspace, rel)
+	// Callers that perform wake I/O use the error-returning resolver directly.
+	return rawDestination(workspace, rel)
 }
 
 // WritePresetImplementer writes a default worker.yaml for AEs.

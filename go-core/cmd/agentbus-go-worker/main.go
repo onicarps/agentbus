@@ -63,9 +63,11 @@ func main() {
 		}
 	}
 	if *cmd == "up" || *cmd == "once" || *cmd == "wake" {
-		if err := worker.ValidateWorkspaceSiblingConfigs(*ws, cfg); err != nil {
+		release, err := worker.AdmitWorkspaceWorker(*ws, cfg)
+		if err != nil {
 			fail(err)
 		}
+		defer release()
 	}
 
 	svc, err := worker.NewService(*ws, cfg)

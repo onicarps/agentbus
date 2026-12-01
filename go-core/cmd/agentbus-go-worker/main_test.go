@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWorkerCommandHelper(t *testing.T) {
@@ -21,9 +23,32 @@ func TestWorkerCommandHelper(t *testing.T) {
 
 func runWorker(t *testing.T, ws, cmd string) (string, error) {
 	t.Helper()
-	c := exec.Command(os.Args[0], "-test.run=TestWorkerCommandHelper", "--", "-workspace", ws, "-cmd", cmd)
+	return runWorkerConfig(t, ws, cmd, "")
+}
+
+func workerContext(t *testing.T) (context.Context, context.CancelFunc) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	if end, ok := t.Deadline(); ok && end.Before(deadline) {
+		deadline = end
+	}
+	return context.WithDeadline(context.Background(), deadline)
+}
+
+func runWorkerConfig(t *testing.T, ws, cmd, config string) (string, error) {
+	t.Helper()
+	ctx, cancel := workerContext(t)
+	defer cancel()
+	c := exec.CommandContext(ctx, os.Args[0], "-test.run=TestWorkerCommandHelper", "--", "-workspace", ws, "-cmd", cmd)
+	c.WaitDelay = time.Second
+	if config != "" {
+		c.Args = append(c.Args, "-config", config)
+	}
 	c.Env = append(os.Environ(), "WORKER_COMMAND_TEST=1")
 	out, err := c.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("worker %s timed out: %v\n%s", cmd, ctx.Err(), out)
+	}
 	return string(out), err
 }
 

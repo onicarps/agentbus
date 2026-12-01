@@ -131,7 +131,7 @@ func TestAbsolutePathResolutionMatchesDispatch(t *testing.T) {
 		t.Skipf("symlink: %v", err)
 	}
 	raw := filepath.Join(ws, "link") + string(filepath.Separator) + ".." + string(filepath.Separator) + "wake"
-	want := filepath.Join(ws, "wake")
+	want := filepath.Join(ws, "real", "wake")
 	if got := ResolvePath(ws, raw); got != want {
 		t.Fatalf("ResolvePath = %q, want %q", got, want)
 	}
@@ -139,5 +139,35 @@ func TestAbsolutePathResolutionMatchesDispatch(t *testing.T) {
 	b := &Config{WorkerID: "b", OnTask: []OnTaskAction{{Write: &WriteAction{Path: want}}}}
 	if err := ValidateWorkspaceWorkerConfigs(ws, a, b); err == nil {
 		t.Fatal("absolute collision accepted")
+	}
+}
+
+func TestSnapshotLockArtifactsAndWorkerRoles(t *testing.T) {
+	ws := t.TempDir()
+	cfg := func(id, role, path string) *Config {
+		c := &Config{WorkerID: id, Role: role}
+		if path != "" {
+			c.OnTask = []OnTaskAction{{Write: &WriteAction{Path: path}}}
+		} else {
+			c.OnTask = []OnTaskAction{{Exec: &ExecAction{Command: []string{"not-executed"}}}}
+		}
+		return c
+	}
+	for _, path := range []string{"wake.snapshot.lock", "wake.snapshot.lock/child", "wake.d/child"} {
+		for _, reverse := range []bool{false, true} {
+			a, b := cfg("a", "role", "wake"), cfg("b", "role", path)
+			if reverse {
+				a, b = b, a
+			}
+			if err := ValidateWorkspaceWorkerConfigs(ws, a, b); err == nil {
+				t.Fatalf("accepted collision %s reverse=%v", path, reverse)
+			}
+		}
+	}
+	if err := ValidateWorkspaceWorkerConfigs(ws, cfg("a", "role", "wake"), cfg("b", "role", "wake")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateWorkspaceWorkerConfigs(ws, cfg("same", "a", ""), cfg("same", "b", "")); err == nil {
+		t.Fatal("shared exec-only worker identity accepted across roles")
 	}
 }
