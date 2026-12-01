@@ -156,6 +156,26 @@ their separate durable-journal requirement.
 
 ## Paired backup consistency and startup
 
+Online paired backups require **both** live databases to use WAL, with a
+WAL-safe SQLite runtime (or the explicit non-authoritative development override).
+The API checks each mode before writer reservations and again while both
+reservations protect the common snapshot cut. It refuses DELETE, TRUNCATE,
+PERSIST and mixed WAL/rollback pairs, without converting either source or
+publishing a snapshot. Long copy readers then do not block live publisher
+commits; later events and inbox deliveries are excluded from the paired cut.
+This does not eliminate ordinary brief writer contention while pinning that cut.
+There is no separate offline backup API. An operator must deliberately configure
+both sources for the supported WAL workload before retrying an online backup.
+
+New restore journals durably record versioned, role-bound canonical staging
+paths before staging creation. Normal cleanup and recovery remove only the
+validated owned staging files and their sidecars, not similarly named files
+beside an events alias. Unsafe ownership metadata refuses recovery and retains
+the journal and rollback evidence. Legacy journals do not prove which staging
+layout was owned, so recovery leaves those unproven staging artifacts untouched.
+Retain and inspect such files rather than guessing their ownership or deleting
+them to force a new restore. These rules do not lift the Windows restore hold.
+
 Completion reconciliation reads live audits in one audit-ID-ordered pass, rather
 than rescanning the audit table for every completed task. Audit order and retained
 completion evidence are unchanged; this also works with pre-index snapshots.

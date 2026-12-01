@@ -73,13 +73,17 @@ def test_restore_refuses_sidecar_free_database_with_raw_reader(tmp_path, monkeyp
 
     from agentbus import task_backup
 
-    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+    # Snapshot online in WAL, then exercise the unchanged DELETE restore probe.
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
     inbox_path = tmp_path / "inbox.db"
     with EventStore(tmp_path, auto_prune=False) as store:
         events = store.db_path
         with TaskInbox(inbox_path):
             pass
         snapshot = backup_paired_databases(events, inbox_path, tmp_path / "backup")
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
+    with closing(sqlite3.connect(events)) as connection:
+        assert connection.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
     original_connect = task_backup._connect
     def no_wait(*a, **kw):
         conn = original_connect(*a, **kw)
@@ -493,6 +497,8 @@ def test_restored_legacy_inbox_keeps_issued_ids_and_immutable_audit(tmp_path, ve
 
     inbox_path = tmp_path / "inbox.db"
     with closing(sqlite3.connect(inbox_path)) as connection:
+        # Preserve the legacy schema while opting into supported online backup.
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
         connection.executescript("""
             CREATE TABLE task_inbox (
                 task_id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL,
@@ -1763,7 +1769,7 @@ def test_recovery_completes_swap_after_both_replacements(tmp_path, monkeypatch):
     assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()
 
 
-def test_paired_backup_supports_rollback_journals(tmp_path, monkeypatch):
+def test_paired_backup_refuses_rollback_journals(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
     inbox_path = tmp_path / "inbox.db"
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
@@ -1772,13 +1778,13 @@ def test_paired_backup_supports_rollback_journals(tmp_path, monkeypatch):
             inbox.enqueue(1, "codex", {"body": "snapshot"})
         with closing(sqlite3.connect(inbox_path)) as conn:
             assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
-        backup = backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
-        validate_paired_backup(backup)
-        with closing(sqlite3.connect(backup / "events.db.bak")) as events:
-            assert events.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
-        with closing(sqlite3.connect(backup / "inbox.db.bak")) as inbox:
-            assert inbox.execute("SELECT COUNT(*) FROM task_inbox").fetchone()[0] == 1
+        with pytest.raises(ValueError, match="requires WAL"):
+            backup_paired_databases(store.db_path, inbox_path, tmp_path / "backup")
+        assert not (tmp_path / "backup").exists()
         assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        assert store._conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+        with closing(sqlite3.connect(inbox_path)) as inbox:
+            assert inbox.execute("SELECT COUNT(*) FROM task_inbox").fetchone()[0] == 1
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX advisory locks permit SQLite data in the lock inode")

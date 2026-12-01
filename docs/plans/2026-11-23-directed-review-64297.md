@@ -1384,3 +1384,101 @@ Ordinal 37, Ordinal 13 Option 1, Windows paired restore/recovery ENOTSUP,
 WINDOWS RESTORE DURABILITY HOLD, RELEASE HOLD v0.29.0 and MERGE HOLD v0.30.0
 remain unchanged. No push, merge, tag, publication, release or live bus operation
 occurred.
+
+## Python src review continuation, 2026-12-01: backup staging and WAL policy
+
+Assigned source findings **16, 20 and 22** remain valid at historical base
+`7a9a0f2` and at this worker's starting commit `b7ad4b9`. Prior canonical
+installation in `a68b9f0` and terminal alias recovery in `f34785a` did not
+establish staging ownership: recovery still combined canonical and resolved
+alias names. The inherited locking-support edits are preserved.
+
+- **16, repaired:** the initial durable restore journal now contains
+  `staging_version: 1` and an exact `owned_staging` mapping for `events.db` and
+  `inbox.db`, before any staged database is created. Recovery accepts only the
+  canonical role layout in the locked workspace domain, rejects unknown or
+  partial versions, swapped/arbitrary/outside paths, aliased parents and unsafe
+  staging entries/sidecars, and retains journal/rollback evidence on refusal.
+  Cleanup never unions alias and canonical guesses. Legacy journals without
+  ownership metadata supply no staged cleanup paths; their unproven staging
+  files and sidecars are retained, while the existing verified database
+  rollback/recovery protocol remains available. Normal success, exception
+  cleanup and interrupted ROLLBACK_DURABLE recovery preserve unrelated alias
+  sentinels and clean only the recorded owned staging artifacts.
+- **20, repaired by explicit supported-workload restriction:** online
+  `backup_paired_databases` requires WAL for both live sources before either
+  writer reservation and again while both reservations protect the read
+  snapshot cut. DELETE/TRUNCATE/PERSIST and mixed pairs refuse without mode
+  conversion or snapshot publication. This avoids long-lived rollback readers
+  blocking live publisher commits during copy. A real paused WAL backup test
+  publishes with a 250 ms busy timeout while the copy remains paused for at
+  least another 350 ms, and verifies the snapshot excludes both the later event
+  and inbox delivery. No offline backup API was added.
+- **22, repaired:** sidecar-free live checkpoint probes query the actual mode
+  and apply the same `require_safe_sqlite` policy before `BEGIN EXCLUSIVE`.
+  Unsafe WAL refuses with and without sidecars; fixed-runtime, explicit
+  development override and clean DELETE controls retain their expected policy.
+  Refusal leaves database bytes and crash evidence intact.
+
+Added `tests/test_m1_src_backup.py` for these ownership, mode, concurrency and
+runtime-policy regressions. Existing `tests/test_task_backup.py` changes are
+limited to the explicit WAL backup restriction: rollback-support now asserts
+refusal, the raw DELETE reader restore test takes its snapshot in WAL before
+deliberately entering DELETE, and legacy-schema fixtures opt into WAL without
+migrating their schema. Their restore, issued-ID and immutable-audit assertions
+are unchanged. `docs/RESTORE_SAFETY.md` documents the supported online workload
+and conservative legacy staging retention.
+
+### Executed development checks
+
+All pytest commands ran in this worktree with `AGENTBUS_WORKSPACE`, `PYTHONPATH`,
+`POSTHOG_API_KEY` and `POSTHOG_PROJECT_API_KEY` unset and
+`LD_LIBRARY_PATH=/tmp/agentbus-64315-sqlite3513`; init verified SQLite **3.51.3**.
+
+- Existing baseline `.venv/bin/python -m pytest -q tests/test_task_backup.py
+  tests/test_windows_restore_gate.py`: **118 passed, 2 skipped, 3 subtests
+  passed in 88.51s**, exit 0.
+- Test-first `.venv/bin/python -m pytest -q tests/test_m1_src_backup.py`:
+  **18 failed, 5 passed in 16.02s**, exit 1. Failures demonstrated missing
+  initial ownership metadata, deletion of unknown alias staging, acceptance
+  of invalid ownership paths and rollback-mode snapshots, and the clean-WAL
+  runtime bypass. The paused WAL and existing policy controls already passed.
+- After the initial repair, that new module: **23 passed in 11.34s**, exit 0.
+- Expanded backup/restore selection before adapting three WAL-only fixtures:
+  **3 failed, 421 passed, 2 skipped, 3 subtests passed in 215.37s**, exit 1.
+  All three failures were snapshot setup in DELETE, not restore invariant
+  failures. The narrowed WAL fixture rerun then returned **3 passed in 11.88s**,
+  exit 0.
+- Final `.venv/bin/python -m pytest -q -ra tests/test_m1_src_backup.py
+  tests/test_task_backup.py tests/test_restore_lock.py
+  tests/test_windows_restore_gate.py tests/test_sqlite_safety.py
+  tests/test_restore_completion_safety.py tests/test_restore_routing_review.py
+  tests/test_restore_timeout_mission.py`: **425 passed, 2 skipped, 3 subtests
+  passed in 215.41s**, exit 0. This includes all **28** new backup cases.
+  Cached Go 1.26.8 and `AGENTBUS_REQUIRE_GO_WORKER=1` were set, using the
+  manifest's isolated integration environment. The two skips are explicitly
+  native-Windows lock tests, not restore-refusal coverage.
+- Additional CLI/lifetime/required-worker selection in that same environment,
+  `.venv/bin/python -m pytest -q -ra tests/test_task_cli.py
+  tests/test_m1_src_source_lifetime.py
+  tests/test_durable_wakes.py::test_busy_runner_keeps_intermediate_arrivals
+  tests/test_durable_wakes.py::test_worker_crash_before_cursor_then_runner_restart`:
+  **89 passed in 33.73s**, exit 0. This exercises actual CLI restore/recovery,
+  physical-close source exclusion and the required Go-worker integration flows.
+- `/home/oni/.local/bin/ruff check src/agentbus/task_backup.py
+  tests/test_task_backup.py tests/test_m1_src_backup.py`: all checks passed,
+  exit 0. `git diff --check`: clean, exit 0.
+
+This is implementer development evidence, not independent QA or release
+certification. Native Windows execution is unavailable; native lock tests
+remain skipped and deterministic Windows restore/recovery ENOTSUP checks remain
+authoritative. Legacy unproven staging is deliberately retained for operator
+inspection, not silently deleted. The final milestone gate and broader release
+matrix remain the final handoff worker's and supervisor's separate assignments.
+No Go source changes, new persistence protocol, live bus operation, push, merge,
+tag, publication or release occurred.
+
+Ordinal 37, Ordinal 13 Option 1 physical-close exclusion, the intentional
+committed-delivery return contract, Windows paired restore/recovery ENOTSUP,
+WINDOWS RESTORE DURABILITY HOLD, RELEASE HOLD v0.29.0 and MERGE HOLD v0.30.0
+are unchanged.

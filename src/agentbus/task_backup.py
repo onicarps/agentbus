@@ -341,6 +341,8 @@ def _validate_restore_preflight(
 def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Path) -> Path:
     """Capture a consistent database pair, publishing the manifest last.
 
+    Both live sources must use WAL, so pinned copy readers cannot hold up
+    publisher commits. Rollback journals are refused, never converted.
     The resulting snapshot may contain pending outbox rows; these are safely
     retried by the idempotent router. Existing destinations are never replaced.
     """
@@ -376,8 +378,8 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
             for connection in (event_lock, inbox_lock):
                 mode = connection.execute("PRAGMA journal_mode").fetchone()[0].lower()
                 require_safe_sqlite(journal_mode=mode)
-                if mode not in {"wal", "delete", "truncate", "persist"}:
-                    raise ValueError(f"unsupported paired backup journal mode: {mode}")
+                if mode != "wal":
+                    raise ValueError(f"online paired backup requires WAL for both sources; found {mode}")
             event_lock.execute("BEGIN IMMEDIATE")
             try:
                 inbox_lock.execute("BEGIN IMMEDIATE")
@@ -385,8 +387,8 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
                     for reader in (event_reader, inbox_reader):
                         mode = reader.execute("PRAGMA journal_mode").fetchone()[0].lower()
                         require_safe_sqlite(journal_mode=mode)
-                        if mode not in {"wal", "delete", "truncate", "persist"}:
-                            raise ValueError(f"unsupported paired backup journal mode: {mode}")
+                        if mode != "wal":
+                            raise ValueError(f"online paired backup requires WAL for both sources; found {mode}")
                         reader.execute("BEGIN")
                         reader.execute("SELECT count(*) FROM sqlite_master").fetchone()
                 finally:
@@ -573,6 +575,8 @@ def _checkpoint_live_database(path: Path) -> None:
         # Probe real locks without converting that header to DELETE: preflight
         # and aborted staging must leave an already-standalone pair unchanged.
         with closing(_connect(path)) as conn:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+            require_safe_sqlite(journal_mode=mode)
             conn.execute("BEGIN EXCLUSIVE")
             try:
                 if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
@@ -585,8 +589,6 @@ def _checkpoint_live_database(path: Path) -> None:
         conn.execute("PRAGMA synchronous=EXTRA")
         mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
         if mode == "wal":
-            from agentbus.sqlite_safety import require_safe_sqlite
-
             require_safe_sqlite(journal_mode=mode)
             result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if result[0] != 0:
@@ -673,17 +675,19 @@ def _cleanup_restore_artifacts(
 
     The caller holds the exclusive lock and has verified the live pair.  The
     journal remains present if any cleanup operation fails, allowing a retry.
-    Staged file paths are supplied by the caller, not read from the journal.
+    Staged file paths are supplied by the caller after ownership validation.
+    Legacy recovery supplies none, retaining unproven staging artifacts.
     """
     state_dir = Path(state_dir)
     if journal.get("state") != "CLEANUP" or type(journal.get("keep_previous")) is not bool:
         raise ValueError("invalid terminal restore journal")
+    if "staging_version" in journal or "owned_staging" in journal:
+        if staged_files != _validated_restore_staging(state_dir, journal):
+            raise ValueError("restore staging ownership mismatch")
     # A prior journal replacement may be visible despite its directory sync
     # failing. Make CLEANUP durable before removing anything needed by rollback.
     _fsync_directory(state_dir)
-    for path in staged_files:
-        _remove_database_artifacts(path)
-        _fsync_directory(Path(path).parent)
+    _remove_restore_staging(staged_files)
     staging = state_dir / ".rollback.staging"
     rollback = state_dir / ".rollback"
     for path in (staging, *(() if journal["keep_previous"] else (rollback,))):
@@ -708,6 +712,7 @@ def _abort_early_restore(state_dir: Path, journal: dict, events: Path, inbox: Pa
     _check_standalone_database(events)
     _check_standalone_database(inbox)
     state_dir = Path(state_dir)
+    _remove_restore_staging(_validated_restore_staging(state_dir, journal))
     for path in (state_dir / ".rollback.staging", state_dir / ".rollback"):
         if path.is_symlink():
             raise ValueError(f"unexpected restore artifact symlink: {path}")
@@ -731,6 +736,58 @@ def _copy_restore_file(source: Path, target: Path) -> None:
 
 def _restore_paths(events: Path, inbox: Path) -> tuple[Path, Path]:
     return tuple(path.with_name(f".{path.name}.staged_rst") for path in (events, inbox))
+
+
+def _validate_staging_entries(staged: tuple[Path, ...]) -> None:
+    """Validate the entire cleanup set before removing any of its artifacts."""
+    for path in staged:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            candidate = Path(str(path) + suffix)
+            try:
+                info = candidate.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError(f"unsafe restore staging artifact: {candidate}")
+
+
+def _validated_restore_staging(state: Path, journal: dict) -> tuple[Path, ...]:
+    """Accept only versioned, exact role-bound paths in the locked domain.
+
+    Old journals did not distinguish canonical from alias-adjacent staging.
+    Neither layout can establish ownership after a crash, so retain both.
+    """
+    if "staging_version" not in journal and "owned_staging" not in journal:
+        return ()
+    if type(journal.get("staging_version")) is not int or journal["staging_version"] != 1:
+        raise ValueError("unsupported restore staging version")
+    owned = journal.get("owned_staging")
+    if not isinstance(owned, dict) or set(owned) != {"events.db", "inbox.db"}:
+        raise ValueError("invalid role-bound restore staging ownership")
+    inbox = Path(journal["inbox_path"])
+    if not inbox.is_absolute() or inbox.resolve() != inbox:
+        raise ValueError("restore staging requires a canonical inbox path")
+    canonical_events = state / "events.db"
+    staged = _restore_paths(canonical_events, inbox)
+    from agentbus.restore_lock import require_inbox_workspace
+
+    for role, path in zip(("events.db", "inbox.db"), staged, strict=True):
+        if owned[role] != str(path) or path.parent.resolve(strict=True) != path.parent:
+            raise ValueError("invalid restore staging path")
+        if not path.is_relative_to(state.parent) or path in (canonical_events, inbox):
+            raise ValueError("restore staging path outside allowed layout")
+        require_inbox_workspace(path, state.parent)
+    if staged[0] == staged[1]:
+        raise ValueError("restore staging roles coincide")
+    _validate_staging_entries(staged)
+    return staged
+
+
+def _remove_restore_staging(staged: tuple[Path, ...]) -> None:
+    _validate_staging_entries(staged)
+    for path in staged:
+        _remove_database_artifacts(path)
+        _fsync_directory(path.parent)
 
 
 def _preserve_live_event_state(live: Path, staged: Path) -> None:
@@ -1315,14 +1372,17 @@ def restore_paired_databases(
             if any(Path(str(path) + suffix).exists() or Path(str(path) + suffix).is_symlink()
                    for suffix in ("", "-wal", "-shm", "-journal")):
                 raise ValueError(f"restore staging file already exists: {path}")
-        owned_staging = staged
         for path in (events, inbox):
             _checkpoint_live_database(path)
         _validate_restore_inbox_mode(Path(snapshot_path).resolve(strict=True) / "inbox.db.bak", inbox)
         journal = {"state": "INITIALIZED", "inbox_path": str(inbox),
+                   "staging_version": 1,
+                   "owned_staging": dict(zip(("events.db", "inbox.db"), map(str, staged), strict=True)),
                    "keep_previous": keep_previous, "generation": manifest["snapshot_generation_id"],
                    "preserve_live_done": preserve_live_done, "allow_completed_replay": allow_completed_replay}
+        _validated_restore_staging(state, journal)
         _write_restore_journal(state, journal)
+        owned_staging = staged
         journal = _advance_restore_journal(state, journal, "ROLLBACK_STAGING")
         rollback = _stage_rollback_pair(state, events, inbox)
         journal = {**journal, "rollback_digests": {
@@ -1361,8 +1421,7 @@ def restore_paired_databases(
         return manifest["snapshot_generation_id"]
     finally:
         try:
-            for path in owned_staging:
-                _remove_database_artifacts(path)
+            _remove_restore_staging(owned_staging)
         finally:
             release_restore_lock(fd)
 
@@ -1490,8 +1549,10 @@ def recover_interrupted_restore(
             raise ValueError("inbox path mismatch with restore journal")
         if events == inbox:
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events and inbox paths coincide"])
-        # Earlier releases staged beside a resolved alias target.
-        staged = tuple(dict.fromkeys((*_restore_paths(canonical_events, inbox), *_restore_paths(events, inbox))))
+        try:
+            staged = _validated_restore_staging(state, journal)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            _mark_restore_corrupt(state, "invalid restore staging ownership", journal, [str(exc)])
         phase = journal["state"]
         if phase in ("INITIALIZED", "ROLLBACK_STAGING"):
             for live in (events, inbox):
