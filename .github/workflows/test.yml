@@ -63,9 +63,13 @@ jobs:
         env:
           AGENTBUS_INBOX_TEST_PYTHON: python
           AGENTBUS_ALLOW_UNSAFE_SQLITE: "1"
+          # CI uses SQLite 3.45; inbox backup tests exercise the WAL path.
+          AGENTBUS_SQLITE_JOURNAL: "WAL"
         run: cd go-core && go test -race ./...
 
       - name: Pytest
         env:
           AGENTBUS_ALLOW_UNSAFE_SQLITE: "1"
+          # Keep the durable-inbox suite on its required WAL path in CI.
+          AGENTBUS_SQLITE_JOURNAL: "WAL"
         run: python -m pytest tests/ -q --tb=short
