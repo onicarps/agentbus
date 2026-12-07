@@ -103,6 +103,11 @@ class _SourceConnection(sqlite3.Connection):
             return None
         return super().rollback()
 
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self._emulate_native_autocommit:
+            return False
+        return super().__exit__(exc_type, exc_value, traceback)
+
     def cursor(self, *args, **kwargs):
         with self._lifetime.mutex:
             cursor = super().cursor(*args, **kwargs)
@@ -119,6 +124,19 @@ class _SourceConnection(sqlite3.Connection):
 
     def executescript(self, *args, **kwargs):
         with self._lifetime.mutex:
+            if self._emulate_native_autocommit:
+                if kwargs or len(args) != 1:
+                    raise TypeError("executescript() takes exactly one argument")
+                cursor = self.cursor()
+                statement = ""
+                for character in args[0]:
+                    statement += character
+                    if sqlite3.complete_statement(statement):
+                        cursor.execute(statement)
+                        statement = ""
+                if statement.strip():
+                    cursor.execute(statement)
+                return cursor
             return self.cursor().executescript(*args, **kwargs)
 
     def blobopen(self, *args, **kwargs):

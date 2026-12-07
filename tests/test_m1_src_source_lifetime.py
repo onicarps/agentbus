@@ -183,6 +183,14 @@ def test_python311_autocommit_adapter_preserves_or_rejects_semantics(tmp_path, m
         connection.execute("INSERT INTO committed VALUES (2)")
         connection.commit()
         assert connection.in_transaction
+        connection.execute("ROLLBACK")
+        with connection:
+            connection.execute("BEGIN")
+            connection.execute("INSERT INTO committed VALUES (3)")
+        assert connection.in_transaction
+        connection.executescript("INSERT INTO committed VALUES (4);")
+        assert connection.in_transaction
+        connection.execute("ROLLBACK")
     with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as verify:
         assert verify.execute("SELECT value FROM committed ORDER BY value").fetchall() == [(1,)]
     with pytest.raises(TypeError, match="requires Python 3.12"):
