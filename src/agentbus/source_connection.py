@@ -46,9 +46,14 @@ class SourceLifetime:
             raise ValueError("events database must not be a symlink")
 
         # ``autocommit`` became a sqlite3.connect keyword in Python 3.12.
-        # Preserve the useful True mode on our supported Python 3.11 floor.
-        if sys.version_info < (3, 12) and kwargs.pop("autocommit", None) is True:
-            kwargs.setdefault("isolation_level", None)
+        # Emulate only its unambiguous True mode on our supported Python 3.11
+        # floor.  In particular, do not silently turn False into an unrelated
+        # legacy connection mode.
+        if sys.version_info < (3, 12) and "autocommit" in kwargs:
+            if kwargs["autocommit"] is not True:
+                raise TypeError("autocommit requires Python 3.12 or later")
+            kwargs.pop("autocommit")
+            kwargs["isolation_level"] = None
 
         def factory(*args, **options):
             # SQLite disposes failed native constructors itself. Once open,

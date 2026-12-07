@@ -171,6 +171,21 @@ def test_constructor_open_failure_releases_exclusion(tmp_path, managed):
     assert_released(tmp_path)
 
 
+def test_python311_autocommit_adapter_preserves_or_rejects_semantics(tmp_path, monkeypatch):
+    monkeypatch.setattr(source_connection.sys, "version_info", (3, 11, 9))
+    with closing(open_source_connection(
+        tmp_path, autocommit=True, isolation_level="DEFERRED"
+    )) as connection:
+        connection.execute("CREATE TABLE committed(value)")
+        connection.execute("INSERT INTO committed VALUES (1)")
+        assert not connection.in_transaction
+    with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as verify:
+        assert verify.execute("SELECT value FROM committed").fetchone() == (1,)
+    with pytest.raises(TypeError, match="requires Python 3.12"):
+        open_source_connection(tmp_path, autocommit=False, isolation_level=None)
+    assert_released(tmp_path)
+
+
 def test_setup_failure_and_failed_cleanup_cannot_unlock_live_sqlite(tmp_path, monkeypatch):
     retained = []
     close = source_connection._physical_close
