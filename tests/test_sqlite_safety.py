@@ -104,6 +104,21 @@ def test_unset_journal_defaults_to_delete_on_unsafe_runtime(tmp_path, monkeypatc
         store.close()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows defaults to MEMORY journal mode")
+def test_unsafe_runtime_opt_in_defaults_to_wal(tmp_path, monkeypatch):
+    """The explicit CI/development opt-in selects the WAL path it permits."""
+    from agentbus.store import EventStore
+
+    monkeypatch.setattr("agentbus.sqlite_safety.sqlite3.sqlite_version_info", (3, 50, 4))
+    monkeypatch.delenv("AGENTBUS_SQLITE_JOURNAL", raising=False)
+    monkeypatch.setenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", "1")
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        assert store._journal_mode == "WAL"
+    finally:
+        store.close()
+
+
 def test_existing_wal_switches_to_delete_on_unpatched_runtime(tmp_path, monkeypatch):
     from agentbus.store import EventStore
 

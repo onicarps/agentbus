@@ -221,7 +221,11 @@ class EventStore:
             journal = override
         elif windows:
             journal = "MEMORY"
-        elif sqlite_runtime_safe():
+        elif (
+            sqlite_runtime_safe()
+            or allow_unsafe_sqlite
+            or os.environ.get("AGENTBUS_ALLOW_UNSAFE_SQLITE") == "1"
+        ):
             journal = "WAL"
         else:
             journal = "DELETE"
