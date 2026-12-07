@@ -42,11 +42,11 @@ pipx install okf-agentbus
 # 1. Download install.sh pinned to release commit 0f6d389
 curl --proto '=https' --tlsv1.2 -LsSf https://raw.githubusercontent.com/onicarps/agentbus/0f6d389622a168b78eb3bdc3b02729c5bc4680aa/install.sh -o install.sh
 
-# 2. Verify script SHA-256 and run with release v0.28.0:
+# 2. Verify script SHA-256 and run with release v0.30.0:
 # On Linux:
-echo "03e64e9bb7e252c072ba77e0cc62324f3e3d34a9c4aaeb4886a0e897c80528b2  install.sh" | sha256sum --check && AGENTBUS_PACKAGE_NAME="okf-agentbus==0.28.0" bash install.sh
+echo "03e64e9bb7e252c072ba77e0cc62324f3e3d34a9c4aaeb4886a0e897c80528b2  install.sh" | sha256sum --check && AGENTBUS_PACKAGE_NAME="okf-agentbus==0.30.0" bash install.sh
 # On macOS:
-echo "03e64e9bb7e252c072ba77e0cc62324f3e3d34a9c4aaeb4886a0e897c80528b2  install.sh" | shasum -a 256 --check && AGENTBUS_PACKAGE_NAME="okf-agentbus==0.28.0" bash install.sh
+echo "03e64e9bb7e252c072ba77e0cc62324f3e3d34a9c4aaeb4886a0e897c80528b2  install.sh" | shasum -a 256 --check && AGENTBUS_PACKAGE_NAME="okf-agentbus==0.30.0" bash install.sh
 ```
 
 > **Supply-Chain Verification Note:** The SHA-256 checksum verifies the `install.sh` script itself. It does not verify downstream artifacts (such as the separately downloaded `uv` installer when `uv` is not already installed, or the fetched Python package wheels and their dependencies). For audited environments with strict verification policies, install pinned packages using your standard package manager, lockfiles, or internal artifact mirror.
@@ -436,60 +436,7 @@ releases these resources, but explicit close or a context manager is preferred.
 Experimental paired-restore completion policies and operator overrides are
 documented in [restore safety](docs/RESTORE_SAFETY.md).
 
-### Source connections, inspection and recovery
-
-Outbox capture and routing require a source connection that acquired shared
-restore exclusion **before** opening SQLite and retains it until physical close.
-Managed `EventStore` connections already do this. For lower-level integration
-against an initialized workspace, use the guarded opener, not `sqlite3.connect`:
-
-```python
-from contextlib import closing
-from agentbus.source_connection import open_source_connection
-from agentbus.task_outbox import install_capture, route_pending
-
-with closing(open_source_connection(workspace, autocommit=True)) as source:
-    install_capture(source, [("codex", "agy")], workspace=workspace)
-    route_pending(source, workspace / "inbox.db", workspace=workspace)
-```
-
-The opener does not initialize the event schema. Existing raw connections cannot
-be retroactively enrolled, and SQLite's transaction context manager does not
-close them. Close old handles and reopen through the supported API. A failed
-physical close retains restore exclusion until a successful retry or process
-exit; there is no deadline-based unlock.
-
-Workspace-bound read-only inbox inspection requires an initialized
-`.agentbus/restore.lock`; if absent, initialize the workspace through normal
-`agentbus init --workspace /path/to/project` setup before retrying. Inspection
-itself never creates the missing mutex. Standalone inbox inspection remains
-supported. Malformed workspace UUIDs produce an error without creating trust
-state. Offline UUID reconciliation uses
-`agentbus doctor --workspace /path/to/project --reconcile-workspace-id
---expected-legacy-id UUID --expected-signed-id UUID`, serializes with normal
-UUID opens and preserves the PostHog cursor. Retain a pending reconciliation
-journal and resolve its diagnostic rather than deleting it to bypass refusal.
-
-Online `backup_paired_databases` requires **both** the events DB and inbox DB to
-already use WAL on a supported SQLite runtime. DELETE/TRUNCATE/PERSIST and mixed
-pairs are refused, never silently converted. `AGENTBUS_SQLITE_JOURNAL=DELETE`
-can support ordinary event-store use on an unpatched runtime, but cannot make an
-online paired backup eligible. Provision or explicitly migrate both stores to
-WAL under your maintenance procedure first; the API adds no offline backup path.
-Paired restore remains offline, requires all existing handles closed, and is
-disabled on Windows. Recovery deletes only validated restore-owned staging;
-unproven legacy staging and crash evidence may require operator inspection.
-
-Runner retries with an unrecorded duplicate ACK and anonymous same-chain legacy
-budget counts refuse for explicit reconciliation, without changing accounting.
-Do not assign anonymous counts to an event or discard checkpoint/budget evidence
-to force a retry. Recorded events remain idempotent; empty/new-chain legacy
-accounting and ordinary constant-time recording remain supported.
-
-See the [26-finding development ledger](docs/plans/2026-11-23-directed-review-64297.md#python-src-review-final-development-handoff-2026-12-01)
-for dispositions, checks and limitations. These are scoped development checks,
-not release certification. WINDOWS RESTORE DURABILITY HOLD, RELEASE HOLD
-v0.29.0 and MERGE HOLD v0.30.0 remain in place.
+Low-level integration, workspace inspection, backup and restore are covered in [docs/RECOVERY.md](docs/RECOVERY.md).
 
 ### TypeScript / Node.js SDK
 
