@@ -434,6 +434,9 @@ def test_fresh_lease_uses_event_writer_policy(tmp_path, monkeypatch, safe, windo
     from agentbus import store as event_store
     monkeypatch.setattr(sqlite_safety, "sqlite_runtime_safe", lambda: safe)
     monkeypatch.setattr(event_store, "_sqlite_windows_defaults", lambda: windows)
+    # This test exercises automatic policy selection, not the explicit CI and
+    # development opt-in that permits WAL on an otherwise unsupported runtime.
+    monkeypatch.delenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", raising=False)
     monkeypatch.delenv("AGENTBUS_SQLITE_JOURNAL", raising=False)
     monkeypatch.delenv("AGENTBUS_SQLITE_BUSY_TIMEOUT", raising=False)
     with closing(leases.LeaseStore(tmp_path)) as store:
