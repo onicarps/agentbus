@@ -6,89 +6,53 @@
 [![npm](https://img.shields.io/npm/v/@agentbus/agentbus-client.svg)](https://www.npmjs.com/package/@agentbus/agentbus-client)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**A private, local walkie-talkie and dashboard for your AI coding assistants.**
+**Mission control for your AI coding agents.** Install it, type `agentbus`, and watch Codex, Claude Code, Cursor and the rest hand work to each other, live, in your terminal. Approve risky steps with one key.
 
-If you use AI coding tools like Cursor, Claude Code, VS Code, or custom scripts on the same project, you have likely run into the coordination problem:
-* **Overwritten code:** Two AI assistants edit the same file at the same time and erase each other's changes.
-* **Lost context:** A plan or decision stays trapped in one chat window, forcing you to copy and paste text back and forth.
-* **Risky actions:** An assistant prepares to run a database migration or delete files before you have had a chance to look it over.
-* **Heavy infrastructure:** Setting up cloud message brokers or Docker containers just to let local tools talk to each other is complicated, slow, and expensive.
+![AgentBus God View: live agent handoffs, payload detail and approve/reject controls](docs/img/agentbus-dashboard.jpg)
 
-**AgentBus solves this right inside your project folder.** It gives your AI tools a fast, private messaging channel backed by a single local database file (`.agentbus/events.db`), and gives you an interactive visual dashboard in your terminal to watch every handoff, track progress, and approve sensitive actions in real time.
-
-No cloud accounts. No subscriptions. No background servers required for local coordination.
+Everything runs locally: one SQLite file in your project (`.agentbus/events.db`). No cloud account, no Docker, no server to run.
 
 ---
 
-## Quickstart in 60 Seconds
-
-### 1. Install AgentBus
-
-Choose the method that works best for your system:
-
-#### Option A: Package Manager (Recommended)
+## Try it in 30 seconds
 
 ```bash
-# Using uv (fastest)
-uv tool install okf-agentbus
-
-# Using pipx
-pipx install okf-agentbus
-```
-
-#### Option B: Standalone Installer Script
-
-```bash
-# 1. Download install.sh pinned to release commit 0f6d389
-curl --proto '=https' --tlsv1.2 -LsSf https://raw.githubusercontent.com/onicarps/agentbus/0f6d389622a168b78eb3bdc3b02729c5bc4680aa/install.sh -o install.sh
-
-# 2. Verify script SHA-256 and run with release v0.30.0:
-# On Linux:
-echo "03e64e9bb7e252c072ba77e0cc62324f3e3d34a9c4aaeb4886a0e897c80528b2  install.sh" | sha256sum --check && AGENTBUS_PACKAGE_NAME="okf-agentbus==0.30.0" bash install.sh
-# On macOS:
-echo "03e64e9bb7e252c072ba77e0cc62324f3e3d34a9c4aaeb4886a0e897c80528b2  install.sh" | shasum -a 256 --check && AGENTBUS_PACKAGE_NAME="okf-agentbus==0.30.0" bash install.sh
-```
-
-> **Supply-Chain Verification Note:** The SHA-256 checksum verifies the `install.sh` script itself. It does not verify downstream artifacts (such as the separately downloaded `uv` installer when `uv` is not already installed, or the fetched Python package wheels and their dependencies). For audited environments with strict verification policies, install pinned packages using your standard package manager, lockfiles, or internal artifact mirror.
->
-> **Path Note:** The installer places the executable in `${XDG_BIN_HOME:-$HOME/.local/bin}` and updates your shell profile for new sessions. For your current terminal, make sure that directory is on your PATH (for example: `export PATH="${XDG_BIN_HOME:-$HOME/.local/bin}:$PATH"`).
-
-### 2. Connect Your Project (Terminal A)
-
-Go to your project directory and run the companion setup:
-
-```bash
+uv tool install okf-agentbus      # or: pipx install okf-agentbus
 cd ~/my-project
-
-# Run the setup assistant (finds installed tools and asks to connect them)
 agentbus
 ```
 
-Now open the visual dashboard:
+The first `agentbus` in a project asks three yes/no questions (project docs, approval gates, auto-connect your AI tools), sets everything up, and drops you straight into the live dashboard. Every run after that opens the dashboard right away.
 
-```bash
-agentbus monitor
-```
-
-You are now in the terminal dashboard:
-* **Live Feed:** Watch messages and tasks as they are sent between tools.
-* **Task History:** Inspect which agent started a task and who is continuing it.
-* **One-Key Approvals:** Press `a` to approve or `r` to reject actions waiting for human review.
-
-*(Note: In automated scripts or CI pipelines, running `agentbus` on a fresh project initializes it non-interactively with project-scoped tool discovery applied, or outputs JSON status if already set up. Automated setup only changes project files like `.cursor/mcp.json` or `.vscode/mcp.json`. Changes to global user files require the explicit flag `agentbus connect --apply --allow-user-scope`.)*
-
-### 3. Send Your First Message (Terminal B)
-
-Open a second terminal window in the same folder and publish a message:
+Now send a test handoff from a second terminal and watch it land:
 
 ```bash
 agentbus publish \
   --topic okf/handoff \
   --producer-id local-user \
-  --payload '{"from":"local-user","to":"reviewer","summary":"Built the auth endpoints. Ready for review."}'
+  --payload '{"from":"local-user","to":"reviewer","summary":"Auth endpoints done. Ready for review."}'
 ```
 
-Switch back to Terminal A: your message appears immediately on your dashboard screen.
+Restart your AI tools (Cursor, Claude Code, Codex...) so they pick up the `agentbus` MCP server and can publish too. Other install methods: see [Install options](#install-options).
+
+*(In scripts and CI, `agentbus` does not open a UI: it initializes a fresh project non-interactively with project-scoped tool discovery, or prints JSON status if already set up. Automated setup only changes project files like `.cursor/mcp.json` or `.vscode/mcp.json`. Changes to global user files require `agentbus connect --apply --allow-user-scope`.)*
+
+## What you see in the dashboard
+
+* **Live event stream:** every handoff, who sent it, who it is for.
+* **Payload detail:** select an event to read exactly what was handed over.
+* **Pending approvals:** press `a` to approve or `r` to reject.
+* **At a glance:** connected MCP configs, active producers and pending count.
+
+`agentbus monitor` opens the same dashboard explicitly.
+
+Here it is next to the agents it coordinates, in a real multi-agent session (Codex, Antigravity, factory, pi and a shell, with AgentBus top right):
+
+![AgentBus in a live multi-agent swarm session](docs/img/agentbus-in-use.jpg)
+
+## Why
+
+Several AI agents on one project overwrite each other's files, lose each other's context, and act before you have looked. AgentBus gives them one private channel you can watch and gate, without cloud brokers or containers.
 
 ---
 
@@ -117,23 +81,12 @@ Here is an everyday example of how AgentBus helps two different AI assistants wo
 3. **Codex CLI** polls the bus, sees the handoff assigned to it, and runs verification checks.
 4. **You** watch the entire conversation unfold on your terminal dashboard (`agentbus monitor`) without needing to switch windows or copy-paste prompts.
 
+
 ---
 
-## Five Core Capabilities
+## Features
 
-### 1. Live Visual Dashboard
-
-Instead of wondering what your AI assistants are doing across separate editor windows, run `agentbus monitor`. You get a clean, high-density live view of:
-* Active messages and task handoffs.
-* Task relationships (`trace_id`) showing which action triggered another.
-* Pending requests waiting for human approval.
-* Active file reservations.
-
-![AgentBus God View in a live multi-agent swarm session](docs/img/agentbus-in-use.jpg)
-
-*AgentBus God View (top right) in a live multi-agent swarm session.*
-
-### 2. File Reservations (Advisory Leases)
+### File Reservations (Advisory Leases)
 
 Prevent two AI assistants from editing the same file at the same time:
 
@@ -156,7 +109,7 @@ the result is `acquired: false` or `renewed: false` with `reason: "lease_expired
 not a newly usable capability. Retry acquisition and honor its returned expiry;
 a successful response does not pause the clock.
 
-### 3. Human Approval Gates
+### Human Approval Gates
 
 Hold high-risk actions (such as database migrations, deletions, or external deployments) until a human gives permission:
 
@@ -176,7 +129,7 @@ agentbus config set-intercept --topic okf/handoff --contains "MIGRATE" --ttl-min
 > **How Approvals Work:** Approval rules hold matching *events published to AgentBus*. They do not intercept arbitrary shell commands or out-of-band actions. Tools coordinate safety by publishing planned actions as bus events and waiting for human sign-off before proceeding.
 > **Reviewer Roles:** Approving or rejecting events requires a reviewer mapped to a role with `can_approve: true` in `.agentbus/roles.yaml` (such as the default `architect` role mapped to `agy`, or configuring a reviewer in `producers`). The initial setup configures the default user as an `engineer`, which cannot approve events without an authorized reviewer role.
 
-### 4. Automatic Project Documentation
+### Automatic Project Documentation
 
 Do not lose progress when an AI assistant's chat history clears. AgentBus can convert raw coordination messages into structured Markdown notes:
 
@@ -193,7 +146,7 @@ agentbus project-log
 
 This leaves your team with a durable, human-readable paper trail of what was built, why, and by whom.
 
-### 5. Verifiable Message History
+### Verifiable Message History
 
 Retained events are linked using a cryptographic SHA-256 hash chain (starting from the workspace genesis checkpoint or post-migration cutover boundary). You can check hash continuity across stored events at any time:
 
@@ -203,7 +156,32 @@ agentbus verify
 
 > **Integrity Scope Note:** `agentbus verify` checks internal hash continuity across retained events against the checkpoint stored in the database. Because pre-hash legacy rows serve as the initial unhashed checkpoint and a local writer could recompute the entire chain, detecting an externally recomputed database requires comparing the reported head hash against an external record (such as a git commit hash or external log).
 
+
 ---
+
+### Install options
+
+<details>
+<summary><b>Other ways to install</b></summary>
+
+**Standalone installer script**
+
+```bash
+# 1. Download install.sh pinned to release commit 0f6d389
+curl --proto '=https' --tlsv1.2 -LsSf https://raw.githubusercontent.com/onicarps/agentbus/0f6d389622a168b78eb3bdc3b02729c5bc4680aa/install.sh -o install.sh
+
+# 2. Verify script SHA-256 and run with release v0.30.0:
+# On Linux:
+echo "03e64e9bb7e252c072ba77e0cc62324f3e3d34a9c4aaeb4886a0e897c80528b2  install.sh" | sha256sum --check && AGENTBUS_PACKAGE_NAME="okf-agentbus==0.30.0" bash install.sh
+# On macOS:
+echo "03e64e9bb7e252c072ba77e0cc62324f3e3d34a9c4aaeb4886a0e897c80528b2  install.sh" | shasum -a 256 --check && AGENTBUS_PACKAGE_NAME="okf-agentbus==0.30.0" bash install.sh
+```
+
+> **Supply-Chain Verification Note:** The SHA-256 checksum verifies the `install.sh` script itself. It does not verify downstream artifacts (such as the separately downloaded `uv` installer when `uv` is not already installed, or the fetched Python package wheels and their dependencies). For audited environments with strict verification policies, install pinned packages using your standard package manager, lockfiles, or internal artifact mirror.
+>
+> **Path Note:** The installer places the executable in `${XDG_BIN_HOME:-$HOME/.local/bin}` and updates your shell profile for new sessions. For your current terminal, make sure that directory is on your PATH (for example: `export PATH="${XDG_BIN_HOME:-$HOME/.local/bin}:$PATH"`).
+
+</details>
 
 ## Connecting Your AI Tools (Model Context Protocol)
 
