@@ -129,6 +129,10 @@ Instead of wondering what your AI assistants are doing across separate editor wi
 * Pending requests waiting for human approval.
 * Active file reservations.
 
+![AgentBus God View in a live multi-agent swarm session](docs/img/agentbus-in-use.jpg)
+
+*AgentBus God View (top right) in a live multi-agent swarm session.*
+
 ### 2. File Reservations (Advisory Leases)
 
 Prevent two AI assistants from editing the same file at the same time:
