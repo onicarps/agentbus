@@ -46,24 +46,16 @@ class SourceLifetime:
             raise ValueError("events database must not be a symlink")
 
         # ``autocommit`` became a sqlite3.connect keyword in Python 3.12.
-        # Emulate only its unambiguous True mode on our supported Python 3.11
-        # floor.  In particular, do not silently turn False into an unrelated
-        # legacy connection mode.
+        # Do not emulate it on Python 3.11: exact native transaction and
+        # script semantics are not available through that runtime's public API.
         if sys.version_info < (3, 12) and "autocommit" in kwargs:
-            if kwargs["autocommit"] is not True:
-                raise TypeError("autocommit requires Python 3.12 or later")
-            kwargs.pop("autocommit")
-            kwargs["isolation_level"] = None
-            emulate_native_autocommit = True
-        else:
-            emulate_native_autocommit = False
+            raise TypeError("autocommit requires Python 3.12 or later")
 
         def factory(*args, **options):
             # SQLite disposes failed native constructors itself. Once open,
             # retain the connection for close-before-unlock on later failures.
             connection = _SourceConnection(*args, **options)
             connection._lifetime = self
-            connection._emulate_native_autocommit = emulate_native_autocommit
             self.connection = connection
             return connection
 
@@ -93,21 +85,6 @@ class SourceLifetime:
 
 
 class _SourceConnection(sqlite3.Connection):
-    def commit(self):
-        if self._emulate_native_autocommit:
-            return None
-        return super().commit()
-
-    def rollback(self):
-        if self._emulate_native_autocommit:
-            return None
-        return super().rollback()
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        if self._emulate_native_autocommit:
-            return False
-        return super().__exit__(exc_type, exc_value, traceback)
-
     def cursor(self, *args, **kwargs):
         with self._lifetime.mutex:
             cursor = super().cursor(*args, **kwargs)
@@ -124,19 +101,6 @@ class _SourceConnection(sqlite3.Connection):
 
     def executescript(self, *args, **kwargs):
         with self._lifetime.mutex:
-            if self._emulate_native_autocommit:
-                if kwargs or len(args) != 1:
-                    raise TypeError("executescript() takes exactly one argument")
-                cursor = self.cursor()
-                statement = ""
-                for character in args[0]:
-                    statement += character
-                    if sqlite3.complete_statement(statement):
-                        cursor.execute(statement)
-                        statement = ""
-                if statement.strip():
-                    cursor.execute(statement)
-                return cursor
             return self.cursor().executescript(*args, **kwargs)
 
     def blobopen(self, *args, **kwargs):

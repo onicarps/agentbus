@@ -123,7 +123,8 @@ def test_managed_and_guarded_connections_route_and_refuse_wrong_workspace(tmp_pa
             payload={"from": "agy", "to": "codex", "summary": "guarded routing"},
             skip_rbac=True, skip_intercept=True,
         )
-    with closing(open_source_connection(tmp_path, autocommit=True)) as guarded:
+    source_options = {"autocommit": True} if sys.version_info >= (3, 12) else {}
+    with closing(open_source_connection(tmp_path, **source_options)) as guarded:
         with pytest.raises(ValueError, match="selected workspace"):
             invoke(operation, guarded, foreign)
         install_capture(guarded, [("codex", "agy")])
@@ -173,26 +174,8 @@ def test_constructor_open_failure_releases_exclusion(tmp_path, managed):
 
 def test_python311_autocommit_adapter_preserves_or_rejects_semantics(tmp_path, monkeypatch):
     monkeypatch.setattr(source_connection.sys, "version_info", (3, 11, 9))
-    with closing(open_source_connection(
-        tmp_path, autocommit=True, isolation_level="DEFERRED"
-    )) as connection:
-        connection.execute("CREATE TABLE committed(value)")
-        connection.execute("INSERT INTO committed VALUES (1)")
-        assert not connection.in_transaction
-        connection.execute("BEGIN")
-        connection.execute("INSERT INTO committed VALUES (2)")
-        connection.commit()
-        assert connection.in_transaction
-        connection.execute("ROLLBACK")
-        with connection:
-            connection.execute("BEGIN")
-            connection.execute("INSERT INTO committed VALUES (3)")
-        assert connection.in_transaction
-        connection.executescript("INSERT INTO committed VALUES (4);")
-        assert connection.in_transaction
-        connection.execute("ROLLBACK")
-    with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as verify:
-        assert verify.execute("SELECT value FROM committed ORDER BY value").fetchall() == [(1,)]
+    with pytest.raises(TypeError, match="requires Python 3.12"):
+        open_source_connection(tmp_path, autocommit=True, isolation_level="DEFERRED")
     with pytest.raises(TypeError, match="requires Python 3.12"):
         open_source_connection(tmp_path, autocommit=False, isolation_level=None)
     assert_released(tmp_path)
