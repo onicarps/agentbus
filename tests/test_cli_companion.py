@@ -110,12 +110,17 @@ def test_bare_interactive_applies_prompted_options(
     monkeypatch.chdir(ws)
     monkeypatch.setenv("AGENTBUS_WORKSPACE", str(ws))
     monkeypatch.setattr("agentbus.cli._is_interactive_terminal", lambda: True)
+    launched: list[Path] = []
+    monkeypatch.setattr(
+        "agentbus.cli.run_monitor", lambda workspace, **kw: launched.append(workspace)
+    )
 
     result = CliRunner().invoke(main, [], input="y\ny\nn\n")
 
     assert result.exit_code == 0, result.output
     assert "AgentBus companion setup" in result.output
     assert "AgentBus is ready." in result.output
+    assert launched == [ws]
     assert (ws / ".agentbus" / "events.db").is_file()
     assert (ws / MANIFEST_PATH).is_file()
     assert json.loads(cursor_config.read_text(encoding="utf-8")) == {

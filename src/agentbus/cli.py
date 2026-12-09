@@ -473,6 +473,23 @@ def _run_companion(ctx: click.Context, *, quiet: bool) -> None:
                 f"{client['config_path']}"
             )
         click.echo("Next: agentbus up  (services) or agentbus monitor  (mission control)")
+        if interactive:
+            # First run ends in the dashboard: setup, then the God View.
+            try:
+                ctx.invoke(
+                    monitor,
+                    workspace=str(ws),
+                    topic=None,
+                    interval=0.5,
+                    once=False,
+                    plain=False,
+                    retention_days=30,
+                    tz=None,
+                )
+            except (click.exceptions.Exit, click.Abort, click.ClickException):
+                raise
+            except Exception as exc:  # noqa: BLE001 - setup already succeeded
+                click.echo(f"Mission-control monitor unavailable: {exc}", err=True)
 
 
 @click.group(invoke_without_command=True)
