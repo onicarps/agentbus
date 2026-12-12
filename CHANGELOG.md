@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.30.1] - 2026-12-12
+
+### Fixed
+
+- Preserve Python 3.12-compatible autocommit behavior on Python 3.11, including
+  script execution and intermediate result handling.
+- Resolve the JavaScript client's `cross-spawn` security advisory.
+
+### Changed
+
+- Open the local dashboard after first-run companion setup and refresh the
+  installation and usage documentation.
+
 ## [0.30.0] - 2026-11-13
 
 ### Added
