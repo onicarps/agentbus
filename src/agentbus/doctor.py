@@ -647,6 +647,50 @@ def check_runtime_consistency(workspace: Path) -> DiagnosticCheck:
     )
 
 
+def check_task_inbox(workspace: Path) -> DiagnosticCheck:
+    """Inspect configured capture and the default inbox without creating either."""
+    source = workspace / ".agentbus" / "events.db"
+    inbox = workspace / ".agentbus" / "task_inbox.db"
+    details: dict[str, Any] = {"capture": False, "inbox": inbox.exists()}
+    try:
+        if source.exists():
+            with closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
+                objects = {(row[0], row[1]) for row in conn.execute(
+                    "SELECT type,name FROM sqlite_master WHERE type IN ('table','trigger')"
+                )}
+                capture_tables = {"inbox_capture_meta", "inbox_capture_routes", "inbox_outbox"}
+                present = {name for kind, name in objects if kind == "table"} & capture_tables
+                if present:
+                    details["capture"] = True
+                    required = {("table", name) for name in capture_tables} | {
+                        ("trigger", name) for name in (
+                            "inbox_capture_insert", "inbox_capture_approval", "inbox_capture_retain")
+                    }
+                    if not required <= objects:
+                        raise ValueError("capture schema or triggers are incomplete")
+                    versions = conn.execute("SELECT singleton,version FROM inbox_capture_meta").fetchall()
+                    if versions != [(1, 2)]:
+                        raise ValueError("capture metadata is missing or unsupported")
+                    details["routes"] = conn.execute("SELECT count(*) FROM inbox_capture_routes").fetchone()[0]
+                    if not details["routes"]:
+                        raise ValueError("capture has no routes")
+        if details["capture"] and not inbox.is_file():
+            return DiagnosticCheck("task_inbox", "WARN", "capture is configured but the default inbox is missing; verify any custom inbox path", details)
+        if inbox.exists():
+            if inbox.is_symlink() or not inbox.is_file() or inbox.stat().st_nlink != 1:
+                raise ValueError("inbox is not a regular unlinked database")
+            with closing(sqlite3.connect(f"{inbox.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
+                integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                details.update(integrity=integrity, inbox_version=version)
+                if integrity != ["ok"] or version != 5 or not {"task_inbox", "task_audit"} <= tables:
+                    raise ValueError("inbox integrity or schema check failed")
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        return DiagnosticCheck("task_inbox", "FAIL", str(exc), details)
+    return DiagnosticCheck("task_inbox", "OK", "inbox and capture inspected" if details["capture"] or details["inbox"] else "inbox not configured", details)
+
+
 def run_doctor(workspace: Path) -> DoctorReport:
     checks = [
         check_workspace(workspace), check_sqlite_runtime(workspace), check_database(workspace), check_rbac(workspace),
@@ -654,7 +698,7 @@ def run_doctor(workspace: Path) -> DoctorReport:
         check_schema_registry(workspace), check_go_binaries(), check_process_state(workspace),
         check_optional_extras(workspace), check_runtime_consistency(workspace),
         check_hitl_reviewers(workspace),
-        check_disk(workspace), check_isolated_publish_poll(), check_mcp_stdio(), check_versions(),
+        check_disk(workspace), check_task_inbox(workspace), check_isolated_publish_poll(), check_mcp_stdio(), check_versions(),
     ]
     overall = "FAIL" if any(c.status == "FAIL" for c in checks) else "WARN" if any(c.status == "WARN" for c in checks) else "OK"
     return DoctorReport(str(workspace.resolve()), overall, checks)

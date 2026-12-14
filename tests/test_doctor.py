@@ -16,6 +16,7 @@ from agentbus.doctor import (
     check_rbac,
     check_schema_registry,
     check_workspace,
+    check_task_inbox,
 )
 from agentbus.rbac import ensure_default_roles
 from agentbus.identity import bootstrap_workspace_identity, enroll_identity
@@ -42,6 +43,28 @@ def test_database_missing_is_honest_warning(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     assert check_database(workspace).status == "WARN"
+
+
+def test_inbox_readiness_detects_incomplete_capture_and_corruption(tmp_path: Path) -> None:
+    import sqlite3
+
+    from agentbus.task_inbox import TaskInbox
+    from agentbus.task_outbox import install_capture
+
+    workspace = initialized_workspace(tmp_path)
+    assert check_task_inbox(workspace).status == "OK"
+    inbox_path = workspace / ".agentbus" / "task_inbox.db"
+    inbox = TaskInbox(inbox_path, workspace=workspace)
+    inbox.close()
+    store = EventStore(workspace)
+    try:
+        install_capture(store._conn, [("codex", "agy")], workspace=workspace)
+    finally:
+        store.close()
+    assert check_task_inbox(workspace).status == "OK"
+    with sqlite3.connect(workspace / ".agentbus" / "events.db") as conn:
+        conn.execute("DROP TRIGGER inbox_capture_insert")
+    assert check_task_inbox(workspace).status == "FAIL"
 
 
 def test_identity_diagnostics_are_honest_about_shared_uid(tmp_path: Path) -> None:
