@@ -664,10 +664,11 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
             cfg = load_runner_config(config_path)
             runner_configured = True
             configured = cfg.resolve(workspace, cfg.intake.inbox_path)
-            if not configured.resolve().is_relative_to(workspace.resolve()):
+            configured = configured.parent.resolve() / configured.name
+            if not configured.is_relative_to(workspace.resolve()):
                 raise ValueError("configured inbox must be inside workspace")
             inboxes.add(configured)
-        if not inboxes or inbox.exists():
+        if not inboxes or inbox.exists() or inbox.is_symlink():
             inboxes.add(inbox)
         details["inbox_paths"] = [str(path) for path in sorted(inboxes)]
         if source.exists():
@@ -692,7 +693,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                     if not details["routes"]:
                         raise ValueError("capture has no routes")
         for inbox in inboxes:
-            if not inbox.exists():
+            if not inbox.exists() and not inbox.is_symlink():
                 continue
             if inbox.is_symlink() or not inbox.is_file() or inbox.stat().st_nlink != 1:
                 raise ValueError("inbox is not a regular unlinked database")
@@ -705,6 +706,11 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 details.update(integrity=integrity, inbox_version=version)
                 if integrity != ["ok"] or version != 5 or not {"task_inbox", "task_audit"} <= tables:
                     raise ValueError("inbox integrity or schema check failed")
+                from agentbus.task_inbox import _AUDIT_COLUMNS, _CURRENT_TASK_COLUMNS
+                for table, required in (("task_inbox", _CURRENT_TASK_COLUMNS), ("task_audit", _AUDIT_COLUMNS)):
+                    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                    if not required <= columns:
+                        raise ValueError("incompatible inbox schema: required columns are missing")
         details["inbox"] = any(path.exists() for path in inboxes)
         if (details["capture"] or runner_configured) and any(not path.is_file() for path in inboxes):
             return DiagnosticCheck("task_inbox", "WARN", "a configured inbox is missing", details)

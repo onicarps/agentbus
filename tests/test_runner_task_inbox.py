@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 
@@ -131,6 +132,9 @@ def test_pruned_delivered_receipt_runs_locally(tmp_path, monkeypatch):
                                  skip_rbac=True, skip_intercept=True)
         route_pending(store._conn, tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path)
         store._conn.execute('DELETE FROM events WHERE event_id=?', (event.event_id,))
+        store._conn.commit()
+    with EventStore(tmp_path, auto_prune=False) as check_store:
+        assert check_store.get_event(event.event_id) is None
     monkeypatch.setattr(loop, 'process_envelope', lambda *a, **k: {'status': 'processed', 'ok': True})
     assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'processed'
 
@@ -169,6 +173,7 @@ def test_stale_fence_rejected(tmp_path, monkeypatch):
         run_once(tmp_path, config(tmp_path))
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_broker_mode(tmp_path, monkeypatch):
     ws, _, _ = _workspace(tmp_path)
     setup_task(ws, 'codex')
@@ -197,6 +202,7 @@ def test_broker_mode(tmp_path, monkeypatch):
         thread.join()
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_broker_pruned_delivered_receipt(tmp_path, monkeypatch):
     from agentbus.task_outbox import install_capture, route_pending
 
@@ -208,6 +214,9 @@ def test_broker_pruned_delivered_receipt(tmp_path, monkeypatch):
                                  skip_rbac=True, skip_intercept=True, signing_key_path=key)
         route_pending(store._conn, ws / '.agentbus/task_inbox.db', workspace=ws)
         store._conn.execute('DELETE FROM events WHERE event_id=?', (event.event_id,))
+        store._conn.commit()
+    with EventStore(ws, auto_prune=False) as check_store:
+        assert check_store.get_event(event.event_id) is None
     app = BrokerApplication(ws, inbox_path=ws / '.agentbus/task_inbox.db')
     sockdir = tmp_path / 'socket'
     sockdir.mkdir(mode=0o700)
@@ -227,6 +236,7 @@ def test_broker_pruned_delivered_receipt(tmp_path, monkeypatch):
         thread.join()
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_broker_processes_signed_task_with_real_callbacks(tmp_path):
     from agentbus.identity import _active_key, load_trust_state
 
@@ -436,6 +446,7 @@ def test_captured_resume_routes_once_to_waiting_runner(tmp_path):
         assert inbox.claim(cfg.producer_id, 'owner', runner_id='runner-a') is not None
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_broker_ticks_expired_wait_and_delivers_resume(tmp_path):
     from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
     from test_broker import _peer
@@ -484,3 +495,50 @@ def test_deferred_claim_revokes_fence(tmp_path):
         assert next_claim.fence > claim.fence
         assert not inbox.defer_retry(claim)
         assert inbox.complete(next_claim)
+
+
+def test_lost_lease_before_suppress_ack_skips_budget(tmp_path, monkeypatch):
+    from agentbus.runner.budget import ChainBudget
+
+    event_id = setup_task(tmp_path)
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: TurnResult(ok=True, summary='NO-OP', suppress_ack=True))
+    orig_renew = TaskInbox.renew
+    calls = 0
+
+    def fail_on_ack_check(self, claim, **kwargs):
+        nonlocal calls
+        calls += 1
+        return False if calls >= 2 else orig_renew(self, claim, **kwargs)
+
+    monkeypatch.setattr(TaskInbox, 'renew', fail_on_ack_check)
+    with pytest.raises(RuntimeError, match='lease renewal lost'):
+        run_once(tmp_path, config(tmp_path))
+    budget = ChainBudget(loop.runner_state_path(tmp_path, 'test-runner-1'), 5, strict=True)
+    assert budget.remaining(f'event-{event_id}') == 5
+
+
+def test_pruned_checkpoint_resumes_with_matching_wake_digest(tmp_path):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_outbox import install_capture, route_pending
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('hermes', 'agy')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 idempotency_key='idem-123',
+                                 payload={'from': 'agy', 'to': 'hermes', 'summary': 'work'},
+                                 skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) == 1
+        with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+            claim = inbox.claim('hermes', 'worker')
+            assert claim is not None
+            live = loop.rehydrate_wake(tmp_path, store, loop.envelope_from_queue_record(json.loads(claim.envelope_json)),
+                                       allow_ineligible=True, observation=store.get_verified_event(event.event_id))
+            digest = loop._wake_digest(live)
+        store._conn.execute('DELETE FROM events WHERE event_id=?', (event.event_id,))
+        store._conn.commit()
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        retained = loop.envelope_from_queue_record(json.loads(claim.envelope_json))
+        retained.source = 'task_inbox'
+        assert loop._wake_digest(retained) == digest

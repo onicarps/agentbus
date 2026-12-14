@@ -2291,11 +2291,17 @@ def test_unstick_redrives_quarantined_task(tmp_path):
         with TaskInbox(path, workspace=tmp_path) as inbox:
             task_id = inbox._conn.execute("SELECT task_id FROM task_inbox").fetchone()[0]
             inbox._conn.execute("UPDATE task_inbox SET status='QUARANTINE'")
+            before_audit = inbox._conn.execute("SELECT count(*) FROM task_audit").fetchone()[0]
         result = CliRunner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(path),
                                           "unstick", str(task_id), "--actor", "operator", "--reason", "checked"])
         assert result.exit_code == 0, result.output
         with TaskInbox(path, workspace=tmp_path) as inbox:
             assert inbox.task_details(task_id)["status"] == "READY"
+            assert inbox._conn.execute("SELECT count(*) FROM task_audit").fetchone()[0] == before_audit + 1
+            audits = inbox._conn.execute("SELECT actor, detail_json FROM task_audit WHERE task_id=? AND operation='redrive'", (task_id,)).fetchall()
+            assert len(audits) == 1
+            assert audits[0]["actor"] == "operator"
+            assert json.loads(audits[0]["detail_json"])["reason"] == "checked"
 
 
 def test_default_router_preserves_explicit_task_clock(tmp_path):
@@ -2309,3 +2315,62 @@ def test_default_router_preserves_explicit_task_clock(tmp_path):
         with TaskInbox(path, workspace=tmp_path) as inbox:
             assert inbox.list_expired(now_ms=9) == []
             assert inbox.list_expired(now_ms=10) == [claim]
+
+
+def test_install_capture_validates_inbox_before_mutating_routes(tmp_path):
+    bad_inbox = tmp_path / "bad_inbox.db"
+    bad_inbox.write_text("not sqlite")
+    bad_inbox.chmod(0o600)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        with pytest.raises(Exception):
+            install_capture(store._conn, [("codex", "agy")], workspace=tmp_path, inbox_path=bad_inbox)
+        assert not store._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'"
+        ).fetchone()
+
+
+def test_resume_route_stays_pending_when_wait_load_fails(tmp_path):
+    inbox = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event, _ = store.publish(
+            topic="okf/handoff", producer_id="agy", schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": "resume", "resume": {"wait_id": "w_missing"}},
+            skip_rbac=True, skip_intercept=True,
+        )
+        assert route_pending(store._conn, inbox, workspace=tmp_path) == 0
+        assert store._conn.execute(
+            "SELECT state FROM inbox_outbox WHERE event_id=?", (event.event_id,)
+        ).fetchone()[0] == "PENDING"
+
+
+def test_redrive_refuses_terminal_source_timeout(tmp_path):
+    from agentbus import store as store_module
+    from datetime import datetime, timezone
+
+    class OldClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2000, 1, 1, tzinfo=timezone.utc)
+
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        orig = store_module.datetime
+        store_module.datetime = OldClock
+        try:
+            event, _ = store.publish(
+                topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                payload={"from": "agy", "to": "codex", "summary": "timed"},
+                sla_timeout_minutes=1, skip_rbac=True, skip_intercept=True,
+            )
+        finally:
+            store_module.datetime = orig
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            task_id = inbox.list_tasks()[0]["task_id"]
+            inbox._conn.execute("UPDATE task_inbox SET status='QUARANTINE' WHERE task_id=?", (task_id,))
+        assert store.expire_sla_breaches() == [event.event_id]
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            assert not inbox.redrive_quarantined(task_id, now_ms=2_000_000_000_000, actor="op", reason="retry")
+            assert inbox.task_details(task_id)["status"] == "QUARANTINE"

@@ -215,7 +215,7 @@ def test_inbox_excludes_legacy_runner_and_worker(tmp_path: Path):
     ab.mkdir()
     for name, mode in (("new", "task_inbox"), ("old", "wake_file")):
         (ab / f"{name}.yaml").write_text(yaml.safe_dump({
-            "runner_id": name, "producer_id": name, "accept_to": ["codex"],
+            "runner_id": name, "producer_id": "codex" if mode == "task_inbox" else name, "accept_to": ["codex"],
             "intake": {"mode": mode},
         }))
     (ab / "worker.yaml").write_text(yaml.safe_dump({"subscribe": [{"to": ["codex"]}]}))
@@ -225,6 +225,12 @@ def test_inbox_excludes_legacy_runner_and_worker(tmp_path: Path):
         _write_swarm(tmp_path, {"new": "agentbus run --config .agentbus/new.yaml", "old": command})
         with pytest.raises(ValueError, match="overlap.*codex"):
             load_swarm_config(tmp_path)
+    (ab / "new.yaml").write_text(yaml.safe_dump({
+        "runner_id": "new", "producer_id": "hermes", "accept_to": ["codex"],
+        "intake": {"mode": "task_inbox"},
+    }))
+    _write_swarm(tmp_path, {"new": "agentbus run --config .agentbus/new.yaml", "old": "agentbus run --config .agentbus/old.yaml"})
+    load_swarm_config(tmp_path)
 
 
 def test_inbox_exclusivity_skips_database_without_legacy(tmp_path: Path):
@@ -240,7 +246,7 @@ def test_inbox_exclusivity_uses_service_cwd_and_ignores_other_run_commands(tmp_p
     config_dir.mkdir()
     for name, mode in (("new", "task_inbox"), ("old", "wake_file")):
         (config_dir / f"{name}.yaml").write_text(yaml.safe_dump({
-            "runner_id": name, "producer_id": name, "accept_to": ["codex"],
+            "runner_id": name, "producer_id": "codex" if mode == "task_inbox" else name, "accept_to": ["codex"],
             "intake": {"mode": mode},
         }))
     _write_swarm(tmp_path, {
@@ -268,6 +274,23 @@ def test_capture_route_excludes_legacy_runner(tmp_path: Path):
     with sqlite3.connect(ab / "events.db") as connection:
         connection.execute("CREATE TABLE inbox_capture_routes (recipient TEXT, sender TEXT)")
         connection.execute("INSERT INTO inbox_capture_routes VALUES ('codex', 'agy')")
+    _write_swarm(tmp_path, {"old": "agentbus run --config .agentbus/old.yaml"})
+    with pytest.raises(ValueError, match="overlap.*codex"):
+        load_swarm_config(tmp_path)
+
+
+def test_outbox_delivered_excludes_legacy_runner(tmp_path: Path):
+    import sqlite3
+
+    ab = tmp_path / ".agentbus"
+    ab.mkdir()
+    (ab / "old.yaml").write_text(yaml.safe_dump({
+        "runner_id": "old", "producer_id": "old", "accept_to": ["codex"],
+        "intake": {"mode": "wake_file"},
+    }))
+    with sqlite3.connect(ab / "events.db") as connection:
+        connection.execute("CREATE TABLE inbox_outbox (event_id INTEGER, recipient TEXT, state TEXT)")
+        connection.execute("INSERT INTO inbox_outbox VALUES (1, 'codex', 'DELIVERED')")
     _write_swarm(tmp_path, {"old": "agentbus run --config .agentbus/old.yaml"})
     with pytest.raises(ValueError, match="overlap.*codex"):
         load_swarm_config(tmp_path)

@@ -282,12 +282,12 @@ def install_capture(
     from agentbus.restore_lock import event_store_initialization_lock
 
     with source_operation(connection, workspace) as selected, event_store_initialization_lock(selected):
-        _install_capture_locked(connection, items, replace_routes=replace_routes,
-                                max_pending=max_pending, max_pending_bytes=max_pending_bytes)
         path = inbox_path or selected / ".agentbus" / "task_inbox.db"
-        if path.exists():
+        if path.exists() or path.is_symlink():
             with TaskInbox(path, workspace=selected) as inbox:
                 _require_operational_inbox(inbox)
+        _install_capture_locked(connection, items, replace_routes=replace_routes,
+                                max_pending=max_pending, max_pending_bytes=max_pending_bytes)
 
 
 def _install_capture_locked(
@@ -488,11 +488,16 @@ def _install_capture_locked(
                      ELSE 'DIRECT' END
             FROM inbox_capture_routes r WHERE {eligibility}
             ON CONFLICT(event_id,recipient) DO NOTHING;"""
+        event_cols = {row[1] for row in connection.execute("PRAGMA table_info(events)")}
+        idempotency_expr = (
+            "COALESCE(NEW.scoped_idempotency_key,NEW.idempotency_key)"
+            if "scoped_idempotency_key" in event_cols else "NEW.idempotency_key"
+        )
         select = f"""INSERT INTO inbox_outbox(event_id,recipient,envelope_json)
             SELECT NEW.event_id, r.recipient,
                 json_object('event_id',NEW.event_id,'topic',NEW.topic,
                             'producer_id',NEW.producer_id,'timestamp',NEW.timestamp,
-                            'schema_version',NEW.schema_version,'idempotency_key',NEW.idempotency_key,'causation_id',NEW.causation_id,
+                            'schema_version',NEW.schema_version,'idempotency_key',{idempotency_expr},'causation_id',NEW.causation_id,
                             'trace_id',NEW.trace_id,'span_id',NEW.span_id,
                             'parent_span_id',NEW.parent_span_id,
                             'identity_envelope',CASE WHEN json_valid(NEW.identity_envelope) THEN json(NEW.identity_envelope) ELSE NULL END,

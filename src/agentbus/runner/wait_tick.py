@@ -104,8 +104,13 @@ def deliver_resume_intake(
         headers = {}
         if db_path.exists():
             with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as connection:
+                event_cols = {c[1] for c in connection.execute("PRAGMA table_info(events)")}
+                idemp_col = (
+                    "COALESCE(scoped_idempotency_key,idempotency_key)"
+                    if "scoped_idempotency_key" in event_cols else "idempotency_key"
+                )
                 row = connection.execute(
-                    "SELECT timestamp,producer_id,schema_version,idempotency_key,identity_envelope "
+                    f"SELECT timestamp,producer_id,schema_version,{idemp_col},identity_envelope "
                     "FROM events WHERE event_id=?", (resume_event_id,),
                 ).fetchone()
                 if row:

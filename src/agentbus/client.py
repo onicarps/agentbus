@@ -147,7 +147,7 @@ class BrokerTransport:
         return self.request("task_claim", body)
 
     def verify_inbox_receipt(self, event_id: int, recipient: str, envelope_json: str) -> bool:
-        result = self.request("verify_inbox_receipt", {"event_id": event_id, "envelope_json": envelope_json})
+        result = self.request("verify_inbox_receipt", {"event_id": event_id, "recipient": recipient, "envelope_json": envelope_json})
         if type(result) is not bool:
             raise BrokerTransportError("invalid_broker_receipt_result")
         return result

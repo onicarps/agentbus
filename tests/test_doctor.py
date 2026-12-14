@@ -229,3 +229,24 @@ def test_inbox_readiness_rejects_insecure_permissions(tmp_path: Path) -> None:
     assert '0600' in result.message
     path.chmod(0o600)
     assert check_task_inbox(workspace).status == 'OK'
+
+
+def test_inbox_readiness_rejects_dangling_symlink_and_missing_columns(tmp_path: Path) -> None:
+    import os
+    import sqlite3
+
+    workspace = initialized_workspace(tmp_path)
+    path = workspace / '.agentbus' / 'task_inbox.db'
+    if hasattr(os, 'symlink'):
+        path.symlink_to(workspace / '.agentbus' / 'missing.db')
+        result = check_task_inbox(workspace)
+        assert result.status == 'FAIL'
+        path.unlink()
+    with sqlite3.connect(path) as conn:
+        conn.execute('PRAGMA user_version=5')
+        conn.execute('CREATE TABLE task_inbox (task_id INTEGER PRIMARY KEY)')
+        conn.execute('CREATE TABLE task_audit (audit_id INTEGER PRIMARY KEY)')
+    path.chmod(0o600)
+    result = check_task_inbox(workspace)
+    assert result.status == 'FAIL'
+    assert 'required columns' in result.message

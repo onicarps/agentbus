@@ -1178,7 +1178,7 @@ def task_group(ctx: click.Context, inbox_path: Path | None, workspace: str | Non
         target = _task_workspace(workspace)
         if inbox_path is not None and not inbox_path.resolve().is_relative_to(target.resolve()):
             raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
-    ctx.obj = {"inbox_path": inbox_path, "workspace": target, "explicit_workspace": explicit_workspace}
+    ctx.obj = {"inbox_path": inbox_path, "workspace": target, "explicit_workspace": explicit_workspace, "workspace_arg": workspace}
 
 
 def _task_workspace(workspace: str | None) -> Path:
@@ -1217,13 +1217,15 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
     import re
     from datetime import datetime, timezone
 
+    import yaml
+
     from agentbus.source_connection import open_source_connection
     from agentbus.swarm import _pid_alive
     from agentbus.task_inbox import TaskInbox
     from agentbus.task_outbox import install_capture
 
     try:
-        workspace = ctx.obj["workspace"]
+        workspace = _task_child_workspace(ctx, None, inbox_path or ctx.obj["inbox_path"])
         if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value) for value in (recipient, sender)):
             raise ValueError("invalid route identifiers")
         if recipient.lower() in {"all", "swarm"}:
@@ -1237,7 +1239,10 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
         from agentbus.runner.loop import _done_path, _wake_file_path
 
         for config_path in (workspace / ".agentbus").glob("runner.*.yaml"):
-            cfg = load_runner_config(config_path)
+            try:
+                cfg = load_runner_config(config_path)
+            except (TypeError, yaml.YAMLError) as exc:
+                raise ValueError(f"invalid runner config {config_path}: {exc}") from exc
             if recipient not in cfg.accept_to or cfg.intake.mode != "wake_file":
                 continue
             if _wake_file_path(workspace, cfg).resolve() != wake.resolve():
@@ -1559,9 +1564,13 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str) -> N
         raise click.ClickException("actor and reason must not be blank")
     try:
         workspace = ctx.obj["workspace"]
-        with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
-            with source_operation(source, workspace):
-                source.execute("PRAGMA synchronous=EXTRA")
+        source_path = workspace / ".agentbus" / "events.db"
+        source_context = (contextlib.closing(open_source_connection(workspace, autocommit=True))
+                          if source_path.exists() else contextlib.nullcontext(None))
+        with source_context as source:
+            with source_operation(source, workspace) if source is not None else contextlib.nullcontext():
+                if source is not None:
+                    source.execute("PRAGMA synchronous=EXTRA")
                 with TaskInbox(ctx.obj["inbox_path"], workspace=workspace) as inbox:
                     row = inbox._conn.execute(
                         "SELECT event_id,recipient FROM task_inbox WHERE task_id=? "

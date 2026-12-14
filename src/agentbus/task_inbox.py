@@ -1196,6 +1196,12 @@ class TaskInbox(_TaskInspection):
 
         def operation() -> bool:
             now = self._check_clock(now_ms)
+            row = self._conn.execute("SELECT event_id,recipient FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
+            if row is None:
+                return False
+            terminal, deadline = self._source_expiry(row[0], row[1])
+            if terminal or (deadline is not None and deadline <= now / 86400000 + 2440587.5):
+                return False
             if self._has_restore_completions and self._conn.execute(
                 "SELECT 1 FROM task_inbox t JOIN task_restore_completions p "
                 "ON p.task_id=t.task_id OR (p.event_id=t.event_id AND p.recipient=t.recipient) "

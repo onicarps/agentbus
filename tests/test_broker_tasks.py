@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import sys
 import threading
 
 import pytest
@@ -11,6 +12,7 @@ from agentbus.task_inbox import TaskInbox
 from test_broker import _peer, _workspace
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_socket_task_lifecycle_and_isolation(tmp_path):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
@@ -64,6 +66,7 @@ def test_socket_task_lifecycle_and_isolation(tmp_path):
         thread.join()
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_binding_and_missing_inbox(tmp_path):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace)
@@ -77,6 +80,7 @@ def test_binding_and_missing_inbox(tmp_path):
         app.close()
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_runner_store_operations_over_socket(tmp_path, monkeypatch):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace)
@@ -104,6 +108,7 @@ def test_runner_store_operations_over_socket(tmp_path, monkeypatch):
         thread.join()
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 @pytest.mark.parametrize('operation', ['task_complete', 'task_renew', 'task_quarantine'])
 def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
     workspace, _, username = _workspace(tmp_path)
@@ -124,6 +129,7 @@ def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
         app.close()
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_revoked_claim_and_restart_refuse_capability(tmp_path, monkeypatch):
     from agentbus import task_inbox
 
@@ -163,3 +169,25 @@ def test_stale_quarantine_cannot_affect_reclaimed_task(tmp_path):
         assert not inbox.quarantine_claim(old, actor='worker', reason='stale claim')
         assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
         assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='quarantine'").fetchone()[0] == 0
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_verify_receipt_recipient_and_oversized_claim_guard(tmp_path, monkeypatch):
+    from agentbus.broker import server as broker_server
+
+    ws, _, username = _workspace(tmp_path)
+    app = BrokerApplication(ws, inbox_path=ws / '.agentbus' / 'tasks.db')
+    peer = _peer(username)
+    try:
+        with pytest.raises(Exception, match='task_recipient_not_authorized'):
+            app.handle(peer, 'verify_inbox_receipt', {'event_id': 1, 'recipient': 'agy', 'envelope_json': '{}'})
+        app.inbox.enqueue(1, 'codex', {'blob': 'x' * 1024})
+        monkeypatch.setattr(broker_server, 'encode_frame', lambda *a, **k: (_ for _ in ()).throw(
+            broker_server.BrokerProtocolError('invalid_broker_frame_size')
+        ))
+        with pytest.raises(broker_server.BrokerProtocolError, match='task_claim_frame_too_large'):
+            app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w'})
+        tasks = app.inbox.list_tasks()
+        assert tasks[0]['status'] == 'QUARANTINE'
+    finally:
+        app.close()

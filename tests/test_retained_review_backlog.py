@@ -196,15 +196,14 @@ def test_elapsed_sla_is_pinned_until_terminal_before_pruning(tmp_path, identity,
             store._conn.execute("UPDATE events SET sla_cleared=1 WHERE event_id=?", (event.event_id,))
             store._conn.commit()
         assert route_pending(store._conn, path, workspace=tmp_path) == 1
-        assert store.prune_expired() == 0
+        assert store.prune_expired() == (1 if cleared else 0)
         with TaskInbox(path, workspace=tmp_path) as inbox:
             claim = inbox.claim("codex", "worker")
             assert (claim is not None) == cleared
         if not cleared:
             assert store.get_event(event.event_id) is not None
             assert store.expire_sla_breaches() == [event.event_id]
-            route_pending(store._conn, path, workspace=tmp_path)
-            store.prune_expired()  # Reconcile the cancelled task before pruning.
+            store.prune_expired()  # Successful notice publication may prune first.
             assert store.get_event(event.event_id) is None
             assert store._conn.execute("SELECT status FROM inbox_outbox_terminal WHERE event_id=?", (event.event_id,)).fetchone()[0] == "TIMEOUT_FAILED"
 

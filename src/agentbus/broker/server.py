@@ -16,6 +16,7 @@ from typing import Any
 from agentbus.broker.protocol import (
     BrokerProtocolError,
     PROTOCOL_VERSION,
+    encode_frame,
     recv_frame,
     send_frame,
     validate_request,
@@ -171,7 +172,9 @@ class BrokerApplication:
                     "reason": verification.reason,
                 }
             if operation == "verify_inbox_receipt":
-                self._require_fields(body, {"event_id", "envelope_json"}, {"event_id", "envelope_json"})
+                self._require_fields(body, {"event_id", "recipient", "envelope_json"}, {"event_id", "recipient", "envelope_json"})
+                if body["recipient"] != producer:
+                    raise IdentityError("task_recipient_not_authorized")
                 if type(body["event_id"]) is not int or not isinstance(body["envelope_json"], str):
                     raise BrokerProtocolError("invalid_broker_operation_fields")
                 return self.store.verify_inbox_receipt(body["event_id"], producer, body["envelope_json"])
@@ -251,7 +254,22 @@ class BrokerApplication:
                 session = broker.open_session(principal)
                 self._task_sessions[principal] = session
             result = broker.claim(session, principal, body["worker_id"], lease_ms=body.get("lease_ms", 60_000), runner_id=body.get("runner_id"))
-            return asdict(result) if result is not None else None
+            if result is None:
+                return None
+            payload = asdict(result)
+            try:
+                encode_frame({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "request_id": "x" * 128,
+                    "ok": True,
+                    "result": payload,
+                })
+            except BrokerProtocolError as exc:
+                if str(exc) == "invalid_broker_frame_size":
+                    broker.quarantine(session, result, reason="task_claim response exceeds broker MAX_FRAME_BYTES")
+                    raise BrokerProtocolError("task_claim_frame_too_large") from exc
+                raise
+            return payload
         if operation in {"task_renew", "task_complete", "task_quarantine", "task_defer_retry"}:
             required = {"claim", "claim_token"}
             if operation == "task_renew":

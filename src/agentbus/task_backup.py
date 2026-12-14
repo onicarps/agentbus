@@ -1713,6 +1713,8 @@ def recover_interrupted_restore(
         if journal.get("operation") == "prune":
             try:
                 _fsync_directory(state)
+                for live in (events, inbox):
+                    _checkpoint_live_database(live)
                 _finish_prune(state, events, inbox, journal)
             except (ValueError, TypeError) as exc:
                 _mark_restore_corrupt(state, "invalid prune journal", journal, [str(exc)])

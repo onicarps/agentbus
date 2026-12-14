@@ -142,7 +142,10 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
             path = cwd.resolve() / path
         if is_runner:
             runner = load_runner_config(path)
-            (inbox if runner.intake.mode == "task_inbox" else legacy).update(runner.accept_to)
+            if runner.intake.mode == "task_inbox":
+                inbox.add(runner.producer_id)
+            else:
+                legacy.update(runner.accept_to)
         else:
             raw = yaml.safe_load(path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or not isinstance(raw.get("subscribe"), list):
@@ -159,7 +162,7 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone():
                 inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_capture_routes"))
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'").fetchone():
-                inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_outbox WHERE state='PENDING'"))
+                inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_outbox"))
     conflict = inbox & legacy
     if conflict:
         raise ValueError("inbox and legacy services overlap for recipient(s): " + ", ".join(sorted(conflict)))
