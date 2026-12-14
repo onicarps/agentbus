@@ -922,6 +922,26 @@ def test_capture_admission_rolls_back_source_event(tmp_path: Path, limits: dict)
         assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == before
 
 
+@pytest.mark.parametrize("limit_kind", ["count", "bytes"])
+def test_capture_admission_bounds_requeue_and_preserves_quarantine(tmp_path: Path, limit_kind: str) -> None:
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        first = publish(store, "first")
+        store._conn.execute("UPDATE inbox_outbox SET state='QUARANTINE' WHERE event_id=?", (first.event_id,))
+        store._conn.commit()
+        publish(store, "second")
+        pending_bytes = store._conn.execute(
+            "SELECT sum(length(CAST(envelope_json AS BLOB))) FROM inbox_outbox WHERE state='PENDING'"
+        ).fetchone()[0]
+        if limit_kind == "count":
+            store._conn.execute("UPDATE inbox_capture_limits SET max_pending=1")
+        else:
+            store._conn.execute("UPDATE inbox_capture_limits SET max_pending_bytes=?", (pending_bytes,))
+        with pytest.raises(sqlite3.IntegrityError, match="inbox outbox"):
+            store._conn.execute("UPDATE inbox_outbox SET state='PENDING' WHERE event_id=?", (first.event_id,))
+        assert store._conn.execute("SELECT state FROM inbox_outbox WHERE event_id=?", (first.event_id,)).fetchone()[0] == "QUARANTINE"
+
+
 def test_sender_payload_does_not_override_producer(tmp_path: Path) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     try:

@@ -377,6 +377,22 @@ def _install_capture_locked(
                     (SELECT max_pending_bytes FROM inbox_capture_limits WHERE singleton=1)
                 THEN RAISE(ABORT,'inbox outbox byte limit exceeded') END;
             END""")
+        connection.execute("DROP TRIGGER IF EXISTS inbox_capture_admission_update")
+        connection.execute("""CREATE TRIGGER inbox_capture_admission_update
+            AFTER UPDATE OF state,envelope_json ON inbox_outbox
+            WHEN NEW.state='PENDING' AND (OLD.state<>'PENDING' OR
+                 length(CAST(NEW.envelope_json AS BLOB)) > length(CAST(OLD.envelope_json AS BLOB)))
+            BEGIN
+            SELECT CASE WHEN (SELECT max_pending FROM inbox_capture_limits WHERE singleton=1) IS NOT NULL
+                AND (SELECT count(*) FROM inbox_outbox WHERE state='PENDING') >
+                    (SELECT max_pending FROM inbox_capture_limits WHERE singleton=1)
+                THEN RAISE(ABORT,'inbox outbox pending limit exceeded') END;
+            SELECT CASE WHEN (SELECT max_pending_bytes FROM inbox_capture_limits WHERE singleton=1) IS NOT NULL
+                AND (SELECT coalesce(sum(length(CAST(envelope_json AS BLOB))),0)
+                     FROM inbox_outbox WHERE state='PENDING') >
+                    (SELECT max_pending_bytes FROM inbox_capture_limits WHERE singleton=1)
+                THEN RAISE(ABORT,'inbox outbox byte limit exceeded') END;
+            END""")
         connection.execute("""CREATE INDEX IF NOT EXISTS inbox_outbox_pending
             ON inbox_outbox(event_id, recipient) WHERE state='PENDING'""")
         connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_backpressure (
