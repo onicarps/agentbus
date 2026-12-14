@@ -1085,11 +1085,35 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             if event is None:
                 if verification.reason != "event_not_found":
                     raise ValueError("inbox source event unavailable")
+                from agentbus.runner.wait_store import WaitStore, build_resume_payload
+                resume = candidate.payload.get("resume")
+                wait_id = resume.get("wait_id") if isinstance(resume, dict) else None
+                try:
+                    wait = WaitStore(root).load(wait_id) if isinstance(wait_id, str) else None
+                except ValueError:
+                    wait = None
+                try:
+                    resume_causation = int(wait.chain_key) if wait else None
+                except (TypeError, ValueError):
+                    resume_causation = wait.origin_event_id
+                direct_resume = bool(
+                    record.get("source") == "resume" and wait and wait.resume_published
+                    and wait.resume_event_id == candidate.event_id
+                    and wait.producer_id == cfg.producer_id
+                    and (wait.runner_id or wait.producer_id) == cfg.runner_id
+                    and wait.fulfilled_by is not None
+                    and record.get("topic") == "okf/handoff"
+                    and record.get("causation_id") == resume_causation
+                    and candidate.payload == build_resume_payload(
+                        wait, fulfilled_by=wait.fulfilled_by,
+                        status=wait.claim_resume_status, reason=wait.claim_reason,
+                    )
+                )
                 has_receipt = store.verify_inbox_receipt(candidate.event_id, cfg.producer_id, details["envelope_json"])
-                if not has_receipt:
+                if not has_receipt and not direct_resume:
                     raise ValueError("inbox delivery receipt unavailable")
                 from agentbus.identity import configured as identity_configured, verify_envelope
-                if identity_configured(root):
+                if identity_configured(root) and not direct_resume:
                     payload = record.get("payload")
                     if not isinstance(payload, dict):
                         raise ValueError("invalid retained payload")
@@ -1109,11 +1133,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     candidate.identity_verified = True
                     candidate.verification_reason = verified.reason
                 if record.get("source") == "resume" or isinstance(candidate.payload.get("resume"), dict):
-                    from agentbus.runner.wait_store import WaitStore
-                    resume = candidate.payload.get("resume")
-                    wait_id = resume.get("wait_id") if isinstance(resume, dict) else None
-                    wait = WaitStore(root).load(wait_id) if isinstance(wait_id, str) else None
-                    if not wait or not wait.resume_published or wait.resume_event_id != candidate.event_id or wait.producer_id != cfg.producer_id:
+                    if not wait or not wait.resume_published or wait.resume_event_id != candidate.event_id or wait.producer_id != cfg.producer_id or (wait.runner_id or wait.producer_id) != cfg.runner_id:
                         raise ValueError("resume publication unavailable")
                     candidate.source = "resume"
                 wake = candidate

@@ -337,6 +337,28 @@ def test_resume_delivery_to_configured_inbox_is_idempotent(tmp_path):
     assert not list(tmp_path.rglob('WAKE.*.json'))
 
 
+@pytest.mark.parametrize('tampered', [False, True])
+def test_pruned_direct_resume_requires_matching_wait(tmp_path, tampered):
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore, build_resume_payload
+    from agentbus.runner.wait_tick import deliver_resume_intake
+
+    cfg = config(tmp_path)
+    wait = WaitRegistration(
+        wait_id='wait-1', runner_id=cfg.runner_id, producer_id=cfg.producer_id,
+        chain_key='1', origin_event_id=1, suspended_at='', timeout_at='', reason='',
+        predicate=WaitPredicate(), status='fulfilled', fulfilled_by=2,
+        intake_hint=loop._intake_hint(cfg), claim_resume_status='ok', claim_reason='matched',
+        resume_event_id=123, resume_published=True, intake_delivered=True,
+    )
+    WaitStore(tmp_path).save(wait)
+    payload = build_resume_payload(wait, fulfilled_by=2, status='ok', reason='matched')
+    if tampered:
+        payload['resume']['reason'] = 'forged'
+    deliver_resume_intake(tmp_path, wait, resume_event_id=123, payload=payload, causation_id=1)
+    result = run_once(tmp_path, cfg)
+    assert result[0]['status'] == ('quarantined' if tampered else 'processed')
+
+
 def test_configured_inbox_symlink_is_rejected(tmp_path):
     setup_task(tmp_path)
     alias = tmp_path / '.agentbus' / 'alias.db'
