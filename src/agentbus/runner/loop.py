@@ -8,6 +8,8 @@ import logging
 import os
 import stat
 import time
+import threading
+import uuid
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -29,6 +31,7 @@ from agentbus.runner.config import (
 )
 from agentbus.runner.intake import (
     append_done_id,
+    envelope_from_queue_record,
     iter_queue_envelopes,
     load_done_ids,
     read_file_intake,
@@ -67,6 +70,11 @@ def _done_path(workspace: Path, cfg: RunnerConfig) -> Path:
     if intake.mode == "webhook_queue" and intake.runtime:
         return default_done_path(workspace, intake.runtime)
     return runner_done_path(workspace, cfg.runner_id)
+
+
+def _mark_done(cfg: RunnerConfig, path: Path, event_id: int) -> None:
+    if cfg.intake.mode != "task_inbox":
+        append_done_id(path, event_id)
 
 
 def _queue_path(workspace: Path, cfg: RunnerConfig) -> Path:
@@ -522,7 +530,7 @@ def process_envelope(
             return {"event_id": wake.event_id, "status": "sla_expired"}
     skip = should_skip(wake, cfg)
     if skip and completed is None:
-        append_done_id(done_path, wake.event_id)
+        _mark_done(cfg, done_path, wake.event_id)
         done.add(wake.event_id)
         log.info("skip event_id=%s reason=%s", wake.event_id, skip)
         return {"event_id": wake.event_id, "status": "skipped", "reason": skip}
@@ -716,7 +724,7 @@ def process_envelope(
                     pub.get("error"),
                 )
                 budget.record(chain, event_id=wake.event_id)
-                append_done_id(done_path, wake.event_id)
+                _mark_done(cfg, done_path, wake.event_id)
                 done.add(wake.event_id)
                 return {
                     "event_id": wake.event_id,
@@ -734,7 +742,7 @@ def process_envelope(
             duplicate = bool(pub.get("duplicate"))
             # Suspend turn counts as 1 (LLM already ran); idle wait = 0
             budget.record(chain, event_id=wake.event_id, duplicate_ack=duplicate)
-            append_done_id(done_path, wake.event_id)
+            _mark_done(cfg, done_path, wake.event_id)
             done.add(wake.event_id)
             return {
                 "event_id": wake.event_id,
@@ -757,7 +765,7 @@ def process_envelope(
     # TERMINAL_IDLE / NO-OP — mark done + budget but do not publish companion ACK.
     if result.suppress_ack:
         budget.record(chain, event_id=wake.event_id)
-        append_done_id(done_path, wake.event_id)
+        _mark_done(cfg, done_path, wake.event_id)
         done.add(wake.event_id)
         log.info(
             "circuit_break event_id=%s suppress_ack=1 summary=%s",
@@ -796,7 +804,7 @@ def process_envelope(
             pub.get("error"),
         )
         budget.record(chain, event_id=wake.event_id)
-        append_done_id(done_path, wake.event_id)
+        _mark_done(cfg, done_path, wake.event_id)
         done.add(wake.event_id)
         return {
             "event_id": wake.event_id,
@@ -816,7 +824,7 @@ def process_envelope(
     # Count every executed turn (success or error) toward chain budget.
     budget.record(chain, event_id=wake.event_id, duplicate_ack=duplicate)
 
-    append_done_id(done_path, wake.event_id)
+    _mark_done(cfg, done_path, wake.event_id)
     done.add(wake.event_id)
 
     return {
@@ -877,6 +885,8 @@ def run_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
 
 
 def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
+    if cfg.intake.mode == "task_inbox":
+        return _run_inbox_once(workspace, cfg)
     done_path = _done_path(workspace, cfg)
     # Both intake modes use the same durable ledger. A webhook queue must not
     # promote an unterminated append into a completed event ID.
@@ -973,6 +983,100 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
     finally:
         store.close()
     return results
+
+
+def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
+    from agentbus.client import BrokerTransport
+    from agentbus.task_inbox import TaskInbox
+
+    root = workspace.resolve()
+    path = (root / cfg.intake.inbox_path).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("intake.inbox_path must be confined to workspace")
+    lease = cfg.intake.lease_ms
+    interval = cfg.intake.renew_interval_ms
+    if type(lease) is not int or type(interval) is not int or lease <= 1 or not 0 < interval < lease:
+        raise ValueError("invalid inbox lease or renewal interval")
+    if cfg.producer_id not in cfg.accept_to:
+        raise ValueError("inbox recipient must be accepted by runner")
+    socket = cfg.intake.broker_socket
+    broker = BrokerTransport(root, root / socket) if socket else None
+    inbox = None if broker else TaskInbox(path, workspace=root)
+    try:
+        owner = f"{cfg.runner_id}:{uuid.uuid4().hex}"
+        claim = (broker.task_claim(cfg.producer_id, owner, lease_ms=lease) if broker
+                 else inbox.claim(cfg.producer_id, owner, lease_ms=lease))
+        if claim is None:
+            return []
+        details = claim["claim"] if broker else vars(claim)
+        stop = threading.Event()
+        lost = threading.Event()
+
+        def heartbeat() -> None:
+            other = None
+            try:
+                if not broker:
+                    other = TaskInbox(path, workspace=root)
+                while not stop.wait(interval / 1000):
+                    ok = (broker.task_renew(claim, lease_ms=lease) if broker
+                          else other.renew(claim, lease_ms=lease))
+                    if not ok:
+                        lost.set()
+                        return
+            except Exception:
+                log.exception("inbox lease renewal failed")
+                lost.set()
+            finally:
+                if other:
+                    other.close()
+
+        worker = threading.Thread(target=heartbeat, daemon=True)
+        worker.start()
+        result = None
+        error = None
+        try:
+            record = json.loads(details["envelope_json"])
+            if not isinstance(record, dict) or record.get("event_id") != details["event_id"]:
+                raise ValueError("invalid inbox envelope")
+            candidate = envelope_from_queue_record(record)
+            if candidate is None:
+                raise ValueError("invalid inbox event")
+            candidate.source = "task_inbox"
+            store = EventStore(root)
+            try:
+                event, _ = store.get_verified_event(candidate.event_id)
+                if event is None:
+                    raise ValueError("inbox source event unavailable")
+                wake = rehydrate_wake(root, store, candidate, allow_ineligible=True)
+                if wake is None or wake.to != cfg.producer_id:
+                    raise ValueError("inbox source event unauthorized")
+                budget = ChainBudget(runner_state_path(root, cfg.runner_id), cfg.budget.max_turns_per_chain)
+                result = process_envelope(root, cfg, wake, store=store, budget=budget,
+                                          done_path=Path(), done=set())
+            finally:
+                store.close()
+        except Exception as exc:
+            log.exception("inbox turn failed")
+            error = str(exc) or type(exc).__name__
+        finally:
+            stop.set()
+            worker.join(timeout=10)
+        if worker.is_alive() or lost.is_set():
+            raise RuntimeError("inbox lease renewal lost or did not stop; claim retained")
+        if error is None and result.get("status") in {"processed", "suspended", "skipped"} and result.get("ok", True) and not result.get("ack_spillover"):
+            ok = broker.task_complete(claim) if broker else inbox.complete(claim)
+            if not ok:
+                raise RuntimeError("inbox completion fence rejected")
+            return [result]
+        reason = (error or f"runner outcome: {result.get('status')}")[:500]
+        ok = (broker.task_quarantine(claim, reason=reason) if broker
+              else inbox.quarantine_claim(claim, actor=owner, reason=reason))
+        if not ok:
+            raise RuntimeError("inbox quarantine fence rejected")
+        return [{"event_id": details["event_id"], "status": "quarantined", "reason": reason}]
+    finally:
+        if inbox:
+            inbox.close()
 
 
 def run_loop(workspace: Path, cfg: RunnerConfig, *, once: bool = False) -> int:

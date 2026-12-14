@@ -37,6 +37,10 @@ class IntakeConfig:
     queue_path: str | None = None
     done_path: str | None = None
     wake_file: str | None = None
+    inbox_path: str = ".agentbus/task_inbox.db"
+    broker_socket: str | None = None
+    lease_ms: int = 60_000
+    renew_interval_ms: int = 20_000
 
 
 @dataclass
@@ -93,8 +97,8 @@ def load_runner_config(path: Path) -> RunnerConfig:
     if not isinstance(intake_raw, dict):
         raise ValueError("intake must be a mapping")
     mode = str(intake_raw.get("mode") or "").strip()
-    if mode not in {"webhook_queue", "wake_file"}:
-        raise ValueError("intake.mode must be webhook_queue or wake_file")
+    if mode not in {"webhook_queue", "wake_file", "task_inbox"}:
+        raise ValueError("intake.mode must be webhook_queue, wake_file or task_inbox")
     runtime = intake_raw.get("runtime")
     if isinstance(runtime, str):
         runtime = runtime.strip() or None
@@ -102,6 +106,11 @@ def load_runner_config(path: Path) -> RunnerConfig:
         runtime = validate_runtime(runtime)
     if mode == "webhook_queue" and not runtime and not intake_raw.get("queue_path"):
         raise ValueError("intake.runtime or intake.queue_path required for webhook_queue")
+
+    lease_ms = intake_raw.get("lease_ms", 60_000)
+    renew_ms = intake_raw.get("renew_interval_ms", max(1, lease_ms // 3) if type(lease_ms) is int else 0)
+    if type(lease_ms) is not int or type(renew_ms) is not int or lease_ms <= 1 or not 0 < renew_ms < lease_ms:
+        raise ValueError("invalid intake lease or renewal interval")
 
     adapter_raw = raw.get("adapter") or {}
     if not isinstance(adapter_raw, dict):
@@ -134,6 +143,10 @@ def load_runner_config(path: Path) -> RunnerConfig:
             queue_path=intake_raw.get("queue_path"),
             done_path=intake_raw.get("done_path"),
             wake_file=intake_raw.get("wake_file"),
+            inbox_path=intake_raw.get("inbox_path") or ".agentbus/task_inbox.db",
+            broker_socket=intake_raw.get("broker_socket"),
+            lease_ms=lease_ms,
+            renew_interval_ms=renew_ms,
         ),
         adapter=AdapterConfig(type=adapter_type, options=adapter_options),
         accept_to=[str(x) for x in accept_to],
