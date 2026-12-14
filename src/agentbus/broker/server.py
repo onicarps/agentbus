@@ -252,7 +252,7 @@ class BrokerApplication:
                 self._task_sessions[principal] = session
             result = broker.claim(session, principal, body["worker_id"], lease_ms=body.get("lease_ms", 60_000), runner_id=body.get("runner_id"))
             return asdict(result) if result is not None else None
-        if operation in {"task_renew", "task_complete", "task_quarantine"}:
+        if operation in {"task_renew", "task_complete", "task_quarantine", "task_defer_retry"}:
             required = {"claim", "claim_token"}
             if operation == "task_renew":
                 required.add("lease_ms")
@@ -268,7 +268,9 @@ class BrokerApplication:
                 session = self._task_sessions.get(principal, "")
                 if operation == "task_renew":
                     return broker.renew(session, capability, lease_ms=body["lease_ms"])
-                if operation == "task_complete":
+                if operation == "task_defer_retry":
+                    result = broker.defer_retry(session, capability)
+                elif operation == "task_complete":
                     result = broker.complete(session, capability)
                 else:
                     result = broker.quarantine(session, capability, reason=body["reason"])

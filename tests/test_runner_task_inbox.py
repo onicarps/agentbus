@@ -94,14 +94,18 @@ def test_error_quarantines(tmp_path, monkeypatch):
         inbox.close()
 
 
-def test_rehydrate_oserror_retains_claim(tmp_path, monkeypatch):
+def test_rehydrate_oserror_defers_claim(tmp_path, monkeypatch):
     setup_task(tmp_path)
     def unavailable(*args, **kwargs):
         raise OSError('temporary storage error')
     monkeypatch.setattr(loop, 'rehydrate_wake', unavailable)
-    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'retry_pending'
+    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'retry_deferred'
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
-        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
+        task = inbox.list_tasks()[0]
+        assert task['status'] == 'READY'
+        counters = inbox._conn.execute('SELECT consecutive_crashes,consecutive_unknown FROM task_inbox').fetchone()
+        assert tuple(counters) == (0, 0)
+        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='retry_deferred'").fetchone()[0] == 1
 
 
 def test_missing_source_without_receipt_is_quarantined(tmp_path):
@@ -285,14 +289,10 @@ def test_wait_registration_retry_uses_checkpoint(tmp_path, monkeypatch):
         raise OSError('temporary failure')
     monkeypatch.setattr(loop, 'register_wait_from_await_drop', unavailable)
     cfg = config(tmp_path, lease_ms=100, renew_interval_ms=20)
-    assert run_once(tmp_path, cfg)[0]['status'] == 'retry_pending'
+    assert run_once(tmp_path, cfg)[0]['status'] == 'retry_deferred'
     inbox = TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path)
     try:
-        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
-        time.sleep(.12)
-        now = int(time.time() * 1000)
-        claim = inbox.list_expired(now_ms=now)[0]
-        assert inbox.requeue_expired(claim, now_ms=now, actor='test')
+        assert inbox.list_tasks()[0]['status'] == 'READY'
     finally:
         inbox.close()
     monkeypatch.setattr(loop, 'register_wait_from_await_drop', register)
@@ -301,7 +301,7 @@ def test_wait_registration_retry_uses_checkpoint(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(('reason', 'expected'), [
-    ('broker_unavailable', 'retry_pending'),
+    ('broker_unavailable', 'retry_deferred'),
     ('invalid_broker_response', 'quarantined'),
 ])
 def test_broker_rehydration_errors_are_classified(tmp_path, monkeypatch, reason, expected):
@@ -313,7 +313,7 @@ def test_broker_rehydration_errors_are_classified(tmp_path, monkeypatch, reason,
     monkeypatch.setattr(loop, 'rehydrate_wake', broken)
     assert run_once(tmp_path, config(tmp_path))[0]['status'] == expected
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
-        assert inbox.list_tasks()[0]['status'] == ('CLAIMED' if expected == 'retry_pending' else 'QUARANTINE')
+        assert inbox.list_tasks()[0]['status'] == ('READY' if expected == 'retry_deferred' else 'QUARANTINE')
 
 
 def test_resume_delivery_to_configured_inbox_is_idempotent(tmp_path):
@@ -459,3 +459,28 @@ def test_broker_ticks_expired_wait_and_delivers_resume(tmp_path):
         assert app.inbox.claim('codex', 'owner', runner_id='runner-a') is not None
     finally:
         app.close()
+
+
+def test_retained_wake_digest_matches_live(tmp_path):
+    from agentbus.runner.intake import envelope_from_queue_record, rehydrate_wake
+
+    event_id = setup_task(tmp_path)
+    with EventStore(tmp_path) as store:
+        event, verification = store.get_verified_event(event_id)
+        record = event.to_dict()
+        candidate = envelope_from_queue_record(record)
+        candidate.source = "task_inbox"
+        live = rehydrate_wake(tmp_path, store, candidate, observation=(event, verification))
+        assert loop._wake_digest(live) == loop._wake_digest(candidate)
+
+
+def test_deferred_claim_revokes_fence(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        inbox.enqueue(1, "codex", {})
+        claim = inbox.claim("codex", "worker")
+        assert inbox.defer_retry(claim)
+        assert not inbox.complete(claim)
+        next_claim = inbox.claim("codex", "worker")
+        assert next_claim.fence > claim.fence
+        assert not inbox.defer_retry(claim)
+        assert inbox.complete(next_claim)

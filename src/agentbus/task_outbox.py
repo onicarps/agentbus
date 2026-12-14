@@ -492,7 +492,7 @@ def _install_capture_locked(
             SELECT NEW.event_id, r.recipient,
                 json_object('event_id',NEW.event_id,'topic',NEW.topic,
                             'producer_id',NEW.producer_id,'timestamp',NEW.timestamp,
-                            'schema_version',NEW.schema_version,'causation_id',NEW.causation_id,
+                            'schema_version',NEW.schema_version,'idempotency_key',NEW.idempotency_key,'causation_id',NEW.causation_id,
                             'trace_id',NEW.trace_id,'span_id',NEW.span_id,
                             'parent_span_id',NEW.parent_span_id,
                             'identity_envelope',CASE WHEN json_valid(NEW.identity_envelope) THEN json(NEW.identity_envelope) ELSE NULL END,
@@ -916,9 +916,11 @@ def _route_pending_locked(
                 if isinstance(wait_id, str) and wait_id:
                     try:
                         wait = WaitStore(workspace).load(wait_id)
-                    except ValueError:
-                        wait = None
-                    if wait and wait.producer_id == recipient:
+                    except (OSError, ValueError):
+                        continue
+                    if wait is None:
+                        continue
+                    if wait.producer_id == recipient:
                         target_runner = wait.runner_id or recipient
             try:
                 # The snapshot's SLA status may already be stale. Hold the

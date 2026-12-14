@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from datetime import datetime
@@ -91,18 +92,6 @@ def deliver_resume_intake(
     if mode == "task_inbox":
         from agentbus.task_inbox import TaskInbox
 
-        db_path = workspace / ".agentbus" / "events.db"
-        if db_path.exists():
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as connection:
-                has_outbox = connection.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'"
-                ).fetchone()
-                if has_outbox and connection.execute(
-                    "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=?",
-                    (resume_event_id, producer),
-                ).fetchone():
-                    return
-
         requested = Path(hint.get("inbox_path") or "")
         if not hint.get("inbox_path"):
             raise ValueError("intake path requires an explicit path or valid runtime")
@@ -111,7 +100,40 @@ def deliver_resume_intake(
         path = requested.parent.resolve() / requested.name
         if not path.is_relative_to(workspace.resolve()):
             raise ValueError("intake path escapes workspace without a safe default")
+        db_path = workspace / ".agentbus" / "events.db"
+        headers = {}
+        if db_path.exists():
+            with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as connection:
+                row = connection.execute(
+                    "SELECT timestamp,producer_id,schema_version,idempotency_key,identity_envelope "
+                    "FROM events WHERE event_id=?", (resume_event_id,),
+                ).fetchone()
+                if row:
+                    headers = dict(zip(("timestamp", "producer_id", "schema_version", "idempotency_key", "identity_envelope"), row))
+                    if headers["identity_envelope"] is not None:
+                        headers["identity_envelope"] = json.loads(headers["identity_envelope"])
+                has_outbox = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'"
+                ).fetchone()
+                if has_outbox:
+                    has_destinations = connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_destinations'"
+                    ).fetchone()
+                    if has_destinations:
+                        query = ("SELECT 1 FROM inbox_outbox o LEFT JOIN inbox_outbox_destinations d "
+                                 "USING(event_id,recipient) WHERE o.event_id=? AND o.recipient=? AND "
+                                 "((o.state='PENDING' AND (d.inbox_path IS NULL OR d.inbox_path=?)) "
+                                 "OR (o.state='DELIVERED' AND d.inbox_path=?))")
+                        owned = connection.execute(query, (resume_event_id, producer, str(path), str(path))).fetchone()
+                    else:
+                        owned = connection.execute(
+                            "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='PENDING'",
+                            (resume_event_id, producer),
+                        ).fetchone()
+                    if owned:
+                        return
         envelope = {
+            **headers,
             "event_id": resume_event_id,
             "topic": "okf/handoff",
             "causation_id": causation_id,

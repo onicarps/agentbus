@@ -334,7 +334,9 @@ def detect_suspend(
 
 def _event_headers(wake: WakeEnvelope) -> dict[str, Any]:
     event = wake.raw.get("event")
-    return event if wake.source.endswith(":store") and isinstance(event, dict) else {}
+    if isinstance(event, dict):
+        return event
+    return wake.raw if wake.source in {"task_inbox", "resume"} else {}
 
 
 def _wake_digest(wake: WakeEnvelope) -> str:
@@ -575,7 +577,7 @@ def process_envelope(
             store.expire_sla_breaches(_defer_notice_errors=True)
             return {"event_id": wake.event_id, "status": "sla_expired"}
         if lease_lost is not None and lease_lost.is_set():
-            raise RuntimeError("inbox lease lost before adapter execution")
+            raise _LeaseLostError("inbox lease lost before adapter execution")
         turn_started = time.perf_counter()
         try:
             adapter_options = dict(cfg.adapter.options)
@@ -781,6 +783,8 @@ def process_envelope(
     # v0.16.1 busy-wait circuit breaker: adapter/LLM signalled CHAIN_BREAK /
     # TERMINAL_IDLE / NO-OP — mark done + budget but do not publish companion ACK.
     if result.suppress_ack:
+        if lease_check is not None:
+            lease_check()
         budget.record(chain, event_id=wake.event_id)
         _mark_done(cfg, done_path, wake.event_id)
         done.add(wake.event_id)
@@ -1138,7 +1142,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     candidate.source = "resume"
                 wake = candidate
             else:
-                wake = rehydrate_wake(root, store, candidate, allow_ineligible=True)
+                wake = rehydrate_wake(root, store, candidate, allow_ineligible=True, observation=(event, verification))
             if wake is None or wake.to != cfg.producer_id:
                 raise ValueError("inbox source event unauthorized")
             budget = ChainBudget(runner_state_path(root, cfg.runner_id), cfg.budget.max_turns_per_chain, strict=True)
@@ -1148,6 +1152,20 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             ) / "turn.json"
             def check_lease():
                 if lost.is_set():
+                    raise _LeaseLostError("inbox lease lost")
+                try:
+                    valid = (broker.task_renew(claim, lease_ms=lease) if broker
+                             else inbox.renew(claim, lease_ms=lease))
+                except PermissionError as exc:
+                    lost.set()
+                    raise _LeaseLostError("inbox lease lost") from exc
+                except BrokerTransportError as exc:
+                    if str(exc) == "broker_unavailable":
+                        raise
+                    lost.set()
+                    raise _LeaseLostError("inbox lease lost") from exc
+                if not valid:
+                    lost.set()
                     raise _LeaseLostError("inbox lease lost")
 
             result = process_envelope(root, cfg, wake, store=store, budget=budget,
@@ -1174,9 +1192,17 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         if worker.is_alive() or lost.is_set():
             raise RuntimeError("inbox lease renewal lost or did not stop; claim retained")
         if retry:
-            # Keep the fenced claim for the existing expired-claim recovery.
-            # Its saved checkpoint makes the next delivery bookkeeping-only.
-            return [{"event_id": details["event_id"], "status": "retry_pending"}]
+            try:
+                released = broker.task_defer_retry(claim) if broker else inbox.defer_retry(claim)
+            except BrokerTransportError as exc:
+                if str(exc) != "broker_unavailable":
+                    raise
+                return [{"event_id": details["event_id"], "status": "retry_pending"}]
+            except OSError:
+                return [{"event_id": details["event_id"], "status": "retry_pending"}]
+            if not released:
+                raise _LeaseLostError("inbox retry fence rejected")
+            return [{"event_id": details["event_id"], "status": "retry_deferred"}]
         if error is None and result.get("status") in {"processed", "suspended", "skipped"} and result.get("ok", True) and not result.get("ack_spillover"):
             ok = broker.task_complete(claim) if broker else inbox.complete(claim)
             if not ok:

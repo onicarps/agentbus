@@ -155,6 +155,9 @@ class BrokerTransport:
     def task_renew(self, capability: dict, *, lease_ms: int) -> bool:
         return self.request("task_renew", {**capability, "lease_ms": lease_ms})
 
+    def task_defer_retry(self, capability: dict) -> bool:
+        return self.request("task_defer_retry", capability)
+
     def task_complete(self, capability: dict) -> bool:
         return self.request("task_complete", capability)
 

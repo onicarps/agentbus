@@ -276,6 +276,7 @@ def rehydrate_wake(
     candidate: WakeEnvelope,
     *,
     allow_ineligible: bool = False,
+    observation: tuple | None = None,
 ) -> WakeEnvelope | None:
     """Replace caller-controlled wake content with the persisted event.
 
@@ -285,7 +286,7 @@ def rehydrate_wake(
     """
     state = load_trust_state(workspace) if identity_configured(workspace) else None
     protected = state is not None and state.mode in {"protected", "strict"}
-    event, verification = store.get_verified_event(candidate.event_id)
+    event, verification = observation if observation is not None else store.get_verified_event(candidate.event_id)
     if event is None:
         if protected or candidate.source == "wake_mailbox":
             logging.getLogger("agentbus.runner").error(

@@ -128,6 +128,12 @@ class TaskBroker:
                 self._remove_claim(capability.claim_token)
         return result
 
+    def defer_retry(self, session: str, capability: BrokerClaim) -> bool:
+        claim = self._authorize(session, capability)
+        result = self._inbox.defer_retry(claim)
+        self._remove_claim(capability.claim_token)
+        return result
+
     def complete(self, session: str, capability: BrokerClaim) -> bool:
         claim = self._authorize(session, capability)
         result = self._inbox.complete(claim)
