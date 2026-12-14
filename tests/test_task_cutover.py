@@ -1,0 +1,46 @@
+import json
+import os
+from contextlib import closing
+
+from click.testing import CliRunner
+
+from agentbus.cli import main
+from agentbus.store import EventStore
+
+
+def test_cutover_checks_and_installs(tmp_path):
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        store.publish(topic="test", producer_id="agy", schema_version="1.0", payload={}, skip_rbac=True)
+    state = tmp_path / ".agentbus"
+    wake = state / "WAKE.codex.json"
+    done = state / "done.ids"
+    inbox = state / "task_inbox.db"
+    args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--done-file", str(done)]
+    runner = CliRunner()
+    wake.write_text(json.dumps({"event_id": 1}))
+    assert runner.invoke(main, args).exit_code != 0
+    done.write_text("1\n")
+    state_file = state / "swarm.state.json"
+    state_file.write_text(json.dumps({"services": {"runner": {"pid": os.getpid()}}}))
+    assert runner.invoke(main, args).exit_code != 0
+    state_file.unlink()
+    result = runner.invoke(main, args + ["--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["done_max"] == 1
+    assert not inbox.exists()
+    result = runner.invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["source_event_id"] == 1
+    import sqlite3
+    with closing(sqlite3.connect(inbox)) as db:
+        assert db.execute("SELECT recipient, sender, source_event_id, done_max FROM task_cutovers").fetchone() == ("codex", "agy", 1, 1)
+    second = args.copy()
+    second[second.index("codex")] = "factory"
+    second += ["--wake-file", str(state / "missing-wake")]
+    result = runner.invoke(main, second)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["routes"] == 2
+    directory = state / "WAKE.codex.json.d"
+    directory.mkdir()
+    (directory / "00000000000000000002.json").write_text('{"event_id":2}')
+    assert runner.invoke(main, args).exit_code != 0

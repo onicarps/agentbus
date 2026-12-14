@@ -1163,7 +1163,7 @@ _SQLITE_INTEGER_MAX = 2**63 - 1
 @click.pass_context
 def task_group(ctx: click.Context, inbox_path: Path | None, workspace: str | None) -> None:
     """Inspect an experimental local inbox by explicit path."""
-    if inbox_path is None and ctx.invoked_subcommand not in {"clock-recover", "backup", "restore", "capture-install", "capture-status"}:
+    if inbox_path is None and ctx.invoked_subcommand not in {"clock-recover", "backup", "restore", "capture-install", "capture-status", "cutover"}:
         raise click.UsageError("--inbox is required")
     explicit_workspace = ctx.get_parameter_source("workspace") in {
         click.core.ParameterSource.COMMANDLINE, click.core.ParameterSource.ENVIRONMENT,
@@ -1202,6 +1202,97 @@ def _task_child_workspace(ctx: click.Context, workspace: str | None, path: Path 
     if path is not None and not path.resolve().is_relative_to(target.resolve()):
         raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
     return target
+
+
+@task_group.command("cutover")
+@click.option("--recipient", required=True)
+@click.option("--sender", required=True)
+@click.option("--inbox", "inbox_path", type=click.Path(path_type=Path, dir_okay=False))
+@click.option("--wake-file", type=click.Path(path_type=Path, dir_okay=False))
+@click.option("--done-file", type=click.Path(path_type=Path, dir_okay=False))
+@click.option("--dry-run", is_flag=True)
+@click.pass_context
+def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_run):
+    """Prepare a cutover while all publishers and workers are stopped."""
+    import re
+    from datetime import datetime, timezone
+
+    from agentbus.source_connection import open_source_connection
+    from agentbus.swarm import _pid_alive
+    from agentbus.task_inbox import TaskInbox
+    from agentbus.task_outbox import install_capture
+
+    try:
+        workspace = ctx.obj["workspace"]
+        if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value) for value in (recipient, sender)):
+            raise ValueError("invalid route identifiers")
+        if recipient.lower() in {"all", "swarm"}:
+            raise ValueError("broadcast recipients are not supported")
+        path = inbox_path or ctx.obj["inbox_path"] or workspace / ".agentbus" / "task_inbox.db"
+        if not path.resolve().is_relative_to(workspace.resolve()):
+            raise ValueError("inbox path must be inside the selected workspace")
+        wake = wake_file or workspace / ".agentbus" / f"WAKE.{recipient}.json"
+        done_path = done_file or workspace / ".agentbus" / f"runner.{recipient}.done.ids"
+        state_path = workspace / ".agentbus" / "swarm.state.json"
+        if state_path.exists():
+            state = json.loads(state_path.read_text())
+            if not isinstance(state, dict) or not isinstance(state.get("services"), dict):
+                raise ValueError("invalid swarm state")
+            for record in state["services"].values():
+                if not isinstance(record, dict) or type(record.get("pid")) is not int or record["pid"] <= 0:
+                    raise ValueError("invalid swarm service record")
+                if _pid_alive(record["pid"]):
+                    raise ValueError("swarm has live services; stop all publishers and workers")
+        done = set()
+        if done_path.exists():
+            data = done_path.read_bytes()
+            if data and not data.endswith(b"\n"):
+                raise ValueError("incomplete done ledger")
+            for line in data.split(b"\n"):
+                if not line:
+                    continue
+                if not re.fullmatch(rb"[0-9]+\r?", line) or not 0 < int(line) <= 2**63 - 1:
+                    raise ValueError("invalid done ledger")
+                done.add(int(line))
+
+        def check_wake(entry):
+            if entry.is_symlink() or not entry.is_file():
+                raise ValueError(f"invalid wake entry: {entry}")
+            record = json.loads(entry.read_text())
+            event_id = record.get("event_id") if isinstance(record, dict) else None
+            if type(event_id) is not int or not 0 < event_id <= 2**63 - 1:
+                raise ValueError(f"invalid wake event: {entry}")
+            if event_id not in done:
+                raise ValueError(f"undrained wake event {event_id}")
+
+        for lane in (wake, Path(str(wake) + ".legacy")):
+            if lane.exists() or lane.is_symlink():
+                check_wake(lane)
+            directory = Path(str(lane) + ".d")
+            if directory.exists() or directory.is_symlink():
+                if directory.is_symlink() or not directory.is_dir():
+                    raise ValueError("invalid wake directory")
+                for entry in directory.iterdir():
+                    if entry.name != ".workspace":
+                        check_wake(entry)
+        db = workspace / ".agentbus" / "events.db"
+        if not db.is_file():
+            raise ValueError("source events database does not exist")
+        with contextlib.closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as source:
+            latest = source.execute("SELECT COALESCE(MAX(event_id),0) FROM events").fetchone()[0]
+            exists = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone()
+            routes = {tuple(row) for row in source.execute("SELECT recipient,sender FROM inbox_capture_routes")} if exists else set()
+        routes.add((recipient, sender))
+        timestamp = datetime.now(timezone.utc).isoformat()
+        if not dry_run:
+            with TaskInbox(path, workspace=workspace) as inbox:
+                inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_cutovers (recipient TEXT NOT NULL, sender TEXT NOT NULL, source_event_id INTEGER NOT NULL, done_max INTEGER NOT NULL, timestamp TEXT NOT NULL)")
+                inbox._conn.execute("INSERT INTO task_cutovers VALUES (?,?,?,?,?)", (recipient, sender, latest, max(done, default=0), timestamp))
+            with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
+                install_capture(source, sorted(routes), workspace=workspace, replace_routes=True)
+        click.echo(json.dumps({"recipient": recipient, "sender": sender, "source_event_id": latest, "done_max": max(done, default=0), "timestamp": timestamp, "routes": len(routes), "dry_run": dry_run}))
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        raise _task_error(exc) from exc
 
 
 @task_group.command("capture-install")
