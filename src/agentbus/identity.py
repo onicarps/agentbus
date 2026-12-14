@@ -1152,6 +1152,7 @@ def verify_envelope(
     expected_causation_id: int | None | object = _UNSET,
     expected_idempotency_key: str | None | object = _UNSET,
     expected_trace_id: str | None | object = _UNSET,
+    enforce_replay_window: bool = True,
 ) -> VerificationResult:
     try:
         state = load_trust_state(workspace, update_high_water=False)
@@ -1222,7 +1223,7 @@ def verify_envelope(
         except (KeyError, TypeError, ValueError) as exc:
             raise VerificationError("invalid_replay_window_seconds") from exc
         entry = _verification_key(state, producer, key_id, timestamp, now=now)
-        if abs((now - signed_at).total_seconds()) > replay_window:
+        if enforce_replay_window and abs((now - signed_at).total_seconds()) > replay_window:
             raise VerificationError("envelope_stale")
         signed_topic = str(unsigned.get("topic") or "")
         allowed_topics = entry.get("topics") or []

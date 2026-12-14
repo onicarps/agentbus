@@ -90,7 +90,14 @@ def deliver_resume_intake(
     if mode == "task_inbox":
         from agentbus.task_inbox import TaskInbox
 
-        path = _confine_to_workspace(workspace, hint.get("inbox_path"), None)
+        requested = Path(hint.get("inbox_path") or "")
+        if not hint.get("inbox_path"):
+            raise ValueError("intake path requires an explicit path or valid runtime")
+        if not requested.is_absolute():
+            requested = workspace.resolve() / requested
+        path = requested.parent.resolve() / requested.name
+        if not path.is_relative_to(workspace.resolve()):
+            raise ValueError("intake path escapes workspace without a safe default")
         envelope = {
             "event_id": resume_event_id,
             "topic": "okf/handoff",

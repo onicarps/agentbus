@@ -1085,7 +1085,8 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             if event is None:
                 if verification.reason != "event_not_found":
                     raise ValueError("inbox source event unavailable")
-                if not store.verify_inbox_receipt(candidate.event_id, cfg.producer_id, details["envelope_json"]):
+                has_receipt = store.verify_inbox_receipt(candidate.event_id, cfg.producer_id, details["envelope_json"])
+                if not has_receipt:
                     raise ValueError("inbox delivery receipt unavailable")
                 from agentbus.identity import configured as identity_configured, verify_envelope
                 if identity_configured(root):
@@ -1101,6 +1102,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                         expected_schema_version=record.get("schema_version"),
                         expected_causation_id=record.get("causation_id"),
                         expected_trace_id=record.get("trace_id"),
+                        enforce_replay_window=False,
                     )
                     if not verified.verified:
                         raise ValueError("retained inbox identity rejected")

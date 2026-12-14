@@ -105,6 +105,20 @@ def test_bootstrap_enroll_sign_and_verify(tmp_path: Path) -> None:
     assert envelope["signed"]["artifact_digests"][0]["size"] == "10"
 
 
+def test_historical_verification_still_checks_signature(tmp_path: Path) -> None:
+    _boot_and_enroll(tmp_path)
+    payload = {"from": "codex", "to": "factory", "summary": "old"}
+    timestamp = (datetime.now() - timedelta(days=30)).isoformat() + "Z"
+    envelope = sign_event_envelope(
+        tmp_path, topic="okf/handoff", producer_id="codex", schema_version="1.0",
+        payload=payload, timestamp=timestamp,
+    )
+    assert verify_envelope(tmp_path, envelope, stored_payload=payload).reason == "envelope_stale"
+    assert verify_envelope(tmp_path, envelope, stored_payload=payload, enforce_replay_window=False).verified
+    envelope["signed"]["payload"]["summary"] = "tampered"
+    assert not verify_envelope(tmp_path, envelope, stored_payload=payload, enforce_replay_window=False).verified
+
+
 def test_stream_action_can_be_signed_by_message_producer(tmp_path: Path) -> None:
     _boot_and_enroll(tmp_path)
     payload = {

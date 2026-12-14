@@ -344,6 +344,21 @@ def test_configured_inbox_symlink_is_rejected(tmp_path):
         run_once(tmp_path, cfg)
 
 
+def test_resume_delivery_rejects_final_symlink(tmp_path):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_tick import deliver_resume_intake
+
+    setup_task(tmp_path)
+    alias = tmp_path / '.agentbus' / 'alias.db'
+    alias.symlink_to('task_inbox.db')
+    wait = SimpleNamespace(intake_hint={'mode': 'task_inbox', 'inbox_path': str(alias)},
+                           producer_id='hermes')
+    with pytest.raises(ValueError, match='regular file'):
+        deliver_resume_intake(tmp_path, wait, resume_event_id=123,
+                              payload={'from': 'agentbus', 'to': 'hermes', 'summary': 'resume'},
+                              causation_id=1)
+
+
 def test_lease_lost_during_adapter_creation_never_starts_turn(tmp_path, monkeypatch):
     setup_task(tmp_path)
     started = []
