@@ -32,6 +32,9 @@ def test_socket_task_lifecycle_and_isolation(tmp_path):
             client.task_show(foreign_id)
         with pytest.raises(BrokerTransportError, match='task_recipient_not_authorized'):
             client.task_claim('agy', 'worker')
+        with pytest.raises(BrokerTransportError, match="inbox_identity_mismatch"):
+            client.task_claim("codex", "worker", expected_inbox=".agentbus/wrong.db")
+        assert len(client.task_list(status="READY")) == 2
         cap = client.task_claim('codex', 'worker')
         assert client.task_show(cap['claim']['task_id'])['recipient'] == 'codex'
         assert client.task_renew(cap, lease_ms=30000)

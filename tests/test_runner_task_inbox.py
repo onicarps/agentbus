@@ -286,3 +286,36 @@ def test_resume_delivery_to_configured_inbox_is_idempotent(tmp_path):
         assert tasks[0]['event_id'] == 123
         assert tasks[0]['status'] == 'READY'
     assert not list(tmp_path.rglob('WAKE.*.json'))
+
+
+def test_configured_inbox_symlink_is_rejected(tmp_path):
+    setup_task(tmp_path)
+    alias = tmp_path / '.agentbus' / 'alias.db'
+    alias.symlink_to('task_inbox.db')
+    cfg = config(tmp_path, inbox_path=str(alias))
+    with pytest.raises(ValueError, match='regular file'):
+        run_once(tmp_path, cfg)
+
+
+def test_lease_lost_during_adapter_creation_never_starts_turn(tmp_path, monkeypatch):
+    setup_task(tmp_path)
+    started = []
+    original_process = loop.process_envelope
+    original_adapter = loop.get_adapter
+
+    def process(*args, **kwargs):
+        lost = kwargs['lease_lost']
+        def adapter(*a, **kw):
+            result = original_adapter(*a, **kw)
+            lost.set()
+            return result
+        monkeypatch.setattr(loop, 'get_adapter', adapter)
+        return original_process(*args, **kwargs)
+
+    monkeypatch.setattr(loop, 'process_envelope', process)
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **kw: started.append(True))
+    with pytest.raises(RuntimeError, match='lease renewal lost'):
+        run_once(tmp_path, config(tmp_path))
+    assert not started
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'

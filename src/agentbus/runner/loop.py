@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from agentbus.resilience import publish_or_spill
 from agentbus.rbac import ForbiddenError
@@ -463,6 +463,10 @@ def _recover_archived_checkpoint(
         write_synced_json(checkpoint, matches[0])
 
 
+class _LeaseLostError(RuntimeError):
+    """A claimed inbox task is no longer owned by this runner."""
+
+
 def process_envelope(
     workspace: Path,
     cfg: RunnerConfig,
@@ -474,6 +478,7 @@ def process_envelope(
     done: set[int],
     resume_only: bool = False,
     lease_lost: threading.Event | None = None,
+    lease_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     if wake.event_id in done:
         return {"event_id": wake.event_id, "status": "already_done"}
@@ -583,7 +588,11 @@ def process_envelope(
                 workspace=workspace,
                 options=adapter_options,
             )
+            if lease_check is not None:
+                lease_check()
             result = adapter.start_turn(wake, budget_remaining=remaining)
+        except _LeaseLostError:
+            raise
         except Exception as exc:  # noqa: BLE001 — poison-pill path
             log.exception("adapter error event_id=%s", wake.event_id)
             result = TurnResult(
@@ -644,6 +653,8 @@ def process_envelope(
     if result.status == "suspended":
         # Register / load durable wait; never ERROR path.
         await_data = result.detail.get("await", {}) if isinstance(result.detail, dict) else {}
+        if lease_check is not None:
+            lease_check()
         try:
             wait = register_wait_from_await_drop(
                 workspace,
@@ -704,6 +715,8 @@ def process_envelope(
         if result.status == "suspended":
             # Persist the finalized suspended record (matches the published ACK).
             _write_run_log(workspace, cfg, wake, result)
+            if lease_check is not None:
+                lease_check()
             pub = publish_companion_ack(
                 store,
                 workspace=workspace,
@@ -787,6 +800,8 @@ def process_envelope(
             "circuit_break": True,
         }
 
+    if lease_check is not None:
+        lease_check()
     pub = publish_companion_ack(
         store,
         workspace=workspace,
@@ -905,9 +920,10 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
     try:
         if store._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone():
             recipients = {row[0] for row in store._conn.execute("SELECT DISTINCT recipient FROM inbox_capture_routes")}
-            conflict = recipients.intersection(cfg.accept_to)
-            if cfg.allow_broadcast and recipients:
-                conflict = recipients
+            if store._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'").fetchone():
+                # Delivered entries can still have active tasks and replayable wakes.
+                recipients.update(row[0] for row in store._conn.execute("SELECT DISTINCT recipient FROM inbox_outbox"))
+            conflict = recipients.intersection(set(cfg.accept_to) - BROADCAST_TO)
             if conflict:
                 raise ValueError(f"legacy runner conflicts with inbox capture for: {', '.join(sorted(conflict))}")
         pending = collect_pending(workspace, cfg, done, store)
@@ -999,8 +1015,8 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
 def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
     from agentbus.client import BrokerTransport
     root = workspace.resolve()
-    path = (root / cfg.intake.inbox_path).resolve()
-    if not path.is_relative_to(root):
+    path = root / cfg.intake.inbox_path
+    if not path.resolve().is_relative_to(root):
         raise ValueError("intake.inbox_path must be confined to workspace")
     lease = cfg.intake.lease_ms
     interval = cfg.intake.renew_interval_ms
@@ -1026,7 +1042,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
     inbox = None if broker else TaskInbox(path, workspace=root)
     try:
         owner = f"{cfg.runner_id}:{uuid.uuid4().hex}"
-        claim = (broker.task_claim(cfg.producer_id, owner, lease_ms=lease) if broker
+        claim = (broker.task_claim(cfg.producer_id, owner, lease_ms=lease, expected_inbox=str(path)) if broker
                  else inbox.claim(cfg.producer_id, owner, lease_ms=lease))
         if claim is None:
             return []
@@ -1073,14 +1089,20 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             wake = rehydrate_wake(root, store, candidate, allow_ineligible=True)
             if wake is None or wake.to != cfg.producer_id:
                 raise ValueError("inbox source event unauthorized")
-            budget = ChainBudget(runner_state_path(root, cfg.runner_id), cfg.budget.max_turns_per_chain)
+            budget = ChainBudget(runner_state_path(root, cfg.runner_id), cfg.budget.max_turns_per_chain, strict=True)
             checkpoint = runner_artifact_dir(
                 root, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
                 wake.event_id, fallback_runner_id=cfg.runner_id,
             ) / "turn.json"
+            def check_lease():
+                if lost.is_set():
+                    raise _LeaseLostError("inbox lease lost")
+
             result = process_envelope(root, cfg, wake, store=store, budget=budget,
                                       done_path=Path(), done=set(), resume_only=checkpoint.is_file(),
-                                      lease_lost=lost)
+                                      lease_lost=lost, lease_check=check_lease)
+        except _LeaseLostError:
+            lost.set()
         except BrokerTransportError as exc:
             if str(exc) == "broker_unavailable":
                 log.exception("inbox broker unavailable; claim retained")

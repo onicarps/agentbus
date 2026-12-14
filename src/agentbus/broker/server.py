@@ -224,7 +224,16 @@ class BrokerApplication:
                 raise IdentityError("task_recipient_not_authorized")
             return task
         if operation == "task_claim":
-            self._require_fields(body, {"recipient", "worker_id", "lease_ms"}, {"recipient", "worker_id"})
+            self._require_fields(body, {"recipient", "worker_id", "lease_ms", "expected_inbox"}, {"recipient", "worker_id"})
+            expected = body.get("expected_inbox")
+            if expected is not None:
+                if not isinstance(expected, str) or not expected:
+                    raise IdentityError("inbox_identity_mismatch")
+                expected_path = Path(expected)
+                if not expected_path.is_absolute():
+                    expected_path = self.workspace / expected_path
+                if expected_path.is_symlink() or expected_path.parent.resolve() / expected_path.name != self.inbox.path:
+                    raise IdentityError("inbox_identity_mismatch")
             if body["recipient"] != principal:
                 raise IdentityError("task_recipient_not_authorized")
             session = self._task_sessions.get(principal)
