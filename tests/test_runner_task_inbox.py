@@ -50,7 +50,14 @@ def test_direct_and_heartbeat(tmp_path, monkeypatch):
     cfg = config(tmp_path, lease_ms=1000, renew_interval_ms=30)
     original = loop.process_envelope
     def slow(*args, **kwargs):
-        time.sleep(.12)
+        deadline = time.monotonic() + 5
+        with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+            while time.monotonic() < deadline:
+                if inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='renew'").fetchone()[0]:
+                    break
+                time.sleep(.01)
+            else:
+                pytest.fail('renew audit row did not appear before deadline')
         return original(*args, **kwargs)
     monkeypatch.setattr(loop, 'process_envelope', slow)
     assert run_once(tmp_path, cfg)[0]['status'] == 'processed'

@@ -18,11 +18,15 @@ def test_cutover_checks_and_installs(tmp_path):
     args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--done-file", str(done)]
     runner = CliRunner()
     wake.write_text(json.dumps({"event_id": 1}))
-    assert runner.invoke(main, args).exit_code != 0
+    result = runner.invoke(main, args)
+    assert result.exit_code != 0
+    assert "undrained wake event 1" in result.output
     done.write_text("1\n")
     state_file = state / "swarm.state.json"
     state_file.write_text(json.dumps({"services": {"runner": {"pid": os.getpid()}}}))
-    assert runner.invoke(main, args).exit_code != 0
+    result = runner.invoke(main, args)
+    assert result.exit_code != 0
+    assert "swarm has live services; stop all publishers and workers" in result.output
     state_file.unlink()
     result = runner.invoke(main, args + ["--dry-run"])
     assert result.exit_code == 0, result.output
@@ -43,7 +47,9 @@ def test_cutover_checks_and_installs(tmp_path):
     directory = state / "WAKE.codex.json.d"
     directory.mkdir()
     (directory / "00000000000000000002.json").write_text('{"event_id":2}')
-    assert runner.invoke(main, args).exit_code != 0
+    result = runner.invoke(main, args)
+    assert result.exit_code != 0
+    assert "undrained wake event 2" in result.output
 
 
 def test_cutover_install_error_does_not_write_watermark(tmp_path, monkeypatch):

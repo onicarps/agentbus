@@ -47,6 +47,9 @@ def test_socket_task_lifecycle_and_isolation(tmp_path):
         with pytest.raises(BrokerTransportError, match='invalid_task_capability'):
             client.task_complete(cap)
         other = client.task_claim('codex', 'worker')
+        for reason in (' ', 'x' * 501):
+            with pytest.raises(BrokerTransportError, match='bounded reason'):
+                client.task_quarantine(other, reason=reason)
         assert client.task_quarantine(other, reason='worker crashed')
         assert client.task_show(other['claim']['task_id'])['status'] == 'QUARANTINE'
         with pytest.raises(BrokerTransportError, match='invalid_task_capability'):
@@ -70,7 +73,8 @@ def test_binding_and_missing_inbox(tmp_path):
         app.close()
 
 
-def test_other_principal_cannot_use_claim(tmp_path, monkeypatch):
+@pytest.mark.parametrize('operation', ['task_complete', 'task_renew', 'task_quarantine'])
+def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
     peer = _peer(username)
@@ -78,8 +82,11 @@ def test_other_principal_cannot_use_claim(tmp_path, monkeypatch):
         app.inbox.enqueue(1, 'codex', {})
         cap = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w'})
         monkeypatch.setattr(app, '_binding', lambda peer: ('agy', {}))
+        extra = {'reason': 'test'} if operation == 'task_quarantine' else {}
+        if operation == 'task_renew':
+            extra['lease_ms'] = 30000
         with pytest.raises(Exception, match='invalid_task_capability'):
-            app.handle(peer, 'task_complete', cap)
+            app.handle(peer, operation, {**cap, **extra})
     finally:
         app.close()
 

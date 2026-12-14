@@ -77,4 +77,7 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
     inbox_check = next(check for check in report['checks'] if check['name'] == 'task_inbox')
     assert inbox_check['status'] == 'OK'
     assert inbox_check['details']['capture'] and inbox_check['details']['inbox']
-    invoke(task + ['prune', '--older-than-days', '1'])
+    pruned = invoke(task + ['prune', '--older-than-days', '1'])
+    assert pruned['tasks'] == pruned['outbox'] == 0
+    with closing(TaskInbox(workspace / '.agentbus/task_inbox.db', workspace=workspace)) as inbox:
+        assert [row['status'] for row in inbox.list_tasks()] == ['DONE']

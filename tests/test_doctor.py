@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from agentbus.cli import main
@@ -45,7 +46,10 @@ def test_database_missing_is_honest_warning(tmp_path: Path) -> None:
     assert check_database(workspace).status == "WARN"
 
 
-def test_inbox_readiness_detects_incomplete_capture_and_corruption(tmp_path: Path) -> None:
+@pytest.mark.parametrize("problem", [
+    "insert", "approval", "retain", "empty_routes", "corrupt", "wrong_version", "missing",
+])
+def test_inbox_readiness_detects_incomplete_capture_and_corruption(tmp_path: Path, problem: str) -> None:
     import sqlite3
 
     from agentbus.task_inbox import TaskInbox
@@ -54,17 +58,37 @@ def test_inbox_readiness_detects_incomplete_capture_and_corruption(tmp_path: Pat
     workspace = initialized_workspace(tmp_path)
     assert check_task_inbox(workspace).status == "OK"
     inbox_path = workspace / ".agentbus" / "task_inbox.db"
-    inbox = TaskInbox(inbox_path, workspace=workspace)
-    inbox.close()
+    with TaskInbox(inbox_path, workspace=workspace):
+        pass
     store = EventStore(workspace)
     try:
         install_capture(store._conn, [("codex", "agy")], workspace=workspace)
     finally:
         store.close()
     assert check_task_inbox(workspace).status == "OK"
-    with sqlite3.connect(workspace / ".agentbus" / "events.db") as conn:
-        conn.execute("DROP TRIGGER inbox_capture_insert")
-    assert check_task_inbox(workspace).status == "FAIL"
+    if problem in {"insert", "approval", "retain", "empty_routes"}:
+        with sqlite3.connect(workspace / ".agentbus" / "events.db") as conn:
+            if problem == "empty_routes":
+                conn.execute("DELETE FROM inbox_capture_routes")
+            else:
+                conn.execute(f"DROP TRIGGER inbox_capture_{problem}")
+    elif problem == "corrupt":
+        inbox_path.write_bytes(b"not a sqlite database")
+    elif problem == "wrong_version":
+        with sqlite3.connect(inbox_path) as conn:
+            conn.execute("PRAGMA user_version=999")
+    else:
+        inbox_path.unlink()
+    result = check_task_inbox(workspace)
+    assert result.status == ("WARN" if problem == "missing" else "FAIL")
+    if problem == "empty_routes":
+        assert "no routes" in result.message
+    elif problem in {"insert", "approval", "retain"}:
+        assert "incomplete" in result.message
+    elif problem == "wrong_version":
+        assert "schema" in result.message
+    elif problem == "missing":
+        assert "missing" in result.message
 
 
 def test_inbox_readiness_checks_custom_runner_path(tmp_path: Path) -> None:
