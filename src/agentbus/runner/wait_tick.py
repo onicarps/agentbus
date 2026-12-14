@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -89,6 +90,18 @@ def deliver_resume_intake(
     mode = hint.get("mode")
     if mode == "task_inbox":
         from agentbus.task_inbox import TaskInbox
+
+        db_path = workspace / ".agentbus" / "events.db"
+        if db_path.exists():
+            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as connection:
+                has_outbox = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'"
+                ).fetchone()
+                if has_outbox and connection.execute(
+                    "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=?",
+                    (resume_event_id, producer),
+                ).fetchone():
+                    return
 
         requested = Path(hint.get("inbox_path") or "")
         if not hint.get("inbox_path"):

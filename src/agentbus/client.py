@@ -134,6 +134,9 @@ class BrokerTransport:
                 raise BrokerTransportError(code)
         raise BrokerTransportError("invalid_broker_response")
 
+    def tick_waits(self) -> list[dict[str, Any]]:
+        return self.request("tick_waits", {})
+
     def task_claim(self, recipient: str, worker_id: str, *, lease_ms: int = 60_000,
                    expected_inbox: str | None = None, runner_id: str | None = None) -> dict | None:
         body = {"recipient": recipient, "worker_id": worker_id, "lease_ms": lease_ms}

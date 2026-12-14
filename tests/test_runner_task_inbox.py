@@ -181,14 +181,12 @@ def test_broker_mode(tmp_path, monkeypatch):
     used = []
     monkeypatch.setattr(loop, 'EventStore', lambda *a: pytest.fail('local event store opened'))
     monkeypatch.setattr(loop, 'process_envelope', lambda *a, **k: used.append(k['store']) or {'status': 'processed', 'ok': True})
-    monkeypatch.setattr(loop, 'tick_waits', lambda ws, store: used.append(store) or [])
+    monkeypatch.setattr(loop, 'tick_waits', lambda *a: pytest.fail('local wait tick'))
     try:
         assert run_once(ws, cfg)[0]['status'] == 'processed'
         assert app.inbox.list_tasks()[0]['status'] == 'DONE'
-        assert used[0] is used[1]
         assert isinstance(used[0], BrokerTransport)
         assert run_once(ws, cfg) == []
-        assert type(used[-1]) is type(used[0])
     finally:
         server.shutdown()
         server.server_close()
@@ -405,3 +403,59 @@ def test_lease_lost_during_adapter_creation_never_starts_turn(tmp_path, monkeypa
     assert not started
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
+
+
+def test_captured_resume_routes_once_to_waiting_runner(tmp_path):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore, build_resume_payload
+    from agentbus.runner.wait_tick import deliver_resume_intake
+    from agentbus.task_outbox import install_capture, route_pending
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agentbus', capabilities=('message',), topics=('okf/handoff',))
+    cfg = config(tmp_path)
+    wait = WaitRegistration(
+        wait_id='wait-captured', runner_id='runner-a', producer_id=cfg.producer_id,
+        chain_key='1', origin_event_id=1, suspended_at='', timeout_at='', reason='',
+        predicate=WaitPredicate(), intake_hint=loop._intake_hint(cfg),
+    )
+    WaitStore(tmp_path).save(wait)
+    payload = build_resume_payload(wait, fulfilled_by=2, status='ok', reason='matched')
+    path = tmp_path / '.agentbus/task_inbox.db'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [(cfg.producer_id, 'agentbus')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='agentbus', schema_version='1.0',
+                                 payload=payload, skip_rbac=True, skip_intercept=True)
+        assert store._conn.execute('SELECT count(*) FROM inbox_outbox WHERE event_id=?', (event.event_id,)).fetchone()[0] == 1
+        deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id, payload=payload, causation_id=1)
+        assert not path.exists()
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert len(inbox.list_tasks()) == 1
+        assert inbox.claim(cfg.producer_id, 'foreign', runner_id='runner-b') is None
+        assert inbox.claim(cfg.producer_id, 'owner', runner_id='runner-a') is not None
+
+
+def test_broker_ticks_expired_wait_and_delivers_resume(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
+    from test_broker import _peer
+
+    ws, _, username = _workspace(tmp_path)
+    cfg = config(ws)
+    cfg.producer_id = 'codex'
+    wait = WaitRegistration(
+        wait_id='wait-broker', runner_id='runner-a', producer_id='codex',
+        chain_key='1', origin_event_id=1, suspended_at='2020-01-01T00:00:00Z',
+        timeout_at='2020-01-01T00:00:01Z', reason='', predicate=WaitPredicate(),
+        intake_hint=loop._intake_hint(cfg),
+    )
+    WaitStore(ws).save(wait)
+    app = BrokerApplication(ws, inbox_path=ws / '.agentbus/task_inbox.db')
+    try:
+        results = app.handle(_peer(username), 'tick_waits', {})
+        assert len(results) == 1 and results[0]['status'] == 'timeout'
+        assert WaitStore(ws).load(wait.wait_id).status == 'timeout'
+        assert app.inbox.claim('codex', 'other', runner_id='runner-b') is None
+        assert app.inbox.claim('codex', 'owner', runner_id='runner-a') is not None
+    finally:
+        app.close()

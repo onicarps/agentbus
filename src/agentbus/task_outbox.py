@@ -903,6 +903,23 @@ def _route_pending_locked(
                 _quarantine_delivery(connection, event_id, recipient, envelope_json,
                                      canonical, digest, "artifact_digest_mismatch")
                 continue
+            target_runner = None
+            routing = connection.execute(
+                "SELECT routing_type FROM event_recipients WHERE event_id=? AND recipient=?",
+                (event_id, recipient),
+            ).fetchone()
+            if routing and routing[0] == "RESUME":
+                from agentbus.runner.wait_store import WaitStore
+
+                resume = envelope.get("payload", {}).get("resume", {})
+                wait_id = resume.get("wait_id") if isinstance(resume, dict) else None
+                if isinstance(wait_id, str) and wait_id:
+                    try:
+                        wait = WaitStore(workspace).load(wait_id)
+                    except ValueError:
+                        wait = None
+                    if wait and wait.producer_id == recipient:
+                        target_runner = wait.runner_id or recipient
             try:
                 # The snapshot's SLA status may already be stale. Hold the
                 # source writer reservation through inbox commit and ACK, so a
@@ -927,7 +944,7 @@ def _route_pending_locked(
                 exempt = control or expired
                 task_id = inbox.enqueue(
                     event_id, recipient, envelope, max_depth=None if exempt else high_water_mark,
-                    expired=expired,
+                    expired=expired, target_runner=target_runner,
                 )
                 if task_id is None:
                     blocked_recipients.add(recipient)

@@ -1029,7 +1029,7 @@ def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
     store = broker if broker else EventStore(root)
     try:
         results = _process_inbox_claim(root, cfg, path, lease, interval, broker, store)
-        results.extend({"status": "wait_tick", **wr} for wr in tick_waits(root, store))
+        results.extend({"status": "wait_tick", **wr} for wr in (broker.tick_waits() if broker else tick_waits(root, store)))
         return results
     finally:
         store.close()

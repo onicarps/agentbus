@@ -112,6 +112,11 @@ class BrokerApplication:
     def handle(self, peer: PeerCredentials, operation: str, body: dict) -> Any:
         producer, _binding = self._binding(peer)
         with self._lock:
+            if operation == "tick_waits":
+                self._require_fields(body, set(), set())
+                from agentbus.runner.wait_tick import tick_waits
+
+                return tick_waits(self.workspace, self.store)
             if operation.startswith("task_"):
                 return self._handle_task(producer, operation, body)
             if operation == "publish":
