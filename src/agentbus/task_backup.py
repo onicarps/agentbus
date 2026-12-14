@@ -35,6 +35,73 @@ def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     return sqlite3.connect(f"{path.as_uri()}?mode={'ro' if readonly else 'rw'}", uri=True, timeout=30)
 
 
+def _prune_horizon(path: Path) -> tuple[int, int, int]:
+    """Read the durable pruning watermark, treating legacy databases as zero."""
+    with closing(_connect(path, readonly=True)) as conn:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_prune_horizon'"
+        ).fetchone():
+            return (0, 0, 0)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(task_prune_horizon)")}
+        generation = "prune_generation" if "prune_generation" in columns else "0"
+        rows = conn.execute(
+            f"SELECT max_event_id, cutoff_ms, {generation} FROM task_prune_horizon WHERE singleton=1"
+        ).fetchall()
+        if len(rows) != 1 or any(type(value) is not int or value < 0 for value in rows[0]):
+            raise ValueError("invalid task prune horizon")
+        return rows[0]
+
+
+def _validate_prune_horizon(events: Path, inbox: Path, snapshot: Path) -> None:
+    """Reject a snapshot behind either live database's pruning watermark."""
+    live = [_prune_horizon(events), _prune_horizon(inbox)]
+    required = tuple(max(value[i] for value in live) for i in range(3))
+    for name in ("events.db.bak", "inbox.db.bak"):
+        actual = _prune_horizon(snapshot / name)
+        if any(actual[i] < required[i] for i in range(3)):
+            raise ValueError("snapshot predates task prune horizon")
+
+
+def _advance_prune_horizon(
+    events: Path, inbox: Path, event_id: int, cutoff_ms: int, generation: int = 0,
+) -> tuple[int, int, int]:
+    """Durably advance both watermarks before any task data is removed.
+
+    The caller must hold the exclusive restore lock. An interruption between
+    commits is safe: restore checks the maximum watermark across both stores,
+    and a retry reconciles both copies before performing any deletion.
+    """
+    if any(type(value) is not int or value < 0 for value in (event_id, cutoff_ms, generation)):
+        raise ValueError("invalid task prune horizon")
+    previous = (_prune_horizon(events), _prune_horizon(inbox))
+    horizon = (max(event_id, *(item[0] for item in previous)),
+               max(cutoff_ms, *(item[1] for item in previous)),
+               max(generation, *(item[2] for item in previous)))
+    for path in (events, inbox):
+        with closing(_connect(path)) as conn:
+            conn.execute("PRAGMA synchronous=FULL")
+            with conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS task_prune_horizon ("
+                    "singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+                    "max_event_id INTEGER NOT NULL, cutoff_ms INTEGER NOT NULL, "
+                    "prune_generation INTEGER NOT NULL DEFAULT 0)"
+                )
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(task_prune_horizon)")}
+                if "prune_generation" not in columns:
+                    conn.execute("ALTER TABLE task_prune_horizon ADD COLUMN "
+                                 "prune_generation INTEGER NOT NULL DEFAULT 0")
+                conn.execute(
+                    "INSERT INTO task_prune_horizon (singleton, max_event_id, cutoff_ms, prune_generation) "
+                    "VALUES(1, ?, ?, ?) "
+                    "ON CONFLICT(singleton) DO UPDATE SET "
+                    "max_event_id=max(max_event_id, excluded.max_event_id), "
+                    "cutoff_ms=max(cutoff_ms, excluded.cutoff_ms), "
+                    "prune_generation=max(prune_generation, excluded.prune_generation)", horizon,
+                )
+    return horizon
+
+
 def _remove_database_artifacts(path: Path) -> None:
     """Remove only a caller-owned, closed staging database and its sidecars."""
     for suffix in ("-wal", "-shm", "-journal", ""):
@@ -319,6 +386,7 @@ def _validate_restore_preflight(
     if not events.is_file() or not inbox.is_file() or os.path.samefile(events, inbox):
         raise ValueError("events and inbox must be distinct existing files")
     manifest = validate_paired_backup(snapshot_path)
+    _validate_prune_horizon(events, inbox, Path(snapshot_path).resolve(strict=True))
     _validate_snapshot_chain(Path(snapshot_path).resolve(strict=True) / "events.db.bak")
     _validate_snapshot_destinations(Path(snapshot_path).resolve(strict=True) / "events.db.bak", inbox)
     source_id = manifest.get("workspace_id")
@@ -645,7 +713,7 @@ def _write_restore_journal(state_dir: Path, journal: dict) -> None:
     to decide whether rollback files may be discarded.
     """
     state_dir = Path(state_dir)
-    if journal.get("state") not in _RESTORE_TRANSITIONS:
+    if journal.get("operation") != "prune" and journal.get("state") not in _RESTORE_TRANSITIONS:
         raise ValueError("invalid restore journal state")
     encoded = (json.dumps(journal, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     fd, name = tempfile.mkstemp(prefix=".restore-journal-", dir=state_dir)
@@ -1493,6 +1561,84 @@ def _verify_installed_pair(events: Path, inbox: Path, expected: list[str]) -> No
             raise ValueError(f"installed digest mismatch for {live.name}")
 
 
+def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None:
+    horizon, ids, keys = (journal.get(k) for k in ("target_horizon", "task_ids", "outbox_keys"))
+    if (not isinstance(horizon, list) or len(horizon) != 3
+            or any(type(v) is not int or v < 0 for v in horizon)
+            or not isinstance(ids, list) or any(type(v) is not int or v <= 0 for v in ids)
+            or not isinstance(keys, list) or len(keys) != len(ids)
+            or any(not isinstance(k, list) or len(k) != 2 or type(k[0]) is not int
+                   or k[0] <= 0 or not isinstance(k[1], str) or not k[1] for k in keys)):
+        raise ValueError("invalid prune journal")
+    _advance_prune_horizon(events, inbox, *horizon)
+    with closing(_connect(inbox)) as conn:
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        with conn:
+            for task_id, (event_id, recipient) in zip(ids, keys, strict=True):
+                row = conn.execute("SELECT event_id,recipient,status FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
+                if row is None:
+                    continue
+                if row[:2] != (event_id, recipient) or row[2] not in ("DONE", "CANCELLED"):
+                    raise ValueError("prune journal task changed")
+                if conn.execute("SELECT 1 FROM task_audit WHERE task_id=? AND (operation IN ('clock_recover','restore','redrive') OR operation LIKE 'restore_%')", (task_id,)).fetchone():
+                    raise ValueError("prune journal task has protected audit")
+                conn.execute("DELETE FROM task_audit WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM task_inbox WHERE task_id=?", (task_id,))
+    with closing(_connect(events)) as conn:
+        conn.execute("PRAGMA synchronous=FULL")
+        with conn:
+            for event_id, recipient in keys:
+                conn.execute("DELETE FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='DELIVERED' AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption WHERE event_id=? AND recipient=?)", (event_id, recipient, event_id, recipient))
+    (state / "restore_journal.json").unlink()
+    _fsync_directory(state)
+
+
+def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, dry_run: bool = False) -> dict:
+    """Prune old, unprotected terminal tasks under the paired restore fence."""
+    from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock, require_inbox_workspace
+    from agentbus.state_directory import require_state_directory
+
+    if type(cutoff_ms) is not int or cutoff_ms < 0:
+        raise ValueError("invalid prune cutoff")
+    _require_restore_durability()
+    workspace = Path(workspace).resolve(strict=True)
+    _require_unambiguous_restore_domain(workspace)
+    require_state_directory(workspace)
+    events = (workspace / ".agentbus" / "events.db").resolve(strict=True)
+    inbox = Path(inbox_path).resolve(strict=True)
+    require_inbox_workspace(events, workspace)
+    require_inbox_workspace(inbox, workspace)
+    _reject_restore_lock_target(workspace, events, inbox)
+    if events == inbox:
+        raise ValueError("events and inbox must be distinct")
+    fd = acquire_exclusive_restore_lock(workspace)
+    try:
+        state = workspace / ".agentbus"
+        if (state / "restore_journal.json").exists() or (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists():
+            raise ValueError("unresolved restore state requires recovery")
+        with closing(_connect(inbox, readonly=True)) as conn:
+            rows = conn.execute("SELECT t.task_id,t.event_id,t.recipient FROM task_inbox t WHERE t.status IN ('DONE','CANCELLED') AND EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=t.task_id AND a.operation IN ('complete','timeout_cancelled','claim_timeout_cancelled')) AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=t.task_id AND (a.at_ms>=? OR a.operation IN ('clock_recover','restore','redrive') OR a.operation LIKE 'restore_%')) ORDER BY t.task_id", (cutoff_ms,)).fetchall()
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_restore_completions'").fetchone():
+                rows = [r for r in rows if not conn.execute(
+                    "SELECT 1 FROM task_restore_completions WHERE task_id=? OR (event_id=? AND recipient=?)",
+                    r,
+                ).fetchone()]
+        with closing(_connect(events, readonly=True)) as conn:
+            selected = [r for r in rows if conn.execute("SELECT 1 FROM inbox_outbox o JOIN inbox_outbox_destinations d USING(event_id,recipient) WHERE o.event_id=? AND o.recipient=? AND o.state='DELIVERED' AND d.inbox_path=? AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption a WHERE a.event_id=o.event_id AND a.recipient=o.recipient) AND NOT EXISTS (SELECT 1 FROM inbox_outbox_timeout_delivered q WHERE q.event_id=o.event_id AND q.recipient=o.recipient)", (r[1], r[2], str(inbox))).fetchone()]
+        result = {"tasks": len(selected), "outbox": len(selected)}
+        if dry_run or not selected:
+            return result
+        live = [_prune_horizon(events), _prune_horizon(inbox)]
+        horizon = [max(max(r[1] for r in selected), *(v[0] for v in live)), max(cutoff_ms, *(v[1] for v in live)), max(v[2] for v in live) + 1]
+        journal = {"operation": "prune", "inbox_path": str(inbox), "target_horizon": horizon, "task_ids": [r[0] for r in selected], "outbox_keys": [[r[1], r[2]] for r in selected]}
+        _write_restore_journal(state, journal)
+        _finish_prune(state, events, inbox, journal)
+        return result
+    finally:
+        release_restore_lock(fd)
+
+
 def recover_interrupted_restore(
     workspace: Path, inbox_path: Path | None = None, *, lock_fd: int | None = None,
 ) -> bool:
@@ -1525,9 +1671,9 @@ def recover_interrupted_restore(
             return False
         try:
             journal = json.loads(path.read_text(encoding="utf-8"))
-            if (not isinstance(journal, dict) or not isinstance(journal.get("state"), str)
+            if (not isinstance(journal, dict) or (journal.get("operation") != "prune" and (not isinstance(journal.get("state"), str)
                     or journal["state"] not in _RESTORE_TRANSITIONS
-                    or type(journal.get("keep_previous")) is not bool
+                    or type(journal.get("keep_previous")) is not bool))
                     or not isinstance(journal.get("inbox_path"), str)
                     or not Path(journal["inbox_path"]).is_absolute()):
                 raise ValueError("invalid restore journal")
@@ -1552,6 +1698,12 @@ def recover_interrupted_restore(
             raise ValueError("inbox path mismatch with restore journal")
         if events == inbox:
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events and inbox paths coincide"])
+        if journal.get("operation") == "prune":
+            try:
+                _finish_prune(state, events, inbox, journal)
+            except (ValueError, TypeError) as exc:
+                _mark_restore_corrupt(state, "invalid prune journal", journal, [str(exc)])
+            return True
         try:
             staged = _validated_restore_staging(state, journal)
         except OSError:
