@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -157,6 +158,46 @@ def test_broker_mode(tmp_path, monkeypatch):
         assert isinstance(used[0], BrokerTransport)
         assert run_once(ws, cfg) == []
         assert type(used[-1]) is type(used[0])
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_broker_processes_signed_task_with_real_callbacks(tmp_path):
+    from agentbus.identity import _active_key, load_trust_state
+
+    ws, key, _ = _workspace(tmp_path)
+    key_id = _active_key(load_trust_state(ws), 'codex')['key_id']
+    default_key = ws / '.agentbus' / 'identity' / 'private' / f'{key_id}.pem'
+    default_key.parent.mkdir(parents=True, exist_ok=True)
+    default_key.write_bytes(key.read_bytes())
+    default_key.chmod(0o600)
+    with EventStore(ws) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                 payload={'from': 'codex', 'to': 'codex', 'summary': 'signed work'},
+                                 skip_rbac=True, signing_key_path=key)
+    with TaskInbox(ws / '.agentbus/task_inbox.db', workspace=ws) as inbox:
+        inbox.enqueue(event.event_id, 'codex', event.to_dict())
+    app = BrokerApplication(ws, inbox_path=ws / '.agentbus/task_inbox.db')
+    sockdir = tmp_path / 'socket'
+    sockdir.mkdir(mode=0o700)
+    server = BrokerServer(sockdir / 's', app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cfg = config(ws, broker_socket=str(server.socket_path))
+    cfg.producer_id = 'codex'
+    cfg.accept_to = ['codex']
+    try:
+        result = run_once(ws, cfg)
+        assert len(result) == 1 and result[0]['status'] == 'processed' and result[0]['ok']
+        record = json.loads((ws / '.agentbus/runs/test-runner-1' / str(event.event_id) / 'result.json').read_text())
+        assert record['result']['detail']['adapter'] == 'echo'
+        assert record['result']['detail']['wake_summary'] == 'signed work'
+        assert app.inbox.list_tasks()[0]['status'] == 'DONE'
+        with EventStore(ws) as store:
+            events = store.poll('okf/handoff', since_id=event.event_id)['events']
+            assert any(e['causation_id'] == event.event_id and 'RUNNER_ACK' in e['payload']['summary'] for e in events)
     finally:
         server.shutdown()
         server.server_close()

@@ -1,6 +1,5 @@
 import json
 import threading
-import time
 from contextlib import closing
 
 import pytest
@@ -37,6 +36,8 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
                                  skip_rbac=True, signing_key_path=key)
     assert invoke(task + ['route', '--once'])['routed'] == 1
     server = thread = None
+    renewed = threading.Event()
+    handled = []
     intake = {'mode': 'task_inbox', 'lease_ms': 1000, 'renew_interval_ms': 30}
     if broker:
         from agentbus.identity import _active_key, load_trust_state
@@ -47,6 +48,16 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
         default_key.write_bytes(key.read_bytes())
         default_key.chmod(0o600)
         app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus/task_inbox.db')
+        handle = app.handle
+
+        def record_handle(peer, operation, body):
+            result = handle(peer, operation, body)
+            handled.append((operation, result))
+            if operation == 'task_renew' and result:
+                renewed.set()
+            return result
+
+        monkeypatch.setattr(app, 'handle', record_handle)
         socket_dir = tmp_path / 'socket'
         socket_dir.mkdir(mode=0o700)
         server = BrokerServer(socket_dir / 's', app)
@@ -57,14 +68,29 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
                                                 producer_id='codex', accept_to=['codex']))
     original = loop.process_envelope
 
+    if not broker:
+        renew = TaskInbox.renew
+
+        def record_renew(*args, **kwargs):
+            result = renew(*args, **kwargs)
+            if result:
+                renewed.set()
+            return result
+
+        monkeypatch.setattr(TaskInbox, 'renew', record_renew)
+
     def slow(*args, **kwargs):
-        time.sleep(.15)
+        assert renewed.wait(5), 'successful renewal did not occur before deadline'
         return original(*args, **kwargs)
 
     monkeypatch.setattr(loop, 'process_envelope', slow)
     try:
         result = run_once(workspace, cfg)
         assert result[0]['status'] == 'processed' and result[0]['ok']
+        if broker:
+            assert any(op == 'task_claim' and value for op, value in handled)
+            assert any(op == 'task_renew' and value is True for op, value in handled)
+            assert any(op == 'task_complete' and value is True for op, value in handled)
     finally:
         if server:
             server.shutdown()

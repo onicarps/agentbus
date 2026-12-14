@@ -7,6 +7,7 @@ import pytest
 
 from agentbus.broker.server import BrokerApplication, BrokerServer
 from agentbus.client import BrokerTransport, BrokerTransportError
+from agentbus.task_inbox import TaskInbox
 from test_broker import _peer, _workspace
 
 
@@ -148,3 +149,16 @@ def test_revoked_claim_and_restart_refuse_capability(tmp_path, monkeypatch):
             app.handle(peer, 'task_complete', replacement)
     finally:
         app.close()
+
+
+def test_stale_quarantine_cannot_affect_reclaimed_task(tmp_path):
+    with TaskInbox(tmp_path / 'tasks.db') as inbox:
+        inbox.enqueue(1, 'codex', {})
+        old = inbox.claim('codex', 'worker', lease_ms=1000)
+        assert old is not None
+        assert inbox.requeue_expired(old, now_ms=old.lease_until_ms, actor='operator')
+        replacement = inbox.claim('codex', 'worker', now_ms=old.lease_until_ms, lease_ms=60000)
+        assert replacement is not None and replacement.fence != old.fence
+        assert not inbox.quarantine_claim(old, actor='worker', reason='stale claim')
+        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
+        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='quarantine'").fetchone()[0] == 0
