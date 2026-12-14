@@ -85,6 +85,40 @@ def test_error_quarantines(tmp_path, monkeypatch):
         inbox.close()
 
 
+def test_rehydrate_oserror_retains_claim(tmp_path, monkeypatch):
+    setup_task(tmp_path)
+    def unavailable(*args, **kwargs):
+        raise OSError('temporary storage error')
+    monkeypatch.setattr(loop, 'rehydrate_wake', unavailable)
+    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'retry_pending'
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
+
+
+def test_missing_source_retains_claim_for_reconciliation(tmp_path):
+    event_id = setup_task(tmp_path)
+    with EventStore(tmp_path) as store:
+        store._conn.execute('DELETE FROM events WHERE event_id=?', (event_id,))
+        store._conn.commit()
+    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'retry_pending'
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
+
+
+def test_lost_lease_before_adapter_prevents_effect(tmp_path, monkeypatch):
+    setup_task(tmp_path)
+    called = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: called.append(True))
+    original = loop.process_envelope
+    def lose(*args, **kwargs):
+        kwargs['lease_lost'].set()
+        return original(*args, **kwargs)
+    monkeypatch.setattr(loop, 'process_envelope', lose)
+    with pytest.raises(RuntimeError, match='lease renewal lost'):
+        run_once(tmp_path, config(tmp_path))
+    assert called == []
+
+
 def test_stale_fence_rejected(tmp_path, monkeypatch):
     setup_task(tmp_path)
     def revoke(*args, **kwargs):

@@ -220,10 +220,19 @@ def test_inbox_excludes_legacy_runner_and_worker(tmp_path: Path):
         }))
     (ab / "worker.yaml").write_text(yaml.safe_dump({"subscribe": [{"to": ["codex"]}]}))
     for command in ("agentbus run --config .agentbus/old.yaml",
-                    "agentbus worker up --config .agentbus/worker.yaml"):
+                    "agentbus worker up --config .agentbus/worker.yaml",
+                    "agentbus worker up"):
         _write_swarm(tmp_path, {"new": "agentbus run --config .agentbus/new.yaml", "old": command})
         with pytest.raises(ValueError, match="overlap.*codex"):
             load_swarm_config(tmp_path)
+
+
+def test_inbox_exclusivity_skips_database_without_legacy(tmp_path: Path):
+    ab = tmp_path / ".agentbus"
+    ab.mkdir()
+    (ab / "events.db").write_text("not a database")
+    _write_swarm(tmp_path, {"web": "npm run dev"})
+    load_swarm_config(tmp_path)
 
 
 def test_inbox_exclusivity_uses_service_cwd_and_ignores_other_run_commands(tmp_path: Path):

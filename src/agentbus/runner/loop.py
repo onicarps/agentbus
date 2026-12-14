@@ -472,6 +472,7 @@ def process_envelope(
     done_path: Path,
     done: set[int],
     resume_only: bool = False,
+    lease_lost: threading.Event | None = None,
 ) -> dict[str, Any]:
     if wake.event_id in done:
         return {"event_id": wake.event_id, "status": "already_done"}
@@ -579,6 +580,8 @@ def process_envelope(
                 workspace=workspace,
                 options=adapter_options,
             )
+            if lease_lost is not None and lease_lost.is_set():
+                raise RuntimeError("inbox lease lost before adapter execution")
             result = adapter.start_turn(wake, budget_remaining=remaining)
         except Exception as exc:  # noqa: BLE001 — poison-pill path
             log.exception("adapter error event_id=%s", wake.event_id)
@@ -1060,8 +1063,10 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             if candidate is None:
                 raise ValueError("invalid inbox event")
             candidate.source = "task_inbox"
-            event, _ = store.get_verified_event(candidate.event_id)
+            event, verification = store.get_verified_event(candidate.event_id)
             if event is None:
+                if verification.reason == "event_not_found":
+                    raise OSError("inbox source event missing; reconciliation required")
                 raise ValueError("inbox source event unavailable")
             wake = rehydrate_wake(root, store, candidate, allow_ineligible=True)
             if wake is None or wake.to != cfg.producer_id:
@@ -1072,9 +1077,10 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 wake.event_id, fallback_runner_id=cfg.runner_id,
             ) / "turn.json"
             result = process_envelope(root, cfg, wake, store=store, budget=budget,
-                                      done_path=Path(), done=set(), resume_only=checkpoint.is_file())
-        except WaitRegistrationError:
-            log.exception("inbox wait registration deferred")
+                                      done_path=Path(), done=set(), resume_only=checkpoint.is_file(),
+                                      lease_lost=lost)
+        except OSError:
+            log.exception("inbox infrastructure failure deferred")
             retry = True
         except Exception as exc:
             log.exception("inbox turn failed")

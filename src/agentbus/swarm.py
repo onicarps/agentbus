@@ -123,12 +123,14 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
     for service in config.services.values():
         if not service.enabled:
             continue
-        args = shlex.split(service.command)
+        args = _parse_command(service.command)
         is_runner = _command_matches(args, ["agentbus", "run"])
         is_worker = _command_matches(args, ["agentbus", "worker"])
         if not (is_runner or is_worker):
             continue
         name = _config_argument(args)
+        if not name and is_worker:
+            name = ".agentbus/worker.yaml"
         if not name:
             raise ValueError(f"service {service.name} requires an explicit config")
         path = Path(name)
@@ -148,6 +150,8 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
                 if not isinstance(subscription, dict) or not isinstance(subscription.get("to"), list):
                     raise ValueError(f"invalid worker subscription: {path}")
                 legacy.update(subscription["to"])
+    if not legacy:
+        return
     db = workspace / ".agentbus" / "events.db"
     if db.exists():
         with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as conn:

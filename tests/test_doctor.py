@@ -103,6 +103,17 @@ def test_inbox_readiness_checks_custom_runner_path(tmp_path: Path) -> None:
     assert check_task_inbox(workspace).status == "OK"
 
 
+def test_inbox_readiness_rejects_non_string_path(tmp_path: Path) -> None:
+    workspace = initialized_workspace(tmp_path)
+    (workspace / ".agentbus" / "runner.bad.yaml").write_text(
+        "runner_id: r\nproducer_id: codex\naccept_to: [codex]\n"
+        "intake: {mode: task_inbox, inbox_path: 123}\n"
+    )
+    result = check_task_inbox(workspace)
+    assert result.status == "FAIL"
+    assert "inbox_path must be a string" in result.message
+
+
 def test_inbox_readiness_warns_for_missing_configured_default(tmp_path: Path) -> None:
     workspace = initialized_workspace(tmp_path)
     (workspace / ".agentbus" / "runner.default.yaml").write_text(

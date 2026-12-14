@@ -133,6 +133,10 @@ def load_runner_config(path: Path) -> RunnerConfig:
     if not isinstance(accept_to, list) or not accept_to:
         raise ValueError("accept_to must be a non-empty list")
 
+    inbox_path = intake_raw.get("inbox_path", ".agentbus/task_inbox.db")
+    if not isinstance(inbox_path, str):
+        raise ValueError("intake.inbox_path must be a string")
+
     return RunnerConfig(
         version=str(raw.get("version") or "1.0"),
         runner_id=runner_id,
@@ -143,7 +147,7 @@ def load_runner_config(path: Path) -> RunnerConfig:
             queue_path=intake_raw.get("queue_path"),
             done_path=intake_raw.get("done_path"),
             wake_file=intake_raw.get("wake_file"),
-            inbox_path=intake_raw.get("inbox_path") or ".agentbus/task_inbox.db",
+            inbox_path=inbox_path or ".agentbus/task_inbox.db",
             broker_socket=intake_raw.get("broker_socket"),
             lease_ms=lease_ms,
             renew_interval_ms=renew_ms,
