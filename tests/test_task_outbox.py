@@ -70,6 +70,28 @@ def test_cli_route_requires_installed_capture(tmp_path):
     assert "inbox capture is not installed" in result.output
 
 
+def test_cli_capture_install_and_status(tmp_path):
+    from click.testing import CliRunner
+    from agentbus.cli import main
+
+    runner = CliRunner()
+    with EventStore(tmp_path, auto_prune=False):
+        base = ["task", "--workspace", str(tmp_path)]
+        result = runner.invoke(main, base + ["capture-install", "--route", "codex:agy"])
+        assert result.exit_code == 0, result.output
+        result = runner.invoke(main, base + ["capture-status"])
+        assert result.exit_code == 0, result.output
+        status = json.loads(result.output)
+        assert status["installed"] is True
+        assert status["routes"] == [["codex", "agy"]]
+        assert status["pinned_event_id"] is None
+        assert status["backlog_by_recipient"] == {}
+        assert status["db_bytes"] > 0
+        assert status["wal_bytes"] >= 0
+        result = runner.invoke(main, base + ["capture-install", "--route", "all:agy"])
+        assert result.exit_code != 0
+
+
 @pytest.mark.parametrize("journal", ["MEMORY", "OFF"])
 def test_review_preexisting_unsafe_python_writer_refuses_capture(tmp_path, monkeypatch, journal):
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", journal)

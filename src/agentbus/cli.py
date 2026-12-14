@@ -1163,7 +1163,7 @@ _SQLITE_INTEGER_MAX = 2**63 - 1
 @click.pass_context
 def task_group(ctx: click.Context, inbox_path: Path | None, workspace: str | None) -> None:
     """Inspect an experimental local inbox by explicit path."""
-    if inbox_path is None and ctx.invoked_subcommand not in {"clock-recover", "backup", "restore"}:
+    if inbox_path is None and ctx.invoked_subcommand not in {"clock-recover", "backup", "restore", "capture-install", "capture-status"}:
         raise click.UsageError("--inbox is required")
     explicit_workspace = ctx.get_parameter_source("workspace") in {
         click.core.ParameterSource.COMMANDLINE, click.core.ParameterSource.ENVIRONMENT,
@@ -1202,6 +1202,56 @@ def _task_child_workspace(ctx: click.Context, workspace: str | None, path: Path 
     if path is not None and not path.resolve().is_relative_to(target.resolve()):
         raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
     return target
+
+
+@task_group.command("capture-install")
+@click.option("--route", "routes", multiple=True, required=True, help="Recipient:sender pair; repeat for each route.")
+@click.pass_context
+def task_capture_install(ctx: click.Context, routes: tuple[str, ...]) -> None:
+    """Install or upgrade capture while publishers are stopped."""
+    from agentbus.source_connection import open_source_connection
+    from agentbus.task_outbox import install_capture
+
+    try:
+        pairs = [tuple(route.split(":")) for route in routes]
+        if any(len(pair) != 2 for pair in pairs):
+            raise ValueError("each route must be recipient:sender")
+        workspace = ctx.obj["workspace"]
+        with contextlib.closing(open_source_connection(workspace, autocommit=True)) as connection:
+            install_capture(connection, pairs, workspace=workspace)
+        click.echo(json.dumps({"installed": True, "routes": len(set(pairs))}))
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        raise _task_error(exc) from exc
+
+
+@task_group.command("capture-status")
+@click.pass_context
+def task_capture_status(ctx: click.Context) -> None:
+    """Show capture routes, outstanding pins, and source database sizes."""
+    from agentbus.source_connection import open_source_connection
+
+    workspace = ctx.obj["workspace"]
+    try:
+        with contextlib.closing(open_source_connection(workspace, autocommit=True)) as connection:
+            installed = bool(connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
+            ).fetchone())
+            result = {"installed": installed}
+            if installed:
+                result["routes"] = [list(row) for row in connection.execute(
+                    "SELECT recipient,sender FROM inbox_capture_routes ORDER BY recipient,sender")]
+                result["pinned_event_id"] = connection.execute(
+                    "SELECT min(event_id) FROM inbox_outbox WHERE state IN ('PENDING','QUARANTINE')"
+                ).fetchone()[0]
+                result["backlog_by_recipient"] = dict(connection.execute(
+                    "SELECT recipient,count(*) FROM inbox_outbox WHERE state='PENDING' GROUP BY recipient"))
+            db_path = Path(connection.execute("PRAGMA database_list").fetchone()[2])
+            result["db_bytes"] = db_path.stat().st_size
+            wal = Path(str(db_path) + "-wal")
+            result["wal_bytes"] = wal.stat().st_size if wal.exists() else 0
+        click.echo(json.dumps(result))
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        raise _task_error(exc) from exc
 
 
 @task_group.command("route")

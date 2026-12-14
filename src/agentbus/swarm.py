@@ -730,6 +730,10 @@ version: "1.0"
 services:
   watch:
     command: "agentbus watch --no-shell"
+  # Create the inbox and install capture before enabling this service.
+  # task-router:
+  #   enabled: false
+  #   command: "agentbus task --inbox .agentbus/task_inbox.db route"
   # --- v0.15 headless reason-plane (opt-in) ---
   # Requires runner configs under .agentbus/runner.*.yaml
   # hermes-runner:
