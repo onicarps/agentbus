@@ -11,6 +11,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1201,6 +1202,36 @@ def _task_child_workspace(ctx: click.Context, workspace: str | None, path: Path 
     if path is not None and not path.resolve().is_relative_to(target.resolve()):
         raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
     return target
+
+
+@task_group.command("route")
+@click.option("--once", is_flag=True, help="Route one bounded batch and exit.")
+@click.option("--interval", type=click.FloatRange(min=0.1), default=1.0, show_default=True)
+@click.option("--batch-size", type=click.IntRange(1, 1000), default=100, show_default=True)
+@click.option("--high-water-mark", type=click.IntRange(min=1), default=100, show_default=True)
+@click.pass_context
+def task_route(ctx: click.Context, once: bool, interval: float, batch_size: int, high_water_mark: int) -> None:
+    """Route captured tasks continuously, or process one batch with --once."""
+    from agentbus.source_connection import open_source_connection
+    from agentbus.task_outbox import route_pending
+
+    workspace = ctx.obj["workspace"]
+    try:
+        with contextlib.closing(open_source_connection(workspace, autocommit=True)) as connection:
+            if not connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
+            ).fetchone():
+                raise ValueError("inbox capture is not installed")
+            while True:
+                count = route_pending(connection, ctx.obj["inbox_path"], workspace=workspace,
+                                      limit=batch_size, high_water_mark=high_water_mark)
+                if once:
+                    click.echo(json.dumps({"routed": count}))
+                    return
+                if count < batch_size:
+                    time.sleep(interval)
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        raise _task_error(exc) from exc
 
 
 @task_group.command("backup")

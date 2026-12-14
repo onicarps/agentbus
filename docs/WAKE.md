@@ -505,6 +505,14 @@ not captured, including on approval. A direct resume keeps its `RESUME` routing
 type. Reinstall capture with publishers stopped to replace earlier triggers;
 this does not backfill events or delete previously captured rows.
 
+For an already installed capture and existing inbox, run
+`agentbus task --workspace WORKSPACE --inbox INBOX route` as a supervised
+foreground process. It drains bounded batches and waits between idle or
+backpressured batches. `--once` processes one batch and prints its count;
+`--batch-size`, `--high-water-mark`, and `--interval` set its bounds. Errors
+terminate the process for the supervisor to report or restart. This command
+does not install capture or configure a swarm service.
+
 Routing and quarantine adoption require the source connection's main database
 to resolve to that workspace's `.agentbus/events.db`. An explicit
 `TaskInbox(path, workspace=workspace)` requires the resolved inbox path to stay

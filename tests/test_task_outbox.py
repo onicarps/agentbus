@@ -37,6 +37,39 @@ def publish(store: EventStore, summary: str, *, recipient: str = "codex", **opti
     )[0]
 
 
+def test_cli_routes_one_bounded_batch_and_retries_without_duplicates(tmp_path):
+    from click.testing import CliRunner
+    from agentbus.cli import main
+
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path, workspace=tmp_path):
+        pass
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        publish(store, "first")
+        publish(store, "second")
+    args = ["task", "--workspace", str(tmp_path), "--inbox", str(path),
+            "route", "--once", "--batch-size", "1"]
+    for expected in (1, 1, 0):
+        result = CliRunner().invoke(main, args)
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == {"routed": expected}
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert len(inbox.list_tasks()) == 2
+
+
+def test_cli_route_requires_installed_capture(tmp_path):
+    from click.testing import CliRunner
+    from agentbus.cli import main
+
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path, workspace=tmp_path), EventStore(tmp_path, auto_prune=False):
+        result = CliRunner().invoke(main, ["task", "--workspace", str(tmp_path),
+                                         "--inbox", str(path), "route", "--once"])
+    assert result.exit_code != 0
+    assert "inbox capture is not installed" in result.output
+
+
 @pytest.mark.parametrize("journal", ["MEMORY", "OFF"])
 def test_review_preexisting_unsafe_python_writer_refuses_capture(tmp_path, monkeypatch, journal):
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", journal)
