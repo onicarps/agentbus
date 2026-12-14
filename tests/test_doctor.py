@@ -227,3 +227,5 @@ def test_inbox_readiness_rejects_insecure_permissions(tmp_path: Path) -> None:
     result = check_task_inbox(workspace)
     assert result.status == 'FAIL'
     assert '0600' in result.message
+    path.chmod(0o600)
+    assert check_task_inbox(workspace).status == 'OK'

@@ -58,7 +58,9 @@ def test_socket_task_lifecycle_and_isolation(tmp_path):
             with pytest.raises(BrokerTransportError, match='bounded reason'):
                 client.task_quarantine(other, reason=reason)
         assert client.task_quarantine(other, reason='worker crashed')
-        assert not app.store._conn.execute('SELECT 1 FROM inbox_active_sources').fetchone()
+        assert [tuple(row) for row in app.store._conn.execute(
+            'SELECT event_id, recipient FROM inbox_active_sources'
+        )] == [(2, 'codex')]
         assert client.task_show(other['claim']['task_id'])['status'] == 'QUARANTINE'
         with pytest.raises(BrokerTransportError, match='invalid_task_capability'):
             client.task_renew(other, lease_ms=1000)
@@ -93,7 +95,10 @@ def test_runner_store_operations_over_socket(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(app.store, 'expire_sla_breaches', lambda **kw: calls.append(kw) or [7])
     try:
-        assert client.latest_event_id() == app.store.latest_event_id()
+        event, _ = app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                     payload={'from': 'codex', 'to': 'agy', 'summary': 'work'}, skip_rbac=True)
+        assert event.event_id > 0
+        assert client.latest_event_id() == event.event_id
         assert client.expire_sla_breaches() == [7]
         assert client.expire_sla_breaches(_defer_notice_errors=True) == [7]
         assert calls == [{'_defer_notice_errors': False}, {'_defer_notice_errors': True}]

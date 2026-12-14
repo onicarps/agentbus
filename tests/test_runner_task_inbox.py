@@ -53,12 +53,20 @@ def test_direct_and_heartbeat(tmp_path, monkeypatch):
     def slow(*args, **kwargs):
         deadline = time.monotonic() + 5
         with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+            initial = inbox.list_tasks()[0]
+            original_lease = initial['lease_until_ms']
             while time.monotonic() < deadline:
-                if inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='renew'").fetchone()[0]:
+                task = inbox.list_tasks()[0]
+                now_ms = int(time.time() * 1000)
+                if now_ms > original_lease and task['lease_until_ms'] > now_ms:
                     break
                 time.sleep(.01)
             else:
-                pytest.fail('renew audit row did not appear before deadline')
+                pytest.fail('claim was not kept alive past its original lease deadline')
+            assert task['status'] == 'CLAIMED'
+            assert task['owner'] == initial['owner']
+            assert task['fence'] == initial['fence']
+            assert task['lease_until_ms'] > original_lease
         return original(*args, **kwargs)
     monkeypatch.setattr(loop, 'process_envelope', slow)
     assert run_once(tmp_path, cfg)[0]['status'] == 'processed'

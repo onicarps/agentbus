@@ -43,6 +43,25 @@ def test_legacy_snapshots_rejected_only_after_pruning(tmp_path):
         _validate_prune_horizon(events, inbox, snapshot)
 
 
+def test_snapshot_with_stale_max_event_id_rejected(tmp_path):
+    events, inbox = tmp_path / "events", tmp_path / "inbox"
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    for path in (events, inbox):
+        _database(path, (20, 200))
+        assert _prune_horizon(path) == (20, 200, 0)
+    for path in (snapshot / "events.db.bak", snapshot / "inbox.db.bak"):
+        _database(path, (19, 200))
+        assert _prune_horizon(path) == (19, 200, 0)
+    with pytest.raises(ValueError, match="predates task prune horizon"):
+        _validate_prune_horizon(events, inbox, snapshot)
+    for path in (snapshot / "events.db.bak", snapshot / "inbox.db.bak"):
+        with sqlite3.connect(path) as conn:
+            conn.execute("UPDATE task_prune_horizon SET max_event_id=20")
+        assert _prune_horizon(path) == (20, 200, 0)
+    _validate_prune_horizon(events, inbox, snapshot)
+
+
 def test_horizon_retry_reconciles_partial_write_and_never_regresses(tmp_path):
     events, inbox = tmp_path / "events", tmp_path / "inbox"
     _database(events, (20, 100))
