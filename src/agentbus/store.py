@@ -619,13 +619,11 @@ class EventStore:
         # actual deletion are made again under the write lock below.
         tables = {row[0] for row in self._conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
-            "('inbox_capture_meta', 'inbox_outbox', 'inbox_active_sources')"
+            "('inbox_capture_meta', 'inbox_outbox')"
         )}
         pins = []
         if {"inbox_capture_meta", "inbox_outbox"} <= tables:
             pins.append("SELECT event_id FROM inbox_outbox WHERE state='PENDING'")
-        if "inbox_active_sources" in tables:
-            pins.append("SELECT event_id FROM inbox_active_sources")
         bound = (" AND event_id < COALESCE((SELECT MIN(event_id) FROM (" +
                  " UNION ALL ".join(pins) + ")), 9223372036854775807)" if pins else "")
         if self._conn.execute(
@@ -651,12 +649,6 @@ class EventStore:
                 pinned = self._conn.execute(
                     "SELECT MIN(event_id) FROM inbox_outbox WHERE state='PENDING'"
                 ).fetchone()[0]
-            if self._conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_active_sources'"
-            ).fetchone():
-                active_pin = self._conn.execute("SELECT MIN(event_id) FROM inbox_active_sources").fetchone()[0]
-                if active_pin is not None:
-                    pinned = active_pin if pinned is None else min(pinned, active_pin)
             if self._conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hitl_expiry_notices'"
             ).fetchone():

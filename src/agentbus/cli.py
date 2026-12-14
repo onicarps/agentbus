@@ -1382,7 +1382,7 @@ def task_route(ctx: click.Context, once: bool, interval: float, batch_size: int,
                 raise ValueError("inbox capture is not installed")
             while True:
                 count = route_pending(connection, ctx.obj["inbox_path"], workspace=workspace,
-                                      limit=batch_size, high_water_mark=high_water_mark)
+                                      limit=batch_size, high_water_mark=high_water_mark, reclaim_expired=True)
                 if once:
                     click.echo(json.dumps({"routed": count}))
                     return
@@ -1540,7 +1540,6 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str) -> N
 
     from agentbus.task_inbox import TaskInbox
     from agentbus.source_connection import open_source_connection, source_operation
-    from agentbus.task_outbox import _ensure_active_sources
 
     if not actor.strip() or not reason.strip():
         raise click.ClickException("actor and reason must not be blank")
@@ -1557,23 +1556,6 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str) -> N
                     if row is None:
                         changed = False
                     else:
-                        source.execute("BEGIN IMMEDIATE")
-                        try:
-                            if not source.execute("SELECT 1 FROM events WHERE event_id=?", (row[0],)).fetchone():
-                                raise ValueError("source event no longer exists")
-                            _ensure_active_sources(source)
-                            existing = source.execute(
-                                "SELECT inbox_path FROM inbox_active_sources WHERE event_id=? AND recipient=?", row,
-                            ).fetchone()
-                            if existing and existing[0] != str(inbox.path):
-                                raise ValueError("active source belongs to another inbox")
-                            source.execute("INSERT OR IGNORE INTO inbox_active_sources VALUES (?,?,?)",
-                                           (row[0], row[1], str(inbox.path)))
-                            source.execute("COMMIT")
-                        except BaseException:
-                            if source.in_transaction:
-                                source.execute("ROLLBACK")
-                            raise
                         changed = inbox.redrive_quarantined(task_id, now_ms=int(time.time() * 1000), actor=actor, reason=reason)
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc

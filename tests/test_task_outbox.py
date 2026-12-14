@@ -96,12 +96,11 @@ def test_cli_capture_install_and_status(tmp_path):
 
 
 @pytest.mark.parametrize("recipient", ["all", " SWARM ", "codex,factory"])
-def test_capture_rejects_unsupported_recipients_atomically(tmp_path, recipient):
+def test_capture_ignores_unsupported_recipients(tmp_path, recipient):
     with EventStore(tmp_path, auto_prune=False) as store:
         install_capture(store._conn, [("codex", "agy")])
-        with pytest.raises(sqlite3.IntegrityError, match="does not support broadcast"):
-            publish(store, "unsupported", recipient=recipient)
-        assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+        publish(store, "unsupported", recipient=recipient)
+        assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 1
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
 
 
@@ -2263,52 +2262,8 @@ def test_capture_allows_uncaptured_recipient_list(tmp_path):
     with EventStore(tmp_path, auto_prune=False) as store:
         install_capture(store._conn, [("codex", "agy")])
         publish(store, "unrouted", recipient="factory,devops")
-        with pytest.raises(sqlite3.IntegrityError):
-            publish(store, "routed", recipient="factory, codex ")
+        publish(store, "routed", recipient="factory, codex ")
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
-
-
-def test_retention_pins_routed_ready_and_claimed_until_completion(tmp_path, monkeypatch):
-    from datetime import datetime, timezone
-    from agentbus import store as store_module
-
-    class OldClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return datetime(2000, 1, 1, tzinfo=timezone.utc)
-
-    path = tmp_path / "inbox.db"
-    with EventStore(tmp_path, auto_prune=False) as store:
-        install_capture(store._conn, [("codex", "agy")])
-        with monkeypatch.context() as patch:
-            patch.setattr(store_module, "datetime", OldClock)
-            event = publish(store, "retained")
-        assert route_pending(store._conn, path, workspace=tmp_path) == 1
-        assert store.prune_expired() == 0
-        with TaskInbox(path, workspace=tmp_path) as inbox:
-            claim = inbox.claim("codex", "worker")
-            assert claim is not None
-            assert store.prune_expired() == 0
-            assert inbox.complete(claim)
-        assert route_pending(store._conn, path, workspace=tmp_path) == 0
-        assert store.prune_expired() == 1
-        assert store.get_event(event.event_id) is None
-
-
-def test_reconcile_backfills_quarantine_and_releases_terminal(tmp_path):
-    path = tmp_path / "inbox.db"
-    with EventStore(tmp_path, auto_prune=False) as store:
-        event = _routed_task(store, tmp_path, path)
-        store._conn.execute("DELETE FROM inbox_active_sources")
-        store._conn.commit()
-        with TaskInbox(path, workspace=tmp_path) as inbox:
-            inbox._conn.execute("UPDATE task_inbox SET status='QUARANTINE'")
-        install_capture(store._conn, [("codex", "agy")], workspace=tmp_path, inbox_path=path)
-        assert store._conn.execute("SELECT event_id FROM inbox_active_sources").fetchone()[0] == event.event_id
-        with TaskInbox(path, workspace=tmp_path) as inbox:
-            inbox._conn.execute("UPDATE task_inbox SET status='POISON_QUARANTINE'")
-        route_pending(store._conn, path, workspace=tmp_path)
-        assert store._conn.execute("SELECT count(*) FROM inbox_active_sources").fetchone()[0] == 0
 
 
 def test_router_requeues_expired_claim(tmp_path):
@@ -2320,27 +2275,37 @@ def test_router_requeues_expired_claim(tmp_path):
             assert claim is not None
         import time
         time.sleep(0.01)
-        route_pending(store._conn, path, workspace=tmp_path)
+        route_pending(store._conn, path, workspace=tmp_path, reclaim_expired=True)
         with TaskInbox(path, workspace=tmp_path) as inbox:
             assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == "READY"
             assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='claim_undelivered' AND actor='router'").fetchone()[0] == 1
 
 
-def test_unstick_repins_source_before_redrive(tmp_path):
+def test_unstick_redrives_quarantined_task(tmp_path):
     from click.testing import CliRunner
     from agentbus.cli import main
 
     path = tmp_path / "inbox.db"
     with EventStore(tmp_path, auto_prune=False) as store:
-        event = _routed_task(store, tmp_path, path)
+        _routed_task(store, tmp_path, path)
         with TaskInbox(path, workspace=tmp_path) as inbox:
             task_id = inbox._conn.execute("SELECT task_id FROM task_inbox").fetchone()[0]
             inbox._conn.execute("UPDATE task_inbox SET status='QUARANTINE'")
-        store._conn.execute("DELETE FROM inbox_active_sources")
-        store._conn.commit()
         result = CliRunner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(path),
                                           "unstick", str(task_id), "--actor", "operator", "--reason", "checked"])
         assert result.exit_code == 0, result.output
-        assert store._conn.execute("SELECT event_id FROM inbox_active_sources").fetchone()[0] == event.event_id
         with TaskInbox(path, workspace=tmp_path) as inbox:
             assert inbox.task_details(task_id)["status"] == "READY"
+
+
+def test_default_router_preserves_explicit_task_clock(tmp_path):
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        _routed_task(store, tmp_path, path)
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            claim = inbox.claim("codex", "worker", now_ms=0, lease_ms=10, _deliver=False)
+            assert claim is not None
+        route_pending(store._conn, path, workspace=tmp_path)
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            assert inbox.list_expired(now_ms=9) == []
+            assert inbox.list_expired(now_ms=10) == [claim]

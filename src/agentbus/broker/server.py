@@ -253,14 +253,6 @@ class BrokerApplication:
                     result = broker.complete(session, capability)
                 else:
                     result = broker.quarantine(session, capability, reason=body["reason"])
-                if result and operation == "task_complete" and self.store._conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_active_sources'"
-                ).fetchone():
-                    self.store._conn.execute(
-                        "DELETE FROM inbox_active_sources WHERE event_id=? AND recipient=? AND inbox_path=?",
-                        (capability.claim.event_id, capability.claim.recipient, str(self.inbox.path)),
-                    )
-                    self.store._conn.commit()
                 return result
             except (PermissionError, TypeError) as exc:
                 raise IdentityError("invalid_task_capability") from exc

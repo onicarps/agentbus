@@ -388,7 +388,6 @@ def _validate_restore_preflight(
     if not events.is_file() or not inbox.is_file() or os.path.samefile(events, inbox):
         raise ValueError("events and inbox must be distinct existing files")
     manifest = validate_paired_backup(snapshot_path)
-    _validate_prune_horizon(events, inbox, Path(snapshot_path).resolve(strict=True))
     _validate_snapshot_chain(Path(snapshot_path).resolve(strict=True) / "events.db.bak")
     _validate_snapshot_destinations(Path(snapshot_path).resolve(strict=True) / "events.db.bak", inbox)
     source_id = manifest.get("workspace_id")
@@ -1446,7 +1445,11 @@ def restore_paired_databases(
                 raise ValueError(f"restore staging file already exists: {path}")
         for path in (events, inbox):
             _checkpoint_live_database(path)
+        _validate_prune_horizon(events, inbox, Path(snapshot_path).resolve(strict=True))
         _validate_restore_inbox_mode(Path(snapshot_path).resolve(strict=True) / "inbox.db.bak", inbox)
+        # Read-only SQLite connections can create WAL sidecars on standalone WAL databases.
+        for path in (events, inbox):
+            _checkpoint_live_database(path)
         journal = {"state": "INITIALIZED", "inbox_path": str(inbox),
                    "staging_version": 1,
                    "owned_staging": dict(zip(("events.db", "inbox.db"), map(str, staged), strict=True)),
@@ -1590,13 +1593,7 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
     with closing(_connect(events)) as conn:
         conn.execute("PRAGMA synchronous=EXTRA")
         with conn:
-            active_sources = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_active_sources'"
-            ).fetchone()
             for event_id, recipient in keys:
-                if active_sources:
-                    conn.execute("DELETE FROM inbox_active_sources WHERE event_id=? AND recipient=? AND inbox_path=?",
-                                 (event_id, recipient, str(inbox)))
                 conn.execute("DELETE FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='DELIVERED' AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption WHERE event_id=? AND recipient=?)", (event_id, recipient, event_id, recipient))
     (state / "restore_journal.json").unlink()
     _fsync_directory(state)

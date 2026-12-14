@@ -288,7 +288,6 @@ def install_capture(
         if path.exists():
             with TaskInbox(path, workspace=selected) as inbox:
                 _require_operational_inbox(inbox)
-                _reconcile_active_sources(connection, inbox)
 
 
 def _install_capture_locked(
@@ -344,7 +343,6 @@ def _install_capture_locked(
             connection.execute("ALTER TABLE inbox_outbox RENAME TO inbox_outbox_v1")
             connection.execute("DROP INDEX IF EXISTS inbox_outbox_pending")
             connection.execute("DROP INDEX IF EXISTS inbox_outbox_retained")
-        _ensure_active_sources(connection)
         connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox (
             event_id INTEGER NOT NULL, recipient TEXT NOT NULL,
             envelope_json TEXT, envelope_digest TEXT, state TEXT NOT NULL DEFAULT 'PENDING'
@@ -490,23 +488,6 @@ def _install_capture_locked(
                      ELSE 'DIRECT' END
             FROM inbox_capture_routes r WHERE {eligibility}
             ON CONFLICT(event_id,recipient) DO NOTHING;"""
-        reject_unsupported = """SELECT CASE WHEN NEW.topic='okf/handoff'
-            AND NEW.status='PUBLISHED' AND NEW.verification_status='verified'
-            AND json_valid(NEW.payload)
-            AND EXISTS (SELECT 1 FROM inbox_capture_routes r
-                        WHERE r.sender=NEW.producer_id
-                          AND json_extract(NEW.payload,'$.from')=r.sender)
-            AND json_type(NEW.payload,'$.to')='text'
-            AND (lower(trim(json_extract(NEW.payload,'$.to'))) IN ('all','swarm')
-                 OR (instr(json_extract(NEW.payload,'$.to'), ',') > 0 AND EXISTS (
-                     WITH RECURSIVE parts(value, rest) AS (
-                         SELECT '', json_extract(NEW.payload,'$.to') || ','
-                         UNION ALL SELECT substr(rest,1,instr(rest,',')-1),
-                             substr(rest,instr(rest,',')+1) FROM parts WHERE rest<>''
-                     ) SELECT 1 FROM parts JOIN inbox_capture_routes r
-                         ON trim(parts.value,char(9,10,11,12,13,32))=r.recipient
-                         WHERE r.sender=NEW.producer_id)))
-            THEN RAISE(ABORT,'inbox capture does not support broadcast or multiple recipients') END;"""
         select = f"""INSERT INTO inbox_outbox(event_id,recipient,envelope_json)
             SELECT NEW.event_id, r.recipient,
                 json_object('event_id',NEW.event_id,'topic',NEW.topic,
@@ -526,10 +507,10 @@ def _install_capture_locked(
         connection.execute("DROP TRIGGER IF EXISTS inbox_capture_insert")
         connection.execute("DROP TRIGGER IF EXISTS inbox_capture_approval")
         connection.execute(
-            f"CREATE TRIGGER IF NOT EXISTS inbox_capture_insert AFTER INSERT ON events BEGIN {reject_unsupported} {normalize} {select} END"
+            f"CREATE TRIGGER IF NOT EXISTS inbox_capture_insert AFTER INSERT ON events BEGIN {normalize} {select} END"
         )
         connection.execute(
-            f"CREATE TRIGGER IF NOT EXISTS inbox_capture_approval AFTER UPDATE OF status ON events WHEN OLD.status='PENDING_APPROVAL' AND NEW.status='PUBLISHED' BEGIN {reject_unsupported} {normalize} {select} END"
+            f"CREATE TRIGGER IF NOT EXISTS inbox_capture_approval AFTER UPDATE OF status ON events WHEN OLD.status='PENDING_APPROVAL' AND NEW.status='PUBLISHED' BEGIN {normalize} {select} END"
         )
         # Do not prune an event before its durable inbox insertion. This guard
         # deliberately fails the whole prune transaction rather than lose work.
@@ -644,49 +625,9 @@ def _quarantine_delivery(
         raise
 
 
-def _ensure_active_sources(connection: sqlite3.Connection) -> None:
-    connection.execute("""CREATE TABLE IF NOT EXISTS inbox_active_sources (
-        event_id INTEGER NOT NULL, recipient TEXT NOT NULL, inbox_path TEXT NOT NULL,
-        PRIMARY KEY(event_id, recipient))""")
-
-
-def _reconcile_active_sources(connection: sqlite3.Connection, inbox: TaskInbox) -> None:
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        rows = connection.execute(
-            "SELECT event_id,recipient FROM inbox_active_sources WHERE inbox_path=?",
-            (str(inbox.path),),
-        ).fetchall()
-        for event_id, recipient in rows:
-            if not inbox._conn.execute(
-                "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=? "
-                "AND status IN ('READY','CLAIMED','QUARANTINE')", (event_id, recipient),
-            ).fetchone():
-                connection.execute(
-                    "DELETE FROM inbox_active_sources WHERE event_id=? AND recipient=? AND inbox_path=?",
-                    (event_id, recipient, str(inbox.path)),
-                )
-        for event_id, recipient in inbox._conn.execute(
-            "SELECT event_id,recipient FROM task_inbox WHERE status IN ('READY','CLAIMED','QUARANTINE')"
-        ):
-            if connection.execute("SELECT 1 FROM events WHERE event_id=?", (event_id,)).fetchone():
-                existing = connection.execute(
-                    "SELECT inbox_path FROM inbox_active_sources WHERE event_id=? AND recipient=?",
-                    (event_id, recipient),
-                ).fetchone()
-                if existing and existing[0] != str(inbox.path):
-                    raise DeliveryDestinationConflict("active source belongs to another inbox")
-                connection.execute("INSERT OR IGNORE INTO inbox_active_sources VALUES (?,?,?)",
-                                   (event_id, recipient, str(inbox.path)))
-        _commit(connection)
-    except BaseException:
-        _rollback(connection)
-        raise
-
-
 def route_pending(
     connection: sqlite3.Connection, inbox_path: Path, *, limit: int = 100,
-    high_water_mark: int = 100, workspace: Path,
+    high_water_mark: int = 100, workspace: Path, reclaim_expired: bool = False,
 ) -> int:
     """Route one page while serializing routers for the workspace.
 
@@ -694,10 +635,10 @@ def route_pending(
     """
     with source_operation(connection, workspace, nonblocking=True):
         return _route_owned_source(connection, inbox_path, limit=limit,
-                                   high_water_mark=high_water_mark, workspace=workspace)
+                                   high_water_mark=high_water_mark, workspace=workspace, reclaim_expired=reclaim_expired)
 
 
-def _route_owned_source(connection, inbox_path, *, limit, high_water_mark, workspace):
+def _route_owned_source(connection, inbox_path, *, limit, high_water_mark, workspace, reclaim_expired):
     from agentbus.restore_lock import _lock
 
     workspace = _validate_source_workspace(connection, workspace)
@@ -710,7 +651,7 @@ def _route_owned_source(connection, inbox_path, *, limit, high_water_mark, works
             raise ValueError("unsafe outbox router lock")
         _lock(fd, exclusive=True)
         return _route_pending_locked(connection, inbox_path, limit=limit,
-                                     high_water_mark=high_water_mark, workspace=workspace)
+                                     high_water_mark=high_water_mark, workspace=workspace, reclaim_expired=reclaim_expired)
     finally:
         os.close(fd)
 
@@ -869,7 +810,7 @@ def _pending_page(
 
 def _route_pending_locked(
     connection: sqlite3.Connection, inbox_path: Path, *, limit: int,
-    high_water_mark: int, workspace: Path,
+    high_water_mark: int, workspace: Path, reclaim_expired: bool,
 ) -> int:
     """Copy a bounded page; acknowledge the source after inbox commit."""
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
@@ -890,7 +831,6 @@ def _route_pending_locked(
     connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_router_cursor "
                        "(singleton INTEGER PRIMARY KEY CHECK(singleton=1), recipient TEXT NOT NULL)")
     _routing_indexes(connection)
-    _ensure_active_sources(connection)
     _commit(connection)
     # Snapshot rows and artifacts together before touching inbox.db.
     connection.execute("BEGIN")
@@ -929,10 +869,10 @@ def _route_pending_locked(
     with TaskInbox(inbox_path, workspace=workspace) as inbox:
         _require_operational_inbox(inbox)
         destination = inbox.path
-        now_ms = int(time.time() * 1000)
-        for claim in inbox.list_expired(now_ms=now_ms, limit=limit):
-            inbox.requeue_expired(claim, now_ms=now_ms, actor="router")
-        _reconcile_active_sources(connection, inbox)
+        if reclaim_expired:
+            now_ms = int(time.time() * 1000)
+            for claim in inbox.list_expired(now_ms=now_ms, limit=limit):
+                inbox.requeue_expired(claim, now_ms=now_ms, actor="router")
         _reconcile_delivered_timeouts(connection, inbox, limit)
         for event_id, recipient, envelope_json, envelope, event_status, retained_timeout, paused, valid_artifacts in prepared:
             last_recipient = recipient
@@ -1043,14 +983,6 @@ def _route_pending_locked(
                     (canonical, digest, event_id, recipient, envelope_json),
                 )
                 if cursor.rowcount:
-                    if inbox._conn.execute(
-                        "SELECT 1 FROM task_inbox WHERE task_id=? AND status IN ('READY','CLAIMED','QUARANTINE')",
-                        (task_id,),
-                    ).fetchone():
-                        connection.execute(
-                            "INSERT OR REPLACE INTO inbox_active_sources VALUES (?,?,?)",
-                            (event_id, recipient, str(destination)),
-                        )
                     connection.execute("DELETE FROM inbox_outbox_backpressure WHERE event_id=? AND recipient=?", (event_id, recipient))
                     if expired:
                         connection.execute(
