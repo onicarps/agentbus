@@ -10,8 +10,10 @@ cd agentbus
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 .venv/bin/pytest tests/ -q
-python tests/factory_validate.py   # MCP integration validation (Agy gate)
+.venv/bin/python tests/factory_validate.py   # end-to-end check of the MCP lock tools over stdio
 ```
+
+`tests/factory_validate.py` starts a real MCP server in a temporary workspace, exercises the lock tools against it, and exits non-zero if any check fails.
 
 ## What to work on
 
