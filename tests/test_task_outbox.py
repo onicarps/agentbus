@@ -2293,3 +2293,54 @@ def test_retention_pins_routed_ready_and_claimed_until_completion(tmp_path, monk
         assert route_pending(store._conn, path, workspace=tmp_path) == 0
         assert store.prune_expired() == 1
         assert store.get_event(event.event_id) is None
+
+
+def test_reconcile_backfills_quarantine_and_releases_terminal(tmp_path):
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        event = _routed_task(store, tmp_path, path)
+        store._conn.execute("DELETE FROM inbox_active_sources")
+        store._conn.commit()
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            inbox._conn.execute("UPDATE task_inbox SET status='QUARANTINE'")
+        install_capture(store._conn, [("codex", "agy")], workspace=tmp_path, inbox_path=path)
+        assert store._conn.execute("SELECT event_id FROM inbox_active_sources").fetchone()[0] == event.event_id
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            inbox._conn.execute("UPDATE task_inbox SET status='POISON_QUARANTINE'")
+        route_pending(store._conn, path, workspace=tmp_path)
+        assert store._conn.execute("SELECT count(*) FROM inbox_active_sources").fetchone()[0] == 0
+
+
+def test_router_requeues_expired_claim(tmp_path):
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        _routed_task(store, tmp_path, path)
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            claim = inbox.claim("codex", "worker", lease_ms=1, _deliver=False)
+            assert claim is not None
+        import time
+        time.sleep(0.01)
+        route_pending(store._conn, path, workspace=tmp_path)
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == "READY"
+            assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='claim_undelivered' AND actor='router'").fetchone()[0] == 1
+
+
+def test_unstick_repins_source_before_redrive(tmp_path):
+    from click.testing import CliRunner
+    from agentbus.cli import main
+
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        event = _routed_task(store, tmp_path, path)
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            task_id = inbox._conn.execute("SELECT task_id FROM task_inbox").fetchone()[0]
+            inbox._conn.execute("UPDATE task_inbox SET status='QUARANTINE'")
+        store._conn.execute("DELETE FROM inbox_active_sources")
+        store._conn.commit()
+        result = CliRunner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(path),
+                                          "unstick", str(task_id), "--actor", "operator", "--reason", "checked"])
+        assert result.exit_code == 0, result.output
+        assert store._conn.execute("SELECT event_id FROM inbox_active_sources").fetchone()[0] == event.event_id
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            assert inbox.task_details(task_id)["status"] == "READY"

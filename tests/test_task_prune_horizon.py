@@ -64,7 +64,8 @@ def test_snapshot_with_same_watermark_but_older_generation_rejected(tmp_path):
         _validate_prune_horizon(events, inbox, snapshot)
 
 
-def test_prune_recovery_and_protected_records(tmp_path, monkeypatch):
+@pytest.mark.parametrize("timeout", [False, True])
+def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
     import agentbus.task_backup as backup
 
     state = tmp_path / ".agentbus"
@@ -91,6 +92,10 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch):
             INSERT INTO task_audit VALUES(1,10,'complete'),(2,10,'complete'),
                 (2,11,'redrive'),(3,10,'complete'),(4,10,'complete');
         """)
+    if timeout:
+        with sqlite3.connect(inbox) as conn:
+            conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE task_id=1")
+            conn.execute("UPDATE task_audit SET operation='timeout_expired' WHERE task_id=1")
     assert backup.prune_terminal_tasks(tmp_path, inbox, 20, dry_run=True)["tasks"] == 1
     assert backup._prune_horizon(events) == (0, 0, 0)
     original = backup._finish_prune

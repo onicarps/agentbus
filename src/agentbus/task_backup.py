@@ -80,7 +80,7 @@ def _advance_prune_horizon(
                max(generation, *(item[2] for item in previous)))
     for path in (events, inbox):
         with closing(_connect(path)) as conn:
-            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA synchronous=EXTRA" if path == events else "PRAGMA synchronous=FULL")
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
@@ -1588,7 +1588,7 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
                 conn.execute("DELETE FROM task_audit WHERE task_id=?", (task_id,))
                 conn.execute("DELETE FROM task_inbox WHERE task_id=?", (task_id,))
     with closing(_connect(events)) as conn:
-        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA synchronous=EXTRA")
         with conn:
             active_sources = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_active_sources'"
@@ -1636,7 +1636,7 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
             if not required <= tables:
                 raise ValueError("incomplete inbox capture tables")
         with closing(_connect(inbox, readonly=True)) as conn:
-            rows = conn.execute("SELECT t.task_id,t.event_id,t.recipient FROM task_inbox t WHERE t.status IN ('DONE','CANCELLED') AND EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=t.task_id AND a.operation IN ('complete','timeout_cancelled','claim_timeout_cancelled')) AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=t.task_id AND (a.at_ms>=? OR a.operation IN ('clock_recover','restore','redrive') OR a.operation LIKE 'restore_%')) ORDER BY t.task_id", (cutoff_ms,)).fetchall()
+            rows = conn.execute("SELECT t.task_id,t.event_id,t.recipient FROM task_inbox t WHERE t.status IN ('DONE','CANCELLED') AND EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=t.task_id AND a.operation IN ('complete','timeout_cancelled','claim_timeout_cancelled','timeout_expired')) AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=t.task_id AND (a.at_ms>=? OR a.operation IN ('clock_recover','restore','redrive') OR a.operation LIKE 'restore_%')) ORDER BY t.task_id", (cutoff_ms,)).fetchall()
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_restore_completions'").fetchone():
                 rows = [r for r in rows if not conn.execute(
                     "SELECT 1 FROM task_restore_completions WHERE task_id=? OR (event_id=? AND recipient=?)",

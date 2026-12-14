@@ -259,7 +259,7 @@ def _require_delivered_bindings(connection: sqlite3.Connection) -> None:
 def install_capture(
     connection: sqlite3.Connection, routes: Iterable[tuple[str, str]], *, workspace: Path | None = None,
     replace_routes: bool = False, max_pending: int | None = None,
-    max_pending_bytes: int | None = None,
+    max_pending_bytes: int | None = None, inbox_path: Path | None = None,
 ) -> None:
     """Install immutable routes for future eligible events in a quiesced store.
 
@@ -284,6 +284,11 @@ def install_capture(
     with source_operation(connection, workspace) as selected, event_store_initialization_lock(selected):
         _install_capture_locked(connection, items, replace_routes=replace_routes,
                                 max_pending=max_pending, max_pending_bytes=max_pending_bytes)
+        path = inbox_path or selected / ".agentbus" / "task_inbox.db"
+        if path.exists():
+            with TaskInbox(path, workspace=selected) as inbox:
+                _require_operational_inbox(inbox)
+                _reconcile_active_sources(connection, inbox)
 
 
 def _install_capture_locked(
@@ -655,12 +660,24 @@ def _reconcile_active_sources(connection: sqlite3.Connection, inbox: TaskInbox) 
         for event_id, recipient in rows:
             if not inbox._conn.execute(
                 "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=? "
-                "AND status IN ('READY','CLAIMED')", (event_id, recipient),
+                "AND status IN ('READY','CLAIMED','QUARANTINE')", (event_id, recipient),
             ).fetchone():
                 connection.execute(
                     "DELETE FROM inbox_active_sources WHERE event_id=? AND recipient=? AND inbox_path=?",
                     (event_id, recipient, str(inbox.path)),
                 )
+        for event_id, recipient in inbox._conn.execute(
+            "SELECT event_id,recipient FROM task_inbox WHERE status IN ('READY','CLAIMED','QUARANTINE')"
+        ):
+            if connection.execute("SELECT 1 FROM events WHERE event_id=?", (event_id,)).fetchone():
+                existing = connection.execute(
+                    "SELECT inbox_path FROM inbox_active_sources WHERE event_id=? AND recipient=?",
+                    (event_id, recipient),
+                ).fetchone()
+                if existing and existing[0] != str(inbox.path):
+                    raise DeliveryDestinationConflict("active source belongs to another inbox")
+                connection.execute("INSERT OR IGNORE INTO inbox_active_sources VALUES (?,?,?)",
+                                   (event_id, recipient, str(inbox.path)))
         _commit(connection)
     except BaseException:
         _rollback(connection)
@@ -912,6 +929,9 @@ def _route_pending_locked(
     with TaskInbox(inbox_path, workspace=workspace) as inbox:
         _require_operational_inbox(inbox)
         destination = inbox.path
+        now_ms = int(time.time() * 1000)
+        for claim in inbox.list_expired(now_ms=now_ms, limit=limit):
+            inbox.requeue_expired(claim, now_ms=now_ms, actor="router")
         _reconcile_active_sources(connection, inbox)
         _reconcile_delivered_timeouts(connection, inbox, limit)
         for event_id, recipient, envelope_json, envelope, event_status, retained_timeout, paused, valid_artifacts in prepared:
@@ -1024,7 +1044,7 @@ def _route_pending_locked(
                 )
                 if cursor.rowcount:
                     if inbox._conn.execute(
-                        "SELECT 1 FROM task_inbox WHERE task_id=? AND status IN ('READY','CLAIMED')",
+                        "SELECT 1 FROM task_inbox WHERE task_id=? AND status IN ('READY','CLAIMED','QUARANTINE')",
                         (task_id,),
                     ).fetchone():
                         connection.execute(

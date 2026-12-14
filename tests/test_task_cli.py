@@ -147,12 +147,12 @@ def test_restore_cli_recovery_and_argument_validation(tmp_path):
 
 def test_task_cli_inspection_and_audited_redrive(tmp_path):
     path = tmp_path / "inbox.db"
-    with TaskInbox(path) as inbox:
+    with TaskInbox(path, workspace=tmp_path) as inbox:
         task_id = inbox.enqueue(1, "worker", {"secret": "private-value"})
         claim = inbox.claim("worker", "owner", now_ms=1, lease_ms=1)
         assert inbox.quarantine_expired(claim, now_ms=2, actor="operator", reason="unknown outcome")
     runner = _runner()
-    prefix = ["task", "--inbox", str(path)]
+    prefix = ["task", "--workspace", str(tmp_path), "--inbox", str(path)]
     listing = runner.invoke(main, prefix + ["list", "--limit", "1"])
     assert listing.exit_code == 0, listing.output
     assert json.loads(listing.stdout)[0]["task_id"] == task_id
@@ -167,12 +167,9 @@ def test_task_cli_inspection_and_audited_redrive(tmp_path):
     blank = runner.invoke(main, prefix + ["unstick", str(task_id), "--reason", " ", "--actor", "op"])
     assert blank.exit_code != 0
     done = runner.invoke(main, prefix + ["unstick", str(task_id), "--reason", "investigated", "--actor", "op"])
-    assert done.exit_code == 0, done.output
-    with TaskInbox(path) as inbox:
-        assert inbox.task_details(task_id)["status"] == "READY"
-        audit = inbox._conn.execute("SELECT actor, detail_json FROM task_audit WHERE operation='redrive'").fetchone()
-        assert audit["actor"] == "op"
-        assert json.loads(audit["detail_json"])["reason"] == "investigated"
+    assert done.exit_code != 0
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert inbox.task_details(task_id)["status"] == "QUARANTINE"
 
 
 def test_clock_recovery_cli_on_empty_inbox(tmp_path):

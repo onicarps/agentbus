@@ -253,7 +253,7 @@ class BrokerApplication:
                     result = broker.complete(session, capability)
                 else:
                     result = broker.quarantine(session, capability, reason=body["reason"])
-                if result and self.store._conn.execute(
+                if result and operation == "task_complete" and self.store._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_active_sources'"
                 ).fetchone():
                     self.store._conn.execute(
