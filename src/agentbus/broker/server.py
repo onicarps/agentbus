@@ -229,7 +229,7 @@ class BrokerApplication:
                 raise IdentityError("task_recipient_not_authorized")
             return task
         if operation == "task_claim":
-            self._require_fields(body, {"recipient", "worker_id", "lease_ms", "expected_inbox"}, {"recipient", "worker_id"})
+            self._require_fields(body, {"recipient", "worker_id", "lease_ms", "expected_inbox", "runner_id"}, {"recipient", "worker_id"})
             expected = body.get("expected_inbox")
             if expected is not None:
                 if not isinstance(expected, str) or not expected:
@@ -245,7 +245,7 @@ class BrokerApplication:
             if session is None:
                 session = broker.open_session(principal)
                 self._task_sessions[principal] = session
-            result = broker.claim(session, principal, body["worker_id"], lease_ms=body.get("lease_ms", 60_000))
+            result = broker.claim(session, principal, body["worker_id"], lease_ms=body.get("lease_ms", 60_000), runner_id=body.get("runner_id"))
             return asdict(result) if result is not None else None
         if operation in {"task_renew", "task_complete", "task_quarantine"}:
             required = {"claim", "claim_token"}

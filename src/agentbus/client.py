@@ -135,10 +135,12 @@ class BrokerTransport:
         raise BrokerTransportError("invalid_broker_response")
 
     def task_claim(self, recipient: str, worker_id: str, *, lease_ms: int = 60_000,
-                   expected_inbox: str | None = None) -> dict | None:
+                   expected_inbox: str | None = None, runner_id: str | None = None) -> dict | None:
         body = {"recipient": recipient, "worker_id": worker_id, "lease_ms": lease_ms}
         if expected_inbox is not None:
             body["expected_inbox"] = expected_inbox
+        if runner_id is not None:
+            body["runner_id"] = runner_id
         return self.request("task_claim", body)
 
     def verify_inbox_receipt(self, event_id: int, recipient: str, envelope_json: str) -> bool:

@@ -438,6 +438,13 @@ class TaskInbox(_TaskInspection):
             initialize()
         else:
             self._write(initialize)
+        def add_target_runner() -> None:
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(task_inbox)")}
+            if "target_runner" not in columns:
+                self._conn.execute("ALTER TABLE task_inbox ADD COLUMN target_runner TEXT")
+
+        if "target_runner" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(task_inbox)")}:
+            self._write(add_target_runner)
         if not self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='index' AND name='task_active'"
         ).fetchone():
@@ -556,12 +563,14 @@ class TaskInbox(_TaskInspection):
 
     def enqueue(
         self, event_id: int, recipient: str, envelope: dict, *, available_ms: int = 0,
-        max_depth: int | None = None, expired: bool = False,
+        max_depth: int | None = None, expired: bool = False, target_runner: str | None = None,
     ) -> int | None:
         if isinstance(event_id, bool) or not isinstance(event_id, int) or event_id <= 0:
             raise ValueError("event_id must be a positive integer")
         if not isinstance(recipient, str) or not recipient or len(recipient) > 128:
             raise ValueError("invalid recipient")
+        if target_runner is not None and (not isinstance(target_runner, str) or not target_runner):
+            raise ValueError("invalid target runner")
         if not isinstance(envelope, dict):
             raise TypeError("envelope must be an object")
         if not isinstance(expired, bool):
@@ -592,10 +601,12 @@ class TaskInbox(_TaskInspection):
 
         def operation() -> int | None:
             existing = self._conn.execute(
-                "SELECT task_id,envelope_json,status FROM task_inbox WHERE event_id=? AND recipient=?",
+                "SELECT task_id,envelope_json,status,target_runner FROM task_inbox WHERE event_id=? AND recipient=?",
                 (event_id, recipient),
             ).fetchone()
             if existing is not None:
+                if existing["target_runner"] != target_runner:
+                    raise InboxConflict("delivery key already has different target")
                 if existing["envelope_json"] != data and not (
                     expired and existing["envelope_json"] == original
                 ):
@@ -629,9 +640,9 @@ class TaskInbox(_TaskInspection):
             ).fetchone()[0] >= max_depth:
                 return None
             cursor = self._conn.execute(
-                "INSERT INTO task_inbox(event_id, recipient, envelope_json, status, available_ms) "
-                "VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipient) DO NOTHING",
-                (event_id, recipient, data, "CANCELLED" if terminal else "READY", available_ms),
+                "INSERT INTO task_inbox(event_id, recipient, envelope_json, status, available_ms, target_runner) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(event_id,recipient) DO NOTHING",
+                (event_id, recipient, data, "CANCELLED" if terminal else "READY", available_ms, target_runner),
             )
             row = self._conn.execute(
                 "SELECT task_id,envelope_json FROM task_inbox WHERE event_id=? AND recipient=?",
@@ -757,6 +768,7 @@ class TaskInbox(_TaskInspection):
         *,
         now_ms: int | None = None,
         lease_ms: int = 60_000,
+        runner_id: str | None = None,
         _deliver: bool = True,
     ) -> Claim | None:
         if (
@@ -764,6 +776,7 @@ class TaskInbox(_TaskInspection):
             or not recipient
             or not isinstance(owner, str)
             or not owner
+            or (runner_id is not None and (not isinstance(runner_id, str) or not runner_id))
             or isinstance(lease_ms, bool)
             or not isinstance(lease_ms, int)
             or lease_ms <= 0
@@ -793,7 +806,8 @@ class TaskInbox(_TaskInspection):
                 candidate = self._conn.execute(
                     "SELECT task_id,event_id,envelope_json FROM task_inbox "
                     "WHERE recipient=? AND status='READY' AND available_ms<=? "
-                    "ORDER BY available_ms,task_id LIMIT 1", (recipient, now),
+                    "AND (target_runner IS NULL OR target_runner=?) "
+                    "ORDER BY available_ms,task_id LIMIT 1", (recipient, now, runner_id),
                 ).fetchone()
                 if candidate is None:
                     return None
@@ -840,11 +854,12 @@ class TaskInbox(_TaskInspection):
                     fence=fence+1, attempts=attempts+1, delivered=0
                 WHERE task_id=(SELECT task_id FROM task_inbox
                     WHERE recipient=? AND status='READY' AND available_ms<=?
+                    AND (target_runner IS NULL OR target_runner=?)
                     AND COALESCE(json_extract(envelope_json,'$.status'),'') <> 'TIMEOUT_FAILED'
                     ORDER BY available_ms, task_id LIMIT 1) AND status='READY'
                 RETURNING task_id,event_id,recipient,envelope_json,owner,fence,lease_until_ms,attempts
             """,
-                (owner, now + lease_ms, recipient, now),
+                (owner, now + lease_ms, recipient, now, runner_id),
             ).fetchone()
             if row is not None:
                 self._audit(

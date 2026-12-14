@@ -11,6 +11,20 @@ import pytest
 from agentbus.task_inbox import InboxConflict, TaskInbox
 
 
+def test_targeted_task_is_invisible_to_other_runners(tmp_path):
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        task = inbox.enqueue(1, "codex", {}, target_runner="runner-a")
+        assert inbox.claim("codex", "other", runner_id="runner-b") is None
+        assert inbox.claim("codex", "legacy") is None
+        assert inbox.task_details(task)["status"] == "READY"
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, "codex", {}, target_runner="runner-b")
+    with TaskInbox(path) as inbox:
+        claim = inbox.claim("codex", "owner", runner_id="runner-a")
+        assert claim.task_id == task
+
+
 @pytest.mark.parametrize("code", [13, 95])
 def test_review_initialization_lock_preserves_non_contention_errors(tmp_path, monkeypatch, code):
     from agentbus import restore_lock

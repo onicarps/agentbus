@@ -1042,8 +1042,8 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
     inbox = None if broker else TaskInbox(path, workspace=root)
     try:
         owner = f"{cfg.runner_id}:{uuid.uuid4().hex}"
-        claim = (broker.task_claim(cfg.producer_id, owner, lease_ms=lease, expected_inbox=str(path)) if broker
-                 else inbox.claim(cfg.producer_id, owner, lease_ms=lease))
+        claim = (broker.task_claim(cfg.producer_id, owner, lease_ms=lease, expected_inbox=str(path), runner_id=cfg.runner_id) if broker
+                 else inbox.claim(cfg.producer_id, owner, lease_ms=lease, runner_id=cfg.runner_id))
         if claim is None:
             return []
         details = claim["claim"] if broker else vars(claim)
