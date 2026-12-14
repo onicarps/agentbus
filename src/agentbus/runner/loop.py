@@ -102,6 +102,7 @@ def _intake_hint(cfg: RunnerConfig) -> dict[str, Any]:
         "mode": cfg.intake.mode,
         "runtime": cfg.intake.runtime,
         "queue_path": cfg.intake.queue_path,
+        "inbox_path": cfg.intake.inbox_path,
         "wake_file": cfg.intake.wake_file or f".agentbus/WAKE.{cfg.intake.runtime or cfg.producer_id}.json",
         "explicit_wake_file": bool(cfg.intake.wake_file),
     }
@@ -568,6 +569,8 @@ def process_envelope(
                 and deadline < datetime.now(timezone.utc)):
             store.expire_sla_breaches(_defer_notice_errors=True)
             return {"event_id": wake.event_id, "status": "sla_expired"}
+        if lease_lost is not None and lease_lost.is_set():
+            raise RuntimeError("inbox lease lost before adapter execution")
         turn_started = time.perf_counter()
         try:
             adapter_options = dict(cfg.adapter.options)
@@ -580,8 +583,6 @@ def process_envelope(
                 workspace=workspace,
                 options=adapter_options,
             )
-            if lease_lost is not None and lease_lost.is_set():
-                raise RuntimeError("inbox lease lost before adapter execution")
             result = adapter.start_turn(wake, budget_remaining=remaining)
         except Exception as exc:  # noqa: BLE001 — poison-pill path
             log.exception("adapter error event_id=%s", wake.event_id)
@@ -1020,6 +1021,7 @@ def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
 
 def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
     from agentbus.task_inbox import TaskInbox
+    from agentbus.client import BrokerTransportError
 
     inbox = None if broker else TaskInbox(path, workspace=root)
     try:
@@ -1079,6 +1081,13 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             result = process_envelope(root, cfg, wake, store=store, budget=budget,
                                       done_path=Path(), done=set(), resume_only=checkpoint.is_file(),
                                       lease_lost=lost)
+        except BrokerTransportError as exc:
+            if str(exc) == "broker_unavailable":
+                log.exception("inbox broker unavailable; claim retained")
+                retry = True
+            else:
+                log.exception("inbox broker error")
+                error = str(exc) or type(exc).__name__
         except OSError:
             log.exception("inbox infrastructure failure deferred")
             retry = True

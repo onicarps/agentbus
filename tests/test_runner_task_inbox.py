@@ -118,6 +118,12 @@ def test_lost_lease_before_adapter_prevents_effect(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match='lease renewal lost'):
         run_once(tmp_path, config(tmp_path))
     assert called == []
+    assert not list(tmp_path.rglob('turn.json'))
+    assert not list(tmp_path.rglob('result.json'))
+    with EventStore(tmp_path) as store:
+        assert store.latest_event_id() == 1
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
 
 
 def test_stale_fence_rejected(tmp_path, monkeypatch):
@@ -239,3 +245,36 @@ def test_wait_registration_retry_uses_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(loop, 'register_wait_from_await_drop', register)
     assert run_once(tmp_path, cfg)[0]['status'] == 'suspended'
     assert calls == [event_id]
+
+
+@pytest.mark.parametrize(('reason', 'expected'), [
+    ('broker_unavailable', 'retry_pending'),
+    ('invalid_broker_response', 'quarantined'),
+])
+def test_broker_rehydration_errors_are_classified(tmp_path, monkeypatch, reason, expected):
+    from agentbus.client import BrokerTransportError
+
+    setup_task(tmp_path)
+    def broken(*args, **kwargs):
+        raise BrokerTransportError(reason)
+    monkeypatch.setattr(loop, 'rehydrate_wake', broken)
+    assert run_once(tmp_path, config(tmp_path))[0]['status'] == expected
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == ('CLAIMED' if expected == 'retry_pending' else 'QUARANTINE')
+
+
+def test_resume_delivery_to_configured_inbox_is_idempotent(tmp_path):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_tick import deliver_resume_intake
+
+    cfg = config(tmp_path, inbox_path='.agentbus/custom.db')
+    wait = SimpleNamespace(intake_hint=loop._intake_hint(cfg), producer_id=cfg.producer_id)
+    args = dict(resume_event_id=123, payload={'from': 'agentbus', 'to': cfg.producer_id, 'summary': 'resume'}, causation_id=1)
+    deliver_resume_intake(tmp_path, wait, **args)
+    deliver_resume_intake(tmp_path, wait, **args)
+    with TaskInbox(tmp_path / '.agentbus/custom.db', workspace=tmp_path) as inbox:
+        tasks = inbox.list_tasks()
+        assert len(tasks) == 1
+        assert tasks[0]['event_id'] == 123
+        assert tasks[0]['status'] == 'READY'
+    assert not list(tmp_path.rglob('WAKE.*.json'))

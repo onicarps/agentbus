@@ -202,3 +202,28 @@ def test_cli_json_and_strict_exit(tmp_path: Path, monkeypatch) -> None:
 
     strict = CliRunner().invoke(main, ["doctor", "--workspace", str(workspace), "--strict"])
     assert strict.exit_code == 1  # packaged Go helpers are optional but warned when absent
+
+
+def test_inbox_readiness_reports_config_type_error(tmp_path: Path) -> None:
+    workspace = initialized_workspace(tmp_path)
+    (workspace / '.agentbus' / 'runner.bad.yaml').write_text(
+        'runner_id: r\nproducer_id: codex\naccept_to: [codex]\n'
+        'intake: {mode: task_inbox}\nbudget: {max_turns_per_chain: [1]}\n'
+    )
+    assert check_task_inbox(workspace).status == 'FAIL'
+
+
+def test_inbox_readiness_rejects_insecure_permissions(tmp_path: Path) -> None:
+    import os
+    from agentbus.task_inbox import TaskInbox
+
+    if os.name != 'posix':
+        pytest.skip('POSIX permissions required')
+    workspace = initialized_workspace(tmp_path)
+    path = workspace / '.agentbus' / 'task_inbox.db'
+    with TaskInbox(path, workspace=workspace):
+        pass
+    path.chmod(0o644)
+    result = check_task_inbox(workspace)
+    assert result.status == 'FAIL'
+    assert '0600' in result.message

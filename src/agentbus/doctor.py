@@ -695,6 +695,8 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 continue
             if inbox.is_symlink() or not inbox.is_file() or inbox.stat().st_nlink != 1:
                 raise ValueError("inbox is not a regular unlinked database")
+            if os.name == "posix" and inbox.stat().st_mode & 0o7777 != 0o600:
+                raise ValueError("inbox permissions must be 0600")
             with closing(sqlite3.connect(f"{inbox.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
                 integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -703,7 +705,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 if integrity != ["ok"] or version != 5 or not {"task_inbox", "task_audit"} <= tables:
                     raise ValueError("inbox integrity or schema check failed")
         details["inbox"] = any(path.exists() for path in inboxes)
-    except (OSError, sqlite3.Error, ValueError, yaml.YAMLError) as exc:
+    except (OSError, sqlite3.Error, TypeError, ValueError, yaml.YAMLError) as exc:
         return DiagnosticCheck("task_inbox", "FAIL", str(exc), details)
     return DiagnosticCheck("task_inbox", "OK", "inbox and capture inspected" if details["capture"] or details["inbox"] else "inbox not configured", details)
 

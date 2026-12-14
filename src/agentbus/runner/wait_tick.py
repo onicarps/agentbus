@@ -87,6 +87,20 @@ def deliver_resume_intake(
         runtime = validate_runtime(runtime)
     path_runtime = runtime or producer_runtime
     mode = hint.get("mode")
+    if mode == "task_inbox":
+        from agentbus.task_inbox import TaskInbox
+
+        path = _confine_to_workspace(workspace, hint.get("inbox_path"), None)
+        envelope = {
+            "event_id": resume_event_id,
+            "topic": "okf/handoff",
+            "causation_id": causation_id,
+            "payload": payload,
+            "source": "resume",
+        }
+        with TaskInbox(path, workspace=workspace) as inbox:
+            inbox.enqueue(resume_event_id, producer, envelope)
+        return
 
     # Resolve every path before writing. An explicit queue is independently
     # sufficient, but it must not manufacture an unsafe compatibility wake.
