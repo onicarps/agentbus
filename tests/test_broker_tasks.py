@@ -13,6 +13,11 @@ from test_broker import _peer, _workspace
 def test_socket_task_lifecycle_and_isolation(tmp_path):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    from agentbus.task_outbox import _ensure_active_sources
+    _ensure_active_sources(app.store._conn)
+    app.store._conn.executemany('INSERT INTO inbox_active_sources VALUES (?,?,?)',
+                               [(i, 'codex', str(app.inbox.path)) for i in (1, 2)])
+    app.store._conn.commit()
     app.inbox.enqueue(1, 'codex', {'message': 'one'})
     app.inbox.enqueue(2, 'codex', {'message': 'two'})
     app.inbox.enqueue(3, 'agy', {'message': 'private'})
@@ -44,6 +49,7 @@ def test_socket_task_lifecycle_and_isolation(tmp_path):
         with pytest.raises(BrokerTransportError, match='invalid_task_capability'):
             client.task_complete(forged)
         assert client.task_complete(cap)
+        assert app.store._conn.execute('SELECT event_id FROM inbox_active_sources').fetchall()[0][0] == 2
         with pytest.raises(BrokerTransportError, match='invalid_task_capability'):
             client.task_complete(cap)
         other = client.task_claim('codex', 'worker')
@@ -51,6 +57,7 @@ def test_socket_task_lifecycle_and_isolation(tmp_path):
             with pytest.raises(BrokerTransportError, match='bounded reason'):
                 client.task_quarantine(other, reason=reason)
         assert client.task_quarantine(other, reason='worker crashed')
+        assert not app.store._conn.execute('SELECT 1 FROM inbox_active_sources').fetchone()
         assert client.task_show(other['claim']['task_id'])['status'] == 'QUARANTINE'
         with pytest.raises(BrokerTransportError, match='invalid_task_capability'):
             client.task_renew(other, lease_ms=1000)

@@ -339,6 +339,7 @@ def _install_capture_locked(
             connection.execute("ALTER TABLE inbox_outbox RENAME TO inbox_outbox_v1")
             connection.execute("DROP INDEX IF EXISTS inbox_outbox_pending")
             connection.execute("DROP INDEX IF EXISTS inbox_outbox_retained")
+        _ensure_active_sources(connection)
         connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox (
             event_id INTEGER NOT NULL, recipient TEXT NOT NULL,
             envelope_json TEXT, envelope_digest TEXT, state TEXT NOT NULL DEFAULT 'PENDING'
@@ -638,6 +639,34 @@ def _quarantine_delivery(
         raise
 
 
+def _ensure_active_sources(connection: sqlite3.Connection) -> None:
+    connection.execute("""CREATE TABLE IF NOT EXISTS inbox_active_sources (
+        event_id INTEGER NOT NULL, recipient TEXT NOT NULL, inbox_path TEXT NOT NULL,
+        PRIMARY KEY(event_id, recipient))""")
+
+
+def _reconcile_active_sources(connection: sqlite3.Connection, inbox: TaskInbox) -> None:
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        rows = connection.execute(
+            "SELECT event_id,recipient FROM inbox_active_sources WHERE inbox_path=?",
+            (str(inbox.path),),
+        ).fetchall()
+        for event_id, recipient in rows:
+            if not inbox._conn.execute(
+                "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=? "
+                "AND status IN ('READY','CLAIMED')", (event_id, recipient),
+            ).fetchone():
+                connection.execute(
+                    "DELETE FROM inbox_active_sources WHERE event_id=? AND recipient=? AND inbox_path=?",
+                    (event_id, recipient, str(inbox.path)),
+                )
+        _commit(connection)
+    except BaseException:
+        _rollback(connection)
+        raise
+
+
 def route_pending(
     connection: sqlite3.Connection, inbox_path: Path, *, limit: int = 100,
     high_water_mark: int = 100, workspace: Path,
@@ -844,6 +873,7 @@ def _route_pending_locked(
     connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_router_cursor "
                        "(singleton INTEGER PRIMARY KEY CHECK(singleton=1), recipient TEXT NOT NULL)")
     _routing_indexes(connection)
+    _ensure_active_sources(connection)
     _commit(connection)
     # Snapshot rows and artifacts together before touching inbox.db.
     connection.execute("BEGIN")
@@ -882,6 +912,7 @@ def _route_pending_locked(
     with TaskInbox(inbox_path, workspace=workspace) as inbox:
         _require_operational_inbox(inbox)
         destination = inbox.path
+        _reconcile_active_sources(connection, inbox)
         _reconcile_delivered_timeouts(connection, inbox, limit)
         for event_id, recipient, envelope_json, envelope, event_status, retained_timeout, paused, valid_artifacts in prepared:
             last_recipient = recipient
@@ -992,6 +1023,14 @@ def _route_pending_locked(
                     (canonical, digest, event_id, recipient, envelope_json),
                 )
                 if cursor.rowcount:
+                    if inbox._conn.execute(
+                        "SELECT 1 FROM task_inbox WHERE task_id=? AND status IN ('READY','CLAIMED')",
+                        (task_id,),
+                    ).fetchone():
+                        connection.execute(
+                            "INSERT OR REPLACE INTO inbox_active_sources VALUES (?,?,?)",
+                            (event_id, recipient, str(destination)),
+                        )
                     connection.execute("DELETE FROM inbox_outbox_backpressure WHERE event_id=? AND recipient=?", (event_id, recipient))
                     if expired:
                         connection.execute(

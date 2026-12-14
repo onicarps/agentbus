@@ -2266,3 +2266,30 @@ def test_capture_allows_uncaptured_recipient_list(tmp_path):
         with pytest.raises(sqlite3.IntegrityError):
             publish(store, "routed", recipient="factory, codex ")
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
+
+
+def test_retention_pins_routed_ready_and_claimed_until_completion(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from agentbus import store as store_module
+
+    class OldClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2000, 1, 1, tzinfo=timezone.utc)
+
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        with monkeypatch.context() as patch:
+            patch.setattr(store_module, "datetime", OldClock)
+            event = publish(store, "retained")
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+        assert store.prune_expired() == 0
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            claim = inbox.claim("codex", "worker")
+            assert claim is not None
+            assert store.prune_expired() == 0
+            assert inbox.complete(claim)
+        assert route_pending(store._conn, path, workspace=tmp_path) == 0
+        assert store.prune_expired() == 1
+        assert store.get_event(event.event_id) is None

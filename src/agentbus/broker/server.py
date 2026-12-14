@@ -250,8 +250,18 @@ class BrokerApplication:
                 if operation == "task_renew":
                     return broker.renew(session, capability, lease_ms=body["lease_ms"])
                 if operation == "task_complete":
-                    return broker.complete(session, capability)
-                return broker.quarantine(session, capability, reason=body["reason"])
+                    result = broker.complete(session, capability)
+                else:
+                    result = broker.quarantine(session, capability, reason=body["reason"])
+                if result and self.store._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_active_sources'"
+                ).fetchone():
+                    self.store._conn.execute(
+                        "DELETE FROM inbox_active_sources WHERE event_id=? AND recipient=? AND inbox_path=?",
+                        (capability.claim.event_id, capability.claim.recipient, str(self.inbox.path)),
+                    )
+                    self.store._conn.commit()
+                return result
             except (PermissionError, TypeError) as exc:
                 raise IdentityError("invalid_task_capability") from exc
         raise BrokerProtocolError("unsupported_broker_operation")

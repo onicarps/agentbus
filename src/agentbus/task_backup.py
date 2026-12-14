@@ -1590,7 +1590,13 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
     with closing(_connect(events)) as conn:
         conn.execute("PRAGMA synchronous=FULL")
         with conn:
+            active_sources = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_active_sources'"
+            ).fetchone()
             for event_id, recipient in keys:
+                if active_sources:
+                    conn.execute("DELETE FROM inbox_active_sources WHERE event_id=? AND recipient=? AND inbox_path=?",
+                                 (event_id, recipient, str(inbox)))
                 conn.execute("DELETE FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='DELIVERED' AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption WHERE event_id=? AND recipient=?)", (event_id, recipient, event_id, recipient))
     (state / "restore_journal.json").unlink()
     _fsync_directory(state)
