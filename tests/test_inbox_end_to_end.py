@@ -1,0 +1,80 @@
+import json
+import threading
+import time
+from contextlib import closing
+
+import pytest
+from click.testing import CliRunner
+
+from agentbus.broker.server import BrokerApplication, BrokerServer
+from agentbus.cli import main
+from agentbus.runner import load_runner_config, run_once
+from agentbus.runner import loop
+from agentbus.store import EventStore
+from agentbus.task_inbox import TaskInbox
+from test_broker import _workspace
+from test_runner import _write_runner_yaml
+
+
+@pytest.mark.parametrize('broker', [False, True], ids=['direct', 'broker'])
+def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
+    workspace, key, _ = _workspace(tmp_path)
+    cli = CliRunner()
+    task = ['task', '--workspace', str(workspace)]
+
+    def invoke(args):
+        result = cli.invoke(main, args)
+        assert result.exit_code == 0, (result.output, result.exception)
+        return json.loads(result.output)
+
+    with closing(EventStore(workspace, auto_prune=False)) as store:
+        store.publish(topic='test', producer_id='agy', schema_version='1.0', payload={}, skip_rbac=True)
+    assert invoke(task + ['cutover', '--recipient', 'codex', '--sender', 'codex'])['source_event_id'] == 1
+    task += ['--inbox', str(workspace / '.agentbus/task_inbox.db')]
+    with closing(EventStore(workspace, auto_prune=False)) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                 payload={'from': 'codex', 'to': 'codex', 'summary': 'work'},
+                                 skip_rbac=True, signing_key_path=key)
+    assert invoke(task + ['route', '--once'])['routed'] == 1
+    server = thread = None
+    intake = {'mode': 'task_inbox', 'lease_ms': 1000, 'renew_interval_ms': 30}
+    if broker:
+        app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus/task_inbox.db')
+        socket_dir = tmp_path / 'socket'
+        socket_dir.mkdir(mode=0o700)
+        server = BrokerServer(socket_dir / 's', app)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        intake['broker_socket'] = str(server.socket_path)
+    cfg = load_runner_config(_write_runner_yaml(workspace / 'runner.yaml', intake=intake,
+                                                producer_id='codex', accept_to=['codex']))
+    original = loop.process_envelope
+
+    def slow(*args, **kwargs):
+        time.sleep(.15)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(loop, 'process_envelope', slow)
+    try:
+        result = run_once(workspace, cfg)
+        assert result[0]['status'] == 'processed' and result[0]['ok']
+    finally:
+        if server:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+    with closing(TaskInbox(workspace / '.agentbus/task_inbox.db', workspace=workspace)) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
+        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='renew'").fetchone()[0] > 0
+    with closing(EventStore(workspace, auto_prune=False)) as store:
+        events = store.poll('okf/handoff', since_id=event.event_id)['events']
+        assert any(e['causation_id'] == event.event_id and 'RUNNER_ACK' in e['payload']['summary'] for e in events)
+    status = invoke(task + ['capture-status'])
+    assert status['installed'] and status['routes'] == [['codex', 'codex']]
+    assert status['pinned_event_id'] is None
+    doctor = cli.invoke(main, ['doctor', '--workspace', str(workspace), '--json'])
+    report = json.loads(doctor.output)
+    inbox_check = next(check for check in report['checks'] if check['name'] == 'task_inbox')
+    assert inbox_check['status'] == 'OK'
+    assert inbox_check['details']['capture'] and inbox_check['details']['inbox']
+    invoke(task + ['prune', '--older-than-days', '1'])
