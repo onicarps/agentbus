@@ -6,8 +6,11 @@ import time
 import pytest
 
 from agentbus.broker.server import BrokerApplication, BrokerServer
+from agentbus.client import BrokerTransport
 from agentbus.runner import load_runner_config, run_once
 from agentbus.runner import loop
+from agentbus.runner.adapters.echo import EchoAdapter
+from agentbus.runner.types import TurnResult
 from agentbus.store import EventStore
 from agentbus.task_inbox import TaskInbox
 from test_broker import _workspace
@@ -102,11 +105,55 @@ def test_broker_mode(tmp_path, monkeypatch):
     cfg.producer_id = 'codex'
     cfg.accept_to = ['codex']
     monkeypatch.setattr(loop, 'rehydrate_wake', lambda ws, store, wake, **kw: wake)
-    monkeypatch.setattr(loop, 'process_envelope', lambda *a, **k: {'status': 'processed', 'ok': True})
+    used = []
+    monkeypatch.setattr(loop, 'EventStore', lambda *a: pytest.fail('local event store opened'))
+    monkeypatch.setattr(loop, 'process_envelope', lambda *a, **k: used.append(k['store']) or {'status': 'processed', 'ok': True})
+    monkeypatch.setattr(loop, 'tick_waits', lambda ws, store: used.append(store) or [])
     try:
         assert run_once(ws, cfg)[0]['status'] == 'processed'
         assert app.inbox.list_tasks()[0]['status'] == 'DONE'
+        assert used[0] is used[1]
+        assert isinstance(used[0], BrokerTransport)
+        assert run_once(ws, cfg) == []
+        assert type(used[-1]) is type(used[0])
     finally:
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_wait_tick_on_processing_and_idle(tmp_path, monkeypatch):
+    setup_task(tmp_path)
+    calls = []
+    monkeypatch.setattr(loop, 'tick_waits', lambda ws, store: calls.append(store) or [{'wait_id': 'w'}])
+    cfg = config(tmp_path)
+    assert [r['status'] for r in run_once(tmp_path, cfg)] == ['processed', 'wait_tick']
+    assert [r['status'] for r in run_once(tmp_path, cfg)] == ['wait_tick']
+    assert len(calls) == 2
+
+
+def test_wait_registration_retry_uses_checkpoint(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    calls = []
+    def suspend(self, wake, budget_remaining):
+        calls.append(wake.event_id)
+        return TurnResult(ok=True, status='suspended', summary='waiting', detail={'await': {}})
+    monkeypatch.setattr(EchoAdapter, 'start_turn', suspend)
+    register = loop.register_wait_from_await_drop
+    def unavailable(*args, **kwargs):
+        raise OSError('temporary failure')
+    monkeypatch.setattr(loop, 'register_wait_from_await_drop', unavailable)
+    cfg = config(tmp_path, lease_ms=100, renew_interval_ms=20)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'retry_pending'
+    inbox = TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path)
+    try:
+        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
+        time.sleep(.12)
+        now = int(time.time() * 1000)
+        claim = inbox.list_expired(now_ms=now)[0]
+        assert inbox.requeue_expired(claim, now_ms=now, actor='test')
+    finally:
+        inbox.close()
+    monkeypatch.setattr(loop, 'register_wait_from_await_drop', register)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'suspended'
+    assert calls == [event_id]

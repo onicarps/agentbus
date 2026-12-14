@@ -994,8 +994,6 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
 
 def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
     from agentbus.client import BrokerTransport
-    from agentbus.task_inbox import TaskInbox
-
     root = workspace.resolve()
     path = (root / cfg.intake.inbox_path).resolve()
     if not path.is_relative_to(root):
@@ -1008,6 +1006,18 @@ def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
         raise ValueError("inbox recipient must be accepted by runner")
     socket = cfg.intake.broker_socket
     broker = BrokerTransport(root, root / socket) if socket else None
+    store = broker if broker else EventStore(root)
+    try:
+        results = _process_inbox_claim(root, cfg, path, lease, interval, broker, store)
+        results.extend({"status": "wait_tick", **wr} for wr in tick_waits(root, store))
+        return results
+    finally:
+        store.close()
+
+
+def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
+    from agentbus.task_inbox import TaskInbox
+
     inbox = None if broker else TaskInbox(path, workspace=root)
     try:
         owner = f"{cfg.runner_id}:{uuid.uuid4().hex}"
@@ -1041,6 +1051,7 @@ def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
         worker.start()
         result = None
         error = None
+        retry = False
         try:
             record = json.loads(details["envelope_json"])
             if not isinstance(record, dict) or record.get("event_id") != details["event_id"]:
@@ -1049,19 +1060,22 @@ def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
             if candidate is None:
                 raise ValueError("invalid inbox event")
             candidate.source = "task_inbox"
-            store = EventStore(root)
-            try:
-                event, _ = store.get_verified_event(candidate.event_id)
-                if event is None:
-                    raise ValueError("inbox source event unavailable")
-                wake = rehydrate_wake(root, store, candidate, allow_ineligible=True)
-                if wake is None or wake.to != cfg.producer_id:
-                    raise ValueError("inbox source event unauthorized")
-                budget = ChainBudget(runner_state_path(root, cfg.runner_id), cfg.budget.max_turns_per_chain)
-                result = process_envelope(root, cfg, wake, store=store, budget=budget,
-                                          done_path=Path(), done=set())
-            finally:
-                store.close()
+            event, _ = store.get_verified_event(candidate.event_id)
+            if event is None:
+                raise ValueError("inbox source event unavailable")
+            wake = rehydrate_wake(root, store, candidate, allow_ineligible=True)
+            if wake is None or wake.to != cfg.producer_id:
+                raise ValueError("inbox source event unauthorized")
+            budget = ChainBudget(runner_state_path(root, cfg.runner_id), cfg.budget.max_turns_per_chain)
+            checkpoint = runner_artifact_dir(
+                root, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
+                wake.event_id, fallback_runner_id=cfg.runner_id,
+            ) / "turn.json"
+            result = process_envelope(root, cfg, wake, store=store, budget=budget,
+                                      done_path=Path(), done=set(), resume_only=checkpoint.is_file())
+        except WaitRegistrationError:
+            log.exception("inbox wait registration deferred")
+            retry = True
         except Exception as exc:
             log.exception("inbox turn failed")
             error = str(exc) or type(exc).__name__
@@ -1070,6 +1084,10 @@ def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
             worker.join(timeout=10)
         if worker.is_alive() or lost.is_set():
             raise RuntimeError("inbox lease renewal lost or did not stop; claim retained")
+        if retry:
+            # Keep the fenced claim for the existing expired-claim recovery.
+            # Its saved checkpoint makes the next delivery bookkeeping-only.
+            return [{"event_id": details["event_id"], "status": "retry_pending"}]
         if error is None and result.get("status") in {"processed", "suspended", "skipped"} and result.get("ok", True) and not result.get("ack_spillover"):
             ok = broker.task_complete(claim) if broker else inbox.complete(claim)
             if not ok:
