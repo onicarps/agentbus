@@ -11,7 +11,7 @@ import socketserver
 import stat
 import struct
 import threading
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,8 @@ from agentbus.identity import (
     load_trust_state,
 )
 from agentbus.store import EventStore
+from agentbus.task_broker import BrokerClaim, TaskBroker
+from agentbus.task_inbox import Claim, TaskInbox
 
 
 _BIND_UMASK_LOCK = threading.Lock()
@@ -63,14 +65,25 @@ def peer_credentials(conn: socket.socket) -> PeerCredentials:
 class BrokerApplication:
     """Policy/authentication boundary around one serialized EventStore."""
 
-    def __init__(self, workspace: Path, *, broker_uid: int | None = None) -> None:
+    def __init__(self, workspace: Path, *, broker_uid: int | None = None, inbox_path: Path | None = None) -> None:
         self.workspace = workspace.resolve()
         self.broker_uid = os.geteuid() if broker_uid is None else broker_uid
         self.store = EventStore(self.workspace, auto_prune=False)
+        try:
+            self.inbox = TaskInbox(inbox_path, workspace=self.workspace) if inbox_path is not None else None
+        except BaseException:
+            self.store.close()
+            raise
+        self.task_broker = TaskBroker(self.inbox) if self.inbox is not None else None
+        self._task_sessions: dict[str, str] = {}
         self._lock = threading.RLock()
 
     def close(self) -> None:
-        self.store.close()
+        try:
+            if self.inbox is not None:
+                self.inbox.close()
+        finally:
+            self.store.close()
 
     def _binding(self, peer: PeerCredentials) -> tuple[str, dict]:
         if not identity_configured(self.workspace):
@@ -99,6 +112,8 @@ class BrokerApplication:
     def handle(self, peer: PeerCredentials, operation: str, body: dict) -> Any:
         producer, _binding = self._binding(peer)
         with self._lock:
+            if operation.startswith("task_"):
+                return self._handle_task(producer, operation, body)
             if operation == "publish":
                 allowed = {
                     "topic",
@@ -180,6 +195,56 @@ class BrokerApplication:
                 if staging not in candidate.parents:
                     raise IdentityError("admin_bundle_outside_staging")
                 return import_signed_policy(self.workspace, candidate)
+        raise BrokerProtocolError("unsupported_broker_operation")
+
+    def _handle_task(self, principal: str, operation: str, body: dict) -> Any:
+        if self.inbox is None or self.task_broker is None:
+            raise IdentityError("broker_inbox_not_configured")
+        broker = self.task_broker
+        if operation == "task_list":
+            self._require_fields(body, {"recipient", "status", "after_id", "limit"}, set())
+            if body.get("recipient", principal) != principal:
+                raise IdentityError("task_recipient_not_authorized")
+            return self.inbox.list_tasks(recipient=principal, status=body.get("status"), after_id=body.get("after_id", 0), limit=body.get("limit", 100))
+        if operation == "task_show":
+            self._require_fields(body, {"task_id"}, {"task_id"})
+            if type(body["task_id"]) is not int or body["task_id"] <= 0:
+                raise ValueError("invalid_task_id")
+            task = self.inbox.task_details(body["task_id"])
+            if task is not None and task["recipient"] != principal:
+                raise IdentityError("task_recipient_not_authorized")
+            return task
+        if operation == "task_claim":
+            self._require_fields(body, {"recipient", "worker_id", "lease_ms"}, {"recipient", "worker_id"})
+            if body["recipient"] != principal:
+                raise IdentityError("task_recipient_not_authorized")
+            session = self._task_sessions.get(principal)
+            if session is None:
+                session = broker.open_session(principal)
+                self._task_sessions[principal] = session
+            result = broker.claim(session, principal, body["worker_id"], lease_ms=body.get("lease_ms", 60_000))
+            return asdict(result) if result is not None else None
+        if operation in {"task_renew", "task_complete", "task_quarantine"}:
+            required = {"claim", "claim_token"}
+            if operation == "task_renew":
+                required.add("lease_ms")
+            if operation == "task_quarantine":
+                required.add("reason")
+            self._require_fields(body, required, required)
+            try:
+                if not isinstance(body["claim"], dict) or not isinstance(body["claim_token"], str):
+                    raise ValueError
+                capability = BrokerClaim(Claim(**body["claim"]), body["claim_token"])
+                if any(type(getattr(capability.claim, key)) is not int for key in ("task_id", "event_id", "fence", "lease_until_ms", "attempts")):
+                    raise IdentityError("invalid_task_capability")
+                session = self._task_sessions.get(principal, "")
+                if operation == "task_renew":
+                    return broker.renew(session, capability, lease_ms=body["lease_ms"])
+                if operation == "task_complete":
+                    return broker.complete(session, capability)
+                return broker.quarantine(session, capability, reason=body["reason"])
+            except (PermissionError, TypeError) as exc:
+                raise IdentityError("invalid_task_capability") from exc
         raise BrokerProtocolError("unsupported_broker_operation")
 
     def receipt(self, socket_path: Path) -> dict:
@@ -353,8 +418,8 @@ class BrokerServer(socketserver.ThreadingUnixStreamServer):
             self.application.close()
 
 
-def run_broker(workspace: Path, socket_path: Path, *, force: bool = False) -> None:
-    application = BrokerApplication(workspace)
+def run_broker(workspace: Path, socket_path: Path, *, force: bool = False, inbox_path: Path | None = None) -> None:
+    application = BrokerApplication(workspace, inbox_path=inbox_path)
     try:
         server = BrokerServer(socket_path, application, force=force)
     except Exception:

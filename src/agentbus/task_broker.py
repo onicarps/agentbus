@@ -133,3 +133,9 @@ class TaskBroker:
         result = self._inbox.complete(claim)
         self._remove_claim(capability.claim_token)
         return result
+
+    def quarantine(self, session: str, capability: BrokerClaim, *, reason: str) -> bool:
+        claim = self._authorize(session, capability)
+        result = self._inbox.quarantine_claim(claim, actor=claim.owner, reason=reason)
+        self._remove_claim(capability.claim_token)
+        return result

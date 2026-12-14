@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import copy
+import threading
+
+import pytest
+
+from agentbus.broker.server import BrokerApplication, BrokerServer
+from agentbus.client import BrokerTransport, BrokerTransportError
+from test_broker import _peer, _workspace
+
+
+def test_socket_task_lifecycle_and_isolation(tmp_path):
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    app.inbox.enqueue(1, 'codex', {'message': 'one'})
+    app.inbox.enqueue(2, 'codex', {'message': 'two'})
+    app.inbox.enqueue(3, 'agy', {'message': 'private'})
+    foreign_id = app.inbox.list_tasks(recipient='agy')[0]['task_id']
+    socket_dir = tmp_path / 'socket'
+    socket_dir.mkdir(mode=0o700)
+    server = BrokerServer(socket_dir / 's', app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = BrokerTransport(workspace, server.socket_path)
+    try:
+        assert len(client.task_list()) == 2
+        with pytest.raises(BrokerTransportError, match='task_recipient_not_authorized'):
+            client.task_list(recipient='agy')
+        with pytest.raises(BrokerTransportError, match='task_recipient_not_authorized'):
+            client.task_show(foreign_id)
+        with pytest.raises(BrokerTransportError, match='task_recipient_not_authorized'):
+            client.task_claim('agy', 'worker')
+        cap = client.task_claim('codex', 'worker')
+        assert client.task_show(cap['claim']['task_id'])['recipient'] == 'codex'
+        assert client.task_renew(cap, lease_ms=30000)
+        for key in ('fence', 'owner'):
+            forged = copy.deepcopy(cap)
+            forged['claim'][key] = 999 if key == 'fence' else 'forged'
+            with pytest.raises(BrokerTransportError, match='invalid_task_capability'):
+                client.task_complete(forged)
+        forged = copy.deepcopy(cap)
+        forged['claim_token'] = 'forged'
+        with pytest.raises(BrokerTransportError, match='invalid_task_capability'):
+            client.task_complete(forged)
+        assert client.task_complete(cap)
+        with pytest.raises(BrokerTransportError, match='invalid_task_capability'):
+            client.task_complete(cap)
+        other = client.task_claim('codex', 'worker')
+        assert client.task_quarantine(other, reason='worker crashed')
+        assert client.task_show(other['claim']['task_id'])['status'] == 'QUARANTINE'
+        with pytest.raises(BrokerTransportError, match='invalid_task_capability'):
+            client.task_renew(other, lease_ms=1000)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_binding_and_missing_inbox(tmp_path):
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace)
+    try:
+        with pytest.raises(Exception, match='broker_inbox_not_configured'):
+            app.handle(_peer(username), 'task_list', {})
+        with pytest.raises(Exception, match='peer_principal_not_authorized'):
+            from agentbus.broker.server import PeerCredentials
+            app.handle(PeerCredentials(1, 1, 1, 'unknown-user', 'unknown'), 'task_list', {})
+    finally:
+        app.close()
+
+
+def test_other_principal_cannot_use_claim(tmp_path, monkeypatch):
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    peer = _peer(username)
+    try:
+        app.inbox.enqueue(1, 'codex', {})
+        cap = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w'})
+        monkeypatch.setattr(app, '_binding', lambda peer: ('agy', {}))
+        with pytest.raises(Exception, match='invalid_task_capability'):
+            app.handle(peer, 'task_complete', cap)
+    finally:
+        app.close()
+
+
+def test_revoked_claim_and_restart_refuse_capability(tmp_path, monkeypatch):
+    from agentbus import task_inbox
+
+    wall = [1000.0]
+    monkeypatch.setattr(task_inbox.time, 'time', lambda: wall[0])
+    workspace, _, username = _workspace(tmp_path)
+    path = workspace / '.agentbus' / 'tasks.db'
+    peer = _peer(username)
+    app = BrokerApplication(workspace, inbox_path=path)
+    try:
+        app.inbox.enqueue(1, 'codex', {})
+        cap = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w', 'lease_ms': 5})
+        wall[0] += 0.01
+        expired = app.inbox.list_expired(now_ms=1_000_010)[0]
+        assert app.inbox.requeue_expired(expired, now_ms=1_000_010, actor='operator')
+        replacement = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w'})
+        with pytest.raises(Exception, match='invalid_task_capability'):
+            app.handle(peer, 'task_quarantine', {**cap, 'reason': 'stale'})
+    finally:
+        app.close()
+    app = BrokerApplication(workspace, inbox_path=path)
+    try:
+        with pytest.raises(Exception, match='invalid_task_capability'):
+            app.handle(peer, 'task_complete', replacement)
+    finally:
+        app.close()

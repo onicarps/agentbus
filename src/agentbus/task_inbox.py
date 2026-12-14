@@ -1104,6 +1104,26 @@ class TaskInbox(_TaskInspection):
 
         return self._write(operation)
 
+    def quarantine_claim(self, claim: Claim, *, actor: str, reason: str) -> bool:
+        """Quarantine the holder's current fenced claim, with an audit record."""
+        if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+            raise ValueError("actor and a bounded reason are required")
+        if claim.inbox_path != str(self.path):
+            return False
+
+        def operation() -> bool:
+            now = self._check_clock(int(time.time() * 1000))
+            changed = self._conn.execute(
+                "UPDATE task_inbox SET status='QUARANTINE',owner=NULL,lease_until_ms=NULL "
+                "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND event_id=? AND recipient=?",
+                (claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient),
+            ).rowcount == 1
+            if changed:
+                self._audit(claim.task_id, now, actor, "quarantine", {"fence": claim.fence, "reason": reason, "outcome": "unknown"})
+            return changed
+
+        return self._write(operation)
+
     def quarantine_expired(
         self, claim: Claim, *, now_ms: int, actor: str, reason: str
     ) -> bool:

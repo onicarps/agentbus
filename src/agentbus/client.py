@@ -134,6 +134,27 @@ class BrokerTransport:
                 raise BrokerTransportError(code)
         raise BrokerTransportError("invalid_broker_response")
 
+    def task_claim(self, recipient: str, worker_id: str, *, lease_ms: int = 60_000) -> dict | None:
+        return self.request("task_claim", {"recipient": recipient, "worker_id": worker_id, "lease_ms": lease_ms})
+
+    def task_renew(self, capability: dict, *, lease_ms: int) -> bool:
+        return self.request("task_renew", {**capability, "lease_ms": lease_ms})
+
+    def task_complete(self, capability: dict) -> bool:
+        return self.request("task_complete", capability)
+
+    def task_quarantine(self, capability: dict, *, reason: str) -> bool:
+        return self.request("task_quarantine", {**capability, "reason": reason})
+
+    def task_list(self, *, recipient: str | None = None, status: str | None = None, after_id: int = 0, limit: int = 100) -> list[dict]:
+        body = {"status": status, "after_id": after_id, "limit": limit}
+        if recipient is not None:
+            body["recipient"] = recipient
+        return self.request("task_list", body)
+
+    def task_show(self, task_id: int) -> dict | None:
+        return self.request("task_show", {"task_id": task_id})
+
     def publish(self, **kwargs: Any) -> tuple[Event, bool]:
         allowed = {
             "topic",

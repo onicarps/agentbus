@@ -3873,6 +3873,7 @@ def broker_group() -> None:
 
 @broker_group.command("run")
 @click.option("--workspace", default=None, envvar="AGENTBUS_WORKSPACE")
+@click.option("--inbox", "inbox_path", type=click.Path(path_type=Path, dir_okay=False), default=None)
 @click.option(
     "--socket",
     "socket_path",
@@ -3885,14 +3886,14 @@ def broker_group() -> None:
     is_flag=True,
     help="Reclaim an owner-matched stale socket after proving no broker accepts it.",
 )
-def broker_run(workspace: str | None, socket_path: Path, force: bool) -> None:
+def broker_run(workspace: str | None, socket_path: Path, force: bool, inbox_path: Path | None) -> None:
     """Serve authenticated, length-prefixed requests over a Unix socket."""
     if os.name != "posix":
         raise click.ClickException("strict broker is supported on POSIX hosts only")
     from agentbus.broker import run_broker
 
     try:
-        run_broker(_cli_workspace(workspace), socket_path, force=force)
+        run_broker(_cli_workspace(workspace), socket_path, force=force, inbox_path=inbox_path)
     except (_identity_error(), OSError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
