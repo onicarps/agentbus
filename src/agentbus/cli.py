@@ -1206,8 +1206,14 @@ def _task_child_workspace(ctx: click.Context, workspace: str | None, path: Path 
 
 @task_group.command("capture-install")
 @click.option("--route", "routes", multiple=True, required=True, help="Recipient:sender pair; repeat for each route.")
+@click.option("--replace-routes", is_flag=True, help="Replace routes for future captures while publishers are stopped.")
+@click.option("--max-pending", type=click.IntRange(min=1), help="Maximum pending outbox rows.")
+@click.option("--max-pending-bytes", type=click.IntRange(min=1), help="Maximum pending envelope bytes.")
 @click.pass_context
-def task_capture_install(ctx: click.Context, routes: tuple[str, ...]) -> None:
+def task_capture_install(
+    ctx: click.Context, routes: tuple[str, ...], replace_routes: bool,
+    max_pending: int | None, max_pending_bytes: int | None,
+) -> None:
     """Install or upgrade capture while publishers are stopped."""
     from agentbus.source_connection import open_source_connection
     from agentbus.task_outbox import install_capture
@@ -1218,7 +1224,8 @@ def task_capture_install(ctx: click.Context, routes: tuple[str, ...]) -> None:
             raise ValueError("each route must be recipient:sender")
         workspace = ctx.obj["workspace"]
         with contextlib.closing(open_source_connection(workspace, autocommit=True)) as connection:
-            install_capture(connection, pairs, workspace=workspace)
+            install_capture(connection, pairs, workspace=workspace, replace_routes=replace_routes,
+                            max_pending=max_pending, max_pending_bytes=max_pending_bytes)
         click.echo(json.dumps({"installed": True, "routes": len(set(pairs))}))
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc

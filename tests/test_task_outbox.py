@@ -890,6 +890,38 @@ def test_routes_are_immutable_and_pending_rejection_not_captured(
         store.close()
 
 
+def test_explicit_route_replacement_preserves_pending_rows(tmp_path: Path) -> None:
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        old = publish(store, "old")
+        before = tuple(store._conn.execute(
+            "SELECT event_id,recipient,envelope_json,state FROM inbox_outbox"
+        ).fetchone())
+        install_capture(store._conn, [("factory", "agy")], replace_routes=True)
+        publish(store, "new", recipient="factory")
+        rows = [tuple(row) for row in store._conn.execute(
+            "SELECT event_id,recipient,envelope_json,state FROM inbox_outbox ORDER BY event_id"
+        )]
+        assert rows[0] == before
+        assert rows[0][0] == old.event_id
+        assert rows[1][1] == "factory"
+        assert list(map(tuple, store._conn.execute(
+            "SELECT recipient,sender FROM inbox_capture_routes"
+        ))) == [("factory", "agy")]
+
+
+@pytest.mark.parametrize("limits", [{"max_pending": 1}, {"max_pending_bytes": 1}])
+def test_capture_admission_rolls_back_source_event(tmp_path: Path, limits: dict) -> None:
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")], **limits)
+        if "max_pending" in limits:
+            publish(store, "first")
+        before = store._conn.execute("SELECT count(*) FROM events").fetchone()[0]
+        with pytest.raises(sqlite3.IntegrityError, match="inbox outbox"):
+            publish(store, "rejected")
+        assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == before
+
+
 def test_sender_payload_does_not_override_producer(tmp_path: Path) -> None:
     store = EventStore(tmp_path, auto_prune=False)
     try:

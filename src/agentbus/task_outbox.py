@@ -258,11 +258,14 @@ def _require_delivered_bindings(connection: sqlite3.Connection) -> None:
 
 def install_capture(
     connection: sqlite3.Connection, routes: Iterable[tuple[str, str]], *, workspace: Path | None = None,
+    replace_routes: bool = False, max_pending: int | None = None,
+    max_pending_bytes: int | None = None,
 ) -> None:
     """Install immutable routes for future eligible events in a quiesced store.
 
     This additive migration must be run with publishers stopped. It intentionally
-    does not backfill past events. Change of routing policy requires a migration.
+    does not backfill past events. Explicit replacement affects future captures only;
+    existing outbox rows retain their original destinations.
     """
     items = sorted(set(routes))
     if not items or any(
@@ -271,15 +274,22 @@ def install_capture(
         raise ValueError("routes must contain safe recipient and sender identifiers")
     if any(recipient.lower() in {"all", "swarm"} for recipient, _ in items):
         raise ValueError("broadcast recipients are not supported")
+    if any(value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1)
+           for value in (max_pending, max_pending_bytes)):
+        raise ValueError("capture limits must be positive integers")
     if connection.in_transaction:
         raise ValueError("capture installation requires no active transaction")
     from agentbus.restore_lock import event_store_initialization_lock
 
     with source_operation(connection, workspace) as selected, event_store_initialization_lock(selected):
-        _install_capture_locked(connection, items)
+        _install_capture_locked(connection, items, replace_routes=replace_routes,
+                                max_pending=max_pending, max_pending_bytes=max_pending_bytes)
 
 
-def _install_capture_locked(connection: sqlite3.Connection, items: list[tuple[str, str]]) -> None:
+def _install_capture_locked(
+    connection: sqlite3.Connection, items: list[tuple[str, str]], *, replace_routes: bool = False,
+    max_pending: int | None = None, max_pending_bytes: int | None = None,
+) -> None:
     # A trigger is atomic with its source write, but NORMAL WAL commits need
     # not survive power loss. EXTRA also syncs DELETE-mode journal removal.
     mode = connection.execute("PRAGMA journal_mode").fetchone()[0].lower()
@@ -343,6 +353,30 @@ def _install_capture_locked(connection: sqlite3.Connection, items: list[tuple[st
             connection.execute(
                 "UPDATE inbox_capture_meta SET version=2 WHERE singleton=1"
             )
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_capture_limits (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            max_pending INTEGER CHECK(max_pending > 0),
+            max_pending_bytes INTEGER CHECK(max_pending_bytes > 0))""")
+        connection.execute(
+            "INSERT OR IGNORE INTO inbox_capture_limits VALUES (1,NULL,NULL)"
+        )
+        if max_pending is not None:
+            connection.execute("UPDATE inbox_capture_limits SET max_pending=? WHERE singleton=1", (max_pending,))
+        if max_pending_bytes is not None:
+            connection.execute("UPDATE inbox_capture_limits SET max_pending_bytes=? WHERE singleton=1", (max_pending_bytes,))
+        connection.execute("DROP TRIGGER IF EXISTS inbox_capture_admission")
+        connection.execute("""CREATE TRIGGER inbox_capture_admission AFTER INSERT ON inbox_outbox
+            WHEN NEW.state='PENDING' BEGIN
+            SELECT CASE WHEN (SELECT max_pending FROM inbox_capture_limits WHERE singleton=1) IS NOT NULL
+                AND (SELECT count(*) FROM inbox_outbox WHERE state='PENDING') >
+                    (SELECT max_pending FROM inbox_capture_limits WHERE singleton=1)
+                THEN RAISE(ABORT,'inbox outbox pending limit exceeded') END;
+            SELECT CASE WHEN (SELECT max_pending_bytes FROM inbox_capture_limits WHERE singleton=1) IS NOT NULL
+                AND (SELECT coalesce(sum(length(CAST(envelope_json AS BLOB))),0)
+                     FROM inbox_outbox WHERE state='PENDING') >
+                    (SELECT max_pending_bytes FROM inbox_capture_limits WHERE singleton=1)
+                THEN RAISE(ABORT,'inbox outbox byte limit exceeded') END;
+            END""")
         connection.execute("""CREATE INDEX IF NOT EXISTS inbox_outbox_pending
             ON inbox_outbox(event_id, recipient) WHERE state='PENDING'""")
         connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_backpressure (
@@ -379,7 +413,9 @@ def _install_capture_locked(connection: sqlite3.Connection, items: list[tuple[st
             "SELECT recipient,sender FROM inbox_capture_routes ORDER BY recipient,sender"
         ).fetchall()
         if existing and [tuple(row) for row in existing] != items:
-            raise ValueError("capture routes are immutable; migration is required")
+            if not replace_routes:
+                raise ValueError("capture routes are immutable; explicit replacement is required")
+            connection.execute("DELETE FROM inbox_capture_routes")
         connection.executemany(
             "INSERT OR IGNORE INTO inbox_capture_routes VALUES (?,?)", items
         )
