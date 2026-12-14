@@ -165,6 +165,11 @@ class BrokerApplication:
                     "verified": verification.verified,
                     "reason": verification.reason,
                 }
+            if operation == "verify_inbox_receipt":
+                self._require_fields(body, {"event_id", "envelope_json"}, {"event_id", "envelope_json"})
+                if type(body["event_id"]) is not int or not isinstance(body["envelope_json"], str):
+                    raise BrokerProtocolError("invalid_broker_operation_fields")
+                return self.store.verify_inbox_receipt(body["event_id"], producer, body["envelope_json"])
             if operation == "verify_event":
                 self._require_fields(body, {"event_id"}, {"event_id"})
                 result = self.store.verify_event(int(body["event_id"]))

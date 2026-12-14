@@ -104,14 +104,31 @@ def test_rehydrate_oserror_retains_claim(tmp_path, monkeypatch):
         assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
 
 
-def test_missing_source_retains_claim_for_reconciliation(tmp_path):
+def test_missing_source_without_receipt_is_quarantined(tmp_path):
     event_id = setup_task(tmp_path)
     with EventStore(tmp_path) as store:
         store._conn.execute('DELETE FROM events WHERE event_id=?', (event_id,))
         store._conn.commit()
-    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'retry_pending'
+    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'quarantined'
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
-        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
+        assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
+
+
+def test_pruned_delivered_receipt_runs_locally(tmp_path, monkeypatch):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_outbox import install_capture, route_pending
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('hermes', 'agy')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'hermes', 'summary': 'work'},
+                                 skip_rbac=True, skip_intercept=True)
+        route_pending(store._conn, tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path)
+        store._conn.execute('DELETE FROM events WHERE event_id=?', (event.event_id,))
+    monkeypatch.setattr(loop, 'process_envelope', lambda *a, **k: {'status': 'processed', 'ok': True})
+    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'processed'
 
 
 def test_lost_lease_before_adapter_prevents_effect(tmp_path, monkeypatch):
@@ -172,6 +189,36 @@ def test_broker_mode(tmp_path, monkeypatch):
         assert isinstance(used[0], BrokerTransport)
         assert run_once(ws, cfg) == []
         assert type(used[-1]) is type(used[0])
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_broker_pruned_delivered_receipt(tmp_path, monkeypatch):
+    from agentbus.task_outbox import install_capture, route_pending
+
+    ws, key, _ = _workspace(tmp_path)
+    with EventStore(ws, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'codex')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                 payload={'from': 'codex', 'to': 'codex', 'summary': 'work'},
+                                 skip_rbac=True, skip_intercept=True, signing_key_path=key)
+        route_pending(store._conn, ws / '.agentbus/task_inbox.db', workspace=ws)
+        store._conn.execute('DELETE FROM events WHERE event_id=?', (event.event_id,))
+    app = BrokerApplication(ws, inbox_path=ws / '.agentbus/task_inbox.db')
+    sockdir = tmp_path / 'socket'
+    sockdir.mkdir(mode=0o700)
+    server = BrokerServer(sockdir / 's', app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cfg = config(ws, broker_socket=str(server.socket_path))
+    cfg.producer_id = 'codex'
+    cfg.accept_to = ['codex']
+    monkeypatch.setattr(loop, 'process_envelope', lambda *a, **k: {'status': 'processed', 'ok': True})
+    monkeypatch.setattr(loop, 'tick_waits', lambda *a: [])
+    try:
+        assert run_once(ws, cfg)[0]['status'] == 'processed'
     finally:
         server.shutdown()
         server.server_close()

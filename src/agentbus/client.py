@@ -141,6 +141,12 @@ class BrokerTransport:
             body["expected_inbox"] = expected_inbox
         return self.request("task_claim", body)
 
+    def verify_inbox_receipt(self, event_id: int, recipient: str, envelope_json: str) -> bool:
+        result = self.request("verify_inbox_receipt", {"event_id": event_id, "envelope_json": envelope_json})
+        if type(result) is not bool:
+            raise BrokerTransportError("invalid_broker_receipt_result")
+        return result
+
     def task_renew(self, capability: dict, *, lease_ms: int) -> bool:
         return self.request("task_renew", {**capability, "lease_ms": lease_ms})
 

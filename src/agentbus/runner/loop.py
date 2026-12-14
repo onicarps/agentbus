@@ -1083,10 +1083,40 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             candidate.source = "task_inbox"
             event, verification = store.get_verified_event(candidate.event_id)
             if event is None:
-                if verification.reason == "event_not_found":
-                    raise OSError("inbox source event missing; reconciliation required")
-                raise ValueError("inbox source event unavailable")
-            wake = rehydrate_wake(root, store, candidate, allow_ineligible=True)
+                if verification.reason != "event_not_found":
+                    raise ValueError("inbox source event unavailable")
+                if not store.verify_inbox_receipt(candidate.event_id, cfg.producer_id, details["envelope_json"]):
+                    raise ValueError("inbox delivery receipt unavailable")
+                from agentbus.identity import configured as identity_configured, verify_envelope
+                if identity_configured(root):
+                    payload = record.get("payload")
+                    if not isinstance(payload, dict):
+                        raise ValueError("invalid retained payload")
+                    verified = verify_envelope(
+                        root, record.get("identity_envelope"),
+                        stored_payload={k: v for k, v in payload.items() if k != "artifacts"},
+                        artifacts=payload.get("artifacts", []),
+                        expected_topic=record.get("topic"),
+                        expected_producer=record.get("producer_id"),
+                        expected_schema_version=record.get("schema_version"),
+                        expected_causation_id=record.get("causation_id"),
+                        expected_trace_id=record.get("trace_id"),
+                    )
+                    if not verified.verified:
+                        raise ValueError("retained inbox identity rejected")
+                    candidate.identity_verified = True
+                    candidate.verification_reason = verified.reason
+                if record.get("source") == "resume" or isinstance(candidate.payload.get("resume"), dict):
+                    from agentbus.runner.wait_store import WaitStore
+                    resume = candidate.payload.get("resume")
+                    wait_id = resume.get("wait_id") if isinstance(resume, dict) else None
+                    wait = WaitStore(root).load(wait_id) if isinstance(wait_id, str) else None
+                    if not wait or not wait.resume_published or wait.resume_event_id != candidate.event_id or wait.producer_id != cfg.producer_id:
+                        raise ValueError("resume publication unavailable")
+                    candidate.source = "resume"
+                wake = candidate
+            else:
+                wake = rehydrate_wake(root, store, candidate, allow_ineligible=True)
             if wake is None or wake.to != cfg.producer_id:
                 raise ValueError("inbox source event unauthorized")
             budget = ChainBudget(runner_state_path(root, cfg.runner_id), cfg.budget.max_turns_per_chain, strict=True)

@@ -1741,6 +1741,19 @@ class EventStore:
             event.verification_reason = result.reason
         return event, result
 
+    def verify_inbox_receipt(self, event_id: int, recipient: str, envelope_json: str) -> bool:
+        """Check a retained delivery against the source database after pruning."""
+        import hashlib
+
+        if not self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'").fetchone():
+            return False
+        row = self._conn.execute(
+            "SELECT envelope_digest FROM inbox_outbox o WHERE event_id=? AND recipient=? AND state='DELIVERED' "
+            "AND NOT EXISTS (SELECT 1 FROM events e WHERE e.event_id=o.event_id)",
+            (event_id, recipient),
+        ).fetchone()
+        return bool(row and row[0] == hashlib.sha256(envelope_json.encode('utf-8')).hexdigest())
+
     def _has_durable_backlog(self) -> bool:
         tables = {row[0] for row in self._conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
