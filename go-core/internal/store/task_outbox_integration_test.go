@@ -571,3 +571,53 @@ SELECT topic,producer_id,timestamp,schema_version,payload,'verified' FROM events
 		t.Fatalf("unverified event produced %d outbox rows", count)
 	}
 }
+
+// Unsigned Go publishes are not capture-eligible, even with restrictive limits.
+// This guards the boundary that an admission test must not mistake for an
+// eligible publisher being rejected by the outbox trigger.
+func TestGoPublishDoesNotEnterVerifiedCapture(t *testing.T) {
+	python := os.Getenv("AGENTBUS_INBOX_TEST_PYTHON")
+	if python == "" {
+		t.Skip("set AGENTBUS_INBOX_TEST_PYTHON to run cross-runtime integration")
+	}
+	workspace := t.TempDir()
+	source, err := filepath.Abs("../../../src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, python, "-c", `import sys
+from pathlib import Path
+from agentbus.store import EventStore
+from agentbus.task_outbox import install_capture
+s=EventStore(Path(sys.argv[1]), auto_prune=False)
+install_capture(s._conn, [("codex", "agy")], max_pending=1, max_pending_bytes=1)
+s.close()`, workspace)
+	cmd.Env = append(os.Environ(), "PYTHONPATH="+source)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("install capture: %v: %s", err, output)
+	}
+	s, err := Open(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	_, _, err = s.Publish(context.Background(), PublishRequest{
+		Topic: "okf/handoff", ProducerID: "agy", SchemaVersion: "1.0",
+		Payload: map[string]any{"from": "agy", "to": "codex", "summary": "go event"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events, captured int
+	if err := s.db.QueryRow("SELECT count(*) FROM events WHERE verification_status='legacy_unverified'").Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM inbox_outbox").Scan(&captured); err != nil {
+		t.Fatal(err)
+	}
+	if events != 1 || captured != 0 {
+		t.Fatalf("unexpected unsigned publish: events=%d captured=%d", events, captured)
+	}
+}
