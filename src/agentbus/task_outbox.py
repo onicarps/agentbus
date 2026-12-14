@@ -260,6 +260,7 @@ def install_capture(
     connection: sqlite3.Connection, routes: Iterable[tuple[str, str]], *, workspace: Path | None = None,
     replace_routes: bool = False, max_pending: int | None = None,
     max_pending_bytes: int | None = None, inbox_path: Path | None = None,
+    merge_existing_routes: bool = False, watermark_out: dict[str, int] | None = None,
 ) -> None:
     """Install immutable routes for future eligible events in a quiesced store.
 
@@ -287,12 +288,15 @@ def install_capture(
             with TaskInbox(path, workspace=selected) as inbox:
                 _require_operational_inbox(inbox)
         _install_capture_locked(connection, items, replace_routes=replace_routes,
-                                max_pending=max_pending, max_pending_bytes=max_pending_bytes)
+                                max_pending=max_pending, max_pending_bytes=max_pending_bytes,
+                                merge_existing_routes=merge_existing_routes,
+                                watermark_out=watermark_out)
 
 
 def _install_capture_locked(
     connection: sqlite3.Connection, items: list[tuple[str, str]], *, replace_routes: bool = False,
     max_pending: int | None = None, max_pending_bytes: int | None = None,
+    merge_existing_routes: bool = False, watermark_out: dict[str, int] | None = None,
 ) -> None:
     # A trigger is atomic with its source write, but NORMAL WAL commits need
     # not survive power loss. EXTRA also syncs DELETE-mode journal removal.
@@ -449,13 +453,15 @@ def _install_capture_locked(
         existing = connection.execute(
             "SELECT recipient,sender FROM inbox_capture_routes ORDER BY recipient,sender"
         ).fetchall()
-        if existing and [tuple(row) for row in existing] != items:
+        merged_items = sorted({tuple(row) for row in existing} | set(items)) if merge_existing_routes else items
+        if existing and [tuple(row) for row in existing] != merged_items:
             if not replace_routes:
                 raise ValueError("capture routes are immutable; explicit replacement is required")
             connection.execute("DELETE FROM inbox_capture_routes")
         connection.executemany(
-            "INSERT OR IGNORE INTO inbox_capture_routes VALUES (?,?)", items
+            "INSERT OR IGNORE INTO inbox_capture_routes VALUES (?,?)", merged_items
         )
+        items = merged_items
         connection.execute("""CREATE TABLE IF NOT EXISTS event_recipients (
             event_id INTEGER NOT NULL, recipient TEXT NOT NULL,
             routing_type TEXT NOT NULL CHECK(routing_type IN ('DIRECT','BROADCAST','RESUME')),
@@ -525,6 +531,11 @@ def _install_capture_locked(
                 SELECT 1 FROM inbox_outbox WHERE event_id=OLD.event_id AND state='PENDING')
             BEGIN SELECT RAISE(ABORT,'inbox_outbox_pending'); END""")
         _routing_indexes(connection)
+        if watermark_out is not None:
+            watermark_out["source_event_id"] = connection.execute(
+                "SELECT COALESCE(MAX(event_id),0) FROM events"
+            ).fetchone()[0]
+            watermark_out["routes"] = len(items)
         _commit(connection)
     except BaseException:
         _rollback(connection)
@@ -877,7 +888,16 @@ def _route_pending_locked(
         if reclaim_expired:
             now_ms = int(time.time() * 1000)
             for claim in inbox.list_expired(now_ms=now_ms, limit=limit):
-                inbox.requeue_expired(claim, now_ms=now_ms, actor="router")
+                delivered_row = inbox._conn.execute(
+                    "SELECT delivered FROM task_inbox WHERE task_id=?", (claim.task_id,),
+                ).fetchone()
+                if delivered_row and delivered_row[0]:
+                    inbox.quarantine_expired(
+                        claim, now_ms=now_ms, actor="router",
+                        reason="delivered claim lease expired; outcome unknown",
+                    )
+                else:
+                    inbox.requeue_expired(claim, now_ms=now_ms, actor="router")
         _reconcile_delivered_timeouts(connection, inbox, limit)
         for event_id, recipient, envelope_json, envelope, event_status, retained_timeout, paused, valid_artifacts in prepared:
             last_recipient = recipient
@@ -918,15 +938,62 @@ def _route_pending_locked(
 
                 resume = envelope.get("payload", {}).get("resume", {})
                 wait_id = resume.get("wait_id") if isinstance(resume, dict) else None
-                if isinstance(wait_id, str) and wait_id:
+                if not isinstance(wait_id, str) or not wait_id:
+                    _quarantine_delivery(connection, event_id, recipient, envelope_json,
+                                         canonical, digest, "missing_resume_wait_id")
+                    continue
+                try:
+                    wait = WaitStore(workspace).load(wait_id)
+                except ValueError:
+                    _quarantine_delivery(connection, event_id, recipient, envelope_json,
+                                         canonical, digest, "invalid_resume_wait_id")
+                    continue
+                except OSError:
+                    wait = None
+                if wait is None:
+                    # Bounded wait-lookup retry budget (MAX=3 router passes) so temporary wait
+                    # write/load failures can recover without permanently starving recipient rows.
+                    MAX_RESUME_WAIT_LOOKUP_ATTEMPTS = 3
+                    connection.execute("BEGIN IMMEDIATE")
                     try:
-                        wait = WaitStore(workspace).load(wait_id)
-                    except (OSError, ValueError):
-                        continue
-                    if wait is None:
-                        continue
-                    if wait.producer_id == recipient:
-                        target_runner = wait.runner_id or recipient
+                        connection.execute(
+                            "CREATE TABLE IF NOT EXISTS inbox_outbox_wait_retries ("
+                            "event_id INTEGER NOT NULL, recipient TEXT NOT NULL, "
+                            "attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(event_id, recipient))"
+                        )
+                        connection.execute(
+                            "INSERT INTO inbox_outbox_wait_retries(event_id,recipient,attempts) "
+                            "VALUES(?,?,1) ON CONFLICT(event_id,recipient) "
+                            "DO UPDATE SET attempts=attempts+1",
+                            (event_id, recipient),
+                        )
+                        attempts = connection.execute(
+                            "SELECT attempts FROM inbox_outbox_wait_retries WHERE event_id=? AND recipient=?",
+                            (event_id, recipient),
+                        ).fetchone()[0]
+                        _commit(connection)
+                    except BaseException:
+                        _rollback(connection)
+                        raise
+                    if attempts >= MAX_RESUME_WAIT_LOOKUP_ATTEMPTS:
+                        connection.execute("BEGIN IMMEDIATE")
+                        try:
+                            connection.execute(
+                                "DELETE FROM inbox_outbox_wait_retries WHERE event_id=? AND recipient=?",
+                                (event_id, recipient),
+                            )
+                            _commit(connection)
+                        except BaseException:
+                            _rollback(connection)
+                            raise
+                        _quarantine_delivery(connection, event_id, recipient, envelope_json,
+                                             canonical, digest, "missing_resume_wait")
+                    continue
+                if wait.producer_id != recipient:
+                    _quarantine_delivery(connection, event_id, recipient, envelope_json,
+                                         canonical, digest, "resume_wait_recipient_mismatch")
+                    continue
+                target_runner = wait.runner_id or recipient
             try:
                 # The snapshot's SLA status may already be stale. Hold the
                 # source writer reservation through inbox commit and ACK, so a

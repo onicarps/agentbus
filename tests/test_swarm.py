@@ -294,3 +294,21 @@ def test_outbox_delivered_excludes_legacy_runner(tmp_path: Path):
     _write_swarm(tmp_path, {"old": "agentbus run --config .agentbus/old.yaml"})
     with pytest.raises(ValueError, match="overlap.*codex"):
         load_swarm_config(tmp_path)
+
+
+def test_worker_default_config_uses_workspace_root_when_cwd_set(tmp_path: Path):
+    ab = tmp_path / ".agentbus"
+    ab.mkdir()
+    sub = tmp_path / "subdir"
+    sub.mkdir()
+    (ab / "worker.yaml").write_text(yaml.safe_dump({"subscribe": [{"to": ["codex"]}]}))
+    (ab / "new.yaml").write_text(yaml.safe_dump({
+        "runner_id": "new", "producer_id": "codex", "accept_to": ["codex"],
+        "intake": {"mode": "task_inbox"},
+    }))
+    _write_swarm(tmp_path, {
+        "new": "agentbus run --config .agentbus/new.yaml",
+        "old": {"command": "agentbus worker up", "cwd": "subdir"},
+    })
+    with pytest.raises(ValueError, match="overlap.*codex"):
+        load_swarm_config(tmp_path)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sqlite3
@@ -102,8 +103,9 @@ def deliver_resume_intake(
             raise ValueError("intake path escapes workspace without a safe default")
         db_path = workspace / ".agentbus" / "events.db"
         headers = {}
+        bind_pending = False
         if db_path.exists():
-            with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as connection:
+            with contextlib.closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as connection:
                 event_cols = {c[1] for c in connection.execute("PRAGMA table_info(events)")}
                 idemp_col = (
                     "COALESCE(scoped_idempotency_key,idempotency_key)"
@@ -125,18 +127,59 @@ def deliver_resume_intake(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_destinations'"
                     ).fetchone()
                     if has_destinations:
-                        query = ("SELECT 1 FROM inbox_outbox o LEFT JOIN inbox_outbox_destinations d "
-                                 "USING(event_id,recipient) WHERE o.event_id=? AND o.recipient=? AND "
-                                 "((o.state='PENDING' AND (d.inbox_path IS NULL OR d.inbox_path=?)) "
-                                 "OR (o.state='DELIVERED' AND d.inbox_path=?))")
-                        owned = connection.execute(query, (resume_event_id, producer, str(path), str(path))).fetchone()
+                        outbox_row = connection.execute(
+                            "SELECT o.state, d.inbox_path FROM inbox_outbox o "
+                            "LEFT JOIN inbox_outbox_destinations d USING(event_id,recipient) "
+                            "WHERE o.event_id=? AND o.recipient=?",
+                            (resume_event_id, producer),
+                        ).fetchone()
+                        if outbox_row:
+                            state, dest = outbox_row
+                            if (state in {"PENDING", "DELIVERED"}) and dest == str(path):
+                                return
+                            if state == "PENDING" and dest is None:
+                                bind_pending = True
                     else:
-                        owned = connection.execute(
+                        pending_row = connection.execute(
                             "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='PENDING'",
                             (resume_event_id, producer),
                         ).fetchone()
-                    if owned:
+                        if pending_row:
+                            bind_pending = True
+        if bind_pending:
+            from agentbus.source_connection import open_source_connection
+            from agentbus.task_outbox import (
+                DeliveryDestinationConflict,
+                _bind_delivery_destination_transaction,
+                _commit,
+                _rollback,
+            )
+
+            with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source_conn:
+                source_conn.execute("BEGIN IMMEDIATE")
+                try:
+                    current = source_conn.execute(
+                        "SELECT state FROM inbox_outbox WHERE event_id=? AND recipient=?",
+                        (resume_event_id, producer),
+                    ).fetchone()
+                    if current and current[0] == "PENDING":
+                        _bind_delivery_destination_transaction(source_conn, resume_event_id, producer, path)
+                        _commit(source_conn)
                         return
+                    if current and current[0] == "DELIVERED":
+                        dest_row = source_conn.execute(
+                            "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                            (resume_event_id, producer),
+                        ).fetchone()
+                        if dest_row and dest_row[0] == str(path):
+                            _rollback(source_conn)
+                            return
+                    _rollback(source_conn)
+                except DeliveryDestinationConflict:
+                    _rollback(source_conn)
+                except BaseException:
+                    _rollback(source_conn)
+                    raise
         envelope = {
             **headers,
             "event_id": resume_event_id,

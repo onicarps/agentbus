@@ -1061,20 +1061,23 @@ class TaskInbox(_TaskInspection):
 
         return self._write(operation)
 
-    def defer_retry(self, claim: Claim, *, now_ms: int | None = None) -> bool:
+    def defer_retry(self, claim: Claim, *, now_ms: int | None = None, delay_ms: int = 1000) -> bool:
         """Release a fenced claim after a known infrastructure interruption."""
         if claim.inbox_path != str(self.path):
             return False
+        if type(delay_ms) is not int or delay_ms < 0:
+            raise ValueError("delay_ms must be a non-negative integer")
         def operation() -> bool:
             now = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
             changed = self._conn.execute(
                 "UPDATE task_inbox SET status='READY', owner=NULL, lease_until_ms=NULL, "
-                "delivered=0, fence=fence+1 WHERE task_id=? AND status='CLAIMED' "
+                "delivered=0, available_ms=?, fence=fence+1 WHERE task_id=? AND status='CLAIMED' "
                 "AND owner=? AND fence=? AND event_id=? AND recipient=?",
-                (claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient),
+                (now + delay_ms, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient),
             ).rowcount == 1
             if changed:
-                self._audit(claim.task_id, now, claim.owner, "retry_deferred", {"fence": claim.fence})
+                self._audit(claim.task_id, now, claim.owner, "retry_deferred",
+                            {"fence": claim.fence, "available_ms": now + delay_ms})
             return changed
         return self._write(operation)
 

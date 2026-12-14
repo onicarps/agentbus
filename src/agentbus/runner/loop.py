@@ -334,7 +334,7 @@ def detect_suspend(
 
 def _event_headers(wake: WakeEnvelope) -> dict[str, Any]:
     event = wake.raw.get("event")
-    if isinstance(event, dict):
+    if wake.source.endswith(":store") and isinstance(event, dict):
         return event
     return wake.raw if wake.source in {"task_inbox", "resume"} else {}
 
@@ -590,11 +590,6 @@ def process_envelope(
                 workspace=workspace,
                 options=adapter_options,
             )
-            if lease_check is not None:
-                lease_check()
-            result = adapter.start_turn(wake, budget_remaining=remaining)
-        except _LeaseLostError:
-            raise
         except Exception as exc:  # noqa: BLE001 — poison-pill path
             log.exception("adapter error event_id=%s", wake.event_id)
             result = TurnResult(
@@ -605,7 +600,26 @@ def process_envelope(
                 ),
                 detail={"error": str(exc)},
             )
+        else:
+            if lease_check is not None:
+                lease_check()
+            try:
+                result = adapter.start_turn(wake, budget_remaining=remaining)
+            except _LeaseLostError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — poison-pill path
+                log.exception("adapter error event_id=%s", wake.event_id)
+                result = TurnResult(
+                    ok=False,
+                    summary=(
+                        f"RUNNER_ERROR: adapter exception event_id={wake.event_id} "
+                        f"err={type(exc).__name__}"
+                    ),
+                    detail={"error": str(exc)},
+                )
         result = detect_suspend(workspace, wake, result)
+        if lease_check is not None:
+            lease_check()
         try:
             from agentbus.posthog import emit_runner_generation
 
@@ -1086,8 +1100,8 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 raise ValueError("invalid inbox event")
             candidate.source = "task_inbox"
             event, verification = store.get_verified_event(candidate.event_id)
-            if event is None:
-                if verification.reason != "event_not_found":
+            if event is None or verification.reason == "event_not_found":
+                if event is None and verification.reason != "event_not_found":
                     raise ValueError("inbox source event unavailable")
                 from agentbus.runner.wait_store import WaitStore, build_resume_payload
                 resume = candidate.payload.get("resume")
@@ -1116,26 +1130,34 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 has_receipt = store.verify_inbox_receipt(candidate.event_id, cfg.producer_id, details["envelope_json"])
                 if not has_receipt and not direct_resume:
                     raise ValueError("inbox delivery receipt unavailable")
-                from agentbus.identity import configured as identity_configured, verify_envelope
+                from agentbus.identity import configured as identity_configured, load_trust_state, verify_envelope
                 if identity_configured(root) and not direct_resume:
+                    state = load_trust_state(root)
+                    protected = state is not None and state.mode in {"protected", "strict"}
                     payload = record.get("payload")
                     if not isinstance(payload, dict):
                         raise ValueError("invalid retained payload")
-                    verified = verify_envelope(
-                        root, record.get("identity_envelope"),
-                        stored_payload={k: v for k, v in payload.items() if k != "artifacts"},
-                        artifacts=payload.get("artifacts", []),
-                        expected_topic=record.get("topic"),
-                        expected_producer=record.get("producer_id"),
-                        expected_schema_version=record.get("schema_version"),
-                        expected_causation_id=record.get("causation_id"),
-                        expected_trace_id=record.get("trace_id"),
-                        enforce_replay_window=False,
-                    )
-                    if not verified.verified:
-                        raise ValueError("retained inbox identity rejected")
-                    candidate.identity_verified = True
-                    candidate.verification_reason = verified.reason
+                    if not record.get("identity_envelope"):
+                        candidate.identity_verified = False
+                        candidate.verification_reason = "legacy_unverified"
+                        if protected:
+                            raise ValueError("retained inbox identity rejected")
+                    else:
+                        verified = verify_envelope(
+                            root, record.get("identity_envelope"),
+                            stored_payload={k: v for k, v in payload.items() if k != "artifacts"},
+                            artifacts=payload.get("artifacts", []),
+                            expected_topic=record.get("topic"),
+                            expected_producer=record.get("producer_id"),
+                            expected_schema_version=record.get("schema_version"),
+                            expected_causation_id=record.get("causation_id"),
+                            expected_trace_id=record.get("trace_id"),
+                            enforce_replay_window=False,
+                        )
+                        candidate.identity_verified = verified.verified
+                        candidate.verification_reason = verified.reason
+                        if protected and not verified.verified:
+                            raise ValueError("retained inbox identity rejected")
                 if record.get("source") == "resume" or isinstance(candidate.payload.get("resume"), dict):
                     if not wait or not wait.resume_published or wait.resume_event_id != candidate.event_id or wait.producer_id != cfg.producer_id or (wait.runner_id or wait.producer_id) != cfg.runner_id:
                         raise ValueError("resume publication unavailable")

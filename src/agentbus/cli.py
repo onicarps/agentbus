@@ -1294,22 +1294,35 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
         db = workspace / ".agentbus" / "events.db"
         if not db.is_file():
             raise ValueError("source events database does not exist")
-        with contextlib.closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as source:
-            latest = source.execute("SELECT COALESCE(MAX(event_id),0) FROM events").fetchone()[0]
-            exists = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone()
-            routes = {tuple(row) for row in source.execute("SELECT recipient,sender FROM inbox_capture_routes")} if exists else set()
-        routes.add((recipient, sender))
         timestamp = datetime.now(timezone.utc).isoformat()
-        if not dry_run:
+        routes = {(recipient, sender)}
+        if dry_run:
+            with contextlib.closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as source:
+                latest = source.execute("SELECT COALESCE(MAX(event_id),0) FROM events").fetchone()[0]
+                exists = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone()
+                if exists:
+                    routes |= {tuple(row) for row in source.execute("SELECT recipient,sender FROM inbox_capture_routes")}
+            route_count = len(routes)
+        else:
+            watermark: dict[str, int] = {}
             with TaskInbox(path, workspace=workspace) as inbox:
                 with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
-                    install_capture(source, sorted(routes), workspace=workspace, replace_routes=True, inbox_path=path)
+                    install_capture(
+                        source, sorted(routes), workspace=workspace, replace_routes=True,
+                        inbox_path=path, merge_existing_routes=True, watermark_out=watermark,
+                    )
+                if watermark:
+                    latest = watermark["source_event_id"]
+                    route_count = watermark["routes"]
+                else:
+                    latest = 0
+                    route_count = len(routes)
                 try:
                     inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_cutovers (recipient TEXT NOT NULL, sender TEXT NOT NULL, source_event_id INTEGER NOT NULL, done_max INTEGER NOT NULL, timestamp TEXT NOT NULL)")
                     inbox._conn.execute("INSERT INTO task_cutovers VALUES (?,?,?,?,?)", (recipient, sender, latest, max(done, default=0), timestamp))
                 except sqlite3.Error as exc:
                     raise RuntimeError("capture is active but cutover watermark write failed; inspect and recover before retrying") from exc
-        click.echo(json.dumps({"recipient": recipient, "sender": sender, "source_event_id": latest, "done_max": max(done, default=0), "timestamp": timestamp, "routes": len(routes), "dry_run": dry_run}))
+        click.echo(json.dumps({"recipient": recipient, "sender": sender, "source_event_id": latest, "done_max": max(done, default=0), "timestamp": timestamp, "routes": route_count, "dry_run": dry_run}))
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
 
@@ -1348,7 +1361,20 @@ def task_capture_status(ctx: click.Context) -> None:
     from agentbus.source_connection import open_source_connection
 
     workspace = ctx.obj["workspace"]
+    db_file = workspace / ".agentbus" / "events.db"
     try:
+        inbox_path = ctx.obj["inbox_path"] or workspace / ".agentbus" / "task_inbox.db"
+        inbox_wal = Path(str(inbox_path) + "-wal")
+        if not db_file.exists() and not db_file.is_symlink():
+            result = {
+                "installed": False,
+                "db_bytes": None,
+                "wal_bytes": 0,
+                "inbox_db_bytes": inbox_path.stat().st_size if inbox_path.exists() else None,
+                "inbox_wal_bytes": inbox_wal.stat().st_size if inbox_wal.exists() else 0,
+            }
+            click.echo(json.dumps(result))
+            return
         with contextlib.closing(open_source_connection(workspace, autocommit=True)) as connection:
             installed = bool(connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"

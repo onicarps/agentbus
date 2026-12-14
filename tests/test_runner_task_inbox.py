@@ -303,6 +303,8 @@ def test_wait_registration_retry_uses_checkpoint(tmp_path, monkeypatch):
     inbox = TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path)
     try:
         assert inbox.list_tasks()[0]['status'] == 'READY'
+        inbox._conn.execute("UPDATE task_inbox SET available_ms=0")
+        inbox._conn.commit()
     finally:
         inbox.close()
     monkeypatch.setattr(loop, 'register_wait_from_await_drop', register)
@@ -488,13 +490,14 @@ def test_retained_wake_digest_matches_live(tmp_path):
 def test_deferred_claim_revokes_fence(tmp_path):
     with TaskInbox(tmp_path / "inbox.db") as inbox:
         inbox.enqueue(1, "codex", {})
-        claim = inbox.claim("codex", "worker")
-        assert inbox.defer_retry(claim)
-        assert not inbox.complete(claim)
-        next_claim = inbox.claim("codex", "worker")
+        claim = inbox.claim("codex", "worker", now_ms=100, lease_ms=1000)
+        assert inbox.defer_retry(claim, now_ms=110, delay_ms=50)
+        assert not inbox.complete(claim, now_ms=110)
+        assert inbox.claim("codex", "worker", now_ms=159, lease_ms=1000) is None
+        next_claim = inbox.claim("codex", "worker", now_ms=160, lease_ms=1000)
         assert next_claim.fence > claim.fence
-        assert not inbox.defer_retry(claim)
-        assert inbox.complete(next_claim)
+        assert not inbox.defer_retry(claim, now_ms=160)
+        assert inbox.complete(next_claim, now_ms=160)
 
 
 def test_lost_lease_before_suppress_ack_skips_budget(tmp_path, monkeypatch):
@@ -542,3 +545,133 @@ def test_pruned_checkpoint_resumes_with_matching_wake_digest(tmp_path):
         retained = loop.envelope_from_queue_record(json.loads(claim.envelope_json))
         retained.source = 'task_inbox'
         assert loop._wake_digest(retained) == digest
+
+
+def test_defer_retry_schedules_future_available_ms_for_successor(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        first_id = inbox.enqueue(1, 'codex', {})
+        second_id = inbox.enqueue(2, 'codex', {})
+        first = inbox.claim('codex', 'w1', now_ms=100, lease_ms=1000)
+        assert first.task_id == first_id
+        assert inbox.defer_retry(first, now_ms=200, delay_ms=500)
+        nxt = inbox.claim('codex', 'w2', now_ms=250, lease_ms=1000)
+        assert nxt.task_id == second_id
+        assert inbox.claim('codex', 'w3', now_ms=699, lease_ms=1000) is None
+        retried = inbox.claim('codex', 'w3', now_ms=700, lease_ms=1000)
+        assert retried is not None and retried.task_id == first_id
+
+
+def test_preturn_lease_broker_unavailable_defers_without_checkpoint(tmp_path, monkeypatch):
+    from agentbus.client import BrokerTransportError
+
+    setup_task(tmp_path)
+    orig_renew = TaskInbox.renew
+    calls = 0
+
+    def fail_on_preturn(self, claim, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise BrokerTransportError('broker_unavailable')
+        return orig_renew(self, claim, **kwargs)
+
+    monkeypatch.setattr(TaskInbox, 'renew', fail_on_preturn)
+    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'retry_deferred'
+    assert not list(tmp_path.rglob('turn.json'))
+
+
+def test_audit_mode_retained_receipt_preserves_diagnostics(tmp_path, monkeypatch):
+    import hashlib
+    from agentbus.identity import bootstrap_workspace_identity
+    from agentbus.task_outbox import install_capture
+
+    bootstrap_workspace_identity(tmp_path)  # audit mode by default
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('hermes', 'agy')])
+        record = {
+            'event_id': 99, 'topic': 'okf/handoff', 'producer_id': 'agy',
+            'timestamp': '2026-01-01T00:00:00Z', 'schema_version': '1.0',
+            'payload': {'from': 'agy', 'to': 'hermes', 'summary': 'audit'},
+        }
+        raw_json = json.dumps(record, sort_keys=True, separators=(',', ':'))
+        digest = hashlib.sha256(raw_json.encode()).hexdigest()
+        store._conn.execute(
+            "INSERT INTO inbox_outbox(event_id,recipient,envelope_json,envelope_digest,state) VALUES(99,'hermes',NULL,?,'DELIVERED')",
+            (digest,),
+        )
+        store._conn.commit()
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        inbox.enqueue(99, 'hermes', json.loads(raw_json))
+    monkeypatch.setattr(loop, 'process_envelope', lambda *a, **k: {'status': 'processed', 'ok': True})
+    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'processed'
+
+
+def test_synthetic_wake_ignores_nested_event_headers():
+    from agentbus.runner.types import WakeEnvelope
+
+    wake = WakeEnvelope(
+        event_id=1, topic='okf/handoff', from_agent='agy', to='codex',
+        summary='work', payload={}, source='wake_file',
+        raw={'event': {'status': 'TIMEOUT_FAILED'}},
+    )
+    assert loop._event_headers(wake) == {}
+
+
+def test_get_verified_event_event_not_found_uses_receipt_check(tmp_path, monkeypatch):
+    from agentbus.identity import VerificationResult
+
+    event_id = setup_task(tmp_path)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        ev = store.get_event(event_id)
+    monkeypatch.setattr(EventStore, 'get_verified_event',
+                        lambda self, eid: (ev, VerificationResult(False, None, None, None, 'event_not_found')))
+    run_once(tmp_path, config(tmp_path))
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
+
+
+def test_lease_lost_during_start_turn_skips_checkpoint(tmp_path, monkeypatch):
+    setup_task(tmp_path)
+    orig_renew = TaskInbox.renew
+    calls = 0
+
+    def drop_after_turn(self, claim, **kwargs):
+        nonlocal calls
+        calls += 1
+        return False if calls >= 2 else orig_renew(self, claim, **kwargs)
+
+    monkeypatch.setattr(TaskInbox, 'renew', drop_after_turn)
+    with pytest.raises(RuntimeError, match='lease renewal lost'):
+        run_once(tmp_path, config(tmp_path))
+    assert not list(tmp_path.rglob('turn.json'))
+
+
+def test_deliver_resume_intake_binds_unbound_pending_row(tmp_path):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore, build_resume_payload
+    from agentbus.runner.wait_tick import deliver_resume_intake
+    from agentbus.task_outbox import install_capture, route_pending
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agentbus', capabilities=('message',), topics=('okf/handoff',))
+    cfg = config(tmp_path)
+    wait = WaitRegistration(
+        wait_id='wait-bind', runner_id='runner-a', producer_id=cfg.producer_id,
+        chain_key='1', origin_event_id=1, suspended_at='', timeout_at='', reason='',
+        predicate=WaitPredicate(), intake_hint=loop._intake_hint(cfg),
+    )
+    WaitStore(tmp_path).save(wait)
+    payload = build_resume_payload(wait, fulfilled_by=2, status='ok', reason='matched')
+    expected_path = tmp_path / '.agentbus/task_inbox.db'
+    other_path = tmp_path / '.agentbus/other_inbox.db'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [(cfg.producer_id, 'agentbus')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='agentbus', schema_version='1.0',
+                                 payload=payload, skip_rbac=True, skip_intercept=True)
+        deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id, payload=payload, causation_id=1)
+        assert not expected_path.exists()
+        assert route_pending(store._conn, other_path, workspace=tmp_path) == 0
+        assert store._conn.execute(
+            "SELECT count(*) FROM inbox_outbox_audit WHERE operation='destination_conflict'"
+        ).fetchone()[0] == 1
+        assert route_pending(store._conn, expected_path, workspace=tmp_path) == 1

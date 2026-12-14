@@ -256,3 +256,23 @@ def test_prune_rejects_incomplete_capture_even_without_tasks(tmp_path):
         store._conn.commit()
     with pytest.raises(ValueError, match="incomplete inbox capture"):
         prune_terminal_tasks(tmp_path, inbox, 10, dry_run=True)
+
+
+def test_prune_horizon_validation_rejects_corrupt_or_negative_inputs(tmp_path):
+    empty_table = tmp_path / "empty.db"
+    neg_table = tmp_path / "neg.db"
+    bad_type = tmp_path / "type.db"
+    with sqlite3.connect(empty_table) as conn:
+        conn.execute("CREATE TABLE task_prune_horizon (singleton INTEGER, max_event_id INTEGER, cutoff_ms INTEGER)")
+    _database(neg_table, (-1, 0))
+    _database(bad_type, ("bad", 0))
+    for bad in (empty_table, neg_table, bad_type):
+        with pytest.raises(ValueError, match="invalid task prune horizon"):
+            _prune_horizon(bad)
+    ev, ib = tmp_path / "ev.db", tmp_path / "ib.db"
+    _database(ev, (1, 1))
+    _database(ib, (1, 1))
+    with pytest.raises(ValueError):
+        _advance_prune_horizon(ev, ib, -1, 1)
+    with pytest.raises(ValueError):
+        _advance_prune_horizon(ev, ib, 1, 1, True)

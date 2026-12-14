@@ -78,7 +78,9 @@ def test_cutover_invalid_inbox_does_not_install_capture(tmp_path):
         pass
     inbox = tmp_path / ".agentbus" / "task_inbox.db"
     inbox.write_bytes(b"not a database")
+    inbox.chmod(0o600)
     result = CliRunner().invoke(main, ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy"])
     assert result.exit_code != 0
+    assert "not a database" in (result.output + result.stderr).lower()
     with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as db:
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_capture_routes'").fetchone()

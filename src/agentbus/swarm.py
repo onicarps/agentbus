@@ -131,15 +131,16 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
             continue
         name = _config_argument(args)
         if not name and is_worker:
-            name = ".agentbus/worker.yaml"
-        if not name:
-            raise ValueError(f"service {service.name} requires an explicit config")
-        path = Path(name)
-        if not path.is_absolute():
-            cwd = Path(service.cwd) if service.cwd else workspace
-            if not cwd.is_absolute():
-                cwd = workspace / cwd
-            path = cwd.resolve() / path
+            path = workspace.resolve() / ".agentbus" / "worker.yaml"
+        else:
+            if not name:
+                raise ValueError(f"service {service.name} requires an explicit config")
+            path = Path(name)
+            if not path.is_absolute():
+                cwd = Path(service.cwd) if service.cwd else workspace
+                if not cwd.is_absolute():
+                    cwd = workspace / cwd
+                path = cwd.resolve() / path
         if is_runner:
             runner = load_runner_config(path)
             if runner.intake.mode == "task_inbox":

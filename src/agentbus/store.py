@@ -1707,17 +1707,27 @@ class EventStore:
         return self._authoritative_event_from_row(row)
 
     def verify_event(self, event_id: int) -> VerificationResult:
-        row = self._conn.execute(
-            "SELECT * FROM events WHERE event_id = ?", (event_id,)
-        ).fetchone()
-        if row is None:
-            return VerificationResult(False, None, None, None, "event_not_found")
+        started = not self._conn.in_transaction
+        if started:
+            self._conn.execute("BEGIN DEFERRED")
+        try:
+            row = self._conn.execute(
+                "SELECT * FROM events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            if row is None:
+                return VerificationResult(False, None, None, None, "event_not_found")
+            event = self._row_to_event(row)
+            return self._verify_loaded_event(event)
+        finally:
+            if started and self._conn.in_transaction:
+                self._conn.rollback()
+
+    def _verify_loaded_event(self, event: Event) -> VerificationResult:
         # Verification is itself a diagnostic read and must report invalid
         # records rather than filtering them through protected-mode policy.
-        event = self._row_to_event(row)
         if not event.identity_envelope:
             return VerificationResult(False, None, None, None, "legacy_unverified")
-        artifacts = self._fetch_artifacts([event_id]).get(event_id, [])
+        artifacts = self._fetch_artifacts([event.event_id]).get(event.event_id, [])
         return verify_envelope(
             self.workspace,
             event.identity_envelope,
@@ -1734,12 +1744,24 @@ class EventStore:
     def get_verified_event(
         self, event_id: int
     ) -> tuple[Event | None, VerificationResult]:
-        event = self.get_event(event_id)
-        result = self.verify_event(event_id)
-        if event is not None:
+        started = not self._conn.in_transaction
+        if started:
+            self._conn.execute("BEGIN DEFERRED")
+        try:
+            row = self._conn.execute(
+                "SELECT * FROM events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            if row is None:
+                return None, VerificationResult(False, None, None, None, "event_not_found")
+            raw_event = self._row_to_event(row)
+            result = self._verify_loaded_event(raw_event)
+            event = self._authoritative_event_from_row(row)
             event.verification_status = "verified" if result.verified else "unverified"
             event.verification_reason = result.reason
-        return event, result
+            return event, result
+        finally:
+            if started and self._conn.in_transaction:
+                self._conn.rollback()
 
     def verify_inbox_receipt(self, event_id: int, recipient: str, envelope_json: str) -> bool:
         """Check a retained delivery against the source database after pruning."""
