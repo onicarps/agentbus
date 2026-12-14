@@ -85,11 +85,24 @@ def test_cli_capture_install_and_status(tmp_path):
         assert status["installed"] is True
         assert status["routes"] == [["codex", "agy"]]
         assert status["pinned_event_id"] is None
+        assert status["pin_age_seconds"] is None
+        assert status["inbox_db_bytes"] is None
+        assert status["inbox_wal_bytes"] == 0
         assert status["backlog_by_recipient"] == {}
         assert status["db_bytes"] > 0
         assert status["wal_bytes"] >= 0
         result = runner.invoke(main, base + ["capture-install", "--route", "all:agy"])
         assert result.exit_code != 0
+
+
+@pytest.mark.parametrize("recipient", ["all", " SWARM ", "codex,factory"])
+def test_capture_rejects_unsupported_recipients_atomically(tmp_path, recipient):
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        with pytest.raises(sqlite3.IntegrityError, match="does not support broadcast"):
+            publish(store, "unsupported", recipient=recipient)
+        assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("journal", ["MEMORY", "OFF"])

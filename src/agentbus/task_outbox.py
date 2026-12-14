@@ -415,6 +415,12 @@ def _install_capture_locked(connection: sqlite3.Connection, items: list[tuple[st
                      ELSE 'DIRECT' END
             FROM inbox_capture_routes r WHERE {eligibility}
             ON CONFLICT(event_id,recipient) DO NOTHING;"""
+        reject_unsupported = """SELECT CASE WHEN NEW.topic='okf/handoff'
+            AND json_valid(NEW.payload)
+            AND json_type(NEW.payload,'$.to')='text'
+            AND (instr(json_extract(NEW.payload,'$.to'), ',') > 0
+                 OR lower(trim(json_extract(NEW.payload,'$.to'))) IN ('all','swarm'))
+            THEN RAISE(ABORT,'inbox capture does not support broadcast or multiple recipients') END;"""
         select = f"""INSERT INTO inbox_outbox(event_id,recipient,envelope_json)
             SELECT NEW.event_id, r.recipient,
                 json_object('event_id',NEW.event_id,'topic',NEW.topic,
@@ -434,10 +440,10 @@ def _install_capture_locked(connection: sqlite3.Connection, items: list[tuple[st
         connection.execute("DROP TRIGGER IF EXISTS inbox_capture_insert")
         connection.execute("DROP TRIGGER IF EXISTS inbox_capture_approval")
         connection.execute(
-            f"CREATE TRIGGER IF NOT EXISTS inbox_capture_insert AFTER INSERT ON events BEGIN {normalize} {select} END"
+            f"CREATE TRIGGER IF NOT EXISTS inbox_capture_insert AFTER INSERT ON events BEGIN {reject_unsupported} {normalize} {select} END"
         )
         connection.execute(
-            f"CREATE TRIGGER IF NOT EXISTS inbox_capture_approval AFTER UPDATE OF status ON events WHEN OLD.status='PENDING_APPROVAL' AND NEW.status='PUBLISHED' BEGIN {normalize} {select} END"
+            f"CREATE TRIGGER IF NOT EXISTS inbox_capture_approval AFTER UPDATE OF status ON events WHEN OLD.status='PENDING_APPROVAL' AND NEW.status='PUBLISHED' BEGIN {reject_unsupported} {normalize} {select} END"
         )
         # Do not prune an event before its durable inbox insertion. This guard
         # deliberately fails the whole prune transaction rather than lose work.

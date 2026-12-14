@@ -1243,12 +1243,22 @@ def task_capture_status(ctx: click.Context) -> None:
                 result["pinned_event_id"] = connection.execute(
                     "SELECT min(event_id) FROM inbox_outbox WHERE state IN ('PENDING','QUARANTINE')"
                 ).fetchone()[0]
+                result["pin_age_seconds"] = connection.execute(
+                    "SELECT max(0, (julianday('now') - julianday(timestamp)) * 86400) "
+                    "FROM events WHERE event_id=?", (result["pinned_event_id"],)
+                ).fetchone()
+                result["pin_age_seconds"] = (result["pin_age_seconds"][0]
+                                             if result["pin_age_seconds"] else None)
                 result["backlog_by_recipient"] = dict(connection.execute(
                     "SELECT recipient,count(*) FROM inbox_outbox WHERE state='PENDING' GROUP BY recipient"))
             db_path = Path(connection.execute("PRAGMA database_list").fetchone()[2])
             result["db_bytes"] = db_path.stat().st_size
             wal = Path(str(db_path) + "-wal")
             result["wal_bytes"] = wal.stat().st_size if wal.exists() else 0
+            inbox_path = ctx.obj["inbox_path"] or workspace / ".agentbus" / "task_inbox.db"
+            inbox_wal = Path(str(inbox_path) + "-wal")
+            result["inbox_db_bytes"] = inbox_path.stat().st_size if inbox_path.exists() else None
+            result["inbox_wal_bytes"] = inbox_wal.stat().st_size if inbox_wal.exists() else 0
         click.echo(json.dumps(result))
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
