@@ -651,8 +651,20 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
     """Inspect configured capture and the default inbox without creating either."""
     source = workspace / ".agentbus" / "events.db"
     inbox = workspace / ".agentbus" / "task_inbox.db"
+    inboxes: set[Path] = set()
     details: dict[str, Any] = {"capture": False, "inbox": inbox.exists()}
     try:
+        from agentbus.runner.config import load_runner_config
+
+        for config_path in (workspace / ".agentbus").glob("runner.*.yaml"):
+            raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("intake"), dict) or raw["intake"].get("mode") != "task_inbox":
+                continue
+            cfg = load_runner_config(config_path)
+            inboxes.add(cfg.resolve(workspace, cfg.intake.inbox_path))
+        if not inboxes or inbox.exists():
+            inboxes.add(inbox)
+        details["inbox_paths"] = [str(path) for path in sorted(inboxes)]
         if source.exists():
             with closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
                 objects = {(row[0], row[1]) for row in conn.execute(
@@ -674,9 +686,11 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                     details["routes"] = conn.execute("SELECT count(*) FROM inbox_capture_routes").fetchone()[0]
                     if not details["routes"]:
                         raise ValueError("capture has no routes")
-        if details["capture"] and not inbox.is_file():
-            return DiagnosticCheck("task_inbox", "WARN", "capture is configured but the default inbox is missing; verify any custom inbox path", details)
-        if inbox.exists():
+        if (details["capture"] or inboxes != {inbox}) and any(not path.is_file() for path in inboxes):
+            return DiagnosticCheck("task_inbox", "WARN", "a configured inbox is missing", details)
+        for inbox in inboxes:
+            if not inbox.exists():
+                continue
             if inbox.is_symlink() or not inbox.is_file() or inbox.stat().st_nlink != 1:
                 raise ValueError("inbox is not a regular unlinked database")
             with closing(sqlite3.connect(f"{inbox.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
@@ -686,7 +700,8 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 details.update(integrity=integrity, inbox_version=version)
                 if integrity != ["ok"] or version != 5 or not {"task_inbox", "task_audit"} <= tables:
                     raise ValueError("inbox integrity or schema check failed")
-    except (OSError, sqlite3.Error, ValueError) as exc:
+        details["inbox"] = any(path.exists() for path in inboxes)
+    except (OSError, sqlite3.Error, ValueError, yaml.YAMLError) as exc:
         return DiagnosticCheck("task_inbox", "FAIL", str(exc), details)
     return DiagnosticCheck("task_inbox", "OK", "inbox and capture inspected" if details["capture"] or details["inbox"] else "inbox not configured", details)
 

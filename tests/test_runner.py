@@ -68,6 +68,20 @@ def _enqueue(
         fh.write(json.dumps(rec) + "\n")
 
 
+@pytest.mark.parametrize("mode", ["wake_file", "webhook_queue"])
+def test_legacy_runner_rejects_captured_recipient(tmp_path: Path, mode: str):
+    from agentbus.task_outbox import install_capture
+
+    cfg = load_runner_config(_write_runner_yaml(tmp_path / "runner.yaml", intake={"mode": mode}))
+    store = EventStore(tmp_path)
+    try:
+        install_capture(store._conn, [("hermes", "agy")], workspace=tmp_path)
+    finally:
+        store.close()
+    with pytest.raises(ValueError, match="legacy runner conflicts"):
+        run_once(tmp_path, cfg)
+
+
 def test_echo_queue_once(tmp_path: Path):
     cfg_path = _write_runner_yaml(tmp_path / "runner.yaml")
     _enqueue(tmp_path, 42, to="hermes", frm="agy", summary="ops check")

@@ -67,6 +67,18 @@ def test_inbox_readiness_detects_incomplete_capture_and_corruption(tmp_path: Pat
     assert check_task_inbox(workspace).status == "FAIL"
 
 
+def test_inbox_readiness_checks_custom_runner_path(tmp_path: Path) -> None:
+    from agentbus.task_inbox import TaskInbox
+
+    workspace = initialized_workspace(tmp_path)
+    config = workspace / ".agentbus" / "runner.custom.yaml"
+    config.write_text("runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: task_inbox\n  inbox_path: .agentbus/custom.db\n")
+    assert check_task_inbox(workspace).status == "WARN"
+    inbox = TaskInbox(workspace / ".agentbus" / "custom.db", workspace=workspace)
+    inbox.close()
+    assert check_task_inbox(workspace).status == "OK"
+
+
 def test_identity_diagnostics_are_honest_about_shared_uid(tmp_path: Path) -> None:
     unconfigured = check_identity(tmp_path)
     assert unconfigured.status == "WARN"

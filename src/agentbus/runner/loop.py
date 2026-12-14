@@ -899,6 +899,13 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
     results: list[dict[str, Any]] = []
     store = EventStore(workspace)
     try:
+        if store._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone():
+            recipients = {row[0] for row in store._conn.execute("SELECT DISTINCT recipient FROM inbox_capture_routes")}
+            conflict = recipients.intersection(cfg.accept_to)
+            if cfg.allow_broadcast and recipients:
+                conflict = recipients
+            if conflict:
+                raise ValueError(f"legacy runner conflicts with inbox capture for: {', '.join(sorted(conflict))}")
         pending = collect_pending(workspace, cfg, done, store)
         root = runner_artifact_dir(
             workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
