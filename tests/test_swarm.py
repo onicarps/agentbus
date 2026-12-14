@@ -208,3 +208,36 @@ def test_swarm_up_does_not_install_sigint_handler(tmp_path: Path, monkeypatch: p
     # No SIGINT installation during swarm_up monitor path
     sigint_installs = [c for c in calls if c[0] == signal.SIGINT]
     assert sigint_installs == [], f"SIGINT handlers installed: {sigint_installs}"
+
+
+def test_inbox_excludes_legacy_runner_and_worker(tmp_path: Path):
+    ab = tmp_path / ".agentbus"
+    ab.mkdir()
+    for name, mode in (("new", "task_inbox"), ("old", "wake_file")):
+        (ab / f"{name}.yaml").write_text(yaml.safe_dump({
+            "runner_id": name, "producer_id": name, "accept_to": ["codex"],
+            "intake": {"mode": mode},
+        }))
+    (ab / "worker.yaml").write_text(yaml.safe_dump({"subscribe": [{"to": ["codex"]}]}))
+    for command in ("agentbus run --config .agentbus/old.yaml",
+                    "agentbus worker up --config .agentbus/worker.yaml"):
+        _write_swarm(tmp_path, {"new": "agentbus run --config .agentbus/new.yaml", "old": command})
+        with pytest.raises(ValueError, match="overlap.*codex"):
+            load_swarm_config(tmp_path)
+
+
+def test_capture_route_excludes_legacy_runner(tmp_path: Path):
+    import sqlite3
+
+    ab = tmp_path / ".agentbus"
+    ab.mkdir()
+    (ab / "old.yaml").write_text(yaml.safe_dump({
+        "runner_id": "old", "producer_id": "old", "accept_to": ["codex"],
+        "intake": {"mode": "wake_file"},
+    }))
+    with sqlite3.connect(ab / "events.db") as connection:
+        connection.execute("CREATE TABLE inbox_capture_routes (recipient TEXT, sender TEXT)")
+        connection.execute("INSERT INTO inbox_capture_routes VALUES ('codex', 'agy')")
+    _write_swarm(tmp_path, {"old": "agentbus run --config .agentbus/old.yaml"})
+    with pytest.raises(ValueError, match="overlap.*codex"):
+        load_swarm_config(tmp_path)

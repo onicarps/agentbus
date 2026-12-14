@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -62,7 +63,7 @@ def logs_dir(workspace: Path) -> Path:
     return swarm_dir(workspace) / LOG_DIRNAME
 
 
-def load_swarm_config(workspace: Path) -> SwarmConfig:
+def load_swarm_config(workspace: Path, *, validate_inbox: bool = True) -> SwarmConfig:
     path = swarm_yaml_path(workspace)
     if not path.is_file():
         raise FileNotFoundError(
@@ -107,7 +108,51 @@ def load_swarm_config(workspace: Path) -> SwarmConfig:
             "swarm.yaml has no enabled services "
             "(all entries set enabled: false — flip at least one to true)"
         )
-    return SwarmConfig(version=version, services=services, path=path)
+    config = SwarmConfig(version=version, services=services, path=path)
+    if validate_inbox:
+        _validate_inbox_exclusivity(workspace, config)
+    return config
+
+
+def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
+    """Reject configured legacy consumers for any durable-inbox recipient."""
+    from agentbus.runner.config import load_runner_config
+
+    inbox: set[str] = set()
+    legacy: set[str] = set()
+    for service in config.services.values():
+        if not service.enabled:
+            continue
+        args = shlex.split(service.command)
+        is_runner = "run" in args and "worker" not in args
+        is_worker = "worker" in args and "up" in args
+        if not (is_runner or is_worker):
+            continue
+        name = _config_argument(args)
+        if not name:
+            raise ValueError(f"service {service.name} requires an explicit config")
+        path = Path(name)
+        if not path.is_absolute():
+            path = workspace / path
+        if is_runner:
+            runner = load_runner_config(path)
+            (inbox if runner.intake.mode == "task_inbox" else legacy).update(runner.accept_to)
+        else:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("subscribe"), list):
+                raise ValueError(f"invalid worker config: {path}")
+            for subscription in raw["subscribe"]:
+                if not isinstance(subscription, dict) or not isinstance(subscription.get("to"), list):
+                    raise ValueError(f"invalid worker subscription: {path}")
+                legacy.update(subscription["to"])
+    db = workspace / ".agentbus" / "events.db"
+    if db.exists():
+        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone():
+                inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_capture_routes"))
+    conflict = inbox & legacy
+    if conflict:
+        raise ValueError("inbox and legacy services overlap for recipient(s): " + ", ".join(sorted(conflict)))
 
 
 def _now_iso() -> str:
@@ -512,7 +557,7 @@ def stop_all(workspace: Path) -> list[dict[str, Any]]:
     # so that untracked/orphan processes are terminated even if state was lost.
     state = prune_dead(workspace)
     try:
-        config = load_swarm_config(workspace)
+        config = load_swarm_config(workspace, validate_inbox=False)
     except (FileNotFoundError, OSError, ValueError):
         config = None
     if config is not None:
@@ -548,7 +593,7 @@ def prune_dead(workspace: Path) -> dict[str, Any]:
 def list_processes(workspace: Path) -> list[dict[str, Any]]:
     state = prune_dead(workspace)
     try:
-        config = load_swarm_config(workspace)
+        config = load_swarm_config(workspace, validate_inbox=False)
     except (FileNotFoundError, OSError, ValueError):
         config = None
     if config is not None:
@@ -596,6 +641,8 @@ def swarm_up(
 ) -> dict[str, Any]:
     """Start all services. If not detach and run_monitor, block in monitor until exit."""
     cfg = config or load_swarm_config(workspace)
+    if config is not None:
+        _validate_inbox_exclusivity(workspace, cfg)
     # Stop any prior managed services for clean restart
     stop_all(workspace)
 
