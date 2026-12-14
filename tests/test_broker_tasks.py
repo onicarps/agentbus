@@ -116,8 +116,10 @@ def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
         extra = {'reason': 'test'} if operation == 'task_quarantine' else {}
         if operation == 'task_renew':
             extra['lease_ms'] = 30000
+        before = app.inbox.list_tasks()
         with pytest.raises(Exception, match='invalid_task_capability'):
             app.handle(peer, operation, {**cap, **extra})
+        assert app.inbox.list_tasks() == before
     finally:
         app.close()
 

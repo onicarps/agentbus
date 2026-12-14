@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import grp
 import hashlib
 import os
-import pwd
 import socket
 import socketserver
 import stat
@@ -50,6 +48,8 @@ class PeerCredentials:
 def peer_credentials(conn: socket.socket) -> PeerCredentials:
     if not hasattr(socket, "SO_PEERCRED"):
         raise BrokerProtocolError("peer_credentials_unavailable")
+    import grp
+    import pwd
     size = struct.calcsize("3i")
     pid, uid, gid = struct.unpack(
         "3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size)

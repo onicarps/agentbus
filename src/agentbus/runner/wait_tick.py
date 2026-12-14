@@ -106,7 +106,7 @@ def deliver_resume_intake(
             "source": "resume",
         }
         with TaskInbox(path, workspace=workspace) as inbox:
-            inbox.enqueue(resume_event_id, producer, envelope)
+            inbox.enqueue(resume_event_id, producer, envelope, target_runner=wait.runner_id or producer)
         return
 
     # Resolve every path before writing. An explicit queue is independently

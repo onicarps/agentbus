@@ -1,4 +1,5 @@
 import json
+import sys
 import threading
 from contextlib import closing
 
@@ -13,6 +14,8 @@ from agentbus.store import EventStore
 from agentbus.task_inbox import TaskInbox
 from test_broker import _workspace
 from test_runner import _write_runner_yaml
+
+pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='broker peer credentials require POSIX')
 
 
 @pytest.mark.parametrize('broker', [False, True], ids=['direct', 'broker'])

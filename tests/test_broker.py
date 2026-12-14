@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import pwd
 import socket
 import stat
 import threading
@@ -42,6 +41,7 @@ from agentbus.rbac import ensure_default_roles
 
 
 def _workspace(tmp_path: Path) -> tuple[Path, Path, str]:
+    import pwd
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     ensure_default_roles(workspace)
@@ -69,6 +69,7 @@ def _workspace(tmp_path: Path) -> tuple[Path, Path, str]:
 
 
 def _peer(username: str) -> PeerCredentials:
+    import pwd
     entry = pwd.getpwnam(username)
     return PeerCredentials(os.getpid(), entry.pw_uid, entry.pw_gid, username, "users")
 

@@ -323,7 +323,7 @@ def test_resume_delivery_to_configured_inbox_is_idempotent(tmp_path):
     from agentbus.runner.wait_tick import deliver_resume_intake
 
     cfg = config(tmp_path, inbox_path='.agentbus/custom.db')
-    wait = SimpleNamespace(intake_hint=loop._intake_hint(cfg), producer_id=cfg.producer_id)
+    wait = SimpleNamespace(intake_hint=loop._intake_hint(cfg), producer_id=cfg.producer_id, runner_id='runner-a')
     args = dict(resume_event_id=123, payload={'from': 'agentbus', 'to': cfg.producer_id, 'summary': 'resume'}, causation_id=1)
     deliver_resume_intake(tmp_path, wait, **args)
     deliver_resume_intake(tmp_path, wait, **args)
@@ -332,6 +332,8 @@ def test_resume_delivery_to_configured_inbox_is_idempotent(tmp_path):
         assert len(tasks) == 1
         assert tasks[0]['event_id'] == 123
         assert tasks[0]['status'] == 'READY'
+        assert inbox.claim(cfg.producer_id, 'foreign', runner_id='runner-b') is None
+        assert inbox.claim(cfg.producer_id, 'owner', runner_id='runner-a') is not None
     assert not list(tmp_path.rglob('WAKE.*.json'))
 
 
@@ -352,7 +354,7 @@ def test_resume_delivery_rejects_final_symlink(tmp_path):
     alias = tmp_path / '.agentbus' / 'alias.db'
     alias.symlink_to('task_inbox.db')
     wait = SimpleNamespace(intake_hint={'mode': 'task_inbox', 'inbox_path': str(alias)},
-                           producer_id='hermes')
+                           producer_id='hermes', runner_id='runner-a')
     with pytest.raises(ValueError, match='regular file'):
         deliver_resume_intake(tmp_path, wait, resume_event_id=123,
                               payload={'from': 'agentbus', 'to': 'hermes', 'summary': 'resume'},
