@@ -82,6 +82,7 @@ def _advance_prune_horizon(
         with closing(_connect(path)) as conn:
             conn.execute("PRAGMA synchronous=FULL")
             with conn:
+                conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     "CREATE TABLE IF NOT EXISTS task_prune_horizon ("
                     "singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
@@ -1618,6 +1619,16 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
         state = workspace / ".agentbus"
         if (state / "restore_journal.json").exists() or (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists():
             raise ValueError("unresolved restore state requires recovery")
+        with closing(_connect(events, readonly=True)) as conn:
+            capture = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
+                                   "(name GLOB 'inbox_outbox*' OR name GLOB 'inbox_capture*') LIMIT 1").fetchone()
+            if not capture:
+                return {"tasks": 0, "outbox": 0}
+            required = {"inbox_outbox", "inbox_outbox_destinations", "inbox_outbox_adoption",
+                        "inbox_outbox_timeout_delivered"}
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not required <= tables:
+                raise ValueError("incomplete inbox capture tables")
         with closing(_connect(inbox, readonly=True)) as conn:
             rows = conn.execute("SELECT t.task_id,t.event_id,t.recipient FROM task_inbox t WHERE t.status IN ('DONE','CANCELLED') AND EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=t.task_id AND a.operation IN ('complete','timeout_cancelled','claim_timeout_cancelled')) AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=t.task_id AND (a.at_ms>=? OR a.operation IN ('clock_recover','restore','redrive') OR a.operation LIKE 'restore_%')) ORDER BY t.task_id", (cutoff_ms,)).fetchall()
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_restore_completions'").fetchone():
@@ -1701,6 +1712,7 @@ def recover_interrupted_restore(
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events and inbox paths coincide"])
         if journal.get("operation") == "prune":
             try:
+                _fsync_directory(state)
                 _finish_prune(state, events, inbox, journal)
             except (ValueError, TypeError) as exc:
                 _mark_restore_corrupt(state, "invalid prune journal", journal, [str(exc)])

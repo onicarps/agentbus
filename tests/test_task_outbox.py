@@ -2232,3 +2232,37 @@ def test_bound_timed_out_source_is_cancelled_at_claim(tmp_path):
         with TaskInbox(path, workspace=tmp_path) as inbox:
             assert inbox.claim("codex", "worker") is None
             assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == "CANCELLED"
+
+
+def test_capture_stats_backfill_transitions_and_rollback(tmp_path):
+    with EventStore(tmp_path, auto_prune=False) as store:
+        conn = store._conn
+        install_capture(conn, [("codex", "agy")], max_pending=2)
+        publish(store, "first")
+        publish(store, "second")
+        def stats():
+            return tuple(conn.execute("SELECT pending_count,pending_bytes FROM inbox_outbox_stats").fetchone())
+        def actual():
+            return tuple(conn.execute("SELECT count(*),coalesce(sum(length(CAST(envelope_json AS BLOB))),0) FROM inbox_outbox WHERE state='PENDING'").fetchone())
+        assert stats() == actual()
+        with pytest.raises(sqlite3.IntegrityError):
+            publish(store, "over limit")
+        assert stats() == actual()
+        conn.execute("UPDATE inbox_outbox SET state='QUARANTINE' WHERE event_id=(SELECT min(event_id) FROM inbox_outbox)")
+        assert stats() == actual()
+        conn.execute("DELETE FROM inbox_outbox WHERE state='PENDING'")
+        assert stats() == actual() == (0, 0)
+        conn.commit()
+        conn.execute("UPDATE inbox_outbox_stats SET pending_count=99")
+        conn.commit()
+        install_capture(conn, [("codex", "agy")])
+        assert stats() == actual()
+
+
+def test_capture_allows_uncaptured_recipient_list(tmp_path):
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        publish(store, "unrouted", recipient="factory,devops")
+        with pytest.raises(sqlite3.IntegrityError):
+            publish(store, "routed", recipient="factory, codex ")
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0

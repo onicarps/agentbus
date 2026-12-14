@@ -193,3 +193,42 @@ def test_cli_prune_errors(tmp_path, monkeypatch):
     assert result.exit_code != 0
     assert "unresolved restore state requires recovery" in result.output
     assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_prune_without_capture_is_empty(tmp_path, dry_run):
+    from agentbus.task_backup import prune_terminal_tasks
+    from agentbus.task_inbox import TaskInbox
+    from agentbus.store import EventStore
+
+    inbox = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False), TaskInbox(inbox, workspace=tmp_path):
+        pass
+    assert prune_terminal_tasks(tmp_path, inbox, 10, dry_run=dry_run) == {"tasks": 0, "outbox": 0}
+
+
+def test_prune_recovery_syncs_journal_before_finishing(tmp_path, monkeypatch):
+    import json
+    import agentbus.task_backup as backup
+    state = tmp_path / ".agentbus"
+    state.mkdir()
+    inbox = tmp_path / "inbox.db"
+    (state / "restore_journal.json").write_text(json.dumps({"operation": "prune", "inbox_path": str(inbox)}))
+    calls = []
+    monkeypatch.setattr(backup, "_fsync_directory", lambda path: calls.append("sync"))
+    monkeypatch.setattr(backup, "_finish_prune", lambda *args: calls.append("finish"))
+    assert backup.recover_interrupted_restore(tmp_path, inbox)
+    assert calls == ["sync", "finish"]
+
+
+def test_prune_rejects_incomplete_capture_even_without_tasks(tmp_path):
+    from agentbus.task_backup import prune_terminal_tasks
+    from agentbus.task_inbox import TaskInbox
+    from agentbus.store import EventStore
+
+    inbox = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store, TaskInbox(inbox, workspace=tmp_path):
+        store._conn.execute("CREATE TABLE inbox_outbox(event_id INTEGER)")
+        store._conn.commit()
+    with pytest.raises(ValueError, match="incomplete inbox capture"):
+        prune_terminal_tasks(tmp_path, inbox, 10, dry_run=True)

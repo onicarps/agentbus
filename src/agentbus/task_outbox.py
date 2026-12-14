@@ -364,34 +364,51 @@ def _install_capture_locked(
             connection.execute("UPDATE inbox_capture_limits SET max_pending=? WHERE singleton=1", (max_pending,))
         if max_pending_bytes is not None:
             connection.execute("UPDATE inbox_capture_limits SET max_pending_bytes=? WHERE singleton=1", (max_pending_bytes,))
-        connection.execute("DROP TRIGGER IF EXISTS inbox_capture_admission")
-        connection.execute("""CREATE TRIGGER inbox_capture_admission AFTER INSERT ON inbox_outbox
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_stats (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            pending_count INTEGER NOT NULL, pending_bytes INTEGER NOT NULL)""")
+        connection.execute("""INSERT OR REPLACE INTO inbox_outbox_stats
+            SELECT 1, count(*), coalesce(sum(length(CAST(envelope_json AS BLOB))),0)
+            FROM inbox_outbox WHERE state='PENDING'""")
+        for trigger in ("inbox_capture_admission", "inbox_capture_admission_update",
+                        "inbox_outbox_stats_insert", "inbox_outbox_stats_update",
+                        "inbox_outbox_stats_delete"):
+            connection.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        admission = """SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM inbox_capture_limits l, inbox_outbox_stats s
+                WHERE l.singleton=1 AND s.singleton=1 AND l.max_pending IS NOT NULL
+                  AND s.pending_count > l.max_pending)
+                THEN RAISE(ABORT,'inbox outbox pending limit exceeded') END;
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM inbox_capture_limits l, inbox_outbox_stats s
+                WHERE l.singleton=1 AND s.singleton=1 AND l.max_pending_bytes IS NOT NULL
+                  AND s.pending_bytes > l.max_pending_bytes)
+                THEN RAISE(ABORT,'inbox outbox byte limit exceeded') END;"""
+        connection.execute(f"""CREATE TRIGGER inbox_outbox_stats_insert AFTER INSERT ON inbox_outbox
             WHEN NEW.state='PENDING' BEGIN
-            SELECT CASE WHEN (SELECT max_pending FROM inbox_capture_limits WHERE singleton=1) IS NOT NULL
-                AND (SELECT count(*) FROM inbox_outbox WHERE state='PENDING') >
-                    (SELECT max_pending FROM inbox_capture_limits WHERE singleton=1)
-                THEN RAISE(ABORT,'inbox outbox pending limit exceeded') END;
-            SELECT CASE WHEN (SELECT max_pending_bytes FROM inbox_capture_limits WHERE singleton=1) IS NOT NULL
-                AND (SELECT coalesce(sum(length(CAST(envelope_json AS BLOB))),0)
-                     FROM inbox_outbox WHERE state='PENDING') >
-                    (SELECT max_pending_bytes FROM inbox_capture_limits WHERE singleton=1)
-                THEN RAISE(ABORT,'inbox outbox byte limit exceeded') END;
-            END""")
-        connection.execute("DROP TRIGGER IF EXISTS inbox_capture_admission_update")
-        connection.execute("""CREATE TRIGGER inbox_capture_admission_update
-            AFTER UPDATE OF state,envelope_json ON inbox_outbox
-            WHEN NEW.state='PENDING' AND (OLD.state<>'PENDING' OR
-                 length(CAST(NEW.envelope_json AS BLOB)) > length(CAST(OLD.envelope_json AS BLOB)))
+            UPDATE inbox_outbox_stats SET pending_count=pending_count+1,
+                pending_bytes=pending_bytes+length(CAST(NEW.envelope_json AS BLOB)) WHERE singleton=1;
+            {admission} END""")
+        connection.execute("""CREATE TRIGGER inbox_outbox_stats_update AFTER UPDATE OF state,envelope_json ON inbox_outbox
             BEGIN
-            SELECT CASE WHEN (SELECT max_pending FROM inbox_capture_limits WHERE singleton=1) IS NOT NULL
-                AND (SELECT count(*) FROM inbox_outbox WHERE state='PENDING') >
-                    (SELECT max_pending FROM inbox_capture_limits WHERE singleton=1)
+            UPDATE inbox_outbox_stats SET
+                pending_count=pending_count+(NEW.state='PENDING')-(OLD.state='PENDING'),
+                pending_bytes=pending_bytes
+                    + CASE WHEN NEW.state='PENDING' THEN length(CAST(NEW.envelope_json AS BLOB)) ELSE 0 END
+                    - CASE WHEN OLD.state='PENDING' THEN length(CAST(OLD.envelope_json AS BLOB)) ELSE 0 END
+                WHERE singleton=1;
+            SELECT CASE WHEN NEW.state='PENDING' AND (OLD.state<>'PENDING' OR
+                length(CAST(NEW.envelope_json AS BLOB)) > length(CAST(OLD.envelope_json AS BLOB)))
+                AND EXISTS (SELECT 1 FROM inbox_capture_limits l, inbox_outbox_stats s
+                    WHERE l.singleton=1 AND s.singleton=1 AND
+                    ((l.max_pending IS NOT NULL AND s.pending_count > l.max_pending) OR
+                     (l.max_pending_bytes IS NOT NULL AND s.pending_bytes > l.max_pending_bytes)))
                 THEN RAISE(ABORT,'inbox outbox pending limit exceeded') END;
-            SELECT CASE WHEN (SELECT max_pending_bytes FROM inbox_capture_limits WHERE singleton=1) IS NOT NULL
-                AND (SELECT coalesce(sum(length(CAST(envelope_json AS BLOB))),0)
-                     FROM inbox_outbox WHERE state='PENDING') >
-                    (SELECT max_pending_bytes FROM inbox_capture_limits WHERE singleton=1)
-                THEN RAISE(ABORT,'inbox outbox byte limit exceeded') END;
+            END""")
+        connection.execute("""CREATE TRIGGER inbox_outbox_stats_delete AFTER DELETE ON inbox_outbox
+            WHEN OLD.state='PENDING' BEGIN
+            UPDATE inbox_outbox_stats SET pending_count=pending_count-1,
+                pending_bytes=pending_bytes-length(CAST(OLD.envelope_json AS BLOB)) WHERE singleton=1;
             END""")
         connection.execute("""CREATE INDEX IF NOT EXISTS inbox_outbox_pending
             ON inbox_outbox(event_id, recipient) WHERE state='PENDING'""")
@@ -474,8 +491,15 @@ def _install_capture_locked(
                         WHERE r.sender=NEW.producer_id
                           AND json_extract(NEW.payload,'$.from')=r.sender)
             AND json_type(NEW.payload,'$.to')='text'
-            AND (instr(json_extract(NEW.payload,'$.to'), ',') > 0
-                 OR lower(trim(json_extract(NEW.payload,'$.to'))) IN ('all','swarm'))
+            AND (lower(trim(json_extract(NEW.payload,'$.to'))) IN ('all','swarm')
+                 OR (instr(json_extract(NEW.payload,'$.to'), ',') > 0 AND EXISTS (
+                     WITH RECURSIVE parts(value, rest) AS (
+                         SELECT '', json_extract(NEW.payload,'$.to') || ','
+                         UNION ALL SELECT substr(rest,1,instr(rest,',')-1),
+                             substr(rest,instr(rest,',')+1) FROM parts WHERE rest<>''
+                     ) SELECT 1 FROM parts JOIN inbox_capture_routes r
+                         ON trim(parts.value,char(9,10,11,12,13,32))=r.recipient
+                         WHERE r.sender=NEW.producer_id)))
             THEN RAISE(ABORT,'inbox capture does not support broadcast or multiple recipients') END;"""
         select = f"""INSERT INTO inbox_outbox(event_id,recipient,envelope_json)
             SELECT NEW.event_id, r.recipient,
