@@ -8,7 +8,8 @@
 
 **Mission control for your AI coding agents.** Install it, type `agentbus`, and watch Codex, Claude Code, Cursor and the rest hand work to each other, live, in your terminal. Approve risky steps with one key.
 
-![AgentBus God View: live agent handoffs, payload detail and approve/reject controls](docs/img/agentbus-dashboard.jpg)
+<!-- TODO(oni): the current docs/img/agentbus-dashboard.jpg crop is too low-resolution to read at full width.
+     Drop in a fresh God View capture at the same path and restore the image line here. -->
 
 Everything runs locally: one SQLite file in your project (`.agentbus/events.db`). No cloud account, no Docker, no server to run.
 
@@ -21,6 +22,8 @@ uv tool install okf-agentbus      # or: pipx install okf-agentbus
 cd ~/my-project
 agentbus
 ```
+
+Requires Python 3.11 or newer. `uv tool install` and `pipx` fetch a suitable interpreter for you.
 
 The first `agentbus` in a project asks three yes/no questions (project docs, approval gates, auto-connect your AI tools), sets everything up, and drops you straight into the live dashboard. Every run after that opens the dashboard right away.
 
@@ -46,9 +49,8 @@ Restart your AI tools (Cursor, Claude Code, Codex...) so they pick up the `agent
 
 `agentbus monitor` opens the same dashboard explicitly.
 
-Here it is next to the agents it coordinates, in a real multi-agent session (Codex, Antigravity, factory, pi and a shell, with AgentBus top right):
-
-![AgentBus in a live multi-agent swarm session](docs/img/agentbus-in-use.jpg)
+<!-- TODO(oni): add a fresh full-resolution dashboard capture, and a clean wide shot of a live session if you want one here.
+     docs/img/agentbus-in-use.jpg has the same low-resolution problem as the old hero crop, so neither image is shown. -->
 
 ## Why
 
@@ -570,6 +572,8 @@ Explore complete, ready-to-run examples in the **[`examples/`](examples/)** fold
 * [Telemetry and Diagnostics](docs/POSTHOG.md)
 * [Release Runbook and Verification](docs/RELEASE.md)
 * [Project Roadmap](ROADMAP.md)
+* [Contributing](CONTRIBUTING.md)
+* [Security Policy](SECURITY.md)
 
 ---
 
