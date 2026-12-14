@@ -127,3 +127,69 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch):
         assert conn.execute("SELECT count(*) FROM task_audit WHERE task_id=2").fetchone()[0] == 2
     with sqlite3.connect(events) as conn:
         assert conn.execute("SELECT event_id FROM inbox_outbox ORDER BY event_id").fetchall() == [(2,), (3,), (4,)]
+
+
+def test_cli_prune_dry_run_and_live(tmp_path):
+    import json
+
+    from click.testing import CliRunner
+
+    from agentbus.cli import main
+
+    state = tmp_path / ".agentbus"
+    state.mkdir()
+    events, inbox = state / "events.db", state / "inbox.db"
+    with sqlite3.connect(events) as conn:
+        conn.executescript("""
+            CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT);
+            CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);
+            CREATE TABLE inbox_outbox_adoption(event_id INTEGER, recipient TEXT);
+            CREATE TABLE inbox_outbox_timeout_delivered(event_id INTEGER, recipient TEXT);
+            INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED');
+        """)
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(1,'a',?)", (str(inbox),))
+    with sqlite3.connect(inbox) as conn:
+        conn.executescript("""
+            CREATE TABLE task_inbox(task_id INTEGER PRIMARY KEY,event_id INTEGER,recipient TEXT,status TEXT);
+            CREATE TABLE task_audit(task_id INTEGER REFERENCES task_inbox(task_id),at_ms INTEGER,operation TEXT);
+            INSERT INTO task_inbox VALUES(1,1,'a','DONE');
+            INSERT INTO task_audit VALUES(1,10,'complete');
+        """)
+    args = ["task", "--workspace", str(tmp_path), "--inbox", str(inbox), "prune", "--older-than-days", "1"]
+    runner = CliRunner()
+    dry = runner.invoke(main, args + ["--dry-run"])
+    assert dry.exit_code == 0, dry.output
+    assert json.loads(dry.output) == {"tasks": 1, "outbox": 1}
+    with sqlite3.connect(inbox) as conn:
+        assert conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 1
+    assert _prune_horizon(events) == (0, 0, 0)
+    live = runner.invoke(main, args)
+    assert live.exit_code == 0, live.output
+    assert json.loads(live.output) == {"tasks": 1, "outbox": 1}
+    with sqlite3.connect(inbox) as conn:
+        assert conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
+    with sqlite3.connect(events) as conn:
+        assert conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
+
+
+def test_cli_prune_errors(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from agentbus import task_backup
+    from agentbus.cli import main
+
+    inbox = tmp_path / "inbox.db"
+    inbox.touch()
+    args = ["task", "--workspace", str(tmp_path), "--inbox", str(inbox), "prune", "--older-than-days"]
+    runner = CliRunner()
+    for age in ("0", "-1", "999999999999999999999"):
+        result = runner.invoke(main, args + [age])
+        assert result.exit_code != 0
+        assert "--older-than-days" in result.output
+    def error(*args, **kwargs):
+        raise ValueError("unresolved restore state requires recovery")
+    monkeypatch.setattr(task_backup, "prune_terminal_tasks", error)
+    result = runner.invoke(main, args + ["1"])
+    assert result.exit_code != 0
+    assert "unresolved restore state requires recovery" in result.output
+    assert "Traceback" not in result.output

@@ -1378,6 +1378,24 @@ def task_restore(ctx: click.Context, snapshot_dir: Path | None, workspace: str |
         raise _task_error(exc) from exc
 
 
+@task_group.command("prune")
+@click.option("--older-than-days", required=True, type=click.IntRange(1))
+@click.option("--dry-run", is_flag=True, help="Report eligible records without deleting them.")
+@click.pass_context
+def task_prune(ctx: click.Context, older_than_days: int, dry_run: bool) -> None:
+    """Prune old terminal tasks and their delivered outbox records."""
+    from agentbus.task_backup import prune_terminal_tasks
+
+    cutoff_ms = int(time.time() * 1000) - older_than_days * 86400000
+    if cutoff_ms < 0:
+        raise click.BadParameter("age produces a cutoff before the Unix epoch", param_hint="--older-than-days")
+    try:
+        result = prune_terminal_tasks(ctx.obj["workspace"], ctx.obj["inbox_path"], cutoff_ms, dry_run=dry_run)
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        raise _task_error(exc) from exc
+    click.echo(json.dumps(result))
+
+
 @task_group.command("list")
 @click.option("--recipient")
 @click.option("--status")
