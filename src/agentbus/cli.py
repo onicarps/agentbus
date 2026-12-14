@@ -1233,6 +1233,17 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
             raise ValueError("inbox path must be inside the selected workspace")
         wake = wake_file or workspace / ".agentbus" / f"WAKE.{recipient}.json"
         done_path = done_file or workspace / ".agentbus" / f"runner.{recipient}.done.ids"
+        from agentbus.runner.config import load_runner_config
+        from agentbus.runner.loop import _done_path, _wake_file_path
+
+        for config_path in (workspace / ".agentbus").glob("runner.*.yaml"):
+            cfg = load_runner_config(config_path)
+            if recipient not in cfg.accept_to or cfg.intake.mode != "wake_file":
+                continue
+            if _wake_file_path(workspace, cfg).resolve() != wake.resolve():
+                raise ValueError("runner has a different wake path; specify --wake-file")
+            if _done_path(workspace, cfg).resolve() != done_path.resolve():
+                raise ValueError("runner has a different done path; specify --done-file")
         state_path = workspace / ".agentbus" / "swarm.state.json"
         if state_path.exists():
             state = json.loads(state_path.read_text())
@@ -1288,8 +1299,11 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
             with TaskInbox(path, workspace=workspace) as inbox:
                 with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
                     install_capture(source, sorted(routes), workspace=workspace, replace_routes=True, inbox_path=path)
-                inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_cutovers (recipient TEXT NOT NULL, sender TEXT NOT NULL, source_event_id INTEGER NOT NULL, done_max INTEGER NOT NULL, timestamp TEXT NOT NULL)")
-                inbox._conn.execute("INSERT INTO task_cutovers VALUES (?,?,?,?,?)", (recipient, sender, latest, max(done, default=0), timestamp))
+                try:
+                    inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_cutovers (recipient TEXT NOT NULL, sender TEXT NOT NULL, source_event_id INTEGER NOT NULL, done_max INTEGER NOT NULL, timestamp TEXT NOT NULL)")
+                    inbox._conn.execute("INSERT INTO task_cutovers VALUES (?,?,?,?,?)", (recipient, sender, latest, max(done, default=0), timestamp))
+                except sqlite3.Error as exc:
+                    raise RuntimeError("capture is active but cutover watermark write failed; inspect and recover before retrying") from exc
         click.echo(json.dumps({"recipient": recipient, "sender": sender, "source_event_id": latest, "done_max": max(done, default=0), "timestamp": timestamp, "routes": len(routes), "dry_run": dry_run}))
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc

@@ -242,7 +242,7 @@ class BrokerApplication:
             self._require_fields(body, required, required)
             try:
                 if not isinstance(body["claim"], dict) or not isinstance(body["claim_token"], str):
-                    raise ValueError
+                    raise IdentityError("invalid_task_capability")
                 capability = BrokerClaim(Claim(**body["claim"]), body["claim_token"])
                 if any(type(getattr(capability.claim, key)) is not int for key in ("task_id", "event_id", "fence", "lease_until_ms", "attempts")):
                     raise IdentityError("invalid_task_capability")

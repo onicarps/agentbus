@@ -55,7 +55,7 @@ def _prune_horizon(path: Path, *, immutable: bool = False) -> tuple[int, int, in
 
 def _validate_prune_horizon(events: Path, inbox: Path, snapshot: Path) -> None:
     """Reject a snapshot behind either live database's pruning watermark."""
-    live = [_prune_horizon(events), _prune_horizon(inbox)]
+    live = [_prune_horizon(events, immutable=True), _prune_horizon(inbox, immutable=True)]
     required = tuple(max(value[i] for value in live) for i in range(3))
     for name in ("events.db.bak", "inbox.db.bak"):
         actual = _prune_horizon(snapshot / name, immutable=True)
@@ -1447,9 +1447,6 @@ def restore_paired_databases(
             _checkpoint_live_database(path)
         _validate_prune_horizon(events, inbox, Path(snapshot_path).resolve(strict=True))
         _validate_restore_inbox_mode(Path(snapshot_path).resolve(strict=True) / "inbox.db.bak", inbox)
-        # Read-only SQLite connections can create WAL sidecars on standalone WAL databases.
-        for path in (events, inbox):
-            _checkpoint_live_database(path)
         journal = {"state": "INITIALIZED", "inbox_path": str(inbox),
                    "staging_version": 1,
                    "owned_staging": dict(zip(("events.db", "inbox.db"), map(str, staged), strict=True)),

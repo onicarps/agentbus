@@ -659,11 +659,14 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
 
         for config_path in (workspace / ".agentbus").glob("runner.*.yaml"):
             raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or not isinstance(raw.get("intake"), dict) or raw["intake"].get("mode") != "task_inbox":
+            if not isinstance(raw, dict) or not isinstance(raw.get("intake"), dict) or str(raw["intake"].get("mode", "")).strip() != "task_inbox":
                 continue
             cfg = load_runner_config(config_path)
             runner_configured = True
-            inboxes.add(cfg.resolve(workspace, cfg.intake.inbox_path))
+            configured = cfg.resolve(workspace, cfg.intake.inbox_path)
+            if not configured.resolve().is_relative_to(workspace.resolve()):
+                raise ValueError("configured inbox must be inside workspace")
+            inboxes.add(configured)
         if not inboxes or inbox.exists():
             inboxes.add(inbox)
         details["inbox_paths"] = [str(path) for path in sorted(inboxes)]
@@ -688,8 +691,6 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                     details["routes"] = conn.execute("SELECT count(*) FROM inbox_capture_routes").fetchone()[0]
                     if not details["routes"]:
                         raise ValueError("capture has no routes")
-        if (details["capture"] or runner_configured) and any(not path.is_file() for path in inboxes):
-            return DiagnosticCheck("task_inbox", "WARN", "a configured inbox is missing", details)
         for inbox in inboxes:
             if not inbox.exists():
                 continue
@@ -705,6 +706,8 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 if integrity != ["ok"] or version != 5 or not {"task_inbox", "task_audit"} <= tables:
                     raise ValueError("inbox integrity or schema check failed")
         details["inbox"] = any(path.exists() for path in inboxes)
+        if (details["capture"] or runner_configured) and any(not path.is_file() for path in inboxes):
+            return DiagnosticCheck("task_inbox", "WARN", "a configured inbox is missing", details)
     except (OSError, sqlite3.Error, TypeError, ValueError, yaml.YAMLError) as exc:
         return DiagnosticCheck("task_inbox", "FAIL", str(exc), details)
     return DiagnosticCheck("task_inbox", "OK", "inbox and capture inspected" if details["capture"] or details["inbox"] else "inbox not configured", details)

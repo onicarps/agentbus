@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -147,16 +148,18 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
             if not isinstance(raw, dict) or not isinstance(raw.get("subscribe"), list):
                 raise ValueError(f"invalid worker config: {path}")
             for subscription in raw["subscribe"]:
-                if not isinstance(subscription, dict) or not isinstance(subscription.get("to"), list):
+                if not isinstance(subscription, dict) or not isinstance(subscription.get("to", []), list):
                     raise ValueError(f"invalid worker subscription: {path}")
-                legacy.update(subscription["to"])
+                legacy.update(subscription.get("to", []))
     if not legacy:
         return
     db = workspace / ".agentbus" / "events.db"
     if db.exists():
-        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone():
                 inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_capture_routes"))
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'").fetchone():
+                inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_outbox WHERE state='PENDING'"))
     conflict = inbox & legacy
     if conflict:
         raise ValueError("inbox and legacy services overlap for recipient(s): " + ", ".join(sorted(conflict)))

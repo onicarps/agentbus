@@ -137,6 +137,10 @@ def load_runner_config(path: Path) -> RunnerConfig:
     if not isinstance(inbox_path, str):
         raise ValueError("intake.inbox_path must be a string")
 
+    broker_socket = intake_raw.get("broker_socket")
+    if "broker_socket" in intake_raw and (not isinstance(broker_socket, str) or not broker_socket.strip()):
+        raise ValueError("intake.broker_socket must be a non-empty string")
+
     return RunnerConfig(
         version=str(raw.get("version") or "1.0"),
         runner_id=runner_id,
@@ -148,7 +152,7 @@ def load_runner_config(path: Path) -> RunnerConfig:
             done_path=intake_raw.get("done_path"),
             wake_file=intake_raw.get("wake_file"),
             inbox_path=inbox_path or ".agentbus/task_inbox.db",
-            broker_socket=intake_raw.get("broker_socket"),
+            broker_socket=broker_socket,
             lease_ms=lease_ms,
             renew_interval_ms=renew_ms,
         ),
