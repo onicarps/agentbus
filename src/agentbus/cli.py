@@ -1285,9 +1285,9 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
         routes.add((recipient, sender))
         timestamp = datetime.now(timezone.utc).isoformat()
         if not dry_run:
-            with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
-                install_capture(source, sorted(routes), workspace=workspace, replace_routes=True)
             with TaskInbox(path, workspace=workspace) as inbox:
+                with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
+                    install_capture(source, sorted(routes), workspace=workspace, replace_routes=True)
                 inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_cutovers (recipient TEXT NOT NULL, sender TEXT NOT NULL, source_event_id INTEGER NOT NULL, done_max INTEGER NOT NULL, timestamp TEXT NOT NULL)")
                 inbox._conn.execute("INSERT INTO task_cutovers VALUES (?,?,?,?,?)", (recipient, sender, latest, max(done, default=0), timestamp))
         click.echo(json.dumps({"recipient": recipient, "sender": sender, "source_event_id": latest, "done_max": max(done, default=0), "timestamp": timestamp, "routes": len(routes), "dry_run": dry_run}))

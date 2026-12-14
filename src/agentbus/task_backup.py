@@ -35,9 +35,10 @@ def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     return sqlite3.connect(f"{path.as_uri()}?mode={'ro' if readonly else 'rw'}", uri=True, timeout=30)
 
 
-def _prune_horizon(path: Path) -> tuple[int, int, int]:
+def _prune_horizon(path: Path, *, immutable: bool = False) -> tuple[int, int, int]:
     """Read the durable pruning watermark, treating legacy databases as zero."""
-    with closing(_connect(path, readonly=True)) as conn:
+    uri = f"{path.as_uri()}?mode=ro" + ("&immutable=1" if immutable else "")
+    with closing(sqlite3.connect(uri, uri=True, timeout=30)) as conn:
         if not conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_prune_horizon'"
         ).fetchone():
@@ -57,7 +58,7 @@ def _validate_prune_horizon(events: Path, inbox: Path, snapshot: Path) -> None:
     live = [_prune_horizon(events), _prune_horizon(inbox)]
     required = tuple(max(value[i] for value in live) for i in range(3))
     for name in ("events.db.bak", "inbox.db.bak"):
-        actual = _prune_horizon(snapshot / name)
+        actual = _prune_horizon(snapshot / name, immutable=True)
         if any(actual[i] < required[i] for i in range(3)):
             raise ValueError("snapshot predates task prune horizon")
 

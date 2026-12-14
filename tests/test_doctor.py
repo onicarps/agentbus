@@ -79,6 +79,14 @@ def test_inbox_readiness_checks_custom_runner_path(tmp_path: Path) -> None:
     assert check_task_inbox(workspace).status == "OK"
 
 
+def test_inbox_readiness_warns_for_missing_configured_default(tmp_path: Path) -> None:
+    workspace = initialized_workspace(tmp_path)
+    (workspace / ".agentbus" / "runner.default.yaml").write_text(
+        "runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: task_inbox\n"
+    )
+    assert check_task_inbox(workspace).status == "WARN"
+
+
 def test_identity_diagnostics_are_honest_about_shared_uid(tmp_path: Path) -> None:
     unconfigured = check_identity(tmp_path)
     assert unconfigured.status == "WARN"

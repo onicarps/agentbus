@@ -468,7 +468,11 @@ def _install_capture_locked(
             FROM inbox_capture_routes r WHERE {eligibility}
             ON CONFLICT(event_id,recipient) DO NOTHING;"""
         reject_unsupported = """SELECT CASE WHEN NEW.topic='okf/handoff'
+            AND NEW.status='PUBLISHED' AND NEW.verification_status='verified'
             AND json_valid(NEW.payload)
+            AND EXISTS (SELECT 1 FROM inbox_capture_routes r
+                        WHERE r.sender=NEW.producer_id
+                          AND json_extract(NEW.payload,'$.from')=r.sender)
             AND json_type(NEW.payload,'$.to')='text'
             AND (instr(json_extract(NEW.payload,'$.to'), ',') > 0
                  OR lower(trim(json_extract(NEW.payload,'$.to'))) IN ('all','swarm'))

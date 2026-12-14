@@ -652,6 +652,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
     source = workspace / ".agentbus" / "events.db"
     inbox = workspace / ".agentbus" / "task_inbox.db"
     inboxes: set[Path] = set()
+    runner_configured = False
     details: dict[str, Any] = {"capture": False, "inbox": inbox.exists()}
     try:
         from agentbus.runner.config import load_runner_config
@@ -661,6 +662,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
             if not isinstance(raw, dict) or not isinstance(raw.get("intake"), dict) or raw["intake"].get("mode") != "task_inbox":
                 continue
             cfg = load_runner_config(config_path)
+            runner_configured = True
             inboxes.add(cfg.resolve(workspace, cfg.intake.inbox_path))
         if not inboxes or inbox.exists():
             inboxes.add(inbox)
@@ -686,7 +688,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                     details["routes"] = conn.execute("SELECT count(*) FROM inbox_capture_routes").fetchone()[0]
                     if not details["routes"]:
                         raise ValueError("capture has no routes")
-        if (details["capture"] or inboxes != {inbox}) and any(not path.is_file() for path in inboxes):
+        if (details["capture"] or runner_configured) and any(not path.is_file() for path in inboxes):
             return DiagnosticCheck("task_inbox", "WARN", "a configured inbox is missing", details)
         for inbox in inboxes:
             if not inbox.exists():

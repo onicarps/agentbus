@@ -124,8 +124,8 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
         if not service.enabled:
             continue
         args = shlex.split(service.command)
-        is_runner = "run" in args and "worker" not in args
-        is_worker = "worker" in args and "up" in args
+        is_runner = _command_matches(args, ["agentbus", "run"])
+        is_worker = _command_matches(args, ["agentbus", "worker"])
         if not (is_runner or is_worker):
             continue
         name = _config_argument(args)
@@ -133,7 +133,10 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
             raise ValueError(f"service {service.name} requires an explicit config")
         path = Path(name)
         if not path.is_absolute():
-            path = workspace / path
+            cwd = Path(service.cwd) if service.cwd else workspace
+            if not cwd.is_absolute():
+                cwd = workspace / cwd
+            path = cwd.resolve() / path
         if is_runner:
             runner = load_runner_config(path)
             (inbox if runner.intake.mode == "task_inbox" else legacy).update(runner.accept_to)

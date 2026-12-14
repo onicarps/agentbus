@@ -2046,3 +2046,22 @@ def test_early_recovery_materializes_events_alias(tmp_path):
         events = reopened.poll("test")["events"]
         assert [ev["event_id"] for ev in events] == [sent.event_id]
         assert events[0]["payload"]["summary"] == "sentinel"
+def test_prune_horizon_snapshot_immutable_live_reads_wal(tmp_path):
+    import sqlite3
+
+    from agentbus.task_backup import _prune_horizon
+
+    live = tmp_path / "live.db"
+    snapshot = tmp_path / "snapshot.db"
+    with closing(sqlite3.connect(live)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE task_prune_horizon (singleton INTEGER, max_event_id INTEGER, cutoff_ms INTEGER)")
+        conn.execute("INSERT INTO task_prune_horizon VALUES (1, 3, 4)")
+        conn.commit()
+        with closing(sqlite3.connect(snapshot)) as dest:
+            conn.backup(dest)
+        conn.execute("UPDATE task_prune_horizon SET max_event_id=5")
+        conn.commit()
+        assert _prune_horizon(live) == (5, 4, 0)
+        assert _prune_horizon(snapshot, immutable=True) == (3, 4, 0)
+        assert not (tmp_path / "snapshot.db-shm").exists()

@@ -226,6 +226,27 @@ def test_inbox_excludes_legacy_runner_and_worker(tmp_path: Path):
             load_swarm_config(tmp_path)
 
 
+def test_inbox_exclusivity_uses_service_cwd_and_ignores_other_run_commands(tmp_path: Path):
+    config_dir = tmp_path / "configs"
+    config_dir.mkdir()
+    for name, mode in (("new", "task_inbox"), ("old", "wake_file")):
+        (config_dir / f"{name}.yaml").write_text(yaml.safe_dump({
+            "runner_id": name, "producer_id": name, "accept_to": ["codex"],
+            "intake": {"mode": mode},
+        }))
+    _write_swarm(tmp_path, {
+        "new": {"command": "env /usr/bin/agentbus run --config new.yaml", "cwd": "configs"},
+        "web": {"command": "npm run dev"},
+    })
+    load_swarm_config(tmp_path)
+    _write_swarm(tmp_path, {
+        "new": {"command": "env /usr/bin/agentbus run --config new.yaml", "cwd": "configs"},
+        "old": {"command": "agentbus run --config old.yaml", "cwd": "configs"},
+    })
+    with pytest.raises(ValueError, match="overlap.*codex"):
+        load_swarm_config(tmp_path)
+
+
 def test_capture_route_excludes_legacy_runner(tmp_path: Path):
     import sqlite3
 

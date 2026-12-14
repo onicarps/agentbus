@@ -63,3 +63,16 @@ def test_cutover_install_error_does_not_write_watermark(tmp_path, monkeypatch):
     if inbox.exists():
         with closing(sqlite3.connect(inbox)) as db:
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='task_cutovers'").fetchone()
+
+
+def test_cutover_invalid_inbox_does_not_install_capture(tmp_path):
+    import sqlite3
+
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    inbox = tmp_path / ".agentbus" / "task_inbox.db"
+    inbox.write_bytes(b"not a database")
+    result = CliRunner().invoke(main, ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy"])
+    assert result.exit_code != 0
+    with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_capture_routes'").fetchone()

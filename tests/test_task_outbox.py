@@ -105,6 +105,16 @@ def test_capture_rejects_unsupported_recipients_atomically(tmp_path, recipient):
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
 
 
+def test_capture_allows_unrouted_broadcast(tmp_path):
+    enroll_identity(tmp_path, "other", capabilities=("message",), topics=("okf/handoff",))
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        store.publish(topic="okf/handoff", producer_id="other", schema_version="1.0",
+                      payload={"from": "other", "to": "all", "summary": "notice"},
+                      skip_rbac=True, skip_intercept=True)
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("journal", ["MEMORY", "OFF"])
 def test_review_preexisting_unsafe_python_writer_refuses_capture(tmp_path, monkeypatch, journal):
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", journal)
