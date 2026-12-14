@@ -274,6 +274,18 @@ class BrokerTransport:
             result.get("reason"),
         )
 
+    def latest_event_id(self) -> int:
+        result = self.request("latest_event_id", {})
+        if type(result) is not int or result < 0:
+            raise BrokerTransportError("invalid_broker_latest_event_id_result")
+        return result
+
+    def expire_sla_breaches(self, *, _defer_notice_errors: bool = False) -> list[int]:
+        result = self.request("expire_sla_breaches", {"defer_notice_errors": _defer_notice_errors})
+        if not isinstance(result, list) or any(type(item) is not int or item <= 0 for item in result):
+            raise BrokerTransportError("invalid_broker_expire_sla_breaches_result")
+        return result
+
     def status(self, producer_id: str | None = None) -> dict:
         # The authenticated kernel principal determines producer identity.
         del producer_id

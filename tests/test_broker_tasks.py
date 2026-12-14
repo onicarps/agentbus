@@ -73,6 +73,30 @@ def test_binding_and_missing_inbox(tmp_path):
         app.close()
 
 
+def test_runner_store_operations_over_socket(tmp_path, monkeypatch):
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace)
+    socket_dir = tmp_path / 'socket'
+    socket_dir.mkdir(mode=0o700)
+    server = BrokerServer(socket_dir / 's', app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = BrokerTransport(workspace, server.socket_path)
+    calls = []
+    monkeypatch.setattr(app.store, 'expire_sla_breaches', lambda **kw: calls.append(kw) or [7])
+    try:
+        assert client.latest_event_id() == app.store.latest_event_id()
+        assert client.expire_sla_breaches() == [7]
+        assert client.expire_sla_breaches(_defer_notice_errors=True) == [7]
+        assert calls == [{'_defer_notice_errors': False}, {'_defer_notice_errors': True}]
+        with pytest.raises(BrokerTransportError, match='invalid_broker_operation_fields'):
+            client.request('expire_sla_breaches', {'defer_notice_errors': 'yes'})
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 @pytest.mark.parametrize('operation', ['task_complete', 'task_renew', 'task_quarantine'])
 def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
     workspace, _, username = _workspace(tmp_path)

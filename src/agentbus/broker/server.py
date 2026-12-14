@@ -175,6 +175,15 @@ class BrokerApplication:
                     "policy_version": result.policy_version,
                     "reason": result.reason,
                 }
+            if operation == "latest_event_id":
+                self._require_fields(body, set(), set())
+                return self.store.latest_event_id()
+            if operation == "expire_sla_breaches":
+                self._require_fields(body, {"defer_notice_errors"}, set())
+                defer = body.get("defer_notice_errors", False)
+                if type(defer) is not bool:
+                    raise BrokerProtocolError("invalid_broker_operation_fields")
+                return self.store.expire_sla_breaches(_defer_notice_errors=defer)
             if operation == "status":
                 self._require_fields(body, set(), set())
                 return self.store.status(producer_id=producer)
