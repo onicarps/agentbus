@@ -794,6 +794,49 @@ def test_renew_retry_deadline_and_socket_budget(tmp_path, monkeypatch, unknown_i
         assert timeouts == pytest.approx([30, 0.48])
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+@pytest.mark.parametrize('operation,error,retries', [
+    ('task_renew', BrokenPipeError, True),
+    ('task_renew', ConnectionResetError, True),
+    ('task_renew', TimeoutError, True),
+    ('task_renew', FileNotFoundError, False),
+    ('task_renew', ConnectionRefusedError, False),
+    ('task_claim', BrokenPipeError, False),
+    ('task_complete', BrokenPipeError, False),
+])
+def test_transport_retry_scope(tmp_path, monkeypatch, operation, error, retries):
+    from agentbus import client as client_module
+    from agentbus.broker.protocol import PROTOCOL_VERSION
+
+    requests = []
+    class Socket:
+        def __enter__(self): return self
+        def __exit__(self, *args): return None
+        def settimeout(self, timeout): pass
+        def connect(self, path): pass
+
+    def send(_conn, request):
+        requests.append(request)
+        if len(requests) == 1:
+            raise error()
+
+    monkeypatch.setattr(client_module.socket, 'socket', lambda *args: Socket())
+    monkeypatch.setattr(client_module, 'send_frame', send)
+    monkeypatch.setattr(client_module, 'recv_frame', lambda _conn: {
+        'protocol_version': PROTOCOL_VERSION, 'request_id': requests[-1]['request_id'],
+        'ok': True, 'result': True})
+    client = BrokerTransport(tmp_path, tmp_path / 's', timeout_seconds=1)
+    if retries:
+        assert client.request(operation, {}) is True
+        assert len(requests) == 2
+        assert requests[0]['request_id'] == requests[1]['request_id']
+    else:
+        with pytest.raises(BrokerTransportError, match='broker_unavailable'):
+            client.request(operation, {})
+        assert len(requests) == 1
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_policy_import_holds_binding_lock(tmp_path, monkeypatch):
     import threading
     from agentbus.broker import server as server_module
@@ -803,6 +846,7 @@ def test_policy_import_holds_binding_lock(tmp_path, monkeypatch):
     entered = threading.Event()
     release = threading.Event()
     acquired = threading.Event()
+    attempted = threading.Event()
     candidate = workspace / '.agentbus' / 'identity' / 'incoming' / 'bundle.json'
 
     def import_policy(_workspace, _candidate):
@@ -811,6 +855,11 @@ def test_policy_import_holds_binding_lock(tmp_path, monkeypatch):
         return {'ok': True}
 
     def read_binding():
+        locked = app._lock.acquire(blocking=False)
+        if locked:
+            app._lock.release()
+        attempted.set()
+        assert not locked
         with app._lock:
             acquired.set()
 
@@ -823,6 +872,7 @@ def test_policy_import_holds_binding_lock(tmp_path, monkeypatch):
             assert entered.wait(3)
             reader = pool.submit(read_binding)
             try:
+                assert attempted.wait(3)
                 assert not acquired.wait(0.1)
             finally:
                 release.set()

@@ -104,12 +104,13 @@ class BrokerTransport:
         }
         deadline = time.monotonic() + min(self.timeout_seconds * 0.25, 1.0)
         retry = False
+        retry_error = "broker_busy"
         while True:
             timeout = self.timeout_seconds
             if retry:
                 timeout = deadline - time.monotonic()
                 if timeout <= 0:
-                    raise BrokerTransportError("broker_busy")
+                    raise BrokerTransportError(retry_error)
             try:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                     conn.settimeout(timeout)
@@ -117,6 +118,13 @@ class BrokerTransport:
                     send_frame(conn, request)
                     response = recv_frame(conn)
             except (OSError, TimeoutError, BrokerFrameEOF) as exc:
+                remaining = deadline - time.monotonic()
+                if (operation == "task_renew" and remaining > 0
+                        and not isinstance(exc, (FileNotFoundError, ConnectionRefusedError))):
+                    retry_error = "broker_unavailable"
+                    time.sleep(min(0.02, remaining))
+                    retry = True
+                    continue
                 raise BrokerTransportError("broker_unavailable") from exc
 
             if response.get("protocol_version") != PROTOCOL_VERSION:
@@ -126,6 +134,7 @@ class BrokerTransport:
             if busy:
                 remaining = deadline - time.monotonic()
                 if operation == "task_renew" and remaining > 0:
+                    retry_error = "broker_busy"
                     time.sleep(min(0.02, remaining))
                     retry = True
                     continue
@@ -142,6 +151,7 @@ class BrokerTransport:
                     if code == "broker_busy" and operation == "task_renew":
                         remaining = deadline - time.monotonic()
                         if remaining > 0:
+                            retry_error = "broker_busy"
                             time.sleep(min(0.02, remaining))
                             retry = True
                             continue
