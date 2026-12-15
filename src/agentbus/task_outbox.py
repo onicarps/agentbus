@@ -267,7 +267,8 @@ def install_capture(
 
     This additive migration must be run with publishers stopped. It intentionally
     does not backfill past events. Explicit replacement affects future captures only;
-    existing outbox rows retain their original destinations.
+    existing outbox rows retain their recipients and existing inbox bindings.
+    Unbound pending DIRECT rows bind to the replacement inbox on first route.
     """
     items = sorted(set(routes))
     if not items or any(
@@ -741,7 +742,7 @@ def _record_destination_conflict(connection: sqlite3.Connection, event_id: int, 
 
 
 def _recipient_candidates(
-    connection: sqlite3.Connection, recipient: str, limit: int,
+    connection: sqlite3.Connection, recipient: str, limit: int, destination: str,
 ) -> Iterator[tuple]:
     paused = connection.execute(
         "SELECT prior.event_id FROM inbox_outbox_backpressure prior "
@@ -755,7 +756,8 @@ def _recipient_candidates(
                "WHERE t2.event_id=o.event_id AND t2.recipient=o.recipient) ")
     with ExitStack() as stack:
         def query(sql, parameters):
-            return stack.enter_context(closing(connection.execute(sql, parameters)))
+            sql = sql.replace(" ORDER BY", " AND NOT EXISTS (SELECT 1 FROM inbox_outbox_destinations d WHERE d.event_id=o.event_id AND d.recipient=o.recipient AND d.inbox_path!=?) ORDER BY")
+            return stack.enter_context(closing(connection.execute(sql, (*parameters[:-1], destination, parameters[-1]))))
 
         priority_ids = set()
         if cutoff is not None:
@@ -794,7 +796,7 @@ def _recipient_candidates(
 
 
 def _pending_page(
-    connection: sqlite3.Connection, last_recipient: str, limit: int,
+    connection: sqlite3.Connection, last_recipient: str, limit: int, destination: str,
 ) -> list[tuple]:
     # Seek distinct recipients through the pending recipient index. GROUP BY
     # or DISTINCT would still visit every pending row of a saturated recipient.
@@ -808,12 +810,12 @@ def _pending_page(
             if comparison == "<=" and previous is not None:
                 sql += " AND recipient>?"
                 parameters.append(previous)
-            row = connection.execute(sql + " ORDER BY recipient LIMIT 1", parameters).fetchone()
+            row = connection.execute(sql + " AND NOT EXISTS (SELECT 1 FROM inbox_outbox_destinations d WHERE d.event_id=inbox_outbox.event_id AND d.recipient=inbox_outbox.recipient AND d.inbox_path!=?) ORDER BY recipient LIMIT 1", [*parameters, destination]).fetchone()
             if row is None:
                 break
             previous = row[0]
             recipients.append(previous)
-    streams = [_recipient_candidates(connection, recipient, limit) for recipient in recipients]
+    streams = [_recipient_candidates(connection, recipient, limit, destination) for recipient in recipients]
     remaining = deque(streams)
     rows = []
     try:
@@ -859,7 +861,7 @@ def _route_pending_locked(
     try:
         row = connection.execute("SELECT recipient FROM inbox_outbox_router_cursor WHERE singleton=1").fetchone()
         last_recipient = row[0] if row else ""
-        rows = _pending_page(connection, last_recipient, limit)
+        rows = _pending_page(connection, last_recipient, limit, str(inbox_path.parent.resolve() / inbox_path.name))
         prepared = []
         for event_id, recipient, envelope_json, event_status, retained_timeout, paused in rows:
             envelope = json.loads(envelope_json)

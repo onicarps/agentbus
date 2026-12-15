@@ -486,8 +486,8 @@ def test_captured_resume_routes_once_to_waiting_runner(tmp_path):
                                  payload=payload, skip_rbac=True, skip_intercept=True)
         assert store._conn.execute('SELECT count(*) FROM inbox_outbox WHERE event_id=?', (event.event_id,)).fetchone()[0] == 1
         deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id, payload=payload, causation_id=1)
-        assert not path.exists()
-        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+        assert path.exists()
+        assert route_pending(store._conn, path, workspace=tmp_path) == 0
     with TaskInbox(path, workspace=tmp_path) as inbox:
         assert len(inbox.list_tasks()) == 1
         assert inbox.claim(cfg.producer_id, 'foreign', runner_id='runner-b') is None
@@ -1511,14 +1511,14 @@ def test_deliver_resume_intake_binds_unbound_pending_row(tmp_path):
         event, _ = store.publish(topic='okf/handoff', producer_id='agentbus', schema_version='1.0',
                                  payload=payload, skip_rbac=True, skip_intercept=True)
         deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id, payload=payload, causation_id=1)
-        assert not expected_path.exists()
+        assert expected_path.exists()
         assert route_pending(store._conn, other_path, workspace=tmp_path) == 0
         with TaskInbox(other_path, workspace=tmp_path) as other:
             assert other.list_tasks() == []
         assert store._conn.execute(
             "SELECT count(*) FROM inbox_outbox_audit WHERE operation='destination_conflict'"
         ).fetchone()[0] == 0
-        assert route_pending(store._conn, expected_path, workspace=tmp_path) == 1
+        assert route_pending(store._conn, expected_path, workspace=tmp_path) == 0
 
 
 def test_resume_retirement_prevents_direct_enqueue(tmp_path):

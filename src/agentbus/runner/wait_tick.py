@@ -135,11 +135,11 @@ def deliver_resume_intake(
                         ).fetchone()
                         if outbox_row:
                             state, dest = outbox_row
-                            if (state in {"PENDING", "DELIVERED"}) and dest == str(path):
+                            if state == "DELIVERED" and dest == str(path):
                                 return
                             if dest is not None and dest != str(path):
                                 raise ValueError("resume outbox destination conflict")
-                            if state == "PENDING" and dest is None:
+                            if state == "PENDING":
                                 bind_pending = True
                             else:
                                 raise ValueError("resume outbox delivery unavailable")
@@ -169,7 +169,16 @@ def deliver_resume_intake(
                     if current and current[0] == "PENDING":
                         _bind_delivery_destination_transaction(source_conn, resume_event_id, producer, path)
                         _commit(source_conn)
-                        return
+                        from agentbus.task_outbox import route_pending
+
+                        route_pending(source_conn, path, workspace=workspace)
+                        delivered = source_conn.execute(
+                            "SELECT state FROM inbox_outbox WHERE event_id=? AND recipient=?",
+                            (resume_event_id, producer),
+                        ).fetchone()
+                        if delivered and delivered[0] == "DELIVERED":
+                            return
+                        raise ValueError("resume outbox delivery pending")
                     if current and current[0] == "DELIVERED":
                         dest_row = source_conn.execute(
                             "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",

@@ -822,6 +822,7 @@ class TaskInbox(_TaskInspection):
 
         def operation() -> Claim | None | object:
             cancelled = 0
+            excluded = []
             if self._conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_shadow_mode'"
             ).fetchone():
@@ -840,13 +841,25 @@ class TaskInbox(_TaskInspection):
                     "AND (target_runner IS NULL OR target_runner=?) "
                     "AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id "
                     "AND a.operation='legacy_resume_target' AND json_extract(a.detail_json,'$.runner_id') IS NOT ?) "
-                    "ORDER BY available_ms,task_id LIMIT 1", (recipient, now, runner_id, runner_id),
+                    "AND task_id NOT IN (SELECT value FROM json_each(?)) "
+                    "ORDER BY available_ms,task_id LIMIT 1", (recipient, now, runner_id, runner_id, json.dumps(excluded)),
                 ).fetchone()
                 if candidate is None:
                     return None
                 checkpointed_retry = (runner_id is not None and candidate["target_runner"] == runner_id
                                       and self._checkpoint_retry(candidate["task_id"], candidate["fence"]))
                 envelope = json.loads(candidate["envelope_json"])
+                resume = envelope.get("payload", {}).get("resume")
+                if candidate["target_runner"] is None and isinstance(resume, dict):
+                    from agentbus.runner.wait_store import WaitStore
+
+                    try:
+                        wait = WaitStore(self.workspace).load(resume.get("wait_id")) if self.workspace else None
+                    except (OSError, ValueError, TypeError, OverflowError, UnicodeDecodeError):
+                        wait = None
+                    if wait is None or wait.producer_id != recipient or (wait.runner_id or recipient) != runner_id:
+                        excluded.append(candidate["task_id"])
+                        continue
                 expired = envelope.get("status") == "TIMEOUT_FAILED" or any(
                     isinstance(envelope.get(key), (int, float))
                     and not isinstance(envelope[key], bool) and envelope[key] <= now

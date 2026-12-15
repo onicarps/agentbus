@@ -261,6 +261,8 @@ def test_review_timeout_retry_after_inbox_commit_preserves_terminal_receipt(tmp_
                 assert inbox.claim("codex", "worker") is None
         if boundary == "adopt_receipt":
             expire()
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            assert inbox.claim("codex", "other", runner_id="r-b") is None
         store._conn.execute("DROP TRIGGER interrupt_ack")
         store._conn.commit()
         assert deliver()
@@ -2492,6 +2494,31 @@ def test_route_pending_skips_wrong_inbox_when_wait_configures_target(tmp_path):
     with TaskInbox(configured, workspace=tmp_path) as inbox:
         assert len(inbox.list_tasks()) == 1
 
+
+
+def test_bound_resume_does_not_consume_other_inbox_page(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
+
+    a, b = tmp_path / "a.db", tmp_path / "b.db"
+    WaitStore(tmp_path).save(WaitRegistration(
+        wait_id="w_page", runner_id="r-a", producer_id="codex", chain_key="1",
+        origin_event_id=1, suspended_at="", timeout_at="", reason="", predicate=WaitPredicate(),
+        intake_hint={"mode": "task_inbox", "inbox_path": str(a)},
+    ))
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        first, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                                 payload={"from": "agy", "to": "codex", "summary": "resume", "resume": {"wait_id": "w_page"}},
+                                 skip_rbac=True, skip_intercept=True)
+        second, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                                  payload={"from": "agy", "to": "codex", "summary": "next"},
+                                  skip_rbac=True, skip_intercept=True)
+        store._conn.execute("INSERT INTO inbox_outbox_destinations VALUES(?,?,?)", (first.event_id, "codex", str(a)))
+        store._conn.commit()
+        assert route_pending(store._conn, b, limit=1, workspace=tmp_path) == 1
+        assert store._conn.execute("SELECT state FROM inbox_outbox WHERE event_id=?", (first.event_id,)).fetchone()[0] == "PENDING"
+    with TaskInbox(b, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]["event_id"] == second.event_id
 
 def test_legacy_resume_reconciles_and_claims_only_wait_runner(tmp_path, monkeypatch):
     from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
