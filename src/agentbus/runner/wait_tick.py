@@ -156,9 +156,14 @@ def deliver_resume_intake(
                 DeliveryDestinationConflict,
                 _bind_delivery_destination_transaction,
                 _commit,
+                _release_unrouted_binding,
+                _require_operational_inbox,
                 _rollback,
             )
 
+            # Never reserve the delivery for an inbox the router cannot open.
+            with TaskInbox(path, workspace=workspace) as inbox:
+                _require_operational_inbox(inbox)
             with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source_conn:
                 source_conn.execute("BEGIN IMMEDIATE")
                 try:
@@ -167,11 +172,21 @@ def deliver_resume_intake(
                         (resume_event_id, producer),
                     ).fetchone()
                     if current and current[0] == "PENDING":
-                        _bind_delivery_destination_transaction(source_conn, resume_event_id, producer, path)
+                        created = _bind_delivery_destination_transaction(
+                            source_conn, resume_event_id, producer, path,
+                        )
                         _commit(source_conn)
                         from agentbus.task_outbox import route_pending
 
-                        route_pending(source_conn, path, workspace=workspace)
+                        try:
+                            route_pending(source_conn, path, workspace=workspace)
+                        except BaseException:
+                            if created:
+                                # A binding left in place is the fail-closed outcome;
+                                # report the routing failure, not a cleanup failure.
+                                with contextlib.suppress(Exception):
+                                    _release_unrouted_binding(source_conn, resume_event_id, producer, path)
+                            raise
                         delivered = source_conn.execute(
                             "SELECT state FROM inbox_outbox WHERE event_id=? AND recipient=?",
                             (resume_event_id, producer),

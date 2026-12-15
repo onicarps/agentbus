@@ -2597,3 +2597,256 @@ def test_redrive_refuses_terminal_source_timeout(tmp_path):
         with TaskInbox(path, workspace=tmp_path) as inbox:
             assert not inbox.redrive_quarantined(task_id, now_ms=2_000_000_000_000, actor="op", reason="retry")
             assert inbox.task_details(task_id)["status"] == "QUARANTINE"
+
+def _save_inbox_wait(workspace, wait_id, inbox_path, runner_id="r-b"):
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
+
+    wait = WaitRegistration(
+        wait_id=wait_id, runner_id=runner_id, producer_id="codex", chain_key="1",
+        origin_event_id=1, suspended_at="", timeout_at="", reason="", predicate=WaitPredicate(),
+        intake_hint={"mode": "task_inbox", "inbox_path": str(inbox_path)},
+    )
+    WaitStore(workspace).save(wait)
+    return wait
+
+
+def _resume_payload(wait_id):
+    return {"from": "agy", "to": "codex", "summary": "resume", "resume": {"wait_id": wait_id}}
+
+
+def _destination_conflicts(store, event_id):
+    return [tuple(row) for row in store._conn.execute(
+        "SELECT actor,operation,reason FROM inbox_outbox_audit "
+        "WHERE event_id=? AND operation='destination_conflict'", (event_id,),
+    )]
+
+
+def test_other_inbox_resume_does_not_starve_direct_page_and_routes_later(tmp_path):
+    a, b = tmp_path / "a.db", tmp_path / "b.db"
+    _save_inbox_wait(tmp_path, "w_inbox_b", b)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        resume, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                                  payload=_resume_payload("w_inbox_b"), skip_rbac=True, skip_intercept=True)
+        directs = [publish(store, f"direct {n}").event_id for n in range(2)]
+        # The RESUME is the oldest pending row for codex. The first page durably
+        # reserves it for inbox B; no later page for inbox A selects it again.
+        assert [route_pending(store._conn, a, limit=1, workspace=tmp_path) for _ in range(4)] == [0, 1, 1, 0]
+        assert _bindings(store, resume.event_id) == [str(b)]
+        with TaskInbox(a, workspace=tmp_path) as inbox:
+            assert [row[0] for row in inbox._conn.execute(
+                "SELECT event_id FROM task_inbox ORDER BY task_id")] == directs
+        assert store._conn.execute(
+            "SELECT state FROM inbox_outbox WHERE event_id=?", (resume.event_id,)
+        ).fetchone()[0] == "PENDING"
+        assert _destination_conflicts(store, resume.event_id) == []
+        assert route_pending(store._conn, b, limit=1, workspace=tmp_path) == 1
+        assert store._conn.execute(
+            "SELECT state FROM inbox_outbox WHERE event_id=?", (resume.event_id,)
+        ).fetchone()[0] == "DELIVERED"
+    with TaskInbox(b, workspace=tmp_path) as inbox:
+        assert [tuple(row) for row in inbox._conn.execute(
+            "SELECT event_id,target_runner FROM task_inbox")] == [(resume.event_id, "r-b")]
+
+
+@pytest.mark.parametrize("limit", [1, 1000])
+def test_resume_bound_away_from_its_wait_inbox_is_audited_once(tmp_path, limit):
+    a, b, stale = tmp_path / "a.db", tmp_path / "b.db", tmp_path / "stale.db"
+    _save_inbox_wait(tmp_path, "w_bound_away", b)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        resume, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                                  payload=_resume_payload("w_bound_away"), skip_rbac=True, skip_intercept=True)
+        direct = publish(store, "after bound resume")
+        store._conn.execute("INSERT INTO inbox_outbox_destinations VALUES(?,?,?)",
+                            (resume.event_id, "codex", str(stale)))
+        store._conn.commit()
+        assert [route_pending(store._conn, a, limit=limit, workspace=tmp_path) for _ in range(3)] == [1, 0, 0]
+        assert _destination_conflicts(store, resume.event_id) == [
+            ("router", "destination_conflict", "delivery is bound to a different inbox")]
+        assert _destination_conflicts(store, direct.event_id) == []
+        # The reservation is never rebound, and the wait's inbox cannot take it.
+        assert route_pending(store._conn, b, limit=limit, workspace=tmp_path) == 0
+        assert store._conn.execute(
+            "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=?", (resume.event_id,)
+        ).fetchone()[0] == str(stale)
+        assert store._conn.execute(
+            "SELECT state FROM inbox_outbox WHERE event_id=?", (resume.event_id,)
+        ).fetchone()[0] == "PENDING"
+        assert len(_destination_conflicts(store, resume.event_id)) == 1
+
+
+@pytest.mark.parametrize("source_event", [False, True])
+@pytest.mark.parametrize("payload", [None, ["resume", {"wait_id": "w"}], "resume"])
+def test_route_pending_tolerates_non_object_payload(tmp_path, payload, source_event):
+    path = tmp_path / "inbox.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        rows = [(1, payload), (2, {"summary": "ordinary"})]
+        for event_id, body in rows:
+            if source_event:
+                store._conn.execute(
+                    "INSERT INTO events(event_id,topic,producer_id,timestamp,schema_version,payload,status) "
+                    "VALUES(?,'test/queue','agy','2026-01-01T00:00:00Z','1.0',?,'PUBLISHED')",
+                    (event_id, json.dumps(body)),
+                )
+            # No event_recipients row: routing falls back to the payload shape.
+            store._conn.execute(
+                "INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,?,?)",
+                (event_id, "codex", json.dumps({"event_id": event_id, "topic": "test/queue", "payload": body})),
+            )
+        store._conn.commit()
+        assert route_pending(store._conn, path, workspace=tmp_path) == 2
+        assert dict(store._conn.execute("SELECT event_id,state FROM inbox_outbox")) == {
+            1: "DELIVERED", 2: "DELIVERED",
+        }
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        delivered = [(row[0], json.loads(row[1])["payload"], row[2]) for row in inbox._conn.execute(
+            "SELECT event_id,envelope_json,target_runner FROM task_inbox ORDER BY task_id")]
+    assert delivered == [(1, payload, None), (2, {"summary": "ordinary"}, None)]
+
+
+def _pending_resume_for_intake(store, tmp_path, wait_id, runner_id="r-a"):
+    wait = _save_inbox_wait(tmp_path, wait_id, ".agentbus/task_inbox.db", runner_id=runner_id)
+    payload = _resume_payload(wait_id)
+    install_capture(store._conn, [("codex", "agy")])
+    event, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                             payload=payload, skip_rbac=True, skip_intercept=True)
+    return wait, payload, event
+
+
+def _bindings(store, event_id):
+    return [row[0] for row in store._conn.execute(
+        "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=?", (event_id,))]
+
+
+def test_failed_resume_intake_to_unusable_inbox_leaves_no_binding(tmp_path):
+    from agentbus.runner.wait_tick import deliver_resume_intake
+
+    path = tmp_path / ".agentbus" / "task_inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        wait, payload, event = _pending_resume_for_intake(store, tmp_path, "w_unusable")
+        path.symlink_to(tmp_path / "elsewhere.db")
+        with pytest.raises(ValueError, match="regular file"):
+            deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id,
+                                  payload=payload, causation_id=1)
+        assert _bindings(store, event.event_id) == []
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
+        assert not (tmp_path / "elsewhere.db").exists()
+        path.unlink()
+        deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id,
+                              payload=payload, causation_id=1)
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "DELIVERED"
+        assert _bindings(store, event.event_id) == [str(path.parent.resolve() / path.name)]
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert [tuple(row) for row in inbox._conn.execute(
+            "SELECT event_id,target_runner FROM task_inbox")] == [(event.event_id, "r-a")]
+
+
+def test_resume_intake_route_failure_before_enqueue_removes_new_binding(tmp_path, monkeypatch):
+    from agentbus import task_outbox
+    from agentbus.runner.wait_tick import deliver_resume_intake
+
+    path = tmp_path / ".agentbus" / "task_inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        wait, payload, event = _pending_resume_for_intake(store, tmp_path, "w_route_fails")
+
+        def refused(*args, **kwargs):
+            raise RuntimeError("router unavailable")
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(task_outbox, "route_pending", refused)
+            with pytest.raises(RuntimeError, match="router unavailable"):
+                deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id,
+                                      payload=payload, causation_id=1)
+        assert _bindings(store, event.event_id) == []
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "PENDING"
+        deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id,
+                              payload=payload, causation_id=1)
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "DELIVERED"
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert [row[0] for row in inbox._conn.execute("SELECT event_id FROM task_inbox")] == [event.event_id]
+
+
+def test_resume_intake_route_failure_after_enqueue_keeps_binding(tmp_path):
+    from agentbus.runner.wait_tick import deliver_resume_intake
+
+    path = tmp_path / ".agentbus" / "task_inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        wait, payload, event = _pending_resume_for_intake(store, tmp_path, "w_ack_fails")
+        store._conn.execute("CREATE TRIGGER interrupt_ack BEFORE UPDATE OF state ON inbox_outbox "
+                            "WHEN NEW.state='DELIVERED' BEGIN SELECT RAISE(ABORT,'ack interrupted'); END")
+        store._conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="ack interrupted"):
+            deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id,
+                                  payload=payload, causation_id=1)
+        # The inbox may hold a committed receipt, so the reservation must stay.
+        assert _bindings(store, event.event_id) == [str(path.parent.resolve() / path.name)]
+        store._conn.execute("DROP TRIGGER interrupt_ack")
+        store._conn.commit()
+        deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id,
+                              payload=payload, causation_id=1)
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "DELIVERED"
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert [row[0] for row in inbox._conn.execute("SELECT event_id FROM task_inbox")] == [event.event_id]
+
+def test_destination_conflict_audit_window_is_bounded_and_wraps(tmp_path):
+    path = tmp_path / "inbox.db"
+    foreign = str((tmp_path / "foreign.db").resolve())
+    digest = hashlib.sha256(b"{}").hexdigest()
+    retained = 1000
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        store._conn.execute("BEGIN")
+        store._conn.executemany(
+            "INSERT INTO inbox_outbox VALUES(?,'codex','{}',?,'DELIVERED')",
+            ((n, digest) for n in range(1, retained + 1)),
+        )
+        store._conn.executemany(
+            "INSERT INTO inbox_outbox_destinations VALUES(?,'codex',?)",
+            ((n, foreign) for n in range(1, retained + 1)),
+        )
+        body = json.dumps({"topic": "test/queue", "payload": {}})
+        conflicted, healthy = retained + 1, retained + 2
+        store._conn.execute("INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,'codex',?)",
+                            (conflicted, body))
+        store._conn.execute("INSERT INTO inbox_outbox_destinations VALUES(?,'codex',?)", (conflicted, foreign))
+        store._conn.execute("INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,'codex',?)",
+                            (healthy, body))
+        store._conn.commit()
+
+        def audits():
+            return store._conn.execute(
+                "SELECT count(*) FROM inbox_outbox_audit WHERE event_id=? AND operation='destination_conflict'",
+                (conflicted,),
+            ).fetchone()[0]
+
+        steps = [0]
+
+        def progress():
+            steps[0] += 100
+            return 0
+
+        routed, calls, per_call = [], 0, []
+        while not audits():
+            calls += 1
+            assert calls <= retained, "conflict audit never reached"
+            steps[0] = 0
+            store._conn.set_progress_handler(progress, 100)
+            try:
+                routed.append(route_pending(store._conn, path, workspace=tmp_path, limit=1))
+            finally:
+                store._conn.set_progress_handler(None, 0)
+            per_call.append(steps[0])
+        # A bounded window needs several calls to reach a late binding, and the
+        # healthy row is delivered on the first call rather than waiting.
+        assert calls > 1
+        assert routed[0] == 1 and sum(routed) == 1
+        assert max(per_call) < 100_000
+        for _ in range(calls + 1):
+            assert route_pending(store._conn, path, workspace=tmp_path, limit=1) == 0
+        assert audits() == 1
+        assert tuple(store._conn.execute(
+            "SELECT o.state,d.inbox_path FROM inbox_outbox o JOIN inbox_outbox_destinations d "
+            "USING(event_id,recipient) WHERE o.event_id=?", (conflicted,),
+        ).fetchone()) == ("PENDING", foreign)

@@ -60,6 +60,11 @@ def _routing_indexes(connection: sqlite3.Connection) -> None:
                        "ON inbox_outbox_backpressure(recipient,event_id)")
     connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_source_timeout "
                        "ON events(event_id) WHERE status='TIMEOUT_FAILED'")
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_audit'"
+    ).fetchone():
+        connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_audit_key "
+                           "ON inbox_outbox_audit(event_id,recipient,operation)")
     _ensure_terminal_capture(connection)
     _ensure_delivered_timeouts(connection)
 
@@ -722,20 +727,168 @@ def _bind_delivery_destination_transaction(
 
 
 def _record_destination_conflict(connection: sqlite3.Connection, event_id: int, recipient: str) -> None:
+    _record_destination_conflicts(connection, [(event_id, recipient)])
+
+
+def _record_destination_conflicts(connection: sqlite3.Connection, keys: Iterable[tuple[int, str]]) -> None:
     connection.execute("BEGIN IMMEDIATE")
     try:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS inbox_outbox_audit_key "
             "ON inbox_outbox_audit(event_id,recipient,operation)"
         )
-        connection.execute(
+        connection.executemany(
             "INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) "
             "SELECT ?,?,'router','destination_conflict','delivery is bound to a different inbox' "
             "WHERE NOT EXISTS(SELECT 1 FROM inbox_outbox_audit "
             "WHERE event_id=? AND recipient=? AND operation='destination_conflict')",
-            (event_id, recipient, event_id, recipient),
+            [(event_id, recipient, event_id, recipient) for event_id, recipient in keys],
         )
         _commit(connection)
+    except BaseException:
+        _rollback(connection)
+        raise
+
+
+def _payload_resume(envelope: object) -> object:
+    payload = envelope.get("payload") if isinstance(envelope, dict) else None
+    return payload.get("resume") if isinstance(payload, dict) else None
+
+
+def _resume_wait_inbox(wait, workspace: Path) -> Path | None:
+    """Return the inbox a task-inbox wait requires, or None if any inbox may take it.
+
+    Raises ValueError for a missing, symlinked, or out-of-workspace inbox hint.
+    """
+    hint = wait.intake_hint if isinstance(wait.intake_hint, dict) else {}
+    if hint.get("mode") != "task_inbox":
+        return None
+    raw_hint = hint.get("inbox_path")
+    if not isinstance(raw_hint, str) or not raw_hint:
+        raise ValueError("invalid resume inbox")
+    raw_path = Path(raw_hint)
+    joined = raw_path if raw_path.is_absolute() else workspace / raw_path
+    configured = joined.parent.resolve() / joined.name
+    if joined.is_symlink() or not configured.is_relative_to(workspace.resolve()):
+        raise ValueError("invalid resume inbox")
+    return configured
+
+
+_CONFLICT_SCAN_MIN = 64
+
+
+def _audit_destination_conflicts(
+    connection: sqlite3.Connection, destination: Path, workspace: Path, *,
+    limit: int, has_recipients: bool,
+) -> tuple[int, str] | None:
+    """Audit pending deliveries this router cannot take because another inbox holds them.
+
+    Page selection excludes rows bound to other inboxes before applying LIMIT,
+    so routing never reaches their bind conflict. A RESUME bound to the inbox
+    its wait requires is a valid reservation, not a conflict. Bindings outlive
+    delivery, so each call scans a bounded, wrapping window of them. Returns
+    the cursor to persist, or None when the window covered every binding.
+    """
+    from agentbus.runner.wait_store import WaitStore
+
+    tables = {row[0] for row in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name IN ('inbox_outbox_destinations','inbox_outbox_audit','inbox_outbox_conflict_cursor')"
+    )}
+    if len(tables) != 3:
+        return None
+    budget = max(limit, _CONFLICT_SCAN_MIN)
+    cursor = connection.execute(
+        "SELECT event_id,recipient FROM inbox_outbox_conflict_cursor WHERE singleton=1"
+    ).fetchone()
+    select = (
+        "SELECT d.event_id,d.recipient,d.inbox_path,o.envelope_json,"
+        "EXISTS(SELECT 1 FROM inbox_outbox_audit a WHERE a.event_id=d.event_id "
+        "AND a.recipient=d.recipient AND a.operation='destination_conflict') "
+        "FROM inbox_outbox_destinations d LEFT JOIN inbox_outbox o "
+        "ON o.event_id=d.event_id AND o.recipient=d.recipient AND o.state='PENDING' "
+    )
+    scanned = []
+    if cursor is not None:
+        scanned = connection.execute(
+            select + "WHERE (d.event_id,d.recipient)>(?,?) ORDER BY d.event_id,d.recipient LIMIT ?",
+            (cursor[0], cursor[1], budget),
+        ).fetchall()
+    if len(scanned) < budget:
+        wrap = "WHERE (d.event_id,d.recipient)<=(?,?) " if cursor is not None else ""
+        scanned += connection.execute(
+            select + wrap + "ORDER BY d.event_id,d.recipient LIMIT ?",
+            (*(tuple(cursor) if cursor is not None else ()), budget - len(scanned)),
+        ).fetchall()
+    wait_store = WaitStore(workspace)
+    conflicts: list[tuple[int, str]] = []
+    for event_id, recipient, bound, envelope_json, audited in scanned:
+        if envelope_json is None or audited or bound == str(destination):
+            continue
+        try:
+            resume = _payload_resume(json.loads(envelope_json))
+        except (TypeError, ValueError, RecursionError):
+            continue
+        routing = connection.execute(
+            "SELECT routing_type FROM event_recipients WHERE event_id=? AND recipient=?",
+            (event_id, recipient),
+        ).fetchone() if has_recipients else None
+        routing_type = routing[0] if routing else ("RESUME" if isinstance(resume, dict) else "DIRECT")
+        if routing_type == "RESUME":
+            wait_id = resume.get("wait_id") if isinstance(resume, dict) else None
+            try:
+                wait = wait_store.load(wait_id) if isinstance(wait_id, str) else None
+                required = _resume_wait_inbox(wait, workspace) if wait is not None else None
+            except (OSError, ValueError, OverflowError, UnicodeDecodeError):
+                continue
+            # Missing or invalid waits are resolved by the bound inbox's router.
+            if wait is None or (required is not None and str(required) == bound):
+                continue
+        conflicts.append((event_id, recipient))
+    if conflicts:
+        _record_destination_conflicts(connection, conflicts)
+    if len(scanned) < budget:
+        return None
+    return scanned[-1][0], scanned[-1][1]
+
+
+def _inbox_may_hold_receipt(inbox_path: Path, event_id: int, recipient: str) -> bool:
+    if not os.path.lexists(inbox_path):
+        return False
+    try:
+        with closing(sqlite3.connect(f"{inbox_path.as_uri()}?mode=ro", uri=True, timeout=0)) as reader:
+            if not reader.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_inbox'"
+            ).fetchone():
+                return False
+            return reader.execute(
+                "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=?", (event_id, recipient),
+            ).fetchone() is not None
+    except sqlite3.Error:
+        return True
+
+
+def _release_unrouted_binding(
+    connection: sqlite3.Connection, event_id: int, recipient: str, inbox_path: Path,
+) -> bool:
+    """Drop a newly created binding after a failed route if its inbox holds no receipt.
+
+    Any doubt keeps the binding: an interrupted ACK may follow a committed enqueue.
+    Holding the source writer excludes a router between its enqueue and ACK.
+    """
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        if _inbox_may_hold_receipt(inbox_path, event_id, recipient):
+            _rollback(connection)
+            return False
+        deleted = connection.execute(
+            "DELETE FROM inbox_outbox_destinations WHERE event_id=? AND recipient=? AND inbox_path=? "
+            "AND EXISTS(SELECT 1 FROM inbox_outbox o WHERE o.event_id=? AND o.recipient=? "
+            "AND o.state='PENDING')",
+            (event_id, recipient, str(inbox_path), event_id, recipient),
+        ).rowcount
+        _commit(connection)
+        return deleted == 1
     except BaseException:
         _rollback(connection)
         raise
@@ -854,6 +1007,9 @@ def _route_pending_locked(
     # saturated recipient ahead of other paused recipients.
     connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_router_cursor "
                        "(singleton INTEGER PRIMARY KEY CHECK(singleton=1), recipient TEXT NOT NULL)")
+    connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_conflict_cursor "
+                       "(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+                       "event_id INTEGER NOT NULL, recipient TEXT NOT NULL)")
     _routing_indexes(connection)
     _commit(connection)
     # Snapshot rows and artifacts together before touching inbox.db.
@@ -872,15 +1028,21 @@ def _route_pending_locked(
             # A detached, pruned event retains its artifacts in the envelope.
             # While the source exists, even an empty table result is authoritative
             # so a deleted row cannot hide behind an older embedded copy.
+            payload = envelope.get("payload")
             artifacts = [
                 {"type": row[0], "name": row[1], "content": row[2]}
                 for row in artifact_rows
-            ] if event_status is not None else envelope["payload"].get("artifacts", [])
+            ] if event_status is not None else (
+                payload.get("artifacts", []) if isinstance(payload, dict) else []
+            )
             valid_artifacts = _artifact_set_matches(envelope, artifacts)
-            if valid_artifacts and artifacts:
-                envelope["payload"]["artifacts"] = artifacts
+            if not isinstance(payload, dict):
+                # A non-object payload has nowhere to carry source artifacts.
+                valid_artifacts = valid_artifacts and not artifacts
+            elif valid_artifacts and artifacts:
+                payload["artifacts"] = artifacts
             elif valid_artifacts:
-                envelope["payload"].pop("artifacts", None)
+                payload.pop("artifacts", None)
             prepared.append((event_id, recipient, envelope_json, envelope, event_status, retained_timeout, paused, valid_artifacts))
         _commit(connection)
     except BaseException:
@@ -890,6 +1052,7 @@ def _route_pending_locked(
     conflicts: list[tuple[int, str]] = []
     blocked_recipients: set[str] = set()
     last_recipient = None
+    conflict_cursor = None
     with TaskInbox(inbox_path, workspace=workspace) as inbox:
         _require_operational_inbox(inbox)
         destination = inbox.path
@@ -910,6 +1073,8 @@ def _route_pending_locked(
         has_recipients = bool(connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_recipients'"
         ).fetchone())
+        conflict_cursor = _audit_destination_conflicts(connection, destination, workspace,
+                                                       limit=limit, has_recipients=has_recipients)
         for event_id, recipient, envelope_json, envelope, event_status, retained_timeout, paused, valid_artifacts in prepared:
             last_recipient = recipient
             topic = envelope.get("topic", "")
@@ -944,13 +1109,13 @@ def _route_pending_locked(
                 "SELECT routing_type FROM event_recipients WHERE event_id=? AND recipient=?",
                 (event_id, recipient),
             ).fetchone() if has_recipients else None)
+            resume = _payload_resume(envelope)
             routing_type = routing[0] if routing else (
-                "RESUME" if isinstance(envelope.get("payload", {}).get("resume"), dict) else "DIRECT"
+                "RESUME" if isinstance(resume, dict) else "DIRECT"
             )
             if routing_type == "RESUME":
                 from agentbus.runner.wait_store import WaitStore
 
-                resume = envelope.get("payload", {}).get("resume", {})
                 wait_id = resume.get("wait_id") if isinstance(resume, dict) else None
                 if not isinstance(wait_id, str) or not wait_id:
                     _quarantine_delivery(connection, event_id, recipient, envelope_json,
@@ -1010,31 +1175,20 @@ def _route_pending_locked(
                     _quarantine_delivery(connection, event_id, recipient, envelope_json,
                                          canonical, digest, "resume_wait_recipient_mismatch")
                     continue
-                hint = wait.intake_hint if isinstance(wait.intake_hint, dict) else {}
-                if hint.get("mode") == "task_inbox":
-                    raw_hint = hint.get("inbox_path")
-                    if not isinstance(raw_hint, str) or not raw_hint:
-                        _quarantine_delivery(connection, event_id, recipient, envelope_json,
-                                             canonical, digest, "invalid_resume_inbox")
-                        continue
-                    raw_p = Path(raw_hint)
-                    joined_p = raw_p if raw_p.is_absolute() else workspace / raw_p
-                    configured_dest = joined_p.parent.resolve() / joined_p.name
-                    if joined_p.is_symlink() or not configured_dest.is_relative_to(workspace.resolve()):
-                        _quarantine_delivery(connection, event_id, recipient, envelope_json,
-                                             canonical, digest, "invalid_resume_inbox")
-                        continue
-                    if configured_dest != destination:
-                        has_dest_tbl = connection.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_destinations'"
-                        ).fetchone()
-                        existing_dest = (connection.execute(
-                            "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
-                            (event_id, recipient),
-                        ).fetchone() if has_dest_tbl else None)
-                        if existing_dest and existing_dest[0] != str(configured_dest):
-                            _record_destination_conflict(connection, event_id, recipient)
-                        continue
+                try:
+                    configured_dest = _resume_wait_inbox(wait, workspace)
+                except ValueError:
+                    _quarantine_delivery(connection, event_id, recipient, envelope_json,
+                                         canonical, digest, "invalid_resume_inbox")
+                    continue
+                if configured_dest is not None and configured_dest != destination:
+                    # Reserve the wait's inbox so later pages for other inboxes
+                    # exclude this row before LIMIT instead of reselecting it.
+                    try:
+                        _bind_delivery_destination(connection, event_id, recipient, configured_dest)
+                    except DeliveryDestinationConflict:
+                        _record_destination_conflict(connection, event_id, recipient)
+                    continue
                 target_runner = wait.runner_id or recipient
             try:
                 # The snapshot's SLA status may already be stale. Hold the
@@ -1128,11 +1282,17 @@ def _route_pending_locked(
             except BaseException:
                 _rollback(connection)
                 raise
-    if last_recipient is not None:
+    if last_recipient is not None or conflict_cursor is not None:
         try:
-            connection.execute("INSERT INTO inbox_outbox_router_cursor VALUES (1,?) "
-                               "ON CONFLICT(singleton) DO UPDATE SET recipient=excluded.recipient",
-                               (last_recipient,))
+            if last_recipient is not None:
+                connection.execute("INSERT INTO inbox_outbox_router_cursor VALUES (1,?) "
+                                   "ON CONFLICT(singleton) DO UPDATE SET recipient=excluded.recipient",
+                                   (last_recipient,))
+            if conflict_cursor is not None:
+                connection.execute("INSERT INTO inbox_outbox_conflict_cursor VALUES (1,?,?) "
+                                   "ON CONFLICT(singleton) DO UPDATE SET "
+                                   "event_id=excluded.event_id,recipient=excluded.recipient",
+                                   conflict_cursor)
             _commit(connection)
         except BaseException:
             _rollback(connection)
