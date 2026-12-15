@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from contextlib import closing
 from pathlib import Path
 
@@ -467,6 +468,7 @@ def test_inbox_readiness_detects_trigger_without_capture_tables(tmp_path: Path) 
     assert 'incomplete' in result.message
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires FIFOs")
 def test_task_inbox_rejects_fifo_runner_config(tmp_path):
     import os
     directory = tmp_path / '.agentbus'
@@ -475,3 +477,38 @@ def test_task_inbox_rejects_fifo_runner_config(tmp_path):
     result = check_task_inbox(tmp_path)
     assert result.status == 'FAIL'
     assert 'invalid runner configuration path' in result.message
+
+
+def test_task_inbox_accepts_runner_config_symlink(tmp_path):
+    workspace = initialized_workspace(tmp_path)
+    state = workspace / ".agentbus"
+    target = state / "config.yaml"
+    target.write_text("runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: task_inbox\n")
+    try:
+        (state / "runner.link.yaml").symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"symlink unavailable: {exc}")
+    result = check_task_inbox(workspace)
+    assert result.status == "WARN"
+    assert "missing" in result.message
+
+
+@pytest.mark.parametrize("broker,readable,expected", [(True, False, "WARN"), (True, True, "FAIL"), (False, False, "FAIL")])
+def test_task_inbox_unreadable_source(tmp_path, monkeypatch, broker, readable, expected):
+    import sqlite3
+    import agentbus.doctor as doctor
+
+    workspace = initialized_workspace(tmp_path)
+    if broker:
+        (workspace / ".agentbus" / "runner.broker.yaml").write_text(
+            "runner_id: r\nproducer_id: codex\naccept_to: [codex]\n"
+            "intake:\n  mode: task_inbox\n  broker_socket: .agentbus/broker.sock\n"
+        )
+    def denied(*args, **kwargs):
+        raise sqlite3.OperationalError("cannot open database")
+    monkeypatch.setattr(doctor.sqlite3, "connect", denied)
+    monkeypatch.setattr(doctor.os, "access", lambda path, mode: readable)
+    result = check_task_inbox(workspace)
+    assert result.status == expected
+    if expected == "WARN":
+        assert "health was not verified" in result.message

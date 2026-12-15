@@ -1349,7 +1349,10 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
         timestamp = datetime.now(timezone.utc).isoformat()
         routes = {(recipient, sender)}
         if dry_run:
+            from agentbus.sqlite_safety import require_safe_sqlite
+
             with contextlib.closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as source:
+                require_safe_sqlite(journal_mode=source.execute("PRAGMA journal_mode").fetchone()[0])
                 latest = source.execute("SELECT COALESCE(MAX(event_id),0) FROM events").fetchone()[0]
                 exists = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone()
                 if exists:
@@ -1667,6 +1670,7 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
 
     if not actor.strip() or not reason.strip():
         raise click.ClickException("actor and reason must not be blank")
+    sla_expired = False
     try:
         workspace = ctx.obj["workspace"]
         source_path = workspace / ".agentbus" / "events.db"
@@ -1678,19 +1682,25 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
                     source.execute("PRAGMA synchronous=EXTRA")
                 with TaskInbox(ctx.obj["inbox_path"], workspace=workspace) as inbox:
                     row = inbox._conn.execute(
-                        "SELECT event_id,recipient FROM task_inbox WHERE task_id=? "
+                        "SELECT event_id,recipient,fence FROM task_inbox WHERE task_id=? "
                         "AND status IN ('QUARANTINE','POISON_QUARANTINE')", (task_id,),
                     ).fetchone()
                     if row is None:
                         changed = False
                     else:
+                        now_ms = int(time.time() * 1000)
                         changed = inbox.redrive_quarantined(
-                            task_id, now_ms=int(time.time() * 1000), actor=actor, reason=reason,
+                            task_id, now_ms=now_ms, actor=actor, reason=reason,
                             reconciled_unknown_outcome=reconciled_unknown_outcome,
                         )
+                        if not changed and not inbox._checkpoint_retry(task_id, row[2]):
+                            terminal, deadline = inbox._source_expiry(row[0], row[1])
+                            sla_expired = terminal or (deadline is not None and deadline <= now_ms / 86400000 + 2440587.5)
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
     if not changed:
+        if sla_expired:
+            raise click.ClickException("task source SLA has expired or source delivery is terminal; redrive refused")
         raise click.ClickException(
             "task not found, not quarantined, or requires completion reconciliation "
             "(or --reconciled-unknown-outcome)"

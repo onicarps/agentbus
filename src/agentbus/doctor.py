@@ -661,7 +661,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
         from agentbus.runner.config import load_runner_config
 
         for config_path in (workspace / ".agentbus").glob("runner.*.yaml"):
-            if not stat.S_ISREG(config_path.lstat().st_mode):
+            if not stat.S_ISREG(config_path.stat().st_mode):
                 raise ValueError(f"invalid runner configuration path: {config_path}")
             raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or not isinstance(raw.get("intake"), dict) or str(raw["intake"].get("mode", "")).strip() != "task_inbox":
@@ -689,31 +689,37 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
         details["inbox_paths"] = [str(path) for path in sorted(inboxes)]
         if source.is_symlink():
             raise ValueError("events database must not be a symlink")
+        source_unreadable = False
         if source.exists():
-            with closing(sqlite3.connect(f"{source.absolute().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
-                objects = {(row[0], row[1]) for row in conn.execute(
-                    "SELECT type,name FROM sqlite_master WHERE type IN ('table','trigger')"
-                )}
-                capture_tables = {"inbox_capture_meta", "inbox_capture_routes", "inbox_outbox",
-                                  "inbox_outbox_destinations", "inbox_outbox_adoption",
-                                  "inbox_outbox_timeout_delivered"}
-                capture_triggers = {"inbox_capture_insert", "inbox_capture_approval", "inbox_capture_retain"}
-                present = ({("table", name) for name in capture_tables}
-                           | {("trigger", name) for name in capture_triggers}) & objects
-                if present:
-                    details["capture"] = True
-                    required = {("table", name) for name in capture_tables} | {
-                        ("trigger", name) for name in (
-                            "inbox_capture_insert", "inbox_capture_approval", "inbox_capture_retain")
-                    }
-                    if not required <= objects:
-                        raise ValueError("capture schema or triggers are incomplete")
-                    versions = conn.execute("SELECT singleton,version FROM inbox_capture_meta").fetchall()
-                    if versions != [(1, 2)]:
-                        raise ValueError("capture metadata is missing or unsupported")
-                    details["routes"] = conn.execute("SELECT count(*) FROM inbox_capture_routes").fetchone()[0]
-                    if not details["routes"]:
-                        raise ValueError("capture has no routes")
+            try:
+                with closing(sqlite3.connect(f"{source.absolute().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
+                    objects = {(row[0], row[1]) for row in conn.execute(
+                        "SELECT type,name FROM sqlite_master WHERE type IN ('table','trigger')"
+                    )}
+                    capture_tables = {"inbox_capture_meta", "inbox_capture_routes", "inbox_outbox",
+                                      "inbox_outbox_destinations", "inbox_outbox_adoption",
+                                      "inbox_outbox_timeout_delivered"}
+                    capture_triggers = {"inbox_capture_insert", "inbox_capture_approval", "inbox_capture_retain"}
+                    present = ({("table", name) for name in capture_tables}
+                               | {("trigger", name) for name in capture_triggers}) & objects
+                    if present:
+                        details["capture"] = True
+                        required = {("table", name) for name in capture_tables} | {
+                            ("trigger", name) for name in (
+                                "inbox_capture_insert", "inbox_capture_approval", "inbox_capture_retain")
+                        }
+                        if not required <= objects:
+                            raise ValueError("capture schema or triggers are incomplete")
+                        versions = conn.execute("SELECT singleton,version FROM inbox_capture_meta").fetchall()
+                        if versions != [(1, 2)]:
+                            raise ValueError("capture metadata is missing or unsupported")
+                        details["routes"] = conn.execute("SELECT count(*) FROM inbox_capture_routes").fetchone()[0]
+                        if not details["routes"]:
+                            raise ValueError("capture has no routes")
+            except (PermissionError, sqlite3.OperationalError):
+                if not (broker_inboxes - direct_inboxes) or direct_inboxes or os.access(source, os.R_OK):
+                    raise
+                source_unreadable = True
         shadow = False
         unreadable = []
         from agentbus.task_inbox import TaskInboxReader
@@ -743,6 +749,8 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 if integrity != ["ok"]:
                     raise ValueError("inbox integrity check failed")
         details["inbox"] = found_inbox
+        if source_unreadable:
+            return DiagnosticCheck("task_inbox", "WARN", "broker source is unreadable; health was not verified", details)
         if unreadable:
             details["unreadable_inboxes"] = sorted(unreadable)
             return DiagnosticCheck("task_inbox", "WARN", "broker-configured inbox is unreadable; health was not verified", details)

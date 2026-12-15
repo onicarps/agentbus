@@ -369,3 +369,23 @@ def test_cutover_checks_shared_wake_against_each_runner_ledger(tmp_path):
     (state / 'two.done').write_text('42\n')
     result = _runner().invoke(main, args)
     assert result.exit_code == 0, result.output
+
+
+def test_cutover_dry_run_checks_wal_runtime_without_mutation(tmp_path, monkeypatch):
+    import sqlite3
+    from agentbus import sqlite_safety
+
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    source = tmp_path / ".agentbus" / "events.db"
+    with closing(sqlite3.connect(source)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    before = source.read_bytes()
+    monkeypatch.delenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", raising=False)
+    monkeypatch.setattr(sqlite_safety, "sqlite_runtime_safe", lambda: False)
+    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--dry-run"])
+    assert result.exit_code != 0
+    assert "WAL-reset" in result.stderr
+    assert source.read_bytes() == before
+    with closing(sqlite3.connect(source)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"

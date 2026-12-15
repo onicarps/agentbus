@@ -820,3 +820,18 @@ def test_route_rejects_excessive_interval(tmp_path):
     result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(tmp_path / "inbox.db"), "route", "--once", "--interval=1e20"])
     assert result.exit_code != 0
     assert "interval" in result.stderr
+
+
+def test_unstick_reports_expired_source_sla(tmp_path, monkeypatch):
+    import time
+
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        task_id = inbox.enqueue(1, "worker", {})
+        claim = inbox.claim("worker", "owner", lease_ms=60_000)
+        assert inbox.quarantine_claim(claim, actor="owner", reason="unknown", unknown_outcome=True)
+    monkeypatch.setattr(TaskInbox, "_source_expiry", lambda self, event, recipient: (False, time.time() / 86400 + 2440587.5 - 1))
+    result = _runner().invoke(main, ["task", "--inbox", str(path), "unstick", str(task_id), "--reason", "retry", "--actor", "op"])
+    assert result.exit_code != 0
+    assert "source SLA has expired" in result.stderr
+    assert "--reconciled-unknown-outcome" not in result.stderr
