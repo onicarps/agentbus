@@ -1382,7 +1382,8 @@ class EventStore:
                 # event, and report it as a duplicate.  Any IntegrityError
                 # that is not explained by a concurrent winner is re-raised.
                 try:
-                    self._conn.rollback()
+                    with self._source_lifetime.mutex:
+                        self._conn.rollback()
                 except sqlite3.Error:
                     pass
                 winner: sqlite3.Row | None = None
@@ -1402,7 +1403,8 @@ class EventStore:
                 raise
             except Exception:
                 try:
-                    self._conn.rollback()
+                    with self._source_lifetime.mutex:
+                        self._conn.rollback()
                 except sqlite3.Error:
                     pass
                 raise
@@ -1760,18 +1762,18 @@ class EventStore:
                 ).fetchone()
                 if row is None:
                     return None, VerificationResult(False, None, None, None, "event_not_found")
-                raw_event = self._row_to_event(row)
-                result = (self._verify_loaded_event(raw_event) if enforce_replay_window else
-                          self._verify_loaded_event(raw_event, enforce_replay_window=False))
                 verdicts: dict[int, VerificationResult] = {}
                 events = self._authoritative_events_from_rows(
                     [row], verdicts=verdicts, enforce_replay_window=enforce_replay_window
                 )
                 event = events[0] if events else None
-                result = verdicts.get(event_id, result)
+                result = verdicts.get(event_id)
+                if result is None:
+                    raw_event = self._row_to_event(row)
+                    result = (self._verify_loaded_event(raw_event) if enforce_replay_window else
+                              self._verify_loaded_event(raw_event, enforce_replay_window=False))
                 if event is None:
-                    # The authoritative check reloads trust independently of the
-                    # diagnostic one; a withheld event is never reported verified.
+                    # A withheld event is never reported verified.
                     if result.verified:
                         result = VerificationResult(
                             False, result.producer_id, result.key_id,

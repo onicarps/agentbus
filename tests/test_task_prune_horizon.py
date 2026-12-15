@@ -494,3 +494,33 @@ def test_prune_rejects_unsafe_live_paths(tmp_path, operation, target, alias):
             backup.recover_interrupted_restore(tmp_path, inbox)
     if operation == "recover":
         assert journal.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
+def test_legacy_resume_audit_blocks_selection_and_recovery_horizon(tmp_path):
+    from agentbus import task_backup as backup
+
+    state = tmp_path / ".agentbus"
+    state.mkdir()
+    events, inbox = state / "events.db", state / "inbox.db"
+    with closing(sqlite3.connect(events)) as conn, conn:
+        conn.executescript("""
+            CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT);
+            CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);
+            CREATE TABLE inbox_outbox_adoption(event_id INTEGER, recipient TEXT);
+            CREATE TABLE inbox_outbox_timeout_delivered(event_id INTEGER, recipient TEXT);
+            INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED');
+        """)
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(1,'a',?)", (str(inbox),))
+    with closing(sqlite3.connect(inbox)) as conn, conn:
+        conn.executescript("""
+            CREATE TABLE task_inbox(task_id INTEGER PRIMARY KEY,event_id INTEGER,recipient TEXT,status TEXT);
+            CREATE TABLE task_audit(task_id INTEGER,at_ms INTEGER,operation TEXT);
+            INSERT INTO task_inbox VALUES(1,1,'a','DONE');
+            INSERT INTO task_audit VALUES(1,10,'complete'),(1,11,'legacy_resume_target');
+        """)
+    assert backup.prune_terminal_tasks(tmp_path, inbox, 20) == {"tasks": 0, "outbox": 0}
+    journal = {"target_horizon": [1, 20, 1], "task_ids": [1], "outbox_keys": [[1, "a"]]}
+    with pytest.raises(ValueError, match="protected audit"):
+        backup._finish_prune(state, events, inbox, journal)
+    assert _prune_horizon(events) == _prune_horizon(inbox) == (0, 0, 0)

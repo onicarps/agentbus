@@ -186,9 +186,11 @@ def test_verified_event_uses_authoritative_verdict_after_revocation(store, monke
     event, _ = store.publish(topic="okf/handoff", producer_id="codex", schema_version="1.0",
                              payload={"from": "codex", "to": "agy", "summary": "work"}, skip_rbac=True)
     store._conn.execute("UPDATE events SET identity_envelope='{}' WHERE event_id=?", (event.event_id,))
-    diagnostic = VerificationResult(True, "codex", "key", 1, "verified")
     revoked = VerificationResult(False, "codex", "key", 1, "key_revoked")
-    monkeypatch.setattr(store, "_verify_loaded_event", lambda event: diagnostic)
+    def unexpected_diagnostic(event):
+        pytest.fail("authoritative verdict should avoid duplicate verification")
+
+    monkeypatch.setattr(store, "_verify_loaded_event", unexpected_diagnostic)
     monkeypatch.setattr("agentbus.store.identity_configured", lambda workspace: True)
     monkeypatch.setattr("agentbus.store.load_trust_state", lambda *a, **kw: SimpleNamespace(mode="audit"))
     monkeypatch.setattr("agentbus.store.verify_envelope", lambda *a, **kw: revoked)
@@ -196,3 +198,69 @@ def test_verified_event_uses_authoritative_verdict_after_revocation(store, monke
     assert verdict == revoked
     assert loaded.verification_status == "unverified"
     assert loaded.verification_reason == "key_revoked"
+
+
+def test_failed_publish_does_not_rollback_concurrent_verification(store, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    event, _ = store.publish(topic="okf/handoff", producer_id="codex", schema_version="1.0",
+                             payload={"from": "codex", "to": "agy", "summary": "first"}, skip_rbac=True)
+    entered, release, rollback_attempted = threading.Event(), threading.Event(), threading.Event()
+    ready, begin = threading.Event(), threading.Event()
+    original = store._verify_loaded_event
+    mutex = store._source_lifetime.mutex
+
+    class ObservedMutex:
+        def __enter__(self):
+            if entered.is_set() and threading.current_thread().name != reader_name[0]:
+                rollback_attempted.set()
+            return mutex.__enter__()
+
+        def __exit__(self, *args):
+            return mutex.__exit__(*args)
+
+    reader_name = [None]
+    monkeypatch.setattr(store._source_lifetime, "mutex", ObservedMutex())
+
+    def verify(event):
+        reader_name[0] = threading.current_thread().name
+        entered.set()
+        assert release.wait(5)
+        assert store._conn.in_transaction
+        return original(event)
+
+    monkeypatch.setattr(store, "_verify_loaded_event", verify)
+
+    def paused_retry(operation, **kwargs):
+        ready.set()
+        assert begin.wait(5)
+        return operation()
+
+    monkeypatch.setattr("agentbus.store.call_with_retry", paused_retry)
+    import sqlite3
+    from agentbus.source_connection import _SourceConnection
+
+    execute = _SourceConnection.execute
+
+    def fail_begin(connection, sql, *args, **kwargs):
+        if sql == "BEGIN IMMEDIATE" and entered.is_set():
+            raise sqlite3.OperationalError("simulated transaction failure")
+        return execute(connection, sql, *args, **kwargs)
+
+    monkeypatch.setattr(_SourceConnection, "execute", fail_begin)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        write = pool.submit(store.publish, topic="okf/handoff", producer_id="codex", schema_version="1.0",
+                            payload={"from": "codex", "to": "agy", "summary": "second"}, skip_rbac=True)
+        assert ready.wait(5)
+        read = pool.submit(store.verify_event, event.event_id)
+        assert entered.wait(5)
+        begin.set()
+        try:
+            assert rollback_attempted.wait(5)
+            assert not write.done()
+        finally:
+            release.set()
+        assert read.result(timeout=5).reason == "legacy_unverified"
+        with pytest.raises(sqlite3.OperationalError, match="transaction"):
+            write.result(timeout=5)
