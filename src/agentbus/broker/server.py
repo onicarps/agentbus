@@ -224,6 +224,20 @@ class BrokerApplication:
         if operation == "latest_event_id":
             self._require_fields(body, set(), set())
             return self.store.latest_event_id()
+        if operation == "inbox_sla_cleared":
+            self._require_fields(body, {"event_id"}, {"event_id"})
+            event_id = body["event_id"]
+            if type(event_id) is not int or event_id <= 0:
+                raise BrokerProtocolError("invalid_broker_operation_fields")
+            with self._lock:
+                if self._closed:
+                    raise BrokerProtocolError("broker_shutdown")
+                if self.inbox is None or not self.inbox._conn.execute(
+                    "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=? AND status='CLAIMED' LIMIT 1",
+                    (event_id, producer),
+                ).fetchone():
+                    raise IdentityError("task_recipient_not_authorized")
+                return self.store.inbox_sla_cleared(event_id)
         if operation == "expire_sla_breaches":
             self._require_fields(body, {"defer_notice_errors", "inbox_event_id"}, set())
             defer = body.get("defer_notice_errors", False)

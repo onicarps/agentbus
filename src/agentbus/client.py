@@ -303,6 +303,12 @@ class BrokerTransport:
             result.get("reason"),
         )
 
+    def inbox_sla_cleared(self, event_id: int) -> bool:
+        result = self.request("inbox_sla_cleared", {"event_id": event_id})
+        if type(result) is not bool:
+            raise BrokerTransportError("invalid_broker_inbox_sla_cleared_result")
+        return result
+
     def latest_event_id(self) -> int:
         result = self.request("latest_event_id", {})
         if type(result) is not int or result < 0:

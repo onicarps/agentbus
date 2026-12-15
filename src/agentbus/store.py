@@ -614,6 +614,12 @@ class EventStore:
         with self._source_lifetime.mutex:
             return self._prune_expired_locked()
 
+    def inbox_sla_cleared(self, event_id: int) -> bool:
+        with self._source_lifetime.mutex:
+            if not self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_sla_cleared'").fetchone():
+                return False
+            return self._conn.execute("SELECT 1 FROM inbox_outbox_sla_cleared WHERE event_id=?", (event_id,)).fetchone() is not None
+
     def _prune_expired_locked(self) -> int:
         if self.retention_days <= 0:
             return 0
@@ -720,11 +726,21 @@ class EventStore:
             has_capture = self._conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
             ).fetchone()
+            has_outbox = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'"
+            ).fetchone()
             removed = []
             deleted = 0
             for start in range(0, len(expired_ids), batch_size):
                 batch = expired_ids[start:start + batch_size]
                 placeholders = ",".join("?" for _ in batch)
+                if has_outbox:
+                    self._conn.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_sla_cleared (event_id INTEGER PRIMARY KEY)")
+                    self._conn.execute(
+                        f"INSERT OR IGNORE INTO inbox_outbox_sla_cleared SELECT e.event_id FROM events e "
+                        f"WHERE e.event_id IN ({placeholders}) AND e.status='PUBLISHED' AND e.sla_cleared=1 "
+                        "AND EXISTS (SELECT 1 FROM inbox_outbox o WHERE o.event_id=e.event_id)", batch,
+                    )
                 if has_capture:
                     self._conn.execute(
                         f"UPDATE inbox_outbox SET envelope_json=NULL WHERE event_id IN ({placeholders}) AND state='DELIVERED'",

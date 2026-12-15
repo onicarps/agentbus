@@ -2713,3 +2713,88 @@ def test_final_gate_checks_live_status_and_lease_after_last_read(monkeypatch):
     with pytest.raises(loop._LeaseLostError):
         loop._final_start_gate(Store(), wake, '', deadline=None, cleared=False,
             retained=False, inbox=True, retained_wake_check=None, lease_check=None, lease_lost=lost)
+
+
+def test_cleared_sla_survives_source_pruning(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    import agentbus.store as store_module
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_outbox import install_capture, route_pending
+
+    bootstrap_workspace_identity(tmp_path)
+    for producer in ('agy', 'hermes'):
+        enroll_identity(tmp_path, producer, capabilities=('message',), topics=('okf/handoff',))
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('hermes', 'agy')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'hermes', 'summary': 'work'},
+                                 sla_timeout_minutes=1)
+        route_pending(store._conn, tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path)
+        store._clear_sla(event.event_id)
+        store._conn.commit()
+
+        class FutureDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(days=9)
+
+        monkeypatch.setattr(store_module, 'datetime', FutureDateTime)
+        store.retention_days = 7
+        assert store.prune_expired() == 1
+        assert store.inbox_sla_cleared(event.event_id)
+        assert loop._sla_expiry_result(store, type('Wake', (), {'event_id': event.event_id})(), inbox=True) is None
+        assert loop._sla_expiry_result(store, type('Wake', (), {'event_id': event.event_id + 100})(), inbox=True)['status'] == 'sla_expired'
+    monkeypatch.setattr(loop, 'datetime', FutureDateTime)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True) or TurnResult(ok=True, summary='done'))
+    cfg = config(tmp_path)
+    cfg.budget.max_event_age_hours = 0
+    assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
+    assert started == [True]
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_broker_cleared_sla_survives_pruning(tmp_path, monkeypatch, broker_start):
+    from datetime import datetime, timedelta
+    import agentbus.store as store_module
+    from agentbus.identity import _active_key, load_trust_state
+    from agentbus.task_outbox import install_capture, route_pending
+
+    ws, key, _ = _workspace(tmp_path)
+    key_id = _active_key(load_trust_state(ws), 'codex')['key_id']
+    default_key = ws / '.agentbus' / 'identity' / 'private' / f'{key_id}.pem'
+    default_key.parent.mkdir(parents=True, exist_ok=True)
+    default_key.write_bytes(key.read_bytes())
+    default_key.chmod(0o600)
+    with EventStore(ws, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'codex')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                 payload={'from': 'codex', 'to': 'codex', 'summary': 'work'},
+                                 sla_timeout_minutes=1, skip_rbac=True, skip_intercept=True, signing_key_path=key)
+        route_pending(store._conn, ws / '.agentbus/task_inbox.db', workspace=ws)
+        store._clear_sla(event.event_id)
+        store._conn.commit()
+
+        class FutureDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(days=9)
+
+        monkeypatch.setattr(store_module, 'datetime', FutureDateTime)
+        store.retention_days = 7
+        assert store.prune_expired() == 1
+    app = BrokerApplication(ws, inbox_path=ws / '.agentbus/task_inbox.db')
+    sockdir = tmp_path / 'socket'
+    sockdir.mkdir(mode=0o700)
+    server = BrokerServer(sockdir / 's', app)
+    broker_start(server)
+    cfg = config(ws, broker_socket=str(server.socket_path))
+    cfg.producer_id = 'codex'
+    cfg.accept_to = ['codex']
+    cfg.budget.max_event_age_hours = 0
+    monkeypatch.setattr(loop, 'datetime', FutureDateTime)
+    monkeypatch.setattr(loop, 'tick_waits', lambda *a: [])
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True) or TurnResult(ok=True, summary='done'))
+    assert run_once(ws, cfg)[0]['status'] == 'processed'
+    assert started == [True]

@@ -1500,3 +1500,30 @@ def test_legacy_resume_rechecks_expiry_after_wait_load(tmp_path, monkeypatch):
         monkeypatch.setattr(inbox_module.time, 'time', lambda: current[0])
         assert inbox.claim('codex', 'worker', runner_id='runner') is None
         assert inbox.task_details(task)['status'] == 'CANCELLED'
+
+
+@pytest.mark.parametrize('source_open', [False, True])
+def test_new_inbox_horizon_read_respects_restore_lock(tmp_path, monkeypatch, source_open):
+    import agentbus.task_backup as backup
+    from agentbus.store import EventStore
+
+    store = EventStore(tmp_path, auto_prune=False)
+    if not source_open:
+        store.close()
+    original = backup._prune_horizon
+    reads = []
+
+    def observe(path, *, immutable=False):
+        reads.append(immutable)
+        return original(path, immutable=immutable)
+
+    monkeypatch.setattr(backup, '_prune_horizon', observe)
+    try:
+        with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path):
+            assert reads == [not source_open]
+            if not source_open:
+                assert not any((tmp_path / f'.agentbus/events.db{ext}').exists()
+                               for ext in ('-wal', '-shm', '-journal'))
+    finally:
+        if source_open:
+            store.close()

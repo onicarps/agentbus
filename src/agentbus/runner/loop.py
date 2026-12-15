@@ -617,6 +617,8 @@ def _sla_expiry_result(store: Any, wake: WakeEnvelope, *, inbox: bool = False) -
         if inbox:
             raise
         raise _LegacyLiveReadError from exc
+    if missing and inbox and hasattr(store, "inbox_sla_cleared") and store.inbox_sla_cleared(wake.event_id):
+        return None
     if missing or (event is not None and event.status == "TIMEOUT_FAILED"):
         return {"event_id": wake.event_id, "status": "sla_expired"}
     if event is not None and event.status == "PUBLISHED" and event.sla_cleared:

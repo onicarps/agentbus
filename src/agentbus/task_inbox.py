@@ -213,10 +213,44 @@ class TaskInbox(_TaskInspection):
         # No callback retains the inbox. SQLite closes before the lifetime lock,
         # and explicit close and collection share the same one-shot owner.
         self._resource_finalizer = weakref.finalize(self, self._resources.close)
+        self._initial_horizon = None
         if self.workspace is not None:
-            from agentbus.restore_lock import acquire_startup_restore_lock, release_restore_lock
+            from agentbus.restore_lock import (
+                _is_lock_contention, acquire_exclusive_restore_lock,
+                acquire_startup_restore_lock, downgrade_exclusive_restore_lock,
+                release_restore_lock,
+            )
 
-            self._restore_lock_fd = acquire_startup_restore_lock(self.workspace, resolved_path)
+            state = self.workspace / ".agentbus"
+            events = state / "events.db"
+            restore_files = (state / "restore_journal.json", state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION")
+            fd = None
+            if not resolved_path.exists() and events.is_file() and not any(p.exists() for p in restore_files):
+                try:
+                    fd = acquire_exclusive_restore_lock(self.workspace)
+                except OSError as exc:
+                    if not _is_lock_contention(exc):
+                        raise
+            if fd is not None:
+                try:
+                    if any(p.exists() for p in restore_files):
+                        release_restore_lock(fd)
+                        fd = None
+                    else:
+                        from agentbus.task_backup import _fsync_directory, _prune_horizon, _validate_live_database_paths
+
+                        _fsync_directory(state)
+                        if not resolved_path.exists() and events.is_file() and not any(
+                            Path(f"{events}{ext}").exists() for ext in ("-wal", "-shm", "-journal")
+                        ):
+                            _validate_live_database_paths(events)
+                            self._initial_horizon = _prune_horizon(events, immutable=True)
+                        downgrade_exclusive_restore_lock(fd)
+                except BaseException:
+                    if fd is not None:
+                        release_restore_lock(fd)
+                    raise
+            self._restore_lock_fd = fd if fd is not None else acquire_startup_restore_lock(self.workspace, resolved_path)
             self._resources.callback(release_restore_lock, self._restore_lock_fd)
         try:
             if path.parent.resolve() != path.parent:
@@ -416,11 +450,7 @@ class TaskInbox(_TaskInspection):
                         from agentbus.task_backup import _prune_horizon, _validate_live_database_paths
 
                         _validate_live_database_paths(events)
-                        horizon = _prune_horizon(
-                            events, immutable=not any(
-                                Path(f"{events}{ext}").exists() for ext in ("-wal", "-shm", "-journal")
-                            ),
-                        )
+                        horizon = self._initial_horizon if self._initial_horizon is not None else _prune_horizon(events, immutable=False)
                         if horizon != (0, 0, 0):
                             self._conn.execute(
                                 "CREATE TABLE task_prune_horizon ("
@@ -1102,8 +1132,17 @@ class TaskInbox(_TaskInspection):
         with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as source:
             tables = {row[0] for row in source.execute(
                 "SELECT name FROM sqlite_master WHERE name IN "
-                "('inbox_outbox','inbox_outbox_destinations','inbox_outbox_terminal')"
+                "('inbox_outbox','inbox_outbox_destinations','inbox_outbox_terminal','inbox_outbox_sla_cleared')"
             )}
+            if "inbox_outbox_sla_cleared" in tables and source.execute(
+                "SELECT 1 FROM inbox_outbox_sla_cleared WHERE event_id=? "
+                "AND NOT EXISTS (SELECT 1 FROM events WHERE event_id=?)", (event_id, event_id),
+            ).fetchone():
+                # A terminal delivery still takes precedence over the SLA receipt.
+                if "inbox_outbox_terminal" not in tables or not source.execute(
+                    "SELECT 1 FROM inbox_outbox_terminal WHERE event_id=? AND recipient=?", (event_id, recipient)
+                ).fetchone():
+                    return False, None
             terminal = ("EXISTS(SELECT 1 FROM inbox_outbox_terminal t "
                         "WHERE t.event_id=d.event_id AND t.recipient=d.recipient)"
                         if "inbox_outbox_terminal" in tables else "0")
