@@ -2990,3 +2990,17 @@ def test_destination_pending_pages_skip_foreign_backlog_with_paused_timeout(tmp_
         assert conn.execute("SELECT is_timeout FROM inbox_outbox_bound_pending WHERE event_id=2001").fetchone()[0] == 0
         conn.execute("DELETE FROM inbox_outbox_destinations WHERE event_id=2001")
         assert conn.execute("SELECT is_timeout FROM inbox_outbox_unbound_pending WHERE event_id=2001").fetchone()[0] == 0
+
+
+def test_bound_delivery_index_installed_for_existing_triggers(tmp_path):
+    from agentbus.task_outbox import _ensure_pending_destinations
+
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'agy')])
+        store._conn.execute('DROP INDEX inbox_outbox_bound_pending_delivery')
+        _ensure_pending_destinations(store._conn)
+        plan = store._conn.execute(
+            'EXPLAIN QUERY PLAN DELETE FROM inbox_outbox_bound_pending WHERE event_id=? AND recipient=?',
+            (1, 'codex'),
+        ).fetchall()
+        assert any('inbox_outbox_bound_pending_delivery' in row[3] for row in plan)

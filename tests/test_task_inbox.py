@@ -12,6 +12,44 @@ import pytest
 from agentbus.task_inbox import InboxConflict, TaskInbox
 
 
+def test_expired_list_samples_clock_after_writer_acquired(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, lease_ms=10)
+        original = inbox._write
+        clock = [0.105]
+        monkeypatch.setattr('agentbus.task_inbox.time.time', lambda: clock[0])
+        def delayed(operation):
+            clock[0] = 0.111
+            return original(operation)
+        monkeypatch.setattr(inbox, '_write', delayed)
+        assert inbox.list_expired() == [claim]
+
+
+def test_poison_expiry_requires_reconciliation(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        for now in (100, 112):
+            claim = inbox.claim('codex', 'worker', now_ms=now, lease_ms=10)
+            assert inbox.requeue_expired(claim, now_ms=now + 11, actor='reaper')
+        assert inbox.task_details(task)['status'] == 'POISON_QUARANTINE'
+        assert not inbox.redrive_quarantined(task, now_ms=124, actor='op', reason='retry')
+        assert inbox.redrive_quarantined(task, now_ms=124, actor='op', reason='reconciled', reconciled_unknown_outcome=True)
+
+
+def test_checkpoint_redrive_allows_terminal_source_and_envelope(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, lease_ms=100, runner_id='runner')
+        assert inbox.record_checkpoint_owner(claim, runner_id='runner', now_ms=101)
+        assert inbox.quarantine_claim(claim, actor='worker', reason='unknown', unknown_outcome=True)
+        inbox._conn.execute("UPDATE task_inbox SET envelope_json=? WHERE task_id=?", (json.dumps({'status': 'TIMEOUT_FAILED'}), task))
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (True, None))
+        now = int(time.time() * 1000)
+        assert not inbox.redrive_quarantined(task, now_ms=now, actor='op', reason='retry')
+        assert inbox.redrive_quarantined(task, now_ms=now, actor='op', reason='reconciled', reconciled_unknown_outcome=True)
+
+
 def test_old_retry_deferral_does_not_exempt_later_expired_attempt(tmp_path, monkeypatch):
     with TaskInbox(tmp_path / "inbox.db") as inbox:
         task = inbox.enqueue(1, "codex", {})
@@ -865,7 +903,8 @@ def test_expired_claims_become_poison_after_two_unknown_outcomes(
         assert len(tasks) == 1
         assert inbox.list_tasks(status="CANCELLED") == []
         assert inbox.redrive_quarantined(
-            tasks[0]["task_id"], now_ms=3, actor="operator", reason="retry"
+            tasks[0]["task_id"], now_ms=3, actor="operator", reason="reconciled",
+            reconciled_unknown_outcome=True,
         )
         row = inbox._conn.execute(
             "SELECT status,consecutive_crashes,consecutive_unknown FROM task_inbox"

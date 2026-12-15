@@ -1121,7 +1121,7 @@ class TaskInbox(_TaskInspection):
             (task_id, now_ms, actor, operation, json.dumps(detail, sort_keys=True)),
         )
 
-    def list_expired(self, *, now_ms: int, limit: int = 100) -> list[Claim]:
+    def list_expired(self, *, now_ms: int | None = None, limit: int = 100) -> list[Claim]:
         """Inspect a bounded page of expired claims; no retry is implied."""
         if (
             isinstance(limit, bool)
@@ -1130,7 +1130,7 @@ class TaskInbox(_TaskInspection):
         ):
             raise ValueError("limit must be between 1 and 1000")
         def operation() -> list[Claim]:
-            now = self._check_clock(now_ms)
+            now = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
             rows = self._conn.execute(
                 "SELECT task_id,event_id,recipient,envelope_json,owner,fence,lease_until_ms,attempts "
                 "FROM task_inbox WHERE status='CLAIMED' AND lease_until_ms<=? "
@@ -1264,6 +1264,7 @@ class TaskInbox(_TaskInspection):
                 == 1
             )
             if changed:
+                quarantined = self._conn.execute("SELECT status FROM task_inbox WHERE task_id=?", (claim.task_id,)).fetchone()[0] == "POISON_QUARANTINE"
                 self._audit(
                     claim.task_id,
                     now,
@@ -1271,6 +1272,8 @@ class TaskInbox(_TaskInspection):
                     "requeue_expired" if row[0] else "claim_undelivered",
                     {"fence": claim.fence, "outcome": "unknown" if row[0] else "undelivered"},
                 )
+                if quarantined and row[0] and not checkpoint:
+                    self._audit(claim.task_id, now, actor, "quarantine", {"adapter_outcome": "unknown", "fence": claim.fence})
             return changed
 
         return self._write(operation)
@@ -1356,12 +1359,14 @@ class TaskInbox(_TaskInspection):
 
         def operation() -> bool:
             now = self._check_clock(now_ms)
-            row = self._conn.execute("SELECT event_id,recipient FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
+            row = self._conn.execute("SELECT event_id,recipient,fence FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
             if row is None:
                 return False
-            terminal, deadline = self._source_expiry(row[0], row[1])
-            if terminal or (deadline is not None and deadline <= now / 86400000 + 2440587.5):
-                return False
+            checkpoint = self._checkpoint_retry(task_id, row[2])
+            if not checkpoint:
+                terminal, deadline = self._source_expiry(row[0], row[1])
+                if terminal or (deadline is not None and deadline <= now / 86400000 + 2440587.5):
+                    return False
             if self._has_restore_completions and self._conn.execute(
                 "SELECT 1 FROM task_inbox t JOIN task_restore_completions p "
                 "ON p.task_id=t.task_id OR (p.event_id=t.event_id AND p.recipient=t.recipient) "
@@ -1381,8 +1386,8 @@ class TaskInbox(_TaskInspection):
                 self._conn.execute(
                     "UPDATE task_inbox SET status='READY',available_ms=?,consecutive_crashes=0,consecutive_unknown=0 "
                     "WHERE task_id=? AND status IN ('QUARANTINE','POISON_QUARANTINE') "
-                    "AND COALESCE(json_extract(envelope_json,'$.status'),'') <> 'TIMEOUT_FAILED'",
-                    (now, task_id),
+                    "AND (? OR COALESCE(json_extract(envelope_json,'$.status'),'') <> 'TIMEOUT_FAILED')",
+                    (now, task_id, int(checkpoint)),
                 ).rowcount
                 == 1
             )

@@ -246,6 +246,7 @@ def _ensure_pending_timeouts(connection: sqlite3.Connection) -> None:
 def _ensure_pending_destinations(connection: sqlite3.Connection) -> None:
     """Maintain recipient queues partitioned by binding and priority."""
     if _triggers_current(connection, _DESTINATION_TRIGGERS):
+        connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_bound_pending_delivery ON inbox_outbox_bound_pending(event_id,recipient)")
         return
     connection.execute("SAVEPOINT pending_destinations")
     try:
@@ -258,6 +259,7 @@ def _ensure_pending_destinations(connection: sqlite3.Connection) -> None:
             for flag in ("is_control", "is_timeout"):
                 connection.execute(f"CREATE INDEX IF NOT EXISTS {name}_{flag} ON {name}({keys}) WHERE {flag}=1")
             connection.execute(f"DELETE FROM {name}")
+        connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_bound_pending_delivery ON inbox_outbox_bound_pending(event_id,recipient)")
         def refresh(ref):
             predicate = f"event_id={ref}.event_id AND recipient={ref}.recipient"
             control = _CONTROL_ENVELOPE.replace("envelope_json", "o.envelope_json")
@@ -1119,8 +1121,7 @@ def _route_pending_locked(
         _require_operational_inbox(inbox)
         destination = inbox.path
         if reclaim_expired:
-            now_ms = int(time.time() * 1000)
-            for claim in inbox.list_expired(now_ms=now_ms, limit=limit):
+            for claim in inbox.list_expired(limit=limit):
                 if not inbox.requeue_expired(claim, actor="router", safe_reclaim=True):
                     inbox.quarantine_expired(
                         claim, actor="router", skip_checkpoint=True,
