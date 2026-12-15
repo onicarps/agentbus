@@ -539,12 +539,14 @@ def test_lost_lease_before_suppress_ack_skips_budget(tmp_path, monkeypatch):
         lambda self, wake, **k: called.append(wake.event_id) or TurnResult(ok=True, summary='NO-OP', suppress_ack=True),
     )
     # Main-thread renewals: pre-turn check, final pre-adapter check, ACK phase.
-    patch_main_thread_renew(monkeypatch, lambda call, renew: False if call >= 3 else renew())
+    patch_main_thread_renew(monkeypatch, lambda call, renew: False if called else renew())
     with pytest.raises(RuntimeError, match='lease renewal lost'):
         run_once(tmp_path, config(tmp_path))
     assert called == [event_id]
     budget = ChainBudget(loop.runner_state_path(tmp_path, 'test-runner-1'), 5, strict=True)
-    assert budget.remaining(f'event-{event_id}') == 5
+    assert budget.remaining(str(event_id)) == 5
+    budget.record(str(event_id), event_id=event_id)
+    assert budget.remaining(str(event_id)) == 4
 
 
 def test_pruned_checkpoint_resumes_with_matching_wake_digest(tmp_path, monkeypatch):
@@ -700,7 +702,7 @@ def test_lease_lost_during_start_turn_keeps_checkpoint_and_fences_ack(tmp_path, 
     started = []
     monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
     # Main-thread renewals: pre-turn check, final pre-adapter check, ACK phase.
-    patch_main_thread_renew(monkeypatch, lambda call, renew: False if call >= 3 else renew())
+    patch_main_thread_renew(monkeypatch, lambda call, renew: False if started else renew())
     with pytest.raises(RuntimeError, match='lease renewal lost'):
         run_once(tmp_path, config(tmp_path))
     assert started == [event_id]
@@ -708,7 +710,9 @@ def test_lease_lost_during_start_turn_keeps_checkpoint_and_fences_ack(tmp_path, 
     with EventStore(tmp_path, auto_prune=False) as store:
         assert store.latest_event_id() == event_id
     budget = ChainBudget(loop.runner_state_path(tmp_path, 'test-runner-1'), 5, strict=True)
-    assert budget.remaining(f'event-{event_id}') == 5
+    assert budget.remaining(str(event_id)) == 5
+    budget.record(str(event_id), event_id=event_id)
+    assert budget.remaining(str(event_id)) == 4
 
 
 def test_direct_resume_retry_is_idempotent_after_source_pruned(tmp_path):
@@ -1573,6 +1577,11 @@ def test_sla_expires_during_final_lease_renewal(tmp_path, monkeypatch):
             return clock[0]
     monkeypatch.setattr(loop, 'datetime', ControlledDateTime)
     monkeypatch.setattr('agentbus.store.datetime', ControlledDateTime)
+    original_claim = TaskInbox.claim
+    def claim_at_start(self, *args, **kwargs):
+        kwargs['now_ms'] = int(clock[0].timestamp() * 1000)
+        return original_claim(self, *args, **kwargs)
+    monkeypatch.setattr(TaskInbox, 'claim', claim_at_start)
     with EventStore(tmp_path, auto_prune=False) as store:
         store._conn.execute('UPDATE events SET sla_cleared=0, sla_deadline=? WHERE event_id=?', (deadline, event_id))
         store._conn.commit()
@@ -1606,10 +1615,13 @@ def test_sla_cleared_after_live_read_continues_task(tmp_path, monkeypatch):
         result = original(self, event_id_arg, *args, **kwargs)
         if event_id_arg == event_id:
             reads += 1
-            if reads == 2:
+            if reads == 1:
+                with EventStore(tmp_path, auto_prune=False) as other:
+                    other._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event_id,))
+                    other._conn.commit()
+            elif reads == 2:
                 event, _ = result
-                event.sla_deadline = '2000-01-01T00:00:00Z'
-                event.sla_cleared = False
+                assert event.sla_deadline == '2000-01-01T00:00:00Z' and not event.sla_cleared
                 with EventStore(tmp_path, auto_prune=False) as other:
                     other._conn.execute('UPDATE events SET sla_cleared=1 WHERE event_id=?', (event_id,))
                     other._conn.commit()
@@ -1928,6 +1940,11 @@ def test_sla_deadline_during_intent_sync_never_starts_adapter(tmp_path, monkeypa
 
     monkeypatch.setattr(loop, 'datetime', ControlledDateTime)
     monkeypatch.setattr('agentbus.store.datetime', ControlledDateTime)
+    original_claim = TaskInbox.claim
+    def claim_at_start(self, *args, **kwargs):
+        kwargs['now_ms'] = int(clock[0].timestamp() * 1000)
+        return original_claim(self, *args, **kwargs)
+    monkeypatch.setattr(TaskInbox, 'claim', claim_at_start)
     with EventStore(tmp_path, auto_prune=False) as store:
         store._conn.execute('UPDATE events SET sla_cleared=0, sla_deadline=? WHERE event_id=?', (deadline, event_id))
         store._conn.commit()

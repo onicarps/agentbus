@@ -1162,11 +1162,22 @@ def test_sla_retry_can_move_to_another_runner(tmp_path, monkeypatch):
 def test_upgrade_reinstalls_missing_legacy_resume_triggers(tmp_path):
     path = tmp_path / 'inbox.db'
     with TaskInbox(path) as inbox:
+        envelope = {'payload': {'resume': {'wait_id': 'legacy'}}}
+        task = inbox.enqueue(1, 'codex', envelope)
+        inbox.enqueue(1, 'codex', envelope, target_runner='runner-a')
         inbox._conn.execute('DROP TRIGGER task_legacy_resume_audit_no_update')
         inbox._conn.execute('DROP TRIGGER task_legacy_resume_audit_no_delete')
     with TaskInbox(path) as inbox:
         names = {row[0] for row in inbox._conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         assert {'task_legacy_resume_audit_no_update', 'task_legacy_resume_audit_no_delete'} <= names
+        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE task_id=? AND operation='legacy_resume_target'", (task,)).fetchone()[0] == 1
+        for statement in ("UPDATE task_audit SET detail_json='{}' WHERE task_id=? AND operation='legacy_resume_target'",
+                          "DELETE FROM task_audit WHERE task_id=? AND operation='legacy_resume_target'"):
+            with pytest.raises(sqlite3.IntegrityError):
+                inbox._conn.execute(statement, (task,))
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', envelope, target_runner='runner-b')
+        assert inbox.enqueue(1, 'codex', envelope, target_runner='runner-a') == task
 
 
 @pytest.mark.parametrize("payload", [None, ["resume"], "resume", 7])

@@ -41,7 +41,7 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
     server = thread = None
     renewed = threading.Event()
     handled = []
-    intake = {'mode': 'task_inbox', 'lease_ms': 60000, 'renew_interval_ms': 30}
+    intake = {'mode': 'task_inbox', 'inbox_path': '.agentbus/task_inbox.db', 'lease_ms': 60000, 'renew_interval_ms': 30}
     if broker:
         from agentbus.identity import _active_key, load_trust_state
 
@@ -68,7 +68,7 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
         thread.start()
         intake['broker_socket'] = str(server.socket_path)
     try:
-        cfg = load_runner_config(_write_runner_yaml(workspace / 'runner.yaml', intake=intake,
+        cfg = load_runner_config(_write_runner_yaml(workspace / '.agentbus/runner.e2e.yaml', intake=intake,
                                                     producer_id='codex', accept_to=['codex']))
         original = loop.process_envelope
 
@@ -113,6 +113,7 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
     inbox_check = next(check for check in report['checks'] if check['name'] == 'task_inbox')
     assert inbox_check['status'] == 'OK'
     assert inbox_check['details']['capture'] and inbox_check['details']['inbox']
+    assert str(workspace / intake['inbox_path']) in inbox_check['details']['inbox_paths']
     pruned = invoke(task + ['prune', '--older-than-days', '1'])
     assert pruned['tasks'] == pruned['outbox'] == 0
     with closing(TaskInbox(workspace / '.agentbus/task_inbox.db', workspace=workspace)) as inbox:

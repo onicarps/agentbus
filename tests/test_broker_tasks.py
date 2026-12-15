@@ -319,14 +319,26 @@ def test_broker_expire_sla_breaches_restricts_inbox_event_id(tmp_path, monkeypat
             app.handle(peer, 'expire_sla_breaches', {'inbox_event_id': ev.event_id})
         claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w1', 'runner_id': 'r1'})
         assert claim is not None
+        ev2, _ = app.store.publish(
+            topic='okf/handoff', producer_id='codex', schema_version='1.0',
+            payload={'from': 'codex', 'to': 'codex', 'summary': 'other'},
+            skip_rbac=True, skip_intercept=True,
+        )
+        app.store._conn.execute(
+            "UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id IN (?, ?)",
+            (ev.event_id, ev2.event_id),
+        )
+        app.store._conn.commit()
         calls = []
         original = app.store.expire_sla_breaches
         def track_expiry(**kwargs):
             calls.append(kwargs)
             return original(**kwargs)
         monkeypatch.setattr(app.store, 'expire_sla_breaches', track_expiry)
-        assert app.handle(peer, 'expire_sla_breaches', {'inbox_event_id': ev.event_id}) == []
+        assert app.handle(peer, 'expire_sla_breaches', {'inbox_event_id': ev.event_id}) == [ev.event_id]
         assert calls[0]['inbox_event_id'] == ev.event_id
+        assert app.store.get_event(ev.event_id).status == 'TIMEOUT_FAILED'
+        assert app.store.get_event(ev2.event_id).status == 'PUBLISHED'
     finally:
         app.close()
 

@@ -951,15 +951,14 @@ class EventStore:
     def expire_sla_breaches(self, *, _defer_notice_errors: bool = False, inbox_event_id: int | None = None) -> list[int]:
         """Mark SLA-expired events TIMEOUT_FAILED and publish okf/dead-letter escalations."""
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        rows = self._conn.execute(
-            """
-            SELECT * FROM events
+        query = """SELECT * FROM events
             WHERE status = ? AND sla_cleared = 0 AND sla_deadline IS NOT NULL
-              AND sla_deadline < ?
-            ORDER BY event_id ASC
-            """,
-            (STATUS_PUBLISHED, now),
-        ).fetchall()
+              AND sla_deadline < ?"""
+        params: tuple = (STATUS_PUBLISHED, now)
+        if inbox_event_id is not None:
+            query += " AND event_id = ?"
+            params += (inbox_event_id,)
+        rows = self._conn.execute(query + " ORDER BY event_id ASC", params).fetchall()
         timed_out: list[int] = []
         for row in rows:
             events = self._authoritative_events_from_rows(
