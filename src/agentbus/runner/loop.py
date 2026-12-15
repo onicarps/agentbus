@@ -471,6 +471,25 @@ class _LeaseLostError(RuntimeError):
     """A claimed inbox task is no longer owned by this runner."""
 
 
+def _sla_expiry_result(store: Any, wake: WakeEnvelope) -> dict[str, Any]:
+    """Report ``sla_expired`` only once the source timeout is durable.
+
+    ``expire_sla_breaches`` swallows notice-publication failures and leaves
+    the source PUBLISHED as its retry intent; completing the task then would
+    discard it. A missing row (synthetic or pruned wake) has nothing to retry.
+    """
+    store.expire_sla_breaches(_defer_notice_errors=True)
+    if hasattr(store, "get_verified_event"):
+        event, verification = store.get_verified_event(wake.event_id)
+        missing = event is None and verification.reason == "event_not_found"
+    else:
+        event = store.get_event(wake.event_id)
+        missing = event is None
+    if missing or (event is not None and event.status == "TIMEOUT_FAILED"):
+        return {"event_id": wake.event_id, "status": "sla_expired"}
+    return {"event_id": wake.event_id, "status": "sla_pending"}
+
+
 def process_envelope(
     workspace: Path,
     cfg: RunnerConfig,
@@ -546,8 +565,7 @@ def process_envelope(
         deadline = _parse_iso_utc(str(event.get("sla_deadline") or ""))
         if (deadline is not None and not event.get("sla_cleared")
                 and deadline < datetime.now(timezone.utc)):
-            store.expire_sla_breaches(_defer_notice_errors=True)
-            return {"event_id": wake.event_id, "status": "sla_expired"}
+            return _sla_expiry_result(store, wake)
     skip = should_skip(wake, cfg)
     if skip and completed is None:
         _mark_done(cfg, done_path, wake.event_id)
@@ -585,8 +603,7 @@ def process_envelope(
         deadline = _parse_iso_utc(str(event.get("sla_deadline") or ""))
         if (deadline is not None and not event.get("sla_cleared")
                 and deadline < datetime.now(timezone.utc)):
-            store.expire_sla_breaches(_defer_notice_errors=True)
-            return {"event_id": wake.event_id, "status": "sla_expired"}
+            return _sla_expiry_result(store, wake)
         if lease_lost is not None and lease_lost.is_set():
             raise _LeaseLostError("inbox lease lost before adapter execution")
         turn_started = time.perf_counter()
@@ -627,14 +644,12 @@ def process_envelope(
                 live_deadline = _parse_iso_utc(str(live_event.sla_deadline or ""))
                 if (live_deadline is not None and not live_event.sla_cleared
                         and live_deadline < datetime.now(timezone.utc)):
-                    store.expire_sla_breaches(_defer_notice_errors=True)
-                    return {"event_id": wake.event_id, "status": "sla_expired"}
+                    return _sla_expiry_result(store, wake)
             else:
                 recheck = _parse_iso_utc(str(_event_headers(wake).get("sla_deadline") or ""))
                 if (recheck is not None and not _event_headers(wake).get("sla_cleared")
                         and recheck < datetime.now(timezone.utc)):
-                    store.expire_sla_breaches(_defer_notice_errors=True)
-                    return {"event_id": wake.event_id, "status": "sla_expired"}
+                    return _sla_expiry_result(store, wake)
             # The live read can stall past the lease; ownership must hold at
             # the last point before the adapter can produce effects.
             if lease_check is not None:
@@ -1242,6 +1257,8 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             result = process_envelope(root, cfg, wake, store=store, budget=budget,
                                       done_path=Path(), done=set(), resume_only=checkpoint.is_file(),
                                       lease_lost=lost, lease_check=check_lease, phase=phase)
+            if result.get("status") == "sla_pending":
+                retry = True
         except _LeaseLostError:
             lost.set()
         except BrokerTransportError as exc:

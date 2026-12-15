@@ -774,6 +774,47 @@ def test_live_source_timeout_rechecked_after_preturn_lease_check(tmp_path, monke
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'DONE'
 
+@pytest.mark.parametrize('notice_fails', [True, False])
+def test_sla_expiry_completes_only_after_timeout_commits(tmp_path, monkeypatch, notice_fails):
+    import sqlite3
+
+    event_id = setup_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
+    orig_publish = EventStore.publish
+
+    def publish(self, *args, **kwargs):
+        if notice_fails and kwargs.get('topic') == 'okf/dead-letter':
+            raise sqlite3.DatabaseError('notice journal unavailable')
+        return orig_publish(self, *args, **kwargs)
+
+    monkeypatch.setattr(EventStore, 'publish', publish)
+
+    def expire_deadline(call, renew):
+        res = renew()
+        if call == 1:
+            with EventStore(tmp_path, auto_prune=False) as store:
+                store._conn.execute("UPDATE events SET sla_cleared=0, sla_deadline='2000-01-01T00:00:00Z' "
+                                    "WHERE event_id=?", (event_id,))
+                store._conn.commit()
+        return res
+
+    patch_main_thread_renew(monkeypatch, expire_deadline)
+    res = run_once(tmp_path, config(tmp_path))
+    assert started == []
+    with EventStore(tmp_path, auto_prune=False) as store:
+        status = store.get_event(event_id).status
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        task = inbox.list_tasks()[0]['status']
+    if notice_fails:
+        assert res[0]['status'] == 'retry_deferred'
+        assert status == 'PUBLISHED'
+        assert task == 'READY'
+    else:
+        assert res[0]['status'] == 'sla_expired'
+        assert status == 'TIMEOUT_FAILED'
+        assert task == 'DONE'
+
 
 @pytest.mark.parametrize(('mode', 'damage'), [
     ('protected', 'revoked'),
