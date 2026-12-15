@@ -217,9 +217,18 @@ def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
         assert app.inbox._conn.execute(
             "SELECT count(*) FROM task_audit WHERE operation='checkpoint_owner'"
         ).fetchone()[0] == audit_before
+        def prestart_audits():
+            return app.inbox._conn.execute(
+                "SELECT count(*) FROM task_audit WHERE task_id=? AND operation='prestart_safe' "
+                "AND actor=? AND json_extract(detail_json, '$.fence')=?",
+                (cap['claim']['task_id'], cap['claim']['owner'], cap['claim']['fence']),
+            ).fetchone()[0]
+        assert prestart_audits() == 0
         if operation in {'task_record_checkpoint', 'task_record_prestart_safe'}:
             monkeypatch.undo()
             assert app.handle(peer, operation, {**cap, **extra}) is True
+            if operation == 'task_record_prestart_safe':
+                assert prestart_audits() == 1
     finally:
         app.close()
 

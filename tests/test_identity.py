@@ -113,7 +113,9 @@ def test_historical_verification_still_checks_signature(tmp_path: Path) -> None:
         tmp_path, topic="okf/handoff", producer_id="codex", schema_version="1.0",
         payload=payload, timestamp=timestamp,
     )
-    assert verify_envelope(tmp_path, envelope, stored_payload=payload).reason == "envelope_stale"
+    default_result = verify_envelope(tmp_path, envelope, stored_payload=payload)
+    assert default_result.verified is False
+    assert default_result.reason == "envelope_stale"
     assert verify_envelope(tmp_path, envelope, stored_payload=payload, enforce_replay_window=False).verified
     envelope["signed"]["nonce"] = "tampered"
     tampered = verify_envelope(tmp_path, envelope, stored_payload=payload, enforce_replay_window=False)

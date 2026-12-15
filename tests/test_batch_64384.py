@@ -90,7 +90,7 @@ def _restore_ack_marker(tmp_path, cfg, eid):
 def _companion_acks(tmp_path, eid):
     with EventStore(tmp_path) as store:
         rows = store._conn.execute(
-            "SELECT event_id, payload FROM events WHERE causation_id=? AND producer_id='hermes'", (eid,)).fetchall()
+            "SELECT event_id, payload FROM events WHERE causation_id=? AND producer_id='hermes' AND topic='okf/handoff'", (eid,)).fetchall()
     return [(row[0], json.loads(row[1])['summary']) for row in rows]
 
 

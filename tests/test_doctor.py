@@ -469,11 +469,17 @@ def test_inbox_readiness_detects_trigger_without_capture_tables(tmp_path: Path) 
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires FIFOs")
-def test_task_inbox_rejects_fifo_runner_config(tmp_path):
+def test_task_inbox_rejects_fifo_runner_config(tmp_path, monkeypatch):
     import os
     directory = tmp_path / '.agentbus'
     directory.mkdir()
-    os.mkfifo(directory / 'runner.stale.yaml')
+    fifo = directory / 'runner.stale.yaml'
+    os.mkfifo(fifo)
+    original_read_text = Path.read_text
+    def read_text(path, *args, **kwargs):
+        assert path != fifo, 'attempted to read FIFO'
+        return original_read_text(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'read_text', read_text)
     result = check_task_inbox(tmp_path)
     assert result.status == 'FAIL'
     assert 'invalid runner configuration path' in result.message
@@ -547,12 +553,18 @@ def test_capture_missing_outbox_state(tmp_path):
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO requires POSIX")
-def test_runner_fifo_is_rejected_before_read(tmp_path):
+def test_runner_fifo_is_rejected_before_read(tmp_path, monkeypatch):
     from agentbus.doctor import _broker_only_source
 
     directory = tmp_path / ".agentbus"
     directory.mkdir()
-    os.mkfifo(directory / "runner.blocked.yaml")
+    fifo = directory / "runner.blocked.yaml"
+    os.mkfifo(fifo)
+    original_read_text = Path.read_text
+    def read_text(path, *args, **kwargs):
+        assert path != fifo, "attempted to read FIFO"
+        return original_read_text(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", read_text)
     assert not _broker_only_source(tmp_path)
     assert check_task_inbox(tmp_path).status == "FAIL"
 
