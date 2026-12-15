@@ -713,7 +713,9 @@ class TaskInbox(_TaskInspection):
                                  or (expired and existing["envelope_json"] == original)))
                 if binding and target_runner is not None and binding[0] != target_runner:
                     raise InboxConflict("delivery key already has different target")
-                if existing["delivery_target_runner"] != target_runner and not legacy_resume:
+                if (existing["delivery_target_runner"] != target_runner and not legacy_resume
+                        and not (existing["delivery_target_runner"] is None and binding
+                                 and target_runner is not None and binding[0] == target_runner)):
                     raise InboxConflict("delivery key already has different target")
                 if existing["envelope_json"] != data and not (
                     expired and existing["envelope_json"] == original
@@ -1224,13 +1226,15 @@ class TaskInbox(_TaskInspection):
     def cancel_source_timeout(self, event_id: int, recipient: str) -> None:
         """Reconcile a terminal source without touching a worker's lease."""
         def operation() -> None:
-            row = self._conn.execute(
-                "UPDATE task_inbox SET status='CANCELLED' "
-                "WHERE event_id=? AND recipient=? AND status='READY' "
-                "AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id "
-                "AND (a.operation='checkpoint_owner' OR (a.operation='retry_deferred' "
-                "AND json_extract(a.detail_json,'$.checkpointed')=1))) RETURNING task_id",
+            current = self._conn.execute(
+                "SELECT task_id,fence FROM task_inbox WHERE event_id=? AND recipient=? AND status='READY'",
                 (event_id, recipient),
+            ).fetchone()
+            if current is None or self._checkpoint_retry(current[0], current[1]):
+                return
+            row = self._conn.execute(
+                "UPDATE task_inbox SET status='CANCELLED' WHERE task_id=? AND status='READY' RETURNING task_id",
+                (current[0],),
             ).fetchone()
             if row is not None:
                 self._audit(row[0], int(time.time() * 1000), "router", "timeout_cancelled", {})

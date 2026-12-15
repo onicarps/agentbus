@@ -1712,6 +1712,8 @@ def test_latest_uncheckpointed_retry_supersedes_checkpoint(tmp_path):
         assert inbox._checkpoint_retry(task, claim.fence)
         assert inbox.defer_retry(claim, now_ms=102, delay_ms=0)
         assert not inbox._checkpoint_retry(task, claim.fence)
+        inbox.cancel_source_timeout(1, "codex")
+        assert inbox.task_details(task)["status"] == "CANCELLED"
 
 
 def test_deep_wait_json_is_ignored(tmp_path):
@@ -1764,3 +1766,21 @@ def test_redrive_preserves_legacy_resume_binding(tmp_path):
                                       reconciled_unknown_outcome=True, target_runner="two")
         assert inbox.redrive_quarantined(task, now_ms=int(time.time() * 1000), actor="op", reason="checked",
                                          reconciled_unknown_outcome=True, target_runner="one")
+
+
+def test_legacy_resume_replay_after_checkpoint_owner(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    WaitStore(tmp_path).create(runner_id='runner', producer_id='codex', chain_key='1',
+                               origin_event_id=1, predicate=WaitPredicate(), wait_id='legacy', timeout_hours=1)
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        envelope = {'payload': {'resume': {'wait_id': 'legacy'}}}
+        task = inbox.enqueue(1, 'codex', envelope)
+        claim = inbox.claim('codex', 'worker', runner_id='runner')
+        assert inbox.enqueue(1, 'codex', envelope, target_runner='runner') == task
+        assert inbox.record_checkpoint_owner(claim, runner_id='runner')
+        assert inbox.enqueue(1, 'codex', envelope, target_runner='runner') == task
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', envelope, target_runner='other')
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'other'}}}, target_runner='runner')

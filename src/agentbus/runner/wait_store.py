@@ -483,6 +483,8 @@ class WaitStore:
         for key in ("wait_id", "runner_id", "producer_id", "chain_key", "suspended_at", "timeout_at"):
             if not isinstance(data[key], str):
                 raise ValueError(f"invalid wait field {key}: {path}")
+        if not data["runner_id"].strip() or len(data["runner_id"]) > 500:
+            raise ValueError(f"invalid wait field runner_id: {path}")
         for key in ("origin_event_id", "fulfilled_by", "scan_from_event_id", "scan_cursor", "resume_event_id"):
             if data.get(key) is not None and (isinstance(data[key], bool) or not isinstance(data[key], int)):
                 raise ValueError(f"invalid wait field {key}: {path}")
@@ -574,6 +576,8 @@ class WaitStore:
         scan_from_event_id: int | None = None,
         now: datetime | None = None,
     ) -> WaitRegistration:
+        if not isinstance(runner_id, str) or not runner_id.strip() or len(runner_id) > 500:
+            raise ValueError("invalid runner_id")
         now_dt = now or self._now()
         hours = timeout_hours_from(None, timeout_hours)
         timeout_at = utc_now_iso(now_dt + timedelta(hours=hours))

@@ -623,14 +623,15 @@ def test_router_holds_restore_lock_across_raw_source_snapshot_and_ack(tmp_path, 
         execute = raw.execute
         class CheckLock:
             def execute(self, sql, *args):
-                if sql == "BEGIN" or sql.startswith("UPDATE inbox_outbox SET state='DELIVERED'"):
+                if sql in ("BEGIN", "BEGIN IMMEDIATE") or sql.startswith("UPDATE inbox_outbox SET state='DELIVERED'"):
                     assert_restore_locked()
                     observed.append(sql)
                 return execute(sql, *args)
 
         raw.execute = CheckLock().execute
         assert route_pending(raw, tmp_path / "inbox.db", workspace=tmp_path) == 1
-        assert len(observed) == 2
+        assert observed[0].startswith("BEGIN")
+        assert observed[-1].startswith("UPDATE inbox_outbox SET state='DELIVERED'")
         assert raw.execute("SELECT state FROM inbox_outbox").fetchone() == ("DELIVERED",)
     assert initialized == [True]
     release_restore_lock(acquire_exclusive_restore_lock(tmp_path))
@@ -3166,12 +3167,16 @@ def test_pending_legacy_envelope_gets_source_idempotency_keys(tmp_path):
     with EventStore(tmp_path, auto_prune=False) as store:
         install_capture(store._conn, [('codex', 'agy')])
         event = publish(store, 'legacy', idempotency_key='legacy-key')
+        store._conn.execute("UPDATE events SET scoped_idempotency_key=?, idempotency_key=? WHERE event_id=?", ("scoped-key", "legacy-key", event.event_id))
+        store._conn.execute("UPDATE inbox_outbox SET envelope_json=json_set(envelope_json, '$.idempotency_key', 'scoped-key') WHERE event_id=?", (event.event_id,))
+        original = json.loads(store._conn.execute("SELECT envelope_json FROM inbox_outbox WHERE event_id=?", (event.event_id,)).fetchone()[0])
+        assert original["idempotency_key"] != original["signed_idempotency_key"]
         store._conn.execute("UPDATE inbox_outbox SET envelope_json=json_remove(envelope_json, '$.idempotency_key', '$.signed_idempotency_key') WHERE event_id=?", (event.event_id,))
         store._conn.commit()
         install_capture(store._conn, [('codex', 'agy')])
         record = json.loads(store._conn.execute('SELECT envelope_json FROM inbox_outbox WHERE event_id=?', (event.event_id,)).fetchone()[0])
-        assert record['signed_idempotency_key'] == 'legacy-key'
-        assert record['idempotency_key']
+        assert record['signed_idempotency_key'] == original['signed_idempotency_key']
+        assert record['idempotency_key'] == original['idempotency_key']
 
 
 def test_receipt_probe_keeps_binding_when_stat_denied(tmp_path, monkeypatch):
@@ -3179,3 +3184,35 @@ def test_receipt_probe_keeps_binding_when_stat_denied(tmp_path, monkeypatch):
         raise PermissionError('denied')
     monkeypatch.setattr(task_outbox.os, 'lstat', denied)
     assert task_outbox._inbox_may_hold_receipt(tmp_path / 'inbox.db', 1, 'codex')
+
+
+def test_legacy_enrichment_respects_binding_and_existing_budget(tmp_path):
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'agy')])
+        bound = publish(store, 'bound', idempotency_key='bound-key')
+        unbound = publish(store, 'unbound', idempotency_key='unbound-key')
+        store._conn.execute("UPDATE inbox_outbox SET envelope_json=json_remove(envelope_json, '$.idempotency_key', '$.signed_idempotency_key')")
+        store._conn.execute('INSERT INTO inbox_outbox_destinations VALUES (?, ?, ?)', (bound.event_id, 'codex', str(tmp_path / 'inbox.db')))
+        before = store._conn.execute('SELECT envelope_json FROM inbox_outbox WHERE event_id=?', (bound.event_id,)).fetchone()[0]
+        total = store._conn.execute('SELECT sum(length(CAST(envelope_json AS BLOB))) FROM inbox_outbox').fetchone()[0]
+        store._conn.commit()
+        install_capture(store._conn, [('codex', 'agy')], max_pending_bytes=total)
+        assert store._conn.execute('SELECT envelope_json FROM inbox_outbox WHERE event_id=?', (bound.event_id,)).fetchone()[0] == before
+        enriched = json.loads(store._conn.execute('SELECT envelope_json FROM inbox_outbox WHERE event_id=?', (unbound.event_id,)).fetchone()[0])
+        assert enriched['signed_idempotency_key'] == 'unbound-key'
+        with pytest.raises(sqlite3.IntegrityError):
+            publish(store, 'over budget')
+
+
+def test_oversized_resume_runner_quarantines_and_advances(tmp_path):
+    path = tmp_path / 'inbox.db'
+    _save_inbox_wait(tmp_path, 'invalid', path, runner_id='x' * 501)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'agy')])
+        bad, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                               payload=_resume_payload('invalid'), skip_rbac=True, skip_intercept=True)
+        good = publish(store, 'next')
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+        rows = dict(store._conn.execute('SELECT event_id,state FROM inbox_outbox').fetchall())
+        assert rows[bad.event_id] == 'QUARANTINED_DETACHED'
+        assert rows[good.event_id] == 'DELIVERED'

@@ -89,8 +89,8 @@ def load_runner_config(path: Path) -> RunnerConfig:
 
     runner_id = str(raw.get("runner_id") or "").strip()
     producer_id = str(raw.get("producer_id") or "").strip()
-    if not runner_id:
-        raise ValueError("runner_id required")
+    if not runner_id or len(runner_id) > 500:
+        raise ValueError("runner_id required and must be at most 500 characters")
     if not producer_id:
         raise ValueError("producer_id required")
 

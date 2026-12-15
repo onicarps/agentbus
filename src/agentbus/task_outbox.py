@@ -469,13 +469,35 @@ def _install_capture_locked(
         connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_stats (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             pending_count INTEGER NOT NULL, pending_bytes INTEGER NOT NULL)""")
-        connection.execute("""INSERT OR REPLACE INTO inbox_outbox_stats
-            SELECT 1, count(*), coalesce(sum(length(CAST(envelope_json AS BLOB))),0)
-            FROM inbox_outbox WHERE state='PENDING'""")
         for trigger in ("inbox_capture_admission", "inbox_capture_admission_update",
                         "inbox_outbox_stats_insert", "inbox_outbox_stats_update",
                         "inbox_outbox_stats_delete"):
             connection.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_outbox_destinations (
+            event_id INTEGER NOT NULL, recipient TEXT NOT NULL, inbox_path TEXT NOT NULL,
+            PRIMARY KEY(event_id,recipient))""")
+        event_cols = {row[1] for row in connection.execute("PRAGMA table_info(events)")}
+        idempotency_expr = (
+            "COALESCE(NEW.scoped_idempotency_key,NEW.idempotency_key)"
+            if "scoped_idempotency_key" in event_cols else "NEW.idempotency_key"
+        )
+        signed_key_expr = (
+            "COALESCE(NEW.idempotency_key,NEW.scoped_idempotency_key)"
+            if "scoped_idempotency_key" in event_cols else "NEW.idempotency_key"
+        )
+        # Older pending envelopes predate the two key fields. Only enrich rows
+        # whose source still exists; retained receipts are immutable.
+        connection.execute(f"""UPDATE inbox_outbox SET envelope_json=json_set(
+            envelope_json, '$.idempotency_key', (SELECT {idempotency_expr.replace('NEW.', 'e.')} FROM events e WHERE e.event_id=inbox_outbox.event_id),
+            '$.signed_idempotency_key', (SELECT {signed_key_expr.replace('NEW.', 'e.')} FROM events e WHERE e.event_id=inbox_outbox.event_id))
+            WHERE state='PENDING' AND json_valid(envelope_json)
+              AND json_type(envelope_json,'$.idempotency_key') IS NULL
+              AND json_type(envelope_json,'$.signed_idempotency_key') IS NULL
+              AND EXISTS (SELECT 1 FROM events e WHERE e.event_id=inbox_outbox.event_id)
+              AND NOT EXISTS (SELECT 1 FROM inbox_outbox_destinations d WHERE d.event_id=inbox_outbox.event_id AND d.recipient=inbox_outbox.recipient)""")
+        connection.execute("""INSERT OR REPLACE INTO inbox_outbox_stats
+            SELECT 1, count(*), coalesce(sum(length(CAST(envelope_json AS BLOB))),0)
+            FROM inbox_outbox WHERE state='PENDING'""")
         admission = """SELECT CASE WHEN EXISTS (
                 SELECT 1 FROM inbox_capture_limits l, inbox_outbox_stats s
                 WHERE l.singleton=1 AND s.singleton=1 AND l.max_pending IS NOT NULL
@@ -570,24 +592,6 @@ def _install_capture_locked(
                      ELSE 'DIRECT' END
             FROM inbox_capture_routes r WHERE {eligibility}
             ON CONFLICT(event_id,recipient) DO NOTHING;"""
-        event_cols = {row[1] for row in connection.execute("PRAGMA table_info(events)")}
-        idempotency_expr = (
-            "COALESCE(NEW.scoped_idempotency_key,NEW.idempotency_key)"
-            if "scoped_idempotency_key" in event_cols else "NEW.idempotency_key"
-        )
-        signed_key_expr = (
-            "COALESCE(NEW.idempotency_key,NEW.scoped_idempotency_key)"
-            if "scoped_idempotency_key" in event_cols else "NEW.idempotency_key"
-        )
-        # Older pending envelopes predate the two key fields. Only enrich rows
-        # whose source still exists; retained receipts are immutable.
-        connection.execute(f"""UPDATE inbox_outbox SET envelope_json=json_set(
-            envelope_json, '$.idempotency_key', (SELECT {idempotency_expr.replace('NEW.', 'e.')} FROM events e WHERE e.event_id=inbox_outbox.event_id),
-            '$.signed_idempotency_key', (SELECT {signed_key_expr.replace('NEW.', 'e.')} FROM events e WHERE e.event_id=inbox_outbox.event_id))
-            WHERE state='PENDING' AND json_valid(envelope_json)
-              AND json_type(envelope_json,'$.idempotency_key') IS NULL
-              AND json_type(envelope_json,'$.signed_idempotency_key') IS NULL
-              AND EXISTS (SELECT 1 FROM events e WHERE e.event_id=inbox_outbox.event_id)""")
         select = f"""INSERT INTO inbox_outbox(event_id,recipient,envelope_json)
             SELECT NEW.event_id, r.recipient,
                 json_object('event_id',NEW.event_id,'topic',NEW.topic,
@@ -1336,6 +1340,10 @@ def _route_pending_locked(
                             _record_destination_conflict(connection, event_id, recipient)
                     continue
                 target_runner = wait.runner_id or recipient
+                if not isinstance(target_runner, str) or not target_runner.strip() or len(target_runner) > 500:
+                    _quarantine_delivery(connection, event_id, recipient, envelope_json,
+                                         canonical, digest, "invalid_target_runner")
+                    continue
             try:
                 # The snapshot's SLA status may already be stale. Hold the
                 # source writer reservation through inbox commit and ACK, so a

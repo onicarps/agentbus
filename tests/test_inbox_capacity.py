@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from agentbus.task_inbox import InboxConflict, TaskInbox
+from agentbus.task_inbox import _CURRENT_SCHEMA_VERSION, InboxConflict, TaskInbox
 
 
 @pytest.mark.parametrize("history", [2000, 30000])
@@ -70,17 +70,18 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
         for operation in ("update", "delete"):
             inbox._conn.execute(f"DROP TRIGGER task_legacy_resume_audit_no_{operation}")
         inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN delivered")
-        inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN target_runner")
+        inbox._conn.execute("UPDATE task_inbox SET target_runner='runner-a' WHERE task_id=?", (first,))
+        inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN delivery_target_runner")
         inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN pending_sla_reconcile")
         before = [dict(row) for row in inbox._conn.execute("SELECT * FROM task_inbox ORDER BY task_id")]
         audit = [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_audit ORDER BY audit_id")]
         inbox._conn.execute("PRAGMA user_version=4")
         assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 4
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == _CURRENT_SCHEMA_VERSION
         after = [dict(row) for row in inbox._conn.execute("SELECT * FROM task_inbox ORDER BY task_id")]
         assert [{key: row[key] for key in old} for row, old in zip(after, before, strict=True)] == before
-        assert all(row["target_runner"] is None for row in after)
+        assert [row["delivery_target_runner"] for row in after] == ["runner-a", None]
         assert all(row["pending_sla_reconcile"] == 0 for row in after)
         assert inbox._conn.execute("SELECT delivered FROM task_inbox WHERE task_id=?", (first,)).fetchone()[0] == 1
         assert inbox._conn.execute("SELECT delivered FROM task_inbox WHERE task_id=?", (second,)).fetchone()[0] == 0
