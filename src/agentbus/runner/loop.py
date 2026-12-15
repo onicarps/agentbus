@@ -8,6 +8,7 @@ import logging
 import os
 import sqlite3
 import stat
+import tempfile
 import time
 import threading
 import uuid
@@ -508,6 +509,20 @@ def _clear_execution_intent(intent: Path, *, expected: dict[str, Any] | None = N
     return True
 
 
+def _reserve_execution_intent(intent: Path, body: dict[str, Any]) -> None:
+    """Publish a complete intent without replacing an existing reservation."""
+    fd, name = tempfile.mkstemp(prefix=".intent-", dir=intent.parent)
+    stage = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as reservation:
+            json.dump(body, reservation)
+            reservation.flush()
+            os.fsync(reservation.fileno())
+        os.link(stage, intent)
+    finally:
+        stage.unlink()
+
+
 def _final_start_gate(
     store: Any,
     wake: WakeEnvelope,
@@ -821,10 +836,8 @@ def process_envelope(
             try:
                 if execution_intent is not None:
                     ensure_directory(execution_intent.parent)
-                    fd = os.open(execution_intent, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    _reserve_execution_intent(execution_intent, intent_body)
                     reserved = True
-                    with os.fdopen(fd, "w", encoding="utf-8") as reservation:
-                        json.dump(intent_body, reservation)
                     if lease_check is not None:
                         lease_check()
                     if lease_lost is not None and lease_lost.is_set():

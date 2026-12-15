@@ -2292,6 +2292,28 @@ def test_lease_loss_halt_keeps_successor_execution_intent(tmp_path, monkeypatch)
     assert [json.loads(path.read_text()) for path in _intent_files(tmp_path)] == [successor]
 
 
+def test_reserve_execution_intent_write_failure_and_existing_intent(tmp_path, monkeypatch):
+    intent = tmp_path / 'intent.json'
+    body = {'event_id': 1, 'recipient': 'hermes'}
+    original_dump = loop.json.dump
+
+    def fail_write(data, stream):
+        stream.write('{')
+        raise OSError('staging write failed')
+
+    monkeypatch.setattr(loop.json, 'dump', fail_write)
+    with pytest.raises(OSError, match='staging write failed'):
+        loop._reserve_execution_intent(intent, body)
+    assert list(tmp_path.iterdir()) == []
+
+    monkeypatch.setattr(loop.json, 'dump', original_dump)
+    intent.write_text('existing')
+    with pytest.raises(FileExistsError):
+        loop._reserve_execution_intent(intent, body)
+    assert intent.read_text() == 'existing'
+    assert list(tmp_path.iterdir()) == [intent]
+
+
 def test_clear_execution_intent_expected_body_only_removes_matching_intent(tmp_path, monkeypatch):
     synced = []
     monkeypatch.setattr(loop, 'sync_directory', synced.append)
