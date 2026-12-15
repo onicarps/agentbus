@@ -37,6 +37,42 @@ def config(ws, **intake):
     return load_runner_config(_write_runner_yaml(ws / 'runner.yaml', intake={'mode': 'task_inbox', **intake}))
 
 
+def patch_main_thread_renew(monkeypatch, hook):
+    """Route only calling-thread renewals through hook(call_index, renew).
+
+    Heartbeat renewals run on another thread and must not consume the
+    synchronous call index a test assigns to a specific lease check.
+    """
+    orig_renew = TaskInbox.renew
+    main = threading.get_ident()
+    calls = 0
+
+    def renew(self, claim, **kwargs):
+        nonlocal calls
+        if threading.get_ident() != main:
+            return orig_renew(self, claim, **kwargs)
+        calls += 1
+        return hook(calls, lambda: orig_renew(self, claim, **kwargs))
+
+    monkeypatch.setattr(TaskInbox, 'renew', renew)
+
+
+def setup_signed_task(ws, mode='protected'):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity, set_policy_mode
+
+    bootstrap_workspace_identity(ws)
+    for producer in ('agy', 'hermes'):
+        enroll_identity(ws, producer, capabilities=('message',), topics=('okf/handoff',))
+    if mode != 'audit':
+        set_policy_mode(ws, mode)
+    with EventStore(ws) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'hermes', 'summary': 'signed work'})
+        assert store.verify_event(event.event_id).verified
+    with TaskInbox(ws / '.agentbus/task_inbox.db', workspace=ws) as inbox:
+        inbox.enqueue(event.event_id, 'hermes', event.to_dict())
+    return event
+
 def test_config_and_path(tmp_path):
     cfg = config(tmp_path)
     assert cfg.intake.lease_ms == 60000
@@ -523,15 +559,8 @@ def test_lost_lease_before_suppress_ack_skips_budget(tmp_path, monkeypatch):
         EchoAdapter, 'start_turn',
         lambda self, wake, **k: called.append(wake.event_id) or TurnResult(ok=True, summary='NO-OP', suppress_ack=True),
     )
-    orig_renew = TaskInbox.renew
-    calls = 0
-
-    def fail_on_ack_check(self, claim, **kwargs):
-        nonlocal calls
-        calls += 1
-        return False if calls >= 2 else orig_renew(self, claim, **kwargs)
-
-    monkeypatch.setattr(TaskInbox, 'renew', fail_on_ack_check)
+    # Main-thread renewals: pre-turn check, final pre-adapter check, ACK phase.
+    patch_main_thread_renew(monkeypatch, lambda call, renew: False if call >= 3 else renew())
     with pytest.raises(RuntimeError, match='lease renewal lost'):
         run_once(tmp_path, config(tmp_path))
     assert called == [event_id]
@@ -584,17 +613,12 @@ def test_preturn_lease_broker_unavailable_defers_without_checkpoint(tmp_path, mo
     from agentbus.client import BrokerTransportError
 
     setup_task(tmp_path)
-    orig_renew = TaskInbox.renew
-    calls = 0
-
-    def fail_on_preturn(self, claim, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+    def fail_on_preturn(call, renew):
+        if call == 1:
             raise BrokerTransportError('broker_unavailable')
-        return orig_renew(self, claim, **kwargs)
+        return renew()
 
-    monkeypatch.setattr(TaskInbox, 'renew', fail_on_preturn)
+    patch_main_thread_renew(monkeypatch, fail_on_preturn)
     assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'retry_deferred'
     assert not list(tmp_path.rglob('turn.json'))
 
@@ -621,9 +645,14 @@ def test_audit_mode_retained_receipt_preserves_diagnostics(tmp_path, monkeypatch
         store._conn.commit()
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         inbox.enqueue(99, 'hermes', json.loads(raw_json))
-    monkeypatch.setattr(loop, 'process_envelope', lambda *a, **k: {'status': 'processed', 'ok': True})
+    wakes = []
+    monkeypatch.setattr(loop, 'process_envelope',
+                        lambda root, cfg, wake, **k: wakes.append(wake) or {'status': 'processed', 'ok': True})
     assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'processed'
-
+    assert len(wakes) == 1
+    assert wakes[0].event_id == 99 and wakes[0].source == 'task_inbox'
+    assert wakes[0].identity_verified is False
+    assert wakes[0].verification_reason == 'legacy_unverified'
 
 def test_synthetic_wake_ignores_nested_event_headers():
     from agentbus.runner.types import WakeEnvelope
@@ -660,17 +689,10 @@ def test_lease_lost_during_start_turn_keeps_checkpoint_and_fences_ack(tmp_path, 
     from agentbus.runner.budget import ChainBudget
 
     event_id = setup_task(tmp_path)
-    orig_renew = TaskInbox.renew
-    calls = 0
     started = []
     monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
-
-    def drop_before_ack(self, claim, **kwargs):
-        nonlocal calls
-        calls += 1
-        return False if calls >= 2 else orig_renew(self, claim, **kwargs)
-
-    monkeypatch.setattr(TaskInbox, 'renew', drop_before_ack)
+    # Main-thread renewals: pre-turn check, final pre-adapter check, ACK phase.
+    patch_main_thread_renew(monkeypatch, lambda call, renew: False if call >= 3 else renew())
     with pytest.raises(RuntimeError, match='lease renewal lost'):
         run_once(tmp_path, config(tmp_path))
     assert started == [event_id]
@@ -724,6 +746,85 @@ def test_live_source_timeout_rechecked_after_preturn_lease_check(tmp_path, monke
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'DONE'
 
+
+@pytest.mark.parametrize(('mode', 'damage'), [
+    ('protected', 'revoked'),
+    ('protected', 'tampered'),
+    # Audit mode still refuses a wake that verified at rehydration.
+    ('audit', 'revoked'),
+])
+def test_unverified_live_event_never_starts_adapter(tmp_path, monkeypatch, mode, damage):
+    from agentbus.identity import revoke_identity_key
+
+    event = setup_signed_task(tmp_path, mode)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+
+    def damage_after_preturn_check(call, renew):
+        res = renew()
+        if call == 1:
+            if damage == 'revoked':
+                revoke_identity_key(tmp_path, event.identity_envelope['signed']['key_id'])
+            else:
+                with EventStore(tmp_path, auto_prune=False) as store:
+                    forged = json.dumps({'from': 'agy', 'to': 'hermes', 'summary': 'forged work'})
+                    store._conn.execute('UPDATE events SET payload=? WHERE event_id=?', (forged, event.event_id))
+                    store._conn.commit()
+        return res
+
+    patch_main_thread_renew(monkeypatch, damage_after_preturn_check)
+    res = run_once(tmp_path, config(tmp_path))
+    assert res[0]['status'] == 'quarantined'
+    assert 'unauthorized' in res[0]['reason']
+    assert started == []
+    assert not list(tmp_path.rglob('turn.json'))
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
+
+
+def test_verified_live_event_runs_under_protected_mode(tmp_path, monkeypatch):
+    event = setup_signed_task(tmp_path)
+    started = []
+    orig_start = EchoAdapter.start_turn
+
+    def spy(self, wake, **kwargs):
+        started.append((wake.event_id, wake.identity_verified))
+        return orig_start(self, wake, **kwargs)
+
+    monkeypatch.setattr(EchoAdapter, 'start_turn', spy)
+    res = run_once(tmp_path, config(tmp_path))
+    assert res[0]['status'] == 'processed' and res[0]['ok']
+    assert started == [(event.event_id, True)]
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
+
+
+def test_lease_lost_after_live_read_prevents_adapter(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    orig_read = EventStore.get_verified_event
+    main = threading.get_ident()
+    reads = 0
+
+    def steal_on_live_read(self, eid):
+        nonlocal reads
+        res = orig_read(self, eid)
+        if threading.get_ident() == main:
+            reads += 1
+            if reads == 2:  # the live read inside process_envelope
+                with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+                    inbox._conn.execute('UPDATE task_inbox SET fence=fence+1')
+        return res
+
+    monkeypatch.setattr(EventStore, 'get_verified_event', steal_on_live_read)
+    with pytest.raises(RuntimeError, match='lease renewal lost'):
+        run_once(tmp_path, config(tmp_path))
+    assert reads == 2
+    assert started == []
+    assert not list(tmp_path.rglob('turn.json'))
+    with EventStore(tmp_path, auto_prune=False) as store:
+        assert store.latest_event_id() == event_id
 
 def test_transient_sqlite_lock_before_turn_defers_retry(tmp_path, monkeypatch):
     import sqlite3

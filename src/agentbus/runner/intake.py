@@ -270,6 +270,12 @@ def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
     return [pending[eid] for eid in sorted(pending)]
 
 
+def protected_trust(workspace: Path) -> bool:
+    """Return whether configured identity requires verified source events."""
+    state = load_trust_state(workspace) if identity_configured(workspace) else None
+    return state is not None and state.mode in {"protected", "strict"}
+
+
 def rehydrate_wake(
     workspace: Path,
     store: "EventStore",
@@ -284,8 +290,7 @@ def rehydrate_wake(
     Protected and strict modes fail closed unless the event exists and its
     AgentID envelope verifies from untrusted storage.
     """
-    state = load_trust_state(workspace) if identity_configured(workspace) else None
-    protected = state is not None and state.mode in {"protected", "strict"}
+    protected = protected_trust(workspace)
     event, verification = observation if observation is not None else store.get_verified_event(candidate.event_id)
     if event is None:
         if protected or candidate.source == "wake_mailbox":

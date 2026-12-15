@@ -35,6 +35,7 @@ from agentbus.runner.intake import (
     envelope_from_queue_record,
     iter_queue_envelopes,
     load_done_ids,
+    protected_trust,
     read_file_intake,
     rehydrate_wake,
 )
@@ -606,7 +607,11 @@ def process_envelope(
                 lease_check()
             live_event = None
             if wake.source.endswith(":store") and hasattr(store, "get_verified_event"):
-                live_event, _ = store.get_verified_event(wake.event_id)
+                live_event, live_verification = store.get_verified_event(wake.event_id)
+                # A key revoked or a row altered after rehydration must not
+                # reach the adapter, whatever the protected read returned.
+                if not live_verification.verified and (wake.identity_verified or protected_trust(workspace)):
+                    raise ValueError(f"live source event unauthorized: {live_verification.reason}")
             if live_event is not None:
                 if live_event.status == "TIMEOUT_FAILED":
                     return {"event_id": wake.event_id, "status": "sla_expired"}
@@ -621,6 +626,12 @@ def process_envelope(
                         and recheck < datetime.now(timezone.utc)):
                     store.expire_sla_breaches(_defer_notice_errors=True)
                     return {"event_id": wake.event_id, "status": "sla_expired"}
+            # The live read can stall past the lease; ownership must hold at
+            # the last point before the adapter can produce effects.
+            if lease_check is not None:
+                lease_check()
+            if lease_lost is not None and lease_lost.is_set():
+                raise _LeaseLostError("inbox lease lost before adapter execution")
             try:
                 result = adapter.start_turn(wake, budget_remaining=remaining)
             except _LeaseLostError:
@@ -1147,10 +1158,9 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 has_receipt = store.verify_inbox_receipt(candidate.event_id, cfg.producer_id, details["envelope_json"])
                 if not has_receipt and not direct_resume:
                     raise ValueError("inbox delivery receipt unavailable")
-                from agentbus.identity import configured as identity_configured, load_trust_state, verify_envelope
+                from agentbus.identity import configured as identity_configured, verify_envelope
                 if identity_configured(root) and not direct_resume:
-                    state = load_trust_state(root)
-                    protected = state is not None and state.mode in {"protected", "strict"}
+                    protected = protected_trust(root)
                     payload = record.get("payload")
                     if not isinstance(payload, dict):
                         raise ValueError("invalid retained payload")
