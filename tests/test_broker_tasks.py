@@ -578,7 +578,22 @@ def test_sla_store_allows_renew_but_fences_completion(tmp_path, monkeypatch, ope
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
     peer = _peer(username)
-    entered, release = threading.Event(), threading.Event()
+    entered, release, contended = threading.Event(), threading.Event(), threading.Event()
+    lock = app._sla_completion_lock
+    class ObservedLock:
+        def acquire(self, *args, **kwargs):
+            acquired = lock.acquire(*args, **kwargs)
+            if not acquired:
+                contended.set()
+            return acquired
+        def release(self):
+            lock.release()
+        def __enter__(self):
+            self.acquire()
+            return self
+        def __exit__(self, *args):
+            self.release()
+    monkeypatch.setattr(app, '_sla_completion_lock', ObservedLock())
     try:
         app.inbox.enqueue(1, 'codex', {})
         cap = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w'})
@@ -595,6 +610,7 @@ def test_sla_store_allows_renew_but_fences_completion(tmp_path, monkeypatch, ope
                 completion = pool.submit(app.handle, peer, 'task_complete', cap)
                 renewal = pool.submit(app.handle, peer, 'task_renew', {**cap, 'lease_ms': 30000})
                 assert renewal.result(timeout=2)
+                assert contended.wait(2)
                 from agentbus.broker.protocol import BrokerProtocolError
                 with pytest.raises(BrokerProtocolError, match="broker_store_busy"):
                     completion.result(timeout=2)

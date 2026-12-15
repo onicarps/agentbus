@@ -230,9 +230,14 @@ def test_failed_publish_does_not_rollback_concurrent_verification(store, monkeyp
             return mutex.__enter__()
 
         def __exit__(self, *args):
+            if failed_begin.is_set() and threading.current_thread().name != reader_name[0]:
+                released_after_begin.set()
             return mutex.__exit__(*args)
 
     reader_name = [None]
+    failed_begin = threading.Event()
+    released_after_begin = threading.Event()
+    rollback_observations = []
     monkeypatch.setattr(store._source_lifetime, "mutex", ObservedMutex())
 
     def verify(event):
@@ -257,9 +262,18 @@ def test_failed_publish_does_not_rollback_concurrent_verification(store, monkeyp
 
     def fail_begin(connection, sql, *args, **kwargs):
         if sql == "BEGIN IMMEDIATE" and entered.is_set():
+            assert mutex._is_owned()
+            failed_begin.set()
             raise sqlite3.OperationalError("simulated transaction failure")
         return execute(connection, sql, *args, **kwargs)
 
+    rollback = _SourceConnection.rollback
+    def observe_rollback(connection):
+        if failed_begin.is_set():
+            rollback_observations.append((mutex._is_owned(), released_after_begin.is_set()))
+        return rollback(connection)
+
+    monkeypatch.setattr(_SourceConnection, "rollback", observe_rollback)
     monkeypatch.setattr(_SourceConnection, "execute", fail_begin)
     with ThreadPoolExecutor(max_workers=2) as pool:
         write = pool.submit(store.publish, topic="okf/handoff", producer_id="codex", schema_version="1.0",
@@ -276,6 +290,8 @@ def test_failed_publish_does_not_rollback_concurrent_verification(store, monkeyp
         assert read.result(timeout=5).reason == "legacy_unverified"
         with pytest.raises(sqlite3.OperationalError, match="transaction"):
             write.result(timeout=5)
+    assert failed_begin.is_set()
+    assert all(owned and not released for owned, released in rollback_observations)
 
 
 def test_concurrent_publish_and_verified_read_same_store(store):

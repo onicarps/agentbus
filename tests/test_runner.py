@@ -422,6 +422,13 @@ def test_legacy_candidate_live_read_oserror_keeps_pending_and_ticks(tmp_path, mo
     for event in events:
         _enqueue(tmp_path, event.event_id)
     cfg = load_runner_config(_write_runner_yaml(tmp_path / 'runner.yaml'))
+    from agentbus.runner.adapters.echo import EchoAdapter
+    original_start = EchoAdapter.start_turn
+    started = []
+    def start(self, wake, **kwargs):
+        started.append(wake.event_id)
+        return original_start(self, wake, **kwargs)
+    monkeypatch.setattr(EchoAdapter, 'start_turn', start)
     original_collect = loop.collect_pending
     original_read = EventStore.get_verified_event
     collected = []
@@ -444,6 +451,7 @@ def test_legacy_candidate_live_read_oserror_keeps_pending_and_ticks(tmp_path, mo
     monkeypatch.setattr(loop, 'tick_waits', lambda *args: ticks.append(True) or [])
     result = run_once(tmp_path, cfg)
     assert failed_ids == [events[0].event_id]
+    assert started == [events[1].event_id]
     assert [item['event_id'] for item in result] == [events[1].event_id]
     assert result[0]['status'] == 'processed'
     assert result[0]['ok'] is True
@@ -456,6 +464,7 @@ def test_legacy_candidate_live_read_oserror_keeps_pending_and_ticks(tmp_path, mo
     monkeypatch.setattr(EventStore, 'get_verified_event', original_read)
     result = run_once(tmp_path, cfg)
     assert [(item['event_id'], item['status']) for item in result] == [(events[0].event_id, 'processed')]
+    assert started == [events[1].event_id, events[0].event_id]
 
 
 @pytest.mark.parametrize('field', ['max_turns_per_chain', 'max_event_age_hours'])

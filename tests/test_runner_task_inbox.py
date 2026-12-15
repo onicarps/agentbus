@@ -2813,15 +2813,18 @@ def test_final_gate_rechecks_lease_after_final_sla_clear(monkeypatch):
     from types import SimpleNamespace
     event = SimpleNamespace(status='TIMEOUT_FAILED', sla_deadline=None, sla_cleared=False)
     monkeypatch.setattr(loop, '_verify_final_trust', lambda *a, **k: event)
-    monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: None)
-    checks = []
+    reconciled = []
+    def reconcile(*args, **kwargs):
+        reconciled.append(True)
+        return None
+    monkeypatch.setattr(loop, '_sla_expiry_result', reconcile)
     def check():
-        checks.append(1)
-        if len(checks) == 2:
+        if reconciled:
             raise loop._LeaseLostError('lost during final SLA check')
     with pytest.raises(loop._LeaseLostError, match='final SLA'):
         loop._final_start_gate(None, SimpleNamespace(source='resume'), '', deadline=None, cleared=False,
             retained=False, inbox=True, retained_wake_check=None, lease_check=check, lease_lost=None)
+    assert reconciled == [True]
 
 
 def test_restore_ack_skips_non_dict_wake_raw(tmp_path, monkeypatch):
