@@ -127,9 +127,9 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
         if not service.enabled:
             continue
         args = _parse_command(service.command)
-        is_runner = _command_matches(args, ["agentbus", "run"])
+        is_runner = _command_matches(args, ["agentbus", "run"], prefix=True)
         is_worker = any(
-            _command_matches(args, ["agentbus", "worker", command])
+            _command_matches(args, ["agentbus", "worker", command], prefix=True)
             for command in ("up", "once")
         )
         if not (is_runner or is_worker):
@@ -345,7 +345,7 @@ def _config_argument(argv: list[str]) -> str | None:
     return None
 
 
-def _command_matches(actual: list[str], expected: list[str]) -> bool:
+def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = False) -> bool:
     """Match executable and arguments after supported launcher prefixes."""
     def unwrap(argv: list[str]) -> list[str]:
         argv = list(argv)
@@ -358,7 +358,9 @@ def _command_matches(actual: list[str], expected: list[str]) -> bool:
         return argv
 
     actual, expected = unwrap(actual), unwrap(expected)
-    return bool(actual and expected and Path(actual[0]).name == Path(expected[0]).name and actual[1:] == expected[1:])
+    if not actual or not expected or Path(actual[0]).name != Path(expected[0]).name:
+        return False
+    return actual[1 : len(expected)] == expected[1:] if prefix else actual[1:] == expected[1:]
 
 
 def _service_match_score(
