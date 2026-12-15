@@ -22,6 +22,7 @@ def process_timeout(test):
         if os.environ.get("AGENTBUS_LOCK_TEST_CHILD") == test.__name__:
             return test(*args, **kwargs)
         env = os.environ.copy()
+        env.pop("PYTEST_ADDOPTS", None)
         env["AGENTBUS_LOCK_TEST_CHILD"] = test.__name__
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -321,6 +322,35 @@ def test_failed_publish_does_not_rollback_concurrent_verification(store, monkeyp
             write.result(timeout=5)
     assert failed_begin.is_set()
     assert all(owned and not released for owned, released in rollback_observations)
+
+
+@process_timeout
+def test_post_write_rollback_holds_source_mutex(store, monkeypatch):
+    from agentbus.source_connection import _SourceConnection
+
+    observations = []
+    original_rollback = _SourceConnection.rollback
+
+    def observe_rollback(connection):
+        observations.append(store._source_lifetime.mutex._is_owned())
+        return original_rollback(connection)
+
+    def fail_after_write(*args, **kwargs):
+        assert store._conn.in_transaction
+        assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 1
+        raise RuntimeError("post-write failure")
+
+    monkeypatch.setattr(_SourceConnection, "rollback", observe_rollback)
+    with monkeypatch.context() as context:
+        context.setattr(store, "_save_artifacts", fail_after_write)
+        with pytest.raises(RuntimeError, match="post-write failure"):
+            store.publish(topic="okf/handoff", producer_id="codex", schema_version="1.0",
+                          payload={"from": "codex", "to": "agy", "summary": "rolled back"}, skip_rbac=True)
+    assert observations and all(observations)
+    assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+    store.publish(topic="okf/handoff", producer_id="codex", schema_version="1.0",
+                  payload={"from": "codex", "to": "agy", "summary": "subsequent"}, skip_rbac=True)
+    assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 1
 
 
 @process_timeout

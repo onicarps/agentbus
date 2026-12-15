@@ -3063,6 +3063,13 @@ def test_resume_stale_receipt_free_binding_recovers_when_only_destination_runs(t
         route_pending(store._conn, a if start_at_bound else b, workspace=tmp_path)
         assert route_pending(store._conn, b, workspace=tmp_path) == 1
         assert _bindings(store, event.event_id) == [str(b)]
+        for path, expected in ((a, 0), (b, 1)):
+            with TaskInbox(path, workspace=tmp_path) as inbox:
+                receipts = inbox._conn.execute(
+                    "SELECT count(*) FROM task_inbox WHERE event_id=? AND recipient=?",
+                    (event.event_id, "codex"),
+                ).fetchone()[0]
+                assert receipts == expected
 
 
 def test_receipt_probe_finds_restore_completion_without_inbox_table(tmp_path):

@@ -64,7 +64,7 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
     with TaskInbox(path) as inbox:
         first = inbox.enqueue(1, "codex", {"immutable": "body"})
         claim = inbox.claim("codex", "worker")
-        inbox.enqueue(2, "codex", {})
+        second = inbox.enqueue(2, "codex", {})
         inbox._conn.execute("DROP INDEX IF EXISTS task_active")
         inbox._conn.execute("DROP INDEX IF EXISTS idx_task_audit_task_id")
         for operation in ("update", "delete"):
@@ -99,6 +99,7 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
                 (first, operation, '{"runner_id":"runner-a"}'),
             )
         for statement in ("UPDATE task_audit SET operation='control'",
+                          f"UPDATE task_audit SET task_id={second}",
                           "UPDATE task_audit SET actor='changed'",
                           "UPDATE task_audit SET detail_json='{\"runner_id\":\"runner-b\"}'",
                           "DELETE FROM task_audit"):

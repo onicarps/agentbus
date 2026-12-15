@@ -649,6 +649,13 @@ SELECT topic,producer_id,timestamp,schema_version,payload,'verified' FROM events
 	if dup {
 		t.Fatal("second unsigned publish was deduplicated")
 	}
+	if ev.EventID == id {
+		t.Fatalf("second unsigned event reused event id %d", id)
+	}
+	var summary string
+	if err := s.db.QueryRow("SELECT json_extract(payload, '$.summary') FROM events WHERE event_id=?", ev.EventID).Scan(&summary); err != nil || summary != "second unsigned" {
+		t.Fatalf("second unsigned event summary=%q err=%v", summary, err)
+	}
 	var status string
 	if err := s.db.QueryRow("SELECT verification_status FROM events WHERE event_id=?", ev.EventID).Scan(&status); err != nil || status != "legacy_unverified" {
 		t.Fatalf("second unsigned event status=%q err=%v", status, err)

@@ -365,7 +365,7 @@ def test_cutover_checks_shared_wake_against_each_runner_ledger(tmp_path):
     (state / 'one.done').write_text('42\n')
     args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy', '--dry-run']
     result = _runner().invoke(main, args)
-    assert result.exit_code != 0 and 'undrained wake event 42' in result.output
+    assert result.exit_code != 0 and 'undrained wake event 42' in result.stderr
     (state / 'two.done').write_text('42\n')
     result = _runner().invoke(main, args)
     assert result.exit_code == 0, result.output
