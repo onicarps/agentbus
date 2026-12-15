@@ -2385,6 +2385,9 @@ def test_resume_route_stays_pending_then_quarantines_after_bound(tmp_path):
             "SELECT state FROM inbox_outbox WHERE event_id=?", (event.event_id,)
         ).fetchone()[0] == "PENDING"
         assert route_pending(store._conn, inbox, workspace=tmp_path) == 0
+        assert store._conn.execute(
+            "SELECT state FROM inbox_outbox WHERE event_id=?", (event.event_id,)
+        ).fetchone()[0] == "PENDING"
         assert route_pending(store._conn, inbox, workspace=tmp_path) == 0
         assert store._conn.execute(
             "SELECT state FROM inbox_outbox WHERE event_id=?", (event.event_id,)
@@ -2459,6 +2462,9 @@ def test_corrupt_wait_file_uses_bounded_retry_not_invalid_id(tmp_path):
             "SELECT state FROM inbox_outbox WHERE event_id=?", (event.event_id,)
         ).fetchone()[0] == "PENDING"
         route_pending(store._conn, inbox, workspace=tmp_path)
+        assert store._conn.execute(
+            "SELECT state FROM inbox_outbox WHERE event_id=?", (event.event_id,)
+        ).fetchone()[0] == "PENDING"
         route_pending(store._conn, inbox, workspace=tmp_path)
         assert store._conn.execute(
             "SELECT state FROM inbox_outbox WHERE event_id=?", (event.event_id,)

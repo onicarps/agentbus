@@ -171,7 +171,11 @@ def test_cutover_retry_preserves_interrupted_watermark(tmp_path):
         inbox._conn.execute("CREATE TABLE task_cutovers (recipient TEXT, sender TEXT, source_event_id INTEGER, done_max INTEGER, timestamp TEXT)")
         inbox._conn.execute("CREATE TRIGGER reject_cutover BEFORE INSERT ON task_cutovers BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
     args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy"]
-    assert _runner().invoke(main, args).exit_code != 0
+    interrupted = _runner().invoke(main, args)
+    assert interrupted.exit_code != 0
+    assert "cutover watermark write failed" in interrupted.output
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT count(*) FROM task_cutovers").fetchone()[0] == 0
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         store.publish(topic="test", producer_id="agy", schema_version="1.0", payload={}, skip_rbac=True)
     with closing(sqlite3.connect(path)) as db:

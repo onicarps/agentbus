@@ -186,8 +186,10 @@ def test_pruned_delivered_receipt_runs_locally(tmp_path, monkeypatch):
         store._conn.commit()
     with EventStore(tmp_path, auto_prune=False) as check_store:
         assert check_store.get_event(event.event_id) is None
-    monkeypatch.setattr(loop, 'process_envelope', lambda *a, **k: {'status': 'processed', 'ok': True})
+    wakes = []
+    monkeypatch.setattr(loop, 'process_envelope', lambda workspace, cfg, wake, *a, **k: wakes.append(wake) or {'status': 'processed', 'ok': True})
     assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'processed'
+    assert [(w.event_id, w.from_agent, w.to, w.summary, w.identity_verified) for w in wakes] == [(event.event_id, 'agy', 'hermes', 'work', True)]
 
 
 def test_lost_lease_before_adapter_prevents_effect(tmp_path, monkeypatch):
@@ -270,9 +272,11 @@ def test_broker_pruned_delivered_receipt(tmp_path, monkeypatch, broker_start):
     cfg = config(ws, broker_socket=str(server.socket_path))
     cfg.producer_id = 'codex'
     cfg.accept_to = ['codex']
-    monkeypatch.setattr(loop, 'process_envelope', lambda *a, **k: {'status': 'processed', 'ok': True})
+    wakes = []
+    monkeypatch.setattr(loop, 'process_envelope', lambda workspace, cfg, wake, *a, **k: wakes.append(wake) or {'status': 'processed', 'ok': True})
     monkeypatch.setattr(loop, 'tick_waits', lambda *a: [])
     assert run_once(ws, cfg)[0]['status'] == 'processed'
+    assert [(w.event_id, w.from_agent, w.to, w.summary, w.identity_verified) for w in wakes] == [(event.event_id, 'codex', 'codex', 'work', True)]
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
@@ -1431,6 +1435,11 @@ def test_ack_spillover_defers_for_checkpoint_replay(tmp_path, monkeypatch, sourc
     assert list(tmp_path.rglob('turn.json'))
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'READY'
+    def acknowledgements():
+        with EventStore(tmp_path, auto_prune=False) as store:
+            return [e for e in store.poll('okf/handoff', since_id=event_id)['events']
+                    if e['causation_id'] == event_id and e['payload'].get('action', {}).get('type') == 'runner_ack']
+    assert acknowledgements() == []
     _make_task_available(tmp_path)
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.claim(cfg.producer_id, 'other:worker', runner_id='other') is None
@@ -1442,6 +1451,7 @@ def test_ack_spillover_defers_for_checkpoint_replay(tmp_path, monkeypatch, sourc
     res = run_once(tmp_path, cfg)
     assert res[0]['status'] == ('processed' if adapter_ok else 'quarantined')
     assert started == [event_id]
+    assert len(acknowledgements()) == 1
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == ('DONE' if adapter_ok else 'QUARANTINE')
 
@@ -1585,7 +1595,14 @@ def test_broker_completion_lost_reply_observes_done(tmp_path, monkeypatch, broke
 def test_sla_expires_during_final_lease_renewal(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
     event_id = setup_task(tmp_path)
-    deadline = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+    clock = [datetime.now(timezone.utc)]
+    deadline = (clock[0] + timedelta(seconds=1)).isoformat()
+    class ControlledDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+    monkeypatch.setattr(loop, 'datetime', ControlledDateTime)
+    monkeypatch.setattr('agentbus.store.datetime', ControlledDateTime)
     with EventStore(tmp_path, auto_prune=False) as store:
         store._conn.execute('UPDATE events SET sla_cleared=0, sla_deadline=? WHERE event_id=?', (deadline, event_id))
         store._conn.commit()
@@ -1595,7 +1612,7 @@ def test_sla_expires_during_final_lease_renewal(tmp_path, monkeypatch):
         result = renew()
         calls.append(call)
         if call == 2:
-            time.sleep(1.1)
+            clock[0] += timedelta(seconds=2)
         return result
     patch_main_thread_renew(monkeypatch, expire)
     result = run_once(tmp_path, config(tmp_path))

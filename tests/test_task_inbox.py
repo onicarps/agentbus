@@ -14,12 +14,12 @@ from agentbus.task_inbox import InboxConflict, TaskInbox
 def test_old_retry_deferral_does_not_exempt_later_expired_attempt(tmp_path, monkeypatch):
     with TaskInbox(tmp_path / "inbox.db") as inbox:
         task = inbox.enqueue(1, "codex", {})
-        first = inbox.claim("codex", "first", now_ms=100, lease_ms=10)
+        first = inbox.claim("codex", "first", now_ms=100, lease_ms=10, runner_id="runner")
         assert inbox.defer_retry(first, now_ms=101, delay_ms=0)
-        second = inbox.claim("codex", "second", now_ms=102, lease_ms=10)
+        second = inbox.claim("codex", "second", now_ms=102, lease_ms=10, runner_id="runner")
         assert inbox.requeue_expired(second, now_ms=113, actor="reaper")
         monkeypatch.setattr(inbox, "_source_expiry", lambda *_: (False, 2_440_587.5))
-        assert inbox.claim("codex", "third", now_ms=114, runner_id="runner") is None
+        assert inbox.claim("codex", "third", now_ms=114, runner_id="runner", reconcile_sla=True) is None
         assert inbox.task_details(task)["status"] == "CANCELLED"
 
 

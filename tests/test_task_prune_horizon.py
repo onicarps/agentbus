@@ -29,6 +29,10 @@ def test_snapshot_must_cover_both_live_watermarks(tmp_path):
     with closing(sqlite3.connect(snapshot / "inbox.db.bak")) as conn, conn:
         conn.execute("UPDATE task_prune_horizon SET cutoff_ms=200")
     _validate_prune_horizon(events, inbox, snapshot)
+    with closing(sqlite3.connect(snapshot / "events.db.bak")) as conn, conn:
+        conn.execute("UPDATE task_prune_horizon SET max_event_id=9")
+    with pytest.raises(ValueError, match="predates task prune horizon"):
+        _validate_prune_horizon(events, inbox, snapshot)
 
 
 def test_legacy_snapshots_rejected_only_after_pruning(tmp_path):
@@ -197,6 +201,8 @@ def test_cli_prune_dry_run_and_live(tmp_path):
             INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED');
         """)
         conn.execute("INSERT INTO inbox_outbox_destinations VALUES(1,'a',?)", (str(inbox),))
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(2,'b',?)", (str(inbox),))
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(2,'b',?)", (str(inbox),))
     with closing(sqlite3.connect(inbox)) as conn, conn:
         conn.executescript("""
             CREATE TABLE task_inbox(task_id INTEGER PRIMARY KEY,event_id INTEGER,recipient TEXT,status TEXT);
@@ -314,7 +320,6 @@ def test_prune_horizon_validation_rejects_corrupt_or_negative_inputs(tmp_path):
 @pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_prune_removes_destination_bindings_and_keeps_busy_wal_retryable(tmp_path, monkeypatch):
     import json
-    from pathlib import Path
     import agentbus.task_backup as backup
     from agentbus.task_inbox import TaskInbox
 
@@ -329,6 +334,7 @@ def test_prune_removes_destination_bindings_and_keeps_busy_wal_retryable(tmp_pat
         conn.execute("CREATE TABLE inbox_outbox_timeout_delivered(event_id INTEGER, recipient TEXT)")
         conn.execute("INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED')")
         conn.execute("INSERT INTO inbox_outbox_destinations VALUES(1,'a',?)", (str(inbox),))
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(2,'b',?)", (str(inbox),))
     with TaskInbox(inbox, workspace=tmp_path) as ti:
         tid = ti.enqueue(1, "a", {"ok": True})
         ti._conn.execute("UPDATE task_inbox SET status='DONE' WHERE task_id=?", (tid,))
@@ -337,16 +343,24 @@ def test_prune_removes_destination_bindings_and_keeps_busy_wal_retryable(tmp_pat
         ti._conn.commit()
     assert backup.prune_terminal_tasks(tmp_path, inbox, 20) == {"tasks": 1, "outbox": 1}
     with closing(sqlite3.connect(events)) as conn, conn:
-        assert conn.execute("SELECT count(*) FROM inbox_outbox_destinations").fetchone()[0] == 0
+        assert conn.execute("SELECT event_id, recipient FROM inbox_outbox_destinations").fetchall() == [(2, "b")]
 
     # Busy WAL during prune journal recovery preserves journal instead of marking corrupt
-    (Path(f"{events}-wal")).write_bytes(b"")
-    (state / "restore_journal.json").write_text(json.dumps({"operation": "prune", "inbox_path": str(inbox)}))
+    wal_conn = sqlite3.connect(events)
+    wal_conn.execute("PRAGMA journal_mode=WAL")
+    wal_conn.execute("CREATE TABLE wal_probe (value INTEGER)")
+    wal_conn.commit()
+    (state / "restore_journal.json").write_text(json.dumps({"operation": "prune", "inbox_path": str(inbox), "target_horizon": [1, 20, 0], "task_ids": [], "outbox_keys": []}))
+    original_checkpoint = backup._checkpoint_live_database
     monkeypatch.setattr(backup, "_checkpoint_live_database", lambda p: (_ for _ in ()).throw(ValueError("WAL checkpoint busy")))
     with pytest.raises(ValueError, match="busy"):
         backup.recover_interrupted_restore(tmp_path, inbox)
     assert (state / "restore_journal.json").exists()
     assert not (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists()
+    wal_conn.close()
+    monkeypatch.setattr(backup, "_checkpoint_live_database", original_checkpoint)
+    assert backup.recover_interrupted_restore(tmp_path, inbox)
+    assert not (state / "restore_journal.json").exists()
 
 
 @pytest.mark.parametrize('event_id,recipient,wait_id,expected', [(42, 'codex', 'wait1', 'fulfilled'),
@@ -512,6 +526,7 @@ def test_legacy_resume_audit_blocks_selection_and_recovery_horizon(tmp_path):
             INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED');
         """)
         conn.execute("INSERT INTO inbox_outbox_destinations VALUES(1,'a',?)", (str(inbox),))
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(2,'b',?)", (str(inbox),))
     with closing(sqlite3.connect(inbox)) as conn, conn:
         conn.executescript("""
             CREATE TABLE task_inbox(task_id INTEGER PRIMARY KEY,event_id INTEGER,recipient TEXT,status TEXT);

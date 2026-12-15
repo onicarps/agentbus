@@ -18,7 +18,7 @@ def _save_resume_wait(workspace: Path, recipient: str) -> str:
     # The router targets a RESUME only through a durable wait owned by the recipient.
     wait_id = f"wait-{recipient}"
     WaitStore(workspace).save(WaitRegistration(
-        wait_id=wait_id, runner_id=recipient, producer_id=recipient, chain_key="1",
+        wait_id=wait_id, runner_id=f"runner-{recipient}", producer_id=recipient, chain_key="1",
         origin_event_id=1, suspended_at="", timeout_at="", reason="", predicate=WaitPredicate(),
     ))
     return wait_id
@@ -141,6 +141,9 @@ def test_parity_oracle_routes_and_detects_damage(tmp_path: Path, signed_handoff)
             route_pending(store._conn, workspace=tmp_path, inbox_path=path, limit=100, high_water_mark=1000)
         with TaskInbox(path) as inbox:
             assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 600
+            assert {tuple(row) for row in inbox._conn.execute(
+                "SELECT recipient, target_runner FROM task_inbox WHERE kind='RESUME'"
+            )} == {("codex", "runner-codex"), ("pi", "runner-pi")}
             assert not inbox._conn.execute("SELECT 1 FROM sqlite_master WHERE name='task_shadow_mode'").fetchone()
             report = verify_inbox_shadow_parity(store._conn, inbox._conn)
             assert not any(vars(report).values())
@@ -179,6 +182,7 @@ def test_shadow_detects_missing_capture(tmp_path: Path) -> None:
         store._conn.execute("DELETE FROM inbox_outbox")
         store._conn.commit()
         with closing(sqlite3.connect(path)) as inbox:
+            assert inbox.execute("SELECT target_runner FROM task_inbox WHERE kind='RESUME'").fetchone()[0] == "runner-pi"
             assert verify_inbox_shadow_parity(store._conn, inbox).missing_capture == ((event_id, "codex"),)
     finally:
         store.close()

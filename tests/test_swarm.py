@@ -379,6 +379,14 @@ def test_inbox_exclusivity_resolves_relative_workspace_once(tmp_path: Path, monk
     _write_swarm(workspace, {'new': 'agentbus run --config .agentbus/new.yaml'})
     monkeypatch.chdir(tmp_path)
     load_swarm_config(Path('workspace'))
+    (ab / 'old.yaml').write_text(yaml.safe_dump({
+        'runner_id': 'old', 'producer_id': 'old', 'accept_to': ['codex'],
+        'intake': {'mode': 'wake_file'},
+    }))
+    _write_swarm(workspace, {'new': 'agentbus run --config .agentbus/new.yaml',
+                             'old': 'agentbus run --config .agentbus/old.yaml'})
+    with pytest.raises(ValueError, match='overlap.*codex'):
+        load_swarm_config(Path('workspace'))
 
 
 def test_command_matches_only_executable_and_supported_wrappers():
