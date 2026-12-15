@@ -272,6 +272,30 @@ def test_broker_reconciles_deferred_sla_for_another_runner(tmp_path, monkeypatch
         assert retry.claim.task_id == task
 
 
+def test_broker_expire_sla_breaches_restricts_inbox_event_id(tmp_path):
+    from agentbus.identity import IdentityError
+
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    peer = _peer(username)
+    try:
+        ev, _ = app.store.publish(
+            topic='okf/handoff', producer_id='codex', schema_version='1.0',
+            payload={'from': 'codex', 'to': 'codex', 'summary': 'sla'},
+            skip_rbac=True, skip_intercept=True,
+        )
+        with pytest.raises(IdentityError, match='task_recipient_not_authorized'):
+            app.handle(peer, 'expire_sla_breaches', {'inbox_event_id': ev.event_id})
+        app.inbox.enqueue(ev.event_id, 'codex', {'event_id': ev.event_id})
+        with pytest.raises(IdentityError, match='task_recipient_not_authorized'):
+            app.handle(peer, 'expire_sla_breaches', {'inbox_event_id': ev.event_id})
+        claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w1', 'runner_id': 'r1'})
+        assert claim is not None
+        assert app.handle(peer, 'expire_sla_breaches', {'inbox_event_id': ev.event_id}) == []
+    finally:
+        app.close()
+
+
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_broker_records_checkpoint_owner_and_unknown_outcome_quarantine(tmp_path):
     workspace, _, username = _workspace(tmp_path)
