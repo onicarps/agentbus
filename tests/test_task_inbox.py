@@ -1,3 +1,4 @@
+import json
 import multiprocessing
 import os
 import sqlite3
@@ -1164,3 +1165,61 @@ def test_non_object_payload_does_not_block_claims(tmp_path, payload):
         assert second is not None and second.task_id == ordinary
         assert inbox.claim("codex", "worker", runner_id="codex") is None
         assert inbox.task_details(gated)["status"] == "READY"
+
+
+def test_checkpoint_owner_pins_reclaimed_task_to_checkpoint_runner(tmp_path):
+    from dataclasses import replace
+
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        task = inbox.enqueue(1, "codex", {})
+        claim = inbox.claim("codex", "runner-a:1", now_ms=100, lease_ms=10, runner_id="runner-a")
+        assert not inbox.record_checkpoint_owner(replace(claim, fence=claim.fence + 1), runner_id="runner-a", now_ms=101)
+        assert inbox.task_details(task)["target_runner"] is None
+        assert inbox.record_checkpoint_owner(claim, runner_id="runner-a", now_ms=101)
+        assert inbox.task_details(task)["target_runner"] == "runner-a"
+        assert inbox.requeue_expired(claim, now_ms=111, actor="reaper")
+        assert inbox.claim("codex", "runner-b:1", now_ms=112, runner_id="runner-b") is None
+        assert inbox.claim("codex", "legacy", now_ms=112) is None
+        # An untargeted redelivery keeps the checkpoint owner instead of conflicting.
+        assert inbox.enqueue(1, "codex", {}) == task
+        resumed = inbox.claim("codex", "runner-a:2", now_ms=112, runner_id="runner-a")
+        assert resumed is not None and resumed.task_id == task
+        assert not inbox.record_checkpoint_owner(resumed, runner_id="runner-b", now_ms=113)
+        assert inbox.task_details(task)["target_runner"] == "runner-a"
+        audit = inbox._conn.execute(
+            "SELECT actor, detail_json FROM task_audit WHERE operation='checkpoint_owner'"
+        ).fetchall()
+    assert [(row["actor"], json.loads(row["detail_json"])) for row in audit] == [
+        ("runner-a:1", {"checkpointed": True, "fence": claim.fence, "runner_id": "runner-a"}),
+    ]
+
+
+def test_unknown_outcome_quarantine_requires_explicit_reconciliation(tmp_path):
+    now = int(time.time() * 1000)
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        unknown = inbox.enqueue(1, "codex", {})
+        ordinary = inbox.enqueue(2, "codex", {})
+        claims = {claim.task_id: claim for claim in (
+            inbox.claim("codex", "worker:1", now_ms=now, lease_ms=60_000),
+            inbox.claim("codex", "worker:2", now_ms=now, lease_ms=60_000),
+        )}
+        assert inbox.quarantine_claim(claims[unknown], actor="worker", reason="adapter outcome unknown",
+                                      unknown_outcome=True)
+        assert inbox.quarantine_claim(claims[ordinary], actor="worker", reason="invalid inbox event")
+        assert not inbox.redrive_quarantined(unknown, now_ms=now, actor="op", reason="retry")
+        assert inbox.task_details(unknown)["status"] == "QUARANTINE"
+        assert inbox.redrive_quarantined(ordinary, now_ms=now, actor="op", reason="retry")
+        assert inbox.task_details(ordinary)["status"] == "READY"
+        assert inbox.redrive_quarantined(unknown, now_ms=now, actor="op", reason="effects reconciled",
+                                         reconciled_unknown_outcome=True)
+        assert inbox.task_details(unknown)["status"] == "READY"
+        # A later ordinary quarantine of the reconciled task is redrivable again.
+        again = inbox.claim("codex", "worker:3", now_ms=now, lease_ms=60_000)
+        assert again is not None and again.task_id == unknown
+        assert inbox.quarantine_claim(again, actor="worker", reason="invalid inbox event")
+        assert inbox.redrive_quarantined(again.task_id, now_ms=now, actor="op", reason="retry")
+        audits = [json.loads(row[0]) for row in inbox._conn.execute(
+            "SELECT detail_json FROM task_audit WHERE task_id=? AND operation IN ('quarantine','redrive') "
+            "ORDER BY audit_id", (unknown,))]
+    assert audits[0]["adapter_outcome"] == "unknown"
+    assert audits[1] == {"reason": "effects reconciled", "reconciled_unknown_outcome": True}

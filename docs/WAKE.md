@@ -245,6 +245,16 @@ or its effects. This is **at-least-once delivery, not
 exactly-once execution**; implementations must make their effects idempotent.
 Do not run multiple independent consumers against one runner state/done ledger.
 
+Task-inbox runners sync an execution intent before the adapter starts. Once the
+turn checkpoint is durable, the runner binds the task to itself (`target_runner`)
+before removing that intent, so only that runner, which holds the checkpoint,
+can reclaim the task to finish its bookkeeping. An adapter outcome that could
+not be checkpointed is quarantined as unknown and keeps its execution intent and
+`outcome-unknown.json` evidence. Generic `task unstick` refuses such a task;
+after reconciling its effects, pass `--reconciled-unknown-outcome`. The runner
+keeps holding the task while the evidence remains, so remove the evidence only
+when replaying the turn is intended.
+
 File-mode await resumes use the same mailbox before snapshot replacement.
 Their idempotent mailbox commit precedes `intake_delivered` progress, without
 a pre-delivery marker that could swallow a failed write. Existing webhook

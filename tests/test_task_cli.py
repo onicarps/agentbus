@@ -662,3 +662,24 @@ def test_cutover_resolves_child_inbox_and_reports_invalid_runner_yaml(tmp_path, 
         "task", "cutover", "--recipient", "codex", "--sender", "agy", "--inbox", str(inbox_path), "--dry-run",
     ])
     assert ok.exit_code == 0, ok.output
+
+
+def test_task_cli_unstick_requires_reconciling_unknown_adapter_outcome(tmp_path):
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        task_id = inbox.enqueue(1, "worker", {})
+        claim = inbox.claim("worker", "owner", lease_ms=60_000)
+        assert inbox.quarantine_claim(claim, actor="owner", reason="adapter outcome unknown", unknown_outcome=True)
+    runner = _runner()
+    prefix = ["task", "--inbox", str(path), "unstick", str(task_id), "--reason", "retry", "--actor", "op"]
+    generic = runner.invoke(main, prefix)
+    assert generic.exit_code != 0
+    assert "--reconciled-unknown-outcome" in generic.stderr
+    with TaskInbox(path) as inbox:
+        assert inbox.task_details(task_id)["status"] == "QUARANTINE"
+    reconciled = runner.invoke(main, prefix + ["--reconciled-unknown-outcome"])
+    assert reconciled.exit_code == 0, reconciled.output
+    with TaskInbox(path) as inbox:
+        assert inbox.task_details(task_id)["status"] == "READY"
+        audit = inbox._conn.execute("SELECT detail_json FROM task_audit WHERE operation='redrive'").fetchone()
+        assert json.loads(audit["detail_json"]) == {"reason": "retry", "reconciled_unknown_outcome": True}

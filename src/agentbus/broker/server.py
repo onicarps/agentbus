@@ -301,12 +301,18 @@ class BrokerApplication:
                     "protocol_version": PROTOCOL_VERSION,
                     "request_id": "x" * 128,
                     "operation": "task_quarantine",
-                    "body": {**payload, "reason": "\x00" * 500},
+                    "body": {**payload, "reason": "\x00" * 500, "unknown_outcome": True},
                 })
                 encode_frame({
                     "protocol_version": PROTOCOL_VERSION,
                     "request_id": "x" * 128,
                     "operation": "task_defer_retry",
+                    "body": {**payload, "checkpoint_runner_id": "\x00" * 500},
+                })
+                encode_frame({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "request_id": "x" * 128,
+                    "operation": "task_record_checkpoint",
                     "body": {**payload, "checkpoint_runner_id": "\x00" * 500},
                 })
             except BrokerProtocolError as exc:
@@ -315,14 +321,19 @@ class BrokerApplication:
                     raise BrokerProtocolError("task_claim_frame_too_large") from exc
                 raise
             return payload
-        if operation in {"task_renew", "task_complete", "task_quarantine", "task_defer_retry"}:
+        if operation in {"task_renew", "task_complete", "task_quarantine", "task_defer_retry", "task_record_checkpoint"}:
             required = {"claim", "claim_token"}
             if operation == "task_renew":
                 required.add("lease_ms")
             if operation == "task_quarantine":
                 required.add("reason")
-            optional = {"checkpoint_runner_id"} if operation == "task_defer_retry" else set()
+            if operation == "task_record_checkpoint":
+                required.add("checkpoint_runner_id")
+            optional = ({"checkpoint_runner_id"} if operation == "task_defer_retry"
+                        else {"unknown_outcome"} if operation == "task_quarantine" else set())
             self._require_fields(body, required | optional, required)
+            if "unknown_outcome" in body and type(body["unknown_outcome"]) is not bool:
+                raise BrokerProtocolError("invalid_broker_operation_fields")
             try:
                 if not isinstance(body["claim"], dict) or not isinstance(body["claim_token"], str):
                     raise IdentityError("invalid_task_capability")
@@ -332,12 +343,15 @@ class BrokerApplication:
                 session = self._task_sessions.get(principal, "")
                 if operation == "task_renew":
                     return broker.renew(session, capability, lease_ms=body["lease_ms"])
+                if operation == "task_record_checkpoint":
+                    return broker.record_checkpoint_owner(session, capability, runner_id=body["checkpoint_runner_id"])
                 if operation == "task_defer_retry":
                     result = broker.defer_retry(session, capability, checkpoint_runner_id=body.get("checkpoint_runner_id"))
                 elif operation == "task_complete":
                     result = broker.complete(session, capability)
                 else:
-                    result = broker.quarantine(session, capability, reason=body["reason"])
+                    result = broker.quarantine(session, capability, reason=body["reason"],
+                                               unknown_outcome=body.get("unknown_outcome", False))
                 return result
             except (PermissionError, TypeError) as exc:
                 raise IdentityError("invalid_task_capability") from exc

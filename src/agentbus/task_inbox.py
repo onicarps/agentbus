@@ -786,7 +786,7 @@ class TaskInbox(_TaskInspection):
 
     def _checkpoint_retry(self, task_id: int, fence: int) -> bool:
         return bool(self._conn.execute(
-            "SELECT 1 FROM task_audit WHERE task_id=? AND operation='retry_deferred' "
+            "SELECT 1 FROM task_audit WHERE task_id=? AND operation IN ('retry_deferred','checkpoint_owner') "
             "AND json_extract(detail_json,'$.checkpointed')=1 LIMIT 1",
             (task_id,),
         ).fetchone())
@@ -1146,6 +1146,31 @@ class TaskInbox(_TaskInspection):
             return changed
         return self._write(operation)
 
+    def record_checkpoint_owner(self, claim: Claim, *, runner_id: str, now_ms: int | None = None) -> bool:
+        """Pin the held claim's task to the runner holding its durable checkpoint.
+
+        Checkpoints live in per-runner namespaces, so only that runner can
+        finish a checkpointed outcome without repeating the turn. Expired-claim
+        requeue keeps ``target_runner``, which keeps every later claim with it.
+        """
+        if claim.inbox_path != str(self.path):
+            return False
+        if not isinstance(runner_id, str) or not runner_id.strip() or len(runner_id) > 500:
+            raise ValueError("runner_id must be a non-empty string")
+        def operation() -> bool:
+            now = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
+            changed = self._conn.execute(
+                "UPDATE task_inbox SET target_runner=? WHERE task_id=? AND status='CLAIMED' "
+                "AND owner=? AND fence=? AND event_id=? AND recipient=? "
+                "AND (target_runner IS NULL OR target_runner=?)",
+                (runner_id, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, runner_id),
+            ).rowcount == 1
+            if changed:
+                self._audit(claim.task_id, now, claim.owner, "checkpoint_owner",
+                            {"fence": claim.fence, "runner_id": runner_id, "checkpointed": True})
+            return changed
+        return self._write(operation)
+
     def complete(self, claim: Claim, *, now_ms: int | None = None) -> bool:
         """Accept late completion until this fenced generation is revoked."""
         if claim.inbox_path != str(self.path):
@@ -1204,8 +1229,13 @@ class TaskInbox(_TaskInspection):
 
         return self._write(operation)
 
-    def quarantine_claim(self, claim: Claim, *, actor: str, reason: str) -> bool:
-        """Quarantine the holder's current fenced claim, with an audit record."""
+    def quarantine_claim(self, claim: Claim, *, actor: str, reason: str, unknown_outcome: bool = False) -> bool:
+        """Quarantine the holder's current fenced claim, with an audit record.
+
+        ``unknown_outcome`` records that the worker's effects may have happened
+        without a durable outcome; such a task is redriven only after explicit
+        reconciliation (see ``redrive_quarantined``).
+        """
         if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
             raise ValueError("actor and a bounded reason are required")
         if claim.inbox_path != str(self.path):
@@ -1219,7 +1249,10 @@ class TaskInbox(_TaskInspection):
                 (claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient),
             ).rowcount == 1
             if changed:
-                self._audit(claim.task_id, now, actor, "quarantine", {"fence": claim.fence, "reason": reason, "outcome": "unknown"})
+                detail = {"fence": claim.fence, "reason": reason, "outcome": "unknown"}
+                if unknown_outcome:
+                    detail["adapter_outcome"] = "unknown"
+                self._audit(claim.task_id, now, actor, "quarantine", detail)
             return changed
 
         return self._write(operation)
@@ -1256,9 +1289,14 @@ class TaskInbox(_TaskInspection):
         return self._write(operation)
 
     def redrive_quarantined(
-        self, task_id: int, *, now_ms: int, actor: str, reason: str
+        self, task_id: int, *, now_ms: int, actor: str, reason: str,
+        reconciled_unknown_outcome: bool = False,
     ) -> bool:
-        """Explicitly return a quarantined task to READY with an audit record."""
+        """Explicitly return a quarantined task to READY with an audit record.
+
+        A task last quarantined with an unknown worker outcome is refused unless
+        the caller asserts ``reconciled_unknown_outcome``.
+        """
         if not actor or not reason or len(reason) > 500:
             raise ValueError("actor and a bounded reason are required")
 
@@ -1278,6 +1316,13 @@ class TaskInbox(_TaskInspection):
                 # A generic retry is not an explicit completion/identity
                 # reconciliation, even when the numeric task ID matches.
                 return False
+            last_quarantine = self._conn.execute(
+                "SELECT json_extract(detail_json,'$.adapter_outcome') FROM task_audit "
+                "WHERE task_id=? AND operation='quarantine' ORDER BY audit_id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if last_quarantine is not None and last_quarantine[0] == "unknown" and not reconciled_unknown_outcome:
+                return False
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status='READY',available_ms=?,consecutive_crashes=0,consecutive_unknown=0 "
@@ -1288,7 +1333,9 @@ class TaskInbox(_TaskInspection):
                 == 1
             )
             if changed:
-                self._audit(task_id, now, actor, "redrive", {"reason": reason})
+                self._audit(task_id, now, actor, "redrive", {
+                    "reason": reason, **({"reconciled_unknown_outcome": True} if reconciled_unknown_outcome else {}),
+                })
             return changed
 
         return self._write(operation)

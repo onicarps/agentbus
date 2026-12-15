@@ -1614,8 +1614,13 @@ def task_show(ctx: click.Context, task_id: int, show_envelope: bool) -> None:
 @click.argument("task_id", type=click.IntRange(1, _SQLITE_INTEGER_MAX))
 @click.option("--reason", required=True)
 @click.option("--actor", required=True)
+@click.option("--reconciled-unknown-outcome", is_flag=True,
+              help="Confirm the effects of a turn whose outcome is unknown were reconciled. "
+                   "Required to redrive such a task; the runner still holds it while its "
+                   "execution-intent evidence remains.")
 @click.pass_context
-def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str) -> None:
+def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
+                 reconciled_unknown_outcome: bool) -> None:
     """Redrive a quarantined task with an audited operator reason."""
     import time
 
@@ -1641,11 +1646,17 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str) -> N
                     if row is None:
                         changed = False
                     else:
-                        changed = inbox.redrive_quarantined(task_id, now_ms=int(time.time() * 1000), actor=actor, reason=reason)
+                        changed = inbox.redrive_quarantined(
+                            task_id, now_ms=int(time.time() * 1000), actor=actor, reason=reason,
+                            reconciled_unknown_outcome=reconciled_unknown_outcome,
+                        )
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
     if not changed:
-        raise click.ClickException("task not found, not quarantined, or requires completion reconciliation")
+        raise click.ClickException(
+            "task not found, not quarantined, or requires completion reconciliation "
+            "(or --reconciled-unknown-outcome)"
+        )
     click.echo(json.dumps({"task_id": task_id, "status": "READY"}))
 
 

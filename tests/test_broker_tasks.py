@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import sys
 import threading
+import time
 
 import pytest
 
@@ -109,7 +110,8 @@ def test_runner_store_operations_over_socket(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
-@pytest.mark.parametrize('operation', ['task_complete', 'task_renew', 'task_quarantine', 'task_defer_retry'])
+@pytest.mark.parametrize('operation', ['task_complete', 'task_renew', 'task_quarantine', 'task_defer_retry',
+                                       'task_record_checkpoint'])
 def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
@@ -121,6 +123,8 @@ def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
         extra = {'reason': 'test'} if operation == 'task_quarantine' else {}
         if operation == 'task_renew':
             extra['lease_ms'] = 30000
+        if operation == 'task_record_checkpoint':
+            extra['checkpoint_runner_id'] = 'runner-a'
         before = app.inbox.list_tasks()
         with pytest.raises(Exception, match='invalid_task_capability'):
             app.handle(peer, operation, {**cap, **extra})
@@ -266,3 +270,26 @@ def test_broker_reconciles_deferred_sla_for_another_runner(tmp_path, monkeypatch
         monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (False, 2_440_587.5))
         retry = broker.claim(session, 'codex', 'runner-b:uuid', runner_id='runner-b', reconcile_sla=True)
         assert retry.claim.task_id == task
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_broker_records_checkpoint_owner_and_unknown_outcome_quarantine(tmp_path):
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    peer = _peer(username)
+    try:
+        task_id = app.inbox.enqueue(1, 'codex', {})
+        cap = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w', 'runner_id': 'runner-a'})
+        assert app.handle(peer, 'task_record_checkpoint', {**cap, 'checkpoint_runner_id': 'runner-a'}) is True
+        task = app.inbox.task_details(task_id)
+        assert task['status'] == 'CLAIMED' and task['target_runner'] == 'runner-a'
+        with pytest.raises(Exception, match='invalid_broker_operation_fields'):
+            app.handle(peer, 'task_record_checkpoint', cap)
+        with pytest.raises(Exception, match='invalid_broker_operation_fields'):
+            app.handle(peer, 'task_quarantine', {**cap, 'reason': 'unknown', 'unknown_outcome': 'yes'})
+        assert app.inbox.task_details(task_id)['status'] == 'CLAIMED'
+        assert app.handle(peer, 'task_quarantine', {**cap, 'reason': 'unknown', 'unknown_outcome': True})
+        assert not app.inbox.redrive_quarantined(task_id, now_ms=int(time.time() * 1000), actor='op', reason='retry')
+        assert app.inbox.task_details(task_id)['status'] == 'QUARANTINE'
+    finally:
+        app.close()

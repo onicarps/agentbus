@@ -1161,7 +1161,9 @@ def test_checkpoint_failure_after_adapter_quarantines(tmp_path, monkeypatch, fai
     assert 'adapter outcome unknown' in res[0]['reason']
     assert started == [event_id]
     assert not list(tmp_path.rglob('turn.json'))
-    assert not list(tmp_path.rglob('outcome-unknown.json'))
+    # The unknown outcome keeps its replay block after quarantine.
+    assert len(list(tmp_path.rglob('outcome-unknown.json'))) == 1
+    assert len(_intent_files(tmp_path)) == 1
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
     _make_task_available(tmp_path)
@@ -1244,7 +1246,7 @@ def test_unknown_outcome_survives_unreachable_broker_quarantine(tmp_path, monkey
             raise OSError('fsync failed') if failure == 'oserror' else BrokerTransportError('broker_unavailable')
         return orig_write(path, data)
 
-    def unreachable(self, capability, *, reason):
+    def unreachable(self, capability, *, reason, unknown_outcome=False):
         raise BrokerTransportError('broker_unavailable')
 
     monkeypatch.setattr(loop, 'write_synced_json', fail_checkpoint)
@@ -1275,7 +1277,10 @@ def test_unknown_outcome_survives_unreachable_broker_quarantine(tmp_path, monkey
     assert res[0]['reason'] == 'adapter outcome unknown: checkpoint not durable'
     assert started == [event.event_id]
     assert app.inbox.list_tasks()[0]['status'] == 'QUARANTINE'
-    assert not list(ws.rglob('outcome-unknown.json'))
+    assert len(list(ws.rglob('outcome-unknown.json'))) == 1
+    task_id = app.inbox.list_tasks()[0]['task_id']
+    assert not app.inbox.redrive_quarantined(task_id, now_ms=int(time.time() * 1000), actor='op', reason='retry')
+    assert app.inbox.list_tasks()[0]['status'] == 'QUARANTINE'
 
 @pytest.mark.parametrize('failure', [
     TimeoutError('inbox write contention deadline exceeded'),
@@ -1501,7 +1506,9 @@ def test_unknown_outcome_marker_quarantines_successor_runner(tmp_path, monkeypat
     assert started == [event_id]
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
-    assert not list(tmp_path.rglob('outcome-unknown.json'))
+        task_id = inbox.list_tasks()[0]['task_id']
+        assert not inbox.redrive_quarantined(task_id, now_ms=int(time.time() * 1000), actor='op', reason='retry')
+    assert len(list(tmp_path.rglob('outcome-unknown.json'))) == 1
 
 def test_deliver_resume_intake_binds_unbound_pending_row(tmp_path):
     from agentbus.identity import bootstrap_workspace_identity, enroll_identity
@@ -1724,7 +1731,11 @@ def test_execution_intent_quarantines_across_runs_dirs(tmp_path, monkeypatch):
     assert result[0]['status'] == 'quarantined'
     assert result[0]['reason'] == 'adapter outcome unknown: checkpoint not durable'
     assert not started
-    assert not marker.exists()
+    assert marker.exists()
+    with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+        task_id = inbox.list_tasks()[0]['task_id']
+        assert not inbox.redrive_quarantined(task_id, now_ms=int(time.time() * 1000), actor='op', reason='retry')
+        assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
 
 
 def test_execution_intent_survives_crash_after_adapter_across_runs_dirs(tmp_path, monkeypatch):
@@ -2042,3 +2053,240 @@ def test_clear_execution_intent_syncs_parent_only_after_unlink(tmp_path, monkeyp
     present.write_text('{}')
     assert loop._clear_execution_intent(present) is True
     assert not present.exists() and synced == [present.parent]
+
+
+def _expire_and_requeue(ws, cfg, inbox=None):
+    """Lapse the held claim and requeue it as a reaper would (target unchanged)."""
+    def requeue(inbox):
+        now_ms = int(time.time() * 1000)
+        inbox._conn.execute('UPDATE task_inbox SET lease_until_ms=?', (now_ms - 1,))
+        inbox._conn.commit()
+        expired = inbox.list_expired(now_ms=now_ms)
+        assert inbox.requeue_expired(expired[0], now_ms=now_ms, actor='reaper')
+        inbox._conn.execute('UPDATE task_inbox SET available_ms=0')
+        inbox._conn.commit()
+        assert inbox.list_tasks()[0]['status'] == 'READY'
+
+    if inbox is not None:
+        return requeue(inbox)
+    with TaskInbox(ws / cfg.intake.inbox_path, workspace=ws) as opened:
+        requeue(opened)
+
+
+def _crash_after_intent_removal(monkeypatch):
+    original = loop._clear_execution_intent
+
+    def crash(intent, *args, **kwargs):
+        original(intent, *args, **kwargs)
+        raise SystemExit('simulated process death')
+
+    monkeypatch.setattr(loop, '_clear_execution_intent', crash)
+    return original
+
+
+
+def test_checkpoint_owner_survives_crash_between_intent_removal_and_finalize(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    original_clear = _crash_after_intent_removal(monkeypatch)
+    with pytest.raises(SystemExit, match='simulated process death'):
+        run_once(tmp_path, cfg)
+    assert started == [event_id]
+    assert _intent_files(tmp_path) == []
+    assert len(list(tmp_path.rglob('turn.json'))) == 1
+    _expire_and_requeue(tmp_path, cfg)
+
+    monkeypatch.setattr(loop, '_clear_execution_intent', original_clear)
+    successor = config(tmp_path)
+    successor.runner_id = 'test-runner-2'
+    successor.runs_dir = '.agentbus/other-runs'
+    # The successor has neither the checkpoint nor the removed intent; it
+    # must not be able to claim the task and repeat the adapter turn.
+    assert run_once(tmp_path, successor) == []
+    assert started == [event_id]
+    with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        task = inbox.task_details(inbox.list_tasks()[0]['task_id'])
+        assert task['status'] == 'READY'
+        assert task['target_runner'] == cfg.runner_id
+
+    res = run_once(tmp_path, cfg)
+    assert res[0]['status'] == 'processed' and res[0]['ok']
+    assert started == [event_id]
+    with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        acks = store._conn.execute('SELECT count(*) FROM events WHERE causation_id=?', (event_id,)).fetchone()[0]
+    assert acks == 1
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_broker_checkpoint_owner_survives_crash_between_intent_removal_and_finalize(
+        tmp_path, monkeypatch, broker_start):
+    from agentbus.identity import _active_key, load_trust_state
+
+    ws, key, _ = _workspace(tmp_path)
+    key_id = _active_key(load_trust_state(ws), 'codex')['key_id']
+    default_key = ws / '.agentbus' / 'identity' / 'private' / f'{key_id}.pem'
+    default_key.parent.mkdir(parents=True, exist_ok=True)
+    default_key.write_bytes(key.read_bytes())
+    default_key.chmod(0o600)
+    with EventStore(ws) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                 payload={'from': 'codex', 'to': 'codex', 'summary': 'signed work'},
+                                 skip_rbac=True, signing_key_path=key)
+    with TaskInbox(ws / '.agentbus/task_inbox.db', workspace=ws) as inbox:
+        inbox.enqueue(event.event_id, 'codex', event.to_dict())
+    app = BrokerApplication(ws, inbox_path=ws / '.agentbus/task_inbox.db')
+    sockdir = tmp_path / 'socket'
+    sockdir.mkdir(mode=0o700)
+    server = BrokerServer(sockdir / 's', app)
+    broker_start(server)
+
+    def runner_config(runner_id, runs_dir=None):
+        cfg = config(ws, broker_socket=str(server.socket_path))
+        cfg.producer_id = 'codex'
+        cfg.accept_to = ['codex']
+        cfg.runner_id = runner_id
+        if runs_dir:
+            cfg.runs_dir = runs_dir
+        return cfg
+
+    cfg = runner_config('test-runner-1')
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    original_clear = _crash_after_intent_removal(monkeypatch)
+    with pytest.raises(SystemExit, match='simulated process death'):
+        run_once(ws, cfg)
+    assert started == [event.event_id]
+    assert _intent_files(ws) == []
+    assert app.inbox.task_details(app.inbox.list_tasks()[0]['task_id'])['target_runner'] == cfg.runner_id
+    _expire_and_requeue(ws, cfg, inbox=app.inbox)
+
+    monkeypatch.setattr(loop, '_clear_execution_intent', original_clear)
+    assert run_once(ws, runner_config('test-runner-2', '.agentbus/other-runs')) == []
+    assert started == [event.event_id]
+    res = run_once(ws, cfg)
+    assert res[0]['status'] == 'processed' and res[0]['ok']
+    assert started == [event.event_id]
+    assert app.inbox.list_tasks()[0]['status'] == 'DONE'
+
+
+def test_lease_loss_halt_keeps_successor_execution_intent(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    lost = []
+    original = loop.process_envelope
+
+    def capture(*args, **kwargs):
+        lost.append(kwargs['lease_lost'])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(loop, 'process_envelope', capture)
+    successor = {'event_id': event_id, 'recipient': cfg.producer_id,
+                 'owner': 'test-runner-2:successor-claim', 'fence': 99}
+    written = []
+
+    def successor_takes_over():
+        # The lease lapsed; a successor reclaimed the task and synced its own
+        # intent at the shared per-event path before this runner noticed.
+        [path] = _intent_files(tmp_path)
+        written.append(json.loads(path.read_text()))
+        path.write_text(json.dumps(successor))
+        lost[0].set()
+
+    _hook_intent_sync(monkeypatch, successor_takes_over)
+    with pytest.raises(RuntimeError, match='lease renewal lost'):
+        run_once(tmp_path, cfg)
+    assert started == []
+    [mine] = written
+    assert mine['owner'].startswith(f'{cfg.runner_id}:') and type(mine['fence']) is int
+    assert [json.loads(path.read_text()) for path in _intent_files(tmp_path)] == [successor]
+
+
+def test_clear_execution_intent_expected_body_only_removes_matching_intent(tmp_path, monkeypatch):
+    synced = []
+    monkeypatch.setattr(loop, 'sync_directory', synced.append)
+    intent = tmp_path / 'intents' / 'intent.json'
+    intent.parent.mkdir()
+    mine = {'event_id': 1, 'recipient': 'hermes', 'owner': 'runner:a', 'fence': 1}
+    intent.write_text(json.dumps({**mine, 'owner': 'runner:b', 'fence': 2}))
+    assert loop._clear_execution_intent(intent, expected=mine) is False
+    intent.write_text('{not json')
+    assert loop._clear_execution_intent(intent, expected=mine) is False
+    assert intent.exists() and synced == []
+    assert loop._clear_execution_intent(tmp_path / 'intents' / 'absent.json', expected=mine) is False
+    intent.write_text(json.dumps(mine))
+    assert loop._clear_execution_intent(intent, expected=mine) is True
+    assert not intent.exists() and synced == [intent.parent]
+
+
+def test_unknown_outcome_quarantine_keeps_evidence_and_blocks_generic_redrive(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    orig_write = loop.write_synced_json
+
+    def fail_checkpoint(path, data):
+        if Path(path).name == 'turn.json':
+            raise OSError('fsync failed')
+        return orig_write(path, data)
+
+    monkeypatch.setattr(loop, 'write_synced_json', fail_checkpoint)
+    cfg = config(tmp_path)
+    res = run_once(tmp_path, cfg)
+    assert res[0]['status'] == 'quarantined'
+    assert res[0]['reason'].startswith(loop._UNKNOWN_OUTCOME_REASON)
+    assert started == [event_id]
+    assert len(_intent_files(tmp_path)) == 1
+    assert len(list(tmp_path.rglob('outcome-unknown.json'))) == 1
+    with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        task_id = inbox.list_tasks()[0]['task_id']
+        assert not inbox.redrive_quarantined(task_id, now_ms=int(time.time() * 1000), actor='op', reason='retry')
+        assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
+        assert inbox.redrive_quarantined(task_id, now_ms=int(time.time() * 1000), actor='op',
+                                         reason='effects reconciled', reconciled_unknown_outcome=True)
+    monkeypatch.setattr(loop, 'write_synced_json', orig_write)
+    _make_task_available(tmp_path)
+    # Reconciling the queue alone does not erase the runner's evidence: the
+    # task is held again instead of repeating the adapter turn.
+    res = run_once(tmp_path, cfg)
+    assert res[0]['status'] == 'quarantined'
+    assert res[0]['reason'] == loop._UNKNOWN_OUTCOME_REASON
+    assert started == [event_id]
+    assert len(_intent_files(tmp_path)) == 1
+    assert len(list(tmp_path.rglob('outcome-unknown.json'))) == 1
+
+
+def test_pre_execution_quarantine_clears_own_intent_and_stays_redrivable(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    orig_write = loop.write_synced_json
+
+    def reject():
+        raise ValueError('intent sync rejected')
+
+    _hook_intent_sync(monkeypatch, reject)
+    res = run_once(tmp_path, cfg)
+    assert res[0]['status'] == 'quarantined' and res[0]['reason'] == 'intent sync rejected'
+    assert started == []
+    assert _intent_files(tmp_path) == []
+    assert not list(tmp_path.rglob('outcome-unknown.json'))
+    with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        task_id = inbox.list_tasks()[0]['task_id']
+        assert inbox.redrive_quarantined(task_id, now_ms=int(time.time() * 1000), actor='op', reason='retry')
+    monkeypatch.setattr(loop, 'write_synced_json', orig_write)
+    _make_task_available(tmp_path)
+    res = run_once(tmp_path, cfg)
+    assert res[0]['status'] == 'processed' and res[0]['ok']
+    assert started == [event_id]

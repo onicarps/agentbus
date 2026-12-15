@@ -481,12 +481,25 @@ class _LegacyLiveReadError(RuntimeError):
     """A legacy candidate could not be rechecked before execution."""
 
 
-def _clear_execution_intent(intent: Path) -> bool:
+def _clear_execution_intent(intent: Path, *, expected: dict[str, Any] | None = None) -> bool:
     """Durably remove an execution intent; report whether one was removed.
 
     Only a removal needs a directory sync. The intent directory may never have
     been created, e.g. when a turn is checkpointed without starting the adapter.
+    With ``expected``, only an intent whose body still equals it is removed:
+    intents are keyed per event, not per claim, so a successor that reclaimed
+    the task may have replaced this claim's intent with its own evidence.
     """
+    if expected is not None:
+        try:
+            current = json.loads(intent.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, UnicodeError):
+            log.warning("unreadable execution intent retained: %s", intent)
+            return False
+        if current != expected:
+            return False
     try:
         intent.unlink()
     except FileNotFoundError:
@@ -569,11 +582,16 @@ def process_envelope(
     phase: dict[str, bool] | None = None,
     retained_wake_check: Callable[[], WakeEnvelope] | None = None,
     execution_intent: Path | None = None,
+    execution_intent_owner: dict[str, Any] | None = None,
+    record_checkpoint_owner: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run one wake; record reached lifecycle phases in ``phase`` if given.
 
     ``adapter_started`` means the adapter may have produced effects;
     ``checkpointed`` means a durable turn.json holds the adapter outcome.
+    ``execution_intent_owner`` identifies this claim inside the intent body;
+    ``record_checkpoint_owner`` durably binds the task to this runner's
+    checkpoint and must succeed before the intent can be removed.
     """
     if phase is None:
         phase = {}
@@ -770,8 +788,9 @@ def process_envelope(
                     return sla_result
             if lease_lost is not None and lease_lost.is_set():
                 raise _LeaseLostError("inbox lease lost before adapter execution")
+            intent_body = {"event_id": wake.event_id, "recipient": cfg.producer_id, **(execution_intent_owner or {})}
             if execution_intent is not None:
-                write_synced_json(execution_intent, {"event_id": wake.event_id, "recipient": cfg.producer_id})
+                write_synced_json(execution_intent, intent_body)
             # The live read and the intent sync can outlast the lease, the SLA
             # deadline or the retained wake's trust, so ownership is renewed only
             # here, at the last point before the adapter can produce effects. A
@@ -786,13 +805,13 @@ def process_envelope(
             except BaseException:
                 if execution_intent is not None:
                     try:
-                        _clear_execution_intent(execution_intent)
+                        _clear_execution_intent(execution_intent, expected=intent_body)
                     except OSError:
                         log.exception("could not clear unused execution intent event_id=%s", wake.event_id)
                 raise
             if halted is not None:
                 if execution_intent is not None:
-                    _clear_execution_intent(execution_intent)
+                    _clear_execution_intent(execution_intent, expected=intent_body)
                 return halted
             phase["adapter_started"] = True
             try:
@@ -851,7 +870,14 @@ def process_envelope(
         "result": asdict(result), "scan_from_event_id": scan_from_event_id,
     })
     phase["checkpointed"] = True
+    # The checkpoint is visible only in this runner's namespace. Bind the task
+    # to it before the shared intent goes, or a successor that reclaims the
+    # task could find neither and repeat the turn.
+    if record_checkpoint_owner is not None:
+        record_checkpoint_owner()
     if execution_intent is not None:
+        # Unconditional: an intent left by an earlier claim that crashed after
+        # checkpointing is superseded by the durable checkpoint.
         _clear_execution_intent(execution_intent)
     reply_to = wake.from_agent or "agy"
     if not reply_to or reply_to == cfg.producer_id:
@@ -1300,6 +1326,8 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         retry = False
         phase: dict[str, bool] = {}
         checkpoint: Path | None = None
+        intent: Path | None = None
+        intent_owner = {"owner": details["owner"], "fence": details["fence"]}
 
         def defer_or_hold(exc: BaseException) -> tuple[bool, str | None]:
             # Retry only when no adapter effect can be lost: before the
@@ -1416,10 +1444,20 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             intent = root / ".agentbus" / "execution-intents" / f"{intent_key}.json"
             if not checkpoint.is_file() and (intent.exists() or _unknown_outcome_markers(checkpoint)):
                 raise ValueError(_UNKNOWN_OUTCOME_REASON)
+
+            def record_checkpoint_owner() -> None:
+                owned = (broker.task_record_checkpoint(claim, runner_id=cfg.runner_id) if broker
+                         else inbox.record_checkpoint_owner(claim, runner_id=cfg.runner_id))
+                if not owned:
+                    lost.set()
+                    raise _LeaseLostError("inbox checkpoint ownership fence rejected")
+
             result = process_envelope(root, cfg, wake, store=store, budget=budget,
                                       done_path=Path(), done=set(), resume_only=checkpoint.is_file(),
                                       lease_lost=lost, lease_check=check_lease, phase=phase,
-                                      retained_wake_check=retained_wake_check, execution_intent=intent)
+                                      retained_wake_check=retained_wake_check, execution_intent=intent,
+                                      execution_intent_owner=intent_owner,
+                                      record_checkpoint_owner=record_checkpoint_owner)
             if result.get("status") == "sla_pending":
                 retry = True
         except _LeaseLostError:
@@ -1489,13 +1527,20 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 raise _LeaseLostError("inbox retry fence rejected")
             return [{"event_id": details["event_id"], "status": "retry_deferred"}]
         reason = (error or f"runner outcome: {result.get('status')}")[:500]
-        ok = (broker.task_quarantine(claim, reason=reason) if broker
-              else inbox.quarantine_claim(claim, actor=owner, reason=reason))
+        # The intent and outcome markers are the replay block for an unknown
+        # outcome; they stay until an operator reconciles the effects.
+        unknown = (bool(phase.get("adapter_started") and not phase.get("checkpointed"))
+                   or reason.startswith(_UNKNOWN_OUTCOME_REASON))
+        ok = (broker.task_quarantine(claim, reason=reason, unknown_outcome=unknown) if broker
+              else inbox.quarantine_claim(claim, actor=owner, reason=reason, unknown_outcome=unknown))
         if not ok:
             raise RuntimeError("inbox quarantine fence rejected")
-        _clear_unknown_outcome(checkpoint)
-        if "intent" in locals():
-            _clear_execution_intent(intent)
+        if not unknown:
+            _clear_unknown_outcome(checkpoint)
+            if intent is not None:
+                _clear_execution_intent(intent, expected={
+                    "event_id": details["event_id"], "recipient": cfg.producer_id, **intent_owner,
+                })
         return [{"event_id": details["event_id"], "status": "quarantined", "reason": reason}]
     finally:
         if inbox:

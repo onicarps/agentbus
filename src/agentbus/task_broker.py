@@ -138,14 +138,19 @@ class TaskBroker:
         self._remove_claim(capability.claim_token)
         return result
 
+    def record_checkpoint_owner(self, session: str, capability: BrokerClaim, *, runner_id: str) -> bool:
+        # The claim stays held: the runner still has to complete or defer it.
+        claim = self._authorize(session, capability)
+        return self._inbox.record_checkpoint_owner(claim, runner_id=runner_id)
+
     def complete(self, session: str, capability: BrokerClaim) -> bool:
         claim = self._authorize(session, capability)
         result = self._inbox.complete(claim)
         self._remove_claim(capability.claim_token)
         return result
 
-    def quarantine(self, session: str, capability: BrokerClaim, *, reason: str) -> bool:
+    def quarantine(self, session: str, capability: BrokerClaim, *, reason: str, unknown_outcome: bool = False) -> bool:
         claim = self._authorize(session, capability)
-        result = self._inbox.quarantine_claim(claim, actor=claim.owner, reason=reason)
+        result = self._inbox.quarantine_claim(claim, actor=claim.owner, reason=reason, unknown_outcome=unknown_outcome)
         self._remove_claim(capability.claim_token)
         return result

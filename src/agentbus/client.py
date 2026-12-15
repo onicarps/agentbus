@@ -161,11 +161,16 @@ class BrokerTransport:
     def task_defer_retry(self, capability: dict, *, checkpoint_runner_id: str | None = None) -> bool:
         return self.request("task_defer_retry", {**capability, "checkpoint_runner_id": checkpoint_runner_id})
 
+    def task_record_checkpoint(self, capability: dict, *, runner_id: str) -> bool:
+        return self.request("task_record_checkpoint", {**capability, "checkpoint_runner_id": runner_id})
+
     def task_complete(self, capability: dict) -> bool:
         return self.request("task_complete", capability)
 
-    def task_quarantine(self, capability: dict, *, reason: str) -> bool:
-        return self.request("task_quarantine", {**capability, "reason": reason})
+    def task_quarantine(self, capability: dict, *, reason: str, unknown_outcome: bool = False) -> bool:
+        # Omitted unless set, so ordinary quarantine frames stay unchanged.
+        return self.request("task_quarantine", {**capability, "reason": reason,
+                                                **({"unknown_outcome": True} if unknown_outcome else {})})
 
     def task_list(self, *, recipient: str | None = None, status: str | None = None, after_id: int = 0, limit: int = 100) -> list[dict]:
         body = {"status": status, "after_id": after_id, "limit": limit}
