@@ -279,7 +279,9 @@ def test_cutover_dry_run_rejects_symlinked_events(tmp_path):
     source = tmp_path / '.agentbus' / 'events.db'
     target = source.with_name('other.db')
     source.rename(target)
-    source.symlink_to(target)
+    from test_runner_task_inbox import _symlink_or_skip
+
+    _symlink_or_skip(source, str(target))
     result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover',
                                     '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
     assert result.exit_code != 0

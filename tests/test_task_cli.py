@@ -726,7 +726,7 @@ def test_capture_status_reads_one_snapshot(tmp_path, monkeypatch):
             if sql != "BEGIN DEFERRED":
                 continue
             for end in range(begin + 1, len(statements)):
-                if statements[end] == "ROLLBACK":
+                if statements[end] in {"COMMIT", "ROLLBACK"}:
                     snapshot = statements[begin + 1:end]
                     if any("min(event_id)" in s for s in snapshot) and any(
                         "GROUP BY recipient" in s for s in snapshot

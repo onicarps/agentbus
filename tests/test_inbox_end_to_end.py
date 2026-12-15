@@ -1,3 +1,4 @@
+import inspect
 import json
 import sys
 import threading
@@ -21,13 +22,14 @@ pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='broker peer cre
 @pytest.mark.parametrize('broker', [False, True], ids=['direct', 'broker'])
 def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
     workspace, key, _ = _workspace(tmp_path)
-    cli = CliRunner()
+    options = {"mix_stderr": False} if "mix_stderr" in inspect.signature(CliRunner).parameters else {}
+    cli = CliRunner(**options)
     task = ['task', '--workspace', str(workspace)]
 
     def invoke(args):
         result = cli.invoke(main, args)
         assert result.exit_code == 0, (result.output, result.exception)
-        return json.loads(result.output)
+        return json.loads(result.stdout)
 
     with closing(EventStore(workspace, auto_prune=False)) as store:
         store.publish(topic='test', producer_id='agy', schema_version='1.0', payload={}, skip_rbac=True)
@@ -40,6 +42,8 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
     assert invoke(task + ['route', '--once'])['routed'] == 1
     server = thread = None
     renewed = threading.Event()
+    turn_started = threading.Event()
+    audit_before_turn = []
     handled = []
     intake = {'mode': 'task_inbox', 'inbox_path': '.agentbus/task_inbox.db', 'lease_ms': 60000, 'renew_interval_ms': 30}
     if broker:
@@ -56,7 +60,7 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
         def record_handle(peer, operation, body):
             result = handle(peer, operation, body)
             handled.append((operation, result))
-            if operation == 'task_renew' and result:
+            if operation == 'task_renew' and result and turn_started.is_set():
                 renewed.set()
             return result
 
@@ -77,13 +81,16 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
 
             def record_renew(*args, **kwargs):
                 result = renew(*args, **kwargs)
-                if result:
+                if result and turn_started.is_set():
                     renewed.set()
                 return result
 
             monkeypatch.setattr(TaskInbox, 'renew', record_renew)
 
         def slow(*args, **kwargs):
+            with closing(TaskInbox(workspace / '.agentbus/task_inbox.db', workspace=workspace)) as inbox:
+                audit_before_turn.append(inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='renew'").fetchone()[0])
+            turn_started.set()
             assert renewed.wait(5), 'successful renewal did not occur before deadline'
             return original(*args, **kwargs)
 
@@ -101,7 +108,7 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
             thread.join()
     with closing(TaskInbox(workspace / '.agentbus/task_inbox.db', workspace=workspace)) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'DONE'
-        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='renew'").fetchone()[0] > 0
+        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='renew'").fetchone()[0] > audit_before_turn[0]
     with closing(EventStore(workspace, auto_prune=False)) as store:
         events = store.poll('okf/handoff', since_id=event.event_id)['events']
         assert any(e['causation_id'] == event.event_id and 'RUNNER_ACK' in e['payload']['summary'] for e in events)
@@ -109,7 +116,7 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
     assert status['installed'] and status['routes'] == [['codex', 'codex']]
     assert status['pinned_event_id'] is None
     doctor = cli.invoke(main, ['doctor', '--workspace', str(workspace), '--json'])
-    report = json.loads(doctor.output)
+    report = json.loads(doctor.stdout)
     inbox_check = next(check for check in report['checks'] if check['name'] == 'task_inbox')
     assert inbox_check['status'] == 'OK'
     assert inbox_check['details']['capture'] and inbox_check['details']['inbox']
