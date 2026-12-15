@@ -485,8 +485,16 @@ def test_cutover_preserves_prior_route_evidence(tmp_path, dry_run):
     base = ['task', '--workspace', str(tmp_path), 'cutover', '--sender', 'agy']
     first = _runner().invoke(main, [*base, '--recipient', 'codex', '--done-file', str(done)])
     assert first.exit_code == 0, first.output
+    import sqlite3
+    inbox = tmp_path / '.agentbus' / 'task_inbox.db'
+    with sqlite3.connect(inbox) as db:
+        original = db.execute("SELECT * FROM task_cutovers WHERE recipient='codex'").fetchall()
     second = _runner().invoke(main, [*base, '--recipient', 'factory'] + (['--dry-run'] if dry_run else []))
     assert second.exit_code == 0, second.output
+    with sqlite3.connect(inbox) as db:
+        assert db.execute("SELECT * FROM task_cutovers WHERE recipient='codex'").fetchall() == original
+        if dry_run:
+            assert not db.execute("SELECT * FROM task_cutovers WHERE recipient='factory'").fetchall()
 
 
 @pytest.mark.parametrize('dry_run', [True, False])
@@ -507,3 +515,30 @@ def test_cutover_rejects_outbox_bound_to_other_inbox(tmp_path, dry_run):
     result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
     assert result.exit_code != 0
     assert f'unaccounted eligible source event {event.event_id}' in result.stderr
+
+
+@pytest.mark.parametrize('dry_run', [True, False])
+def test_cutover_checks_existing_recipient_ledger_without_cross_recipient_credit(tmp_path, dry_run):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_outbox import install_capture
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'codex', 'summary': 'work'},
+                                 skip_rbac=True, skip_intercept=True)
+        install_capture(store._conn, [('codex', 'agy')], workspace=tmp_path)
+    state = tmp_path / '.agentbus'
+    (state / 'runner.legacy.yaml').write_text(
+        'runner_id: legacy\nproducer_id: codex\naccept_to: [codex]\n'
+        'intake:\n  mode: wake_file\n  done_path: .agentbus/legacy.done\n')
+    (state / 'runner.factory.done.ids').write_text(f'{event.event_id}\n')
+    args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'factory', '--sender', 'agy']
+    args += ['--dry-run'] if dry_run else []
+    result = _runner().invoke(main, args)
+    assert result.exit_code != 0
+    assert f'unaccounted eligible source event {event.event_id}' in result.stderr
+    (state / 'legacy.done').write_text(f'{event.event_id}\n')
+    result = _runner().invoke(main, args)
+    assert result.exit_code == 0, result.output

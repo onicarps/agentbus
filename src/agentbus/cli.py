@@ -1247,6 +1247,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
 
         queue_runners = []
         wake_runners = []
+        configured_runners = []
 
         config_paths = sorted({p.resolve() for p in (workspace / ".agentbus").glob("runner.*.yaml")} |
                               {p.resolve() for p in runner_configs})
@@ -1255,6 +1256,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                 cfg = load_runner_config(config_path)
             except (TypeError, yaml.YAMLError) as exc:
                 raise ValueError(f"invalid runner config {config_path}: {exc}") from exc
+            configured_runners.append(cfg)
             if recipient not in cfg.accept_to:
                 continue
             if cfg.intake.mode == "webhook_queue":
@@ -1360,6 +1362,13 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
             eligibility = CAPTURE_ELIGIBILITY.replace("NEW.", "e.")
             inbox_tables = ({row[0] for row in inbox_connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")} if inbox_connection is not None else set())
+            recipient_ledgers = {recipient: active_ledgers}
+            for route_recipient, _ in selected_routes:
+                if route_recipient not in recipient_ledgers:
+                    ledgers = [read_done(workspace / ".agentbus" / f"runner.{route_recipient}.done.ids")]
+                    ledgers.extend(read_done(_done_path(workspace, cfg)) for cfg in configured_runners
+                                   if route_recipient in cfg.accept_to and cfg.intake.mode in {"wake_file", "webhook_queue"})
+                    recipient_ledgers[route_recipient] = ledgers
             for route_recipient, route_sender in selected_routes:
                 prior_watermark = 0
                 if "task_cutovers" in inbox_tables:
@@ -1376,7 +1385,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                 for (event_id,) in events:
                     if event_id <= prior_watermark:
                         continue
-                    if route_recipient == recipient and any(event_id in ledger for ledger in active_ledgers):
+                    if any(event_id in ledger for ledger in recipient_ledgers[route_recipient]):
                         continue
                     if "inbox_outbox" in tables and source.execute(
                         "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=?", (event_id, route_recipient)
@@ -1802,7 +1811,7 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
                     else:
                         holders = _unstick_checkpoint_holders(workspace, row[0], row[1], row[3])
                         if len(holders) > 1 and target_runner is None:
-                            raise ValueError("checkpoint holders conflict with target runner; resolve before unstick")
+                            raise ValueError("checkpoint holders conflict with target runner; specify --target-runner before unstick")
                         if target_runner is None and holders:
                             target_runner = next(iter(holders))
                         now_ms = int(time.time() * 1000)

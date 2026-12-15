@@ -866,6 +866,7 @@ def test_unstick_pins_preserved_checkpoint_across_runs_dirs(tmp_path, selected, 
     second.write_text(json.dumps({**json.loads(checkpoint.read_text()), 'runner_id': 'two'}))
     ambiguous = _runner().invoke(main, args)
     assert ambiguous.exit_code != 0
+    assert "--target-runner" in ambiguous.stderr
     result = _runner().invoke(main, args + ['--target-runner', selected])
     assert result.exit_code == 0, result.output
     with TaskInbox(path, workspace=tmp_path) as inbox:

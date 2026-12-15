@@ -548,7 +548,9 @@ this does not backfill events or delete previously captured rows.
 For an already installed capture and existing inbox, run
 `agentbus task --workspace WORKSPACE --inbox INBOX route` as a supervised
 foreground process under an account with direct filesystem access to `events.db`,
-the task inbox database, and the workspace lock; broker access alone is insufficient.
+the task inbox database, and the workspace lock, plus write access to the directories
+containing both databases so SQLite can create journal and WAL sidecars. Preserve
+the inbox's private permissions; broker access alone is insufficient.
 It drains bounded batches and waits between idle or
 backpressured batches. `--once` processes one batch and prints its count;
 `--batch-size`, `--high-water-mark`, and `--interval` set its bounds. Errors
