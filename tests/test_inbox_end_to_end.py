@@ -41,7 +41,7 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
     server = thread = None
     renewed = threading.Event()
     handled = []
-    intake = {'mode': 'task_inbox', 'lease_ms': 1000, 'renew_interval_ms': 30}
+    intake = {'mode': 'task_inbox', 'lease_ms': 60000, 'renew_interval_ms': 30}
     if broker:
         from agentbus.identity import _active_key, load_trust_state
 

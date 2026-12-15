@@ -436,6 +436,11 @@ def test_legacy_candidate_live_read_oserror_keeps_pending_and_ticks(tmp_path, mo
     monkeypatch.setattr(loop, 'tick_waits', lambda *args: ticks.append(True) or [])
     result = run_once(tmp_path, cfg)
     assert [item['event_id'] for item in result] == [events[1].event_id]
+    assert result[0]['status'] == 'processed'
+    assert result[0]['ok'] is True
+    with EventStore(tmp_path) as store:
+        acks = store.poll('okf/handoff', since_id=events[1].event_id)['events']
+        assert any(e['causation_id'] == events[1].event_id and e['payload'].get('action', {}).get('type') == 'runner_ack' for e in acks)
     assert ticks == [True]
     done = loop.load_done_ids(loop._done_path(tmp_path, cfg), strict=True)
     assert events[0].event_id not in done and events[1].event_id in done

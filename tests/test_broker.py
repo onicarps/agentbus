@@ -501,7 +501,7 @@ def test_tick_publication_does_not_block_renew_and_close_waits(tmp_path, monkeyp
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
     peer = _peer(username)
     app.inbox.enqueue(1, 'codex', {'message': 'work'})
-    claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'worker', 'lease_ms': 1000})
+    claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'worker', 'lease_ms': 60000})
     entered, release, close_attempted = threading.Event(), threading.Event(), threading.Event()
     app._store_lock = _ContentionLock(app._store_lock, close_attempted)
     cleaned = threading.Event()
@@ -529,7 +529,7 @@ def test_tick_publication_does_not_block_renew_and_close_waits(tmp_path, monkeyp
         tick = pool.submit(app.handle, peer, 'tick_waits', {})
         try:
             assert entered.wait(5)
-            renewal = pool.submit(app.handle, peer, 'task_renew', {**claim, 'lease_ms': 1000})
+            renewal = pool.submit(app.handle, peer, 'task_renew', {**claim, 'lease_ms': 60000})
             assert renewal.result(timeout=0.8) is True
 
             def close():
@@ -555,7 +555,7 @@ def test_blocked_publish_does_not_block_renew_or_close_early(tmp_path, monkeypat
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
     peer = _peer(username)
     app.inbox.enqueue(1, 'codex', {'message': 'work'})
-    claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'worker', 'lease_ms': 1000})
+    claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'worker', 'lease_ms': 60000})
     entered, release, close_attempted = threading.Event(), threading.Event(), threading.Event()
     cleaned = threading.Event()
     app._store_lock = _ContentionLock(app._store_lock, close_attempted)
@@ -579,7 +579,7 @@ def test_blocked_publish_does_not_block_renew_or_close_early(tmp_path, monkeypat
         publish = pool.submit(app.handle, peer, 'publish', body)
         try:
             assert entered.wait(5)
-            assert pool.submit(app.handle, peer, 'task_renew', {**claim, 'lease_ms': 1000}).result(timeout=0.8)
+            assert pool.submit(app.handle, peer, 'task_renew', {**claim, 'lease_ms': 60000}).result(timeout=0.8)
             closing = pool.submit(app.close)
             assert close_attempted.wait(5)
             assert not closing.done()

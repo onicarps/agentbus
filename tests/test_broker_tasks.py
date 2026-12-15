@@ -299,7 +299,8 @@ def test_broker_reconciles_deferred_sla_for_another_runner(tmp_path, monkeypatch
         assert retry.claim.task_id == task
 
 
-def test_broker_expire_sla_breaches_restricts_inbox_event_id(tmp_path):
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_broker_expire_sla_breaches_restricts_inbox_event_id(tmp_path, monkeypatch):
     from agentbus.identity import IdentityError
 
     workspace, _, username = _workspace(tmp_path)
@@ -318,7 +319,14 @@ def test_broker_expire_sla_breaches_restricts_inbox_event_id(tmp_path):
             app.handle(peer, 'expire_sla_breaches', {'inbox_event_id': ev.event_id})
         claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w1', 'runner_id': 'r1'})
         assert claim is not None
+        calls = []
+        original = app.store.expire_sla_breaches
+        def track_expiry(**kwargs):
+            calls.append(kwargs)
+            return original(**kwargs)
+        monkeypatch.setattr(app.store, 'expire_sla_breaches', track_expiry)
         assert app.handle(peer, 'expire_sla_breaches', {'inbox_event_id': ev.event_id}) == []
+        assert calls[0]['inbox_event_id'] == ev.event_id
     finally:
         app.close()
 
