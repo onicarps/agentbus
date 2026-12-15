@@ -134,6 +134,10 @@ def test_restored_suspend_ack_waits_for_checkpoint_wait_registration(tmp_path, m
         assert loop._reconcile_restore_acks(tmp_path, cfg, store) == []
     assert marker.exists()
     assert _companion_acks(tmp_path, eid) == []
+    loop.run_once(tmp_path, cfg)
+    assert marker.exists()
+    assert _companion_acks(tmp_path, eid) == []
+    assert calls == [eid]
 
     acks_at_registration = []
 

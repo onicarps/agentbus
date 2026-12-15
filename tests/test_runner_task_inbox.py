@@ -2532,6 +2532,25 @@ def test_intent_directory_sync_failure_clears_own_intent_and_retries_once(tmp_pa
         assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 
+def test_failed_unused_intent_cleanup_keeps_claim(tmp_path, monkeypatch):
+    import agentbus.wake_mailbox as wake_mailbox
+    setup_task(tmp_path)
+    cfg = config(tmp_path)
+    original_sync = wake_mailbox.sync_directory
+    def failing_sync(path):
+        if Path(path).name == 'execution-intents':
+            raise OSError('intent sync unavailable')
+        return original_sync(path)
+    def failing_clear(*args, **kwargs):
+        raise OSError('intent cleanup unavailable')
+    monkeypatch.setattr(wake_mailbox, 'sync_directory', failing_sync)
+    monkeypatch.setattr(loop, '_clear_execution_intent', failing_clear)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'retry_pending'
+    assert len(_intent_files(tmp_path)) == 1
+    with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
+
+
 def test_intent_sync_failure_with_lease_loss_cleans_reservation(tmp_path, monkeypatch):
     import agentbus.wake_mailbox as mailbox
 
@@ -2864,22 +2883,39 @@ def test_restore_ack_recipient_mismatch_preserves_marker(tmp_path, monkeypatch):
 
 def test_foreground_renewal_extends_heartbeat_deadline(tmp_path, monkeypatch):
     import sqlite3
+    from types import SimpleNamespace
     setup_task(tmp_path)
     cfg = config(tmp_path, lease_ms=400, renew_interval_ms=40)
     original_renew = TaskInbox.renew
     original_process = loop.process_envelope
     heartbeat_errors = []
+    heartbeat_allowed = threading.Event()
+    heartbeat_observed = threading.Event()
+    clock = [time.monotonic()]
+    waits = []
+    def wait_for_heartbeat(stop, interval):
+        if not waits:
+            waits.append(True)
+            assert heartbeat_allowed.wait(5)
+            return stop.is_set()
+        return stop.wait(5)
     def renew(self, *args, **kwargs):
         if threading.current_thread() is not threading.main_thread():
             heartbeat_errors.append(True)
+            heartbeat_observed.set()
             raise sqlite3.OperationalError('busy')
         return original_renew(self, *args, **kwargs)
     def process(*args, **kwargs):
-        time.sleep(.25)
+        clock[0] += .25
         kwargs['lease_check']()
-        time.sleep(.25)
+        clock[0] += .25
+        heartbeat_allowed.set()
+        assert heartbeat_observed.wait(5)
         assert not kwargs['lease_lost'].is_set()
         return original_process(*args, **kwargs)
+    monkeypatch.setattr(loop, 'time', SimpleNamespace(
+        monotonic=lambda: clock[0], time=time.time, perf_counter=time.perf_counter))
+    monkeypatch.setattr(loop, '_wait_for_heartbeat', wait_for_heartbeat)
     monkeypatch.setattr(TaskInbox, 'renew', renew)
     monkeypatch.setattr(loop, 'process_envelope', process)
     assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
@@ -3121,6 +3157,70 @@ def test_restore_ack_transport_error_keeps_marker(tmp_path, monkeypatch):
         assert loop._reconcile_restore_acks(tmp_path, cfg, store) == []
     assert marker.exists()
     assert reads == [event_id]
+
+
+@pytest.mark.parametrize('error,propagates', [
+    (sqlite_error, propagates) for sqlite_error, propagates in [
+        ('database is locked', False), ('database disk image is malformed', True),
+    ]
+])
+def test_restore_ack_sqlite_errors_keep_marker(tmp_path, monkeypatch, error, propagates):
+    import sqlite3
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
+    artifact = loop.runner_artifact_dir(tmp_path, {'runs_dir': cfg.runs_dir, '_runner_id': cfg.runner_id},
+                                       event_id, fallback_runner_id=cfg.runner_id)
+    marker = artifact / 'restore-ack.json'
+    marker.write_text(json.dumps({'event_id': event_id}))
+    with EventStore(tmp_path) as store:
+        def unavailable(*args, **kwargs):
+            raise sqlite3.OperationalError(error)
+        monkeypatch.setattr(store, 'get_verified_event', unavailable)
+        if propagates:
+            with pytest.raises(sqlite3.OperationalError):
+                loop._reconcile_restore_acks(tmp_path, cfg, store)
+        else:
+            assert loop._reconcile_restore_acks(tmp_path, cfg, store) == []
+    assert marker.exists()
+
+
+@pytest.mark.parametrize('bad_file', ['turn.json', 'restore-ack.json'])
+def test_restore_ack_deep_nesting_keeps_bad_marker_and_continues(tmp_path, bad_file):
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
+    artifact = loop.runner_artifact_dir(tmp_path, {'runs_dir': cfg.runs_dir, '_runner_id': cfg.runner_id},
+                                       event_id, fallback_runner_id=cfg.runner_id)
+    bad = artifact.parent / '0'
+    bad.mkdir()
+    (bad / 'turn.json').write_text('{}')
+    (bad / 'restore-ack.json').write_text('{}')
+    (bad / bad_file).write_text('[' * 2000 + '0' + ']' * 2000)
+    marker = artifact / 'restore-ack.json'
+    marker.write_text(json.dumps({'event_id': event_id}))
+    with EventStore(tmp_path) as store:
+        loop._reconcile_restore_acks(tmp_path, cfg, store)
+    assert (bad / 'restore-ack.json').exists()
+    assert not marker.exists()
+
+
+def test_pinned_checkpoint_missing_after_runs_dir_change(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **kw: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    original_clear = _crash_after_intent_removal(monkeypatch)
+    with pytest.raises(SystemExit):
+        run_once(tmp_path, cfg)
+    _expire_and_requeue(tmp_path, cfg)
+    monkeypatch.setattr(loop, '_clear_execution_intent', original_clear)
+    cfg.runs_dir = '.agentbus/changed-runs'
+    result = run_once(tmp_path, cfg)
+    assert result[0]['status'] == 'quarantined'
+    assert 'pinned runner checkpoint missing' in result[0]['reason']
+    assert started == [event_id]
 
 
 def test_synthetic_final_trust_rechecks_protected_mode(tmp_path, monkeypatch):

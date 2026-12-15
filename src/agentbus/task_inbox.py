@@ -115,6 +115,7 @@ class Claim:
     lease_until_ms: int
     attempts: int
     inbox_path: str | None = None
+    checkpoint_expected: bool = False
 
 
 _TASK_COLUMNS = frozenset({
@@ -1024,7 +1025,8 @@ class TaskInbox(_TaskInspection):
                 self._audit(
                     row["task_id"], now, owner, "claim", {"fence": row["fence"]}
                 )
-            return Claim(**dict(row), inbox_path=str(self.path)) if row is not None else None
+            return Claim(**dict(row), inbox_path=str(self.path),
+                         checkpoint_expected=checkpointed_retry) if row is not None else None
 
         while True:
             claim = self._write(operation)

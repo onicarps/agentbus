@@ -663,6 +663,7 @@ def process_envelope(
     execution_intent_owner: dict[str, Any] | None = None,
     record_checkpoint_owner: Callable[[], None] | None = None,
     observed_timeout: bool = False,
+    checkpoint_expected: bool = False,
 ) -> dict[str, Any]:
     """Run one wake; record reached lifecycle phases in ``phase`` if given.
 
@@ -703,6 +704,8 @@ def process_envelope(
     else:
         if not isinstance(completed, dict):
             raise ValueError("malformed runner completion checkpoint")
+    if completed is None and checkpoint_expected:
+        raise ValueError("pinned runner checkpoint missing; reconciliation required")
     if (completed is None and not resume_only and wake.source.endswith(":store")
             and _event_headers(wake).get("status") == "TIMEOUT_FAILED"):
         # A timeout may commit after the claim but before rehydration. Confirm
@@ -1405,7 +1408,12 @@ def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> list[d
                     })
             marker.unlink()
             sync_directory(marker.parent)
-        except (ValueError, TypeError, KeyError, OSError, BrokerTransportError):
+        except sqlite3.Error as exc:
+            from agentbus.retry import is_transient_sqlite_error
+            if not is_transient_sqlite_error(exc):
+                raise
+            log.exception("temporarily unavailable restored runner checkpoint marker %s", marker)
+        except (ValueError, TypeError, KeyError, OSError, BrokerTransportError, RecursionError):
             log.exception("invalid or unavailable restored runner checkpoint marker %s", marker)
     return published
 
@@ -1690,6 +1698,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                                       retained_wake_check=retained_wake_check, execution_intent=intent,
                                       execution_intent_owner=intent_owner,
                                       record_checkpoint_owner=record_checkpoint_owner,
+                                      checkpoint_expected=details.get("checkpoint_expected", False),
                                       observed_timeout=event is not None and event.status == "TIMEOUT_FAILED")
             if result.get("status") == "sla_pending":
                 retry = True
@@ -1755,6 +1764,9 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     })
                 except OSError:
                     log.exception("could not clear unused execution intent event_id=%s", details["event_id"])
+                    return [{"event_id": details["event_id"], "status": "retry_pending"}]
+                if intent.exists():
+                    return [{"event_id": details["event_id"], "status": "retry_pending"}]
             try:
                 checkpointed = bool(checkpoint is not None and (phase.get("checkpointed") or checkpoint.is_file()))
                 checkpoint_runner_id = cfg.runner_id if checkpointed else None
