@@ -639,12 +639,19 @@ SELECT topic,producer_id,timestamp,schema_version,payload,'verified' FROM events
 	if _, err := s.db.Exec("UPDATE events SET prev_hash=?, hash=? WHERE event_id=?", prev, digest, id); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = s.Publish(context.Background(), PublishRequest{
+	ev, dup, err := s.Publish(context.Background(), PublishRequest{
 		Topic: "okf/handoff", ProducerID: "agy", SchemaVersion: "1.0",
 		Payload: map[string]any{"from": "agy", "to": "codex", "summary": "second unsigned"},
 	})
 	if err != nil {
 		t.Fatalf("unsigned publish at capacity: %v", err)
+	}
+	if dup {
+		t.Fatal("second unsigned publish was deduplicated")
+	}
+	var status string
+	if err := s.db.QueryRow("SELECT verification_status FROM events WHERE event_id=?", ev.EventID).Scan(&status); err != nil || status != "legacy_unverified" {
+		t.Fatalf("second unsigned event status=%q err=%v", status, err)
 	}
 	if err := s.db.QueryRow("SELECT count(*) FROM inbox_outbox").Scan(&captured); err != nil || captured != 1 {
 		t.Fatalf("unsigned publish changed capture count=%d err=%v", captured, err)

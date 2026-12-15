@@ -7,6 +7,7 @@ cross-OS process groups so Ctrl+C / ``agentbus down`` does not orphan agents.
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import re
 import shlex
@@ -347,18 +348,25 @@ def _config_argument(argv: list[str]) -> str | None:
 
 def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = False) -> bool:
     """Match executable and arguments after supported launcher prefixes."""
+    def executable(token: str) -> str:
+        name = ntpath.basename(token)
+        return name[:-4] if name.lower().endswith(".exe") else name
+
     def unwrap(argv: list[str]) -> list[str]:
         argv = list(argv)
         if argv and Path(argv[0]).name == "env":
             argv.pop(0)
         while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
             argv.pop(0)
-        if len(argv) >= 3 and re.fullmatch(r"python(?:[0-9.]+)?", Path(argv[0]).name) and argv[1] == "-m":
-            argv = argv[2:]
+        if len(argv) >= 2 and re.fullmatch(r"python(?:[0-9.]+)?", executable(argv[0]), re.IGNORECASE):
+            if len(argv) >= 3 and argv[1] == "-m":
+                argv = argv[2:]
+            elif executable(argv[1]) == "agentbus":
+                argv = argv[1:]
         return argv
 
     actual, expected = unwrap(actual), unwrap(expected)
-    if not actual or not expected or Path(actual[0]).name != Path(expected[0]).name:
+    if not actual or not expected or executable(actual[0]) != executable(expected[0]):
         return False
     return actual[1 : len(expected)] == expected[1:] if prefix else actual[1:] == expected[1:]
 

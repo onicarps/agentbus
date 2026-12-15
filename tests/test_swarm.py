@@ -395,6 +395,11 @@ def test_command_matches_only_executable_and_supported_wrappers():
     expected = ['agentbus', 'run', '--config', 'new.yaml']
     assert _command_matches(['env', 'FOO=bar', '/usr/bin/agentbus', 'run', '--config', 'new.yaml'], expected)
     assert not _command_matches(['echo', *expected], expected)
+    assert _command_matches(['agentbus.EXE', 'run', '--config', 'new.yaml'], expected)
+    assert _command_matches(['/venv/bin/python', '/venv/bin/agentbus', *expected[1:]], expected)
+    assert _command_matches([r'C:\venv\python.exe', r'C:\venv\agentbus.exe', *expected[1:]], expected)
+    assert not _command_matches(['npm', 'run', *expected], expected)
+    assert not _command_matches(['python', 'echo', *expected], expected)
 
 
 def test_windows_pid_alive_uses_process_wait(monkeypatch):
