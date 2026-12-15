@@ -39,14 +39,21 @@ def test_capture_status_wal_stat_errors(tmp_path, monkeypatch, error):
     from pathlib import Path
 
     original = Path.stat
+    inbox = tmp_path.resolve() / '.agentbus' / 'selected.db'
+    inbox.parent.mkdir()
+    inbox.touch()
+    wal = inbox.with_name(inbox.name + '-wal')
+    attempted = []
 
     def stat(path, *args, **kwargs):
-        if str(path).endswith("-wal"):
+        if path == wal:
+            attempted.append(path)
             raise error
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "stat", stat)
-    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "capture-status"])
+    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(inbox), "capture-status"])
+    assert attempted == [wal]
     if isinstance(error, FileNotFoundError):
         assert result.exit_code == 0, result.output
         assert json.loads(result.output)["inbox_wal_bytes"] == 0

@@ -560,6 +560,7 @@ def test_legacy_resume_audit_blocks_selection_and_recovery_horizon(tmp_path):
     assert _prune_horizon(events) == _prune_horizon(inbox) == (0, 0, 0)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 @pytest.mark.parametrize("unsafe_target", ["events", "inbox"])
 def test_prune_checks_both_sqlite_modes_before_selection(tmp_path, monkeypatch, unsafe_target):
     import agentbus.task_backup as backup
@@ -570,7 +571,11 @@ def test_prune_checks_both_sqlite_modes_before_selection(tmp_path, monkeypatch, 
     with EventStore(tmp_path, auto_prune=False), TaskInbox(inbox, workspace=tmp_path):
         pass
     events = tmp_path / ".agentbus" / "events.db"
+    for path, mode in ((events, "delete"), (inbox, "wal")):
+        with closing(sqlite3.connect(path)) as conn:
+            assert conn.execute(f"PRAGMA journal_mode={mode}").fetchone()[0].lower() == mode
     calls = []
+    modes = []
     original = backup._connect
 
     def connect(path, **kwargs):
@@ -578,7 +583,10 @@ def test_prune_checks_both_sqlite_modes_before_selection(tmp_path, monkeypatch, 
         return original(path, **kwargs)
 
     def check(*, journal_mode):
-        if len(calls) == (1 if unsafe_target == "events" else 2):
+        modes.append(journal_mode)
+        expected = {events: "delete", inbox: "wal"}
+        assert journal_mode == expected[calls[-1]]
+        if calls[-1] == (events if unsafe_target == "events" else inbox):
             raise RuntimeError("unsafe runtime")
 
     monkeypatch.setattr(backup, "_connect", connect)
@@ -586,6 +594,7 @@ def test_prune_checks_both_sqlite_modes_before_selection(tmp_path, monkeypatch, 
     with pytest.raises(RuntimeError, match="unsafe runtime"):
         backup.prune_terminal_tasks(tmp_path, inbox, 10, dry_run=True)
     assert calls == ([events] if unsafe_target == "events" else [events, inbox])
+    assert modes == (["delete"] if unsafe_target == "events" else ["delete", "wal"])
     assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()
 
 

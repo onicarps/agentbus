@@ -2530,17 +2530,22 @@ def test_intent_existing_successor_is_not_overwritten(tmp_path, monkeypatch):
     event_id = setup_task(tmp_path)
     cfg = config(tmp_path)
     successor = {'event_id': event_id, 'recipient': cfg.producer_id, 'owner': 'successor', 'fence': 99}
-    original_open = loop.os.open
+    original_link = loop.os.link
     started = []
+    collisions = []
 
-    def race(path, flags, *args, **kwargs):
-        if Path(path).parent.name == 'execution-intents' and flags & loop.os.O_EXCL:
-            Path(path).write_text(json.dumps(successor))
-        return original_open(path, flags, *args, **kwargs)
+    def race(source, destination, *args, **kwargs):
+        path = Path(destination)
+        if path.parent.name == 'execution-intents' and path.suffix == '.json':
+            assert len(path.stem) == 64 and all(c in '0123456789abcdef' for c in path.stem)
+            collisions.append(path)
+            path.write_text(json.dumps(successor))
+        return original_link(source, destination, *args, **kwargs)
 
-    monkeypatch.setattr(loop.os, 'open', race)
+    monkeypatch.setattr(loop.os, 'link', race)
     monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
     run_once(tmp_path, cfg)
+    assert len(collisions) == 1
     assert not started
     assert [json.loads(p.read_text()) for p in _intent_files(tmp_path)] == [successor]
 

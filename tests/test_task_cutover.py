@@ -50,15 +50,24 @@ def test_cutover_rejects_ineligible_existing_inbox(tmp_path, monkeypatch, dry_ru
 
 @pytest.mark.parametrize("dry_run", [True, False])
 def test_cutover_accepts_valid_explicit_inbox(tmp_path, dry_run):
+    import sqlite3
+
     with closing(EventStore(tmp_path, auto_prune=False)):
         pass
-    inbox = tmp_path / ".agentbus" / "task_inbox.db"
+    inbox = tmp_path / ".agentbus" / "selected.db"
     with TaskInbox(inbox, workspace=tmp_path):
         pass
+    before = inbox.read_bytes()
     args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--inbox", str(inbox)]
     result = _runner().invoke(main, args + (["--dry-run"] if dry_run else []))
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["routes"] == 1
+    assert not (tmp_path / ".agentbus" / "task_inbox.db").exists()
+    if dry_run:
+        assert inbox.read_bytes() == before
+    else:
+        with sqlite3.connect(inbox) as db:
+            assert db.execute("SELECT recipient, sender FROM task_cutovers").fetchall() == [("codex", "agy")]
 
 
 @pytest.mark.parametrize("dry_run", [True, False])

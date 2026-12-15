@@ -58,9 +58,10 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
         handle = app.handle
 
         def record_handle(peer, operation, body):
+            started = turn_started.is_set()
             result = handle(peer, operation, body)
             handled.append((operation, result))
-            if operation == 'task_renew' and result and turn_started.is_set():
+            if operation == 'task_renew' and result and started:
                 renewed.set()
             return result
 
@@ -80,8 +81,9 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
             renew = TaskInbox.renew
 
             def record_renew(*args, **kwargs):
+                started = turn_started.is_set()
                 result = renew(*args, **kwargs)
-                if result and turn_started.is_set():
+                if result and started:
                     renewed.set()
                 return result
 
