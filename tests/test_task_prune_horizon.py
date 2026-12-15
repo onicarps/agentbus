@@ -77,6 +77,10 @@ def test_horizon_retry_reconciles_partial_write_and_never_regresses(tmp_path):
     assert _prune_horizon(events) == _prune_horizon(inbox) == (20, 200, 0)
     assert _advance_prune_horizon(events, inbox, 25, 150, 1) == (25, 200, 1)
     assert _prune_horizon(events) == _prune_horizon(inbox) == (25, 200, 1)
+    with closing(sqlite3.connect(inbox)) as conn, conn:
+        conn.execute("UPDATE task_prune_horizon SET prune_generation=0")
+    assert _advance_prune_horizon(events, inbox, 25, 200, 0) == (25, 200, 1)
+    assert _prune_horizon(events) == _prune_horizon(inbox) == (25, 200, 1)
 
 
 def test_snapshot_with_same_watermark_but_older_generation_rejected(tmp_path):
@@ -105,19 +109,19 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
             CREATE TABLE inbox_outbox_adoption(event_id INTEGER, recipient TEXT);
             CREATE TABLE inbox_outbox_timeout_delivered(event_id INTEGER, recipient TEXT);
             INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED'),(2,'a','DELIVERED'),
-                (3,'a','DELIVERED'),(4,'a','DELIVERED');
+                (3,'a','DELIVERED'),(4,'a','DELIVERED'),(5,'a','DELIVERED');
             INSERT INTO inbox_outbox_adoption VALUES(3,'a');
         """)
         conn.executemany("INSERT INTO inbox_outbox_destinations VALUES(?,'a',?)",
-                         [(i, str(inbox)) for i in range(1, 5)])
+                         [(i, str(inbox)) for i in range(1, 6)])
     with closing(sqlite3.connect(inbox)) as conn, conn:
         conn.executescript("""
             CREATE TABLE task_inbox(task_id INTEGER PRIMARY KEY,event_id INTEGER,recipient TEXT,status TEXT);
             CREATE TABLE task_audit(task_id INTEGER REFERENCES task_inbox(task_id),at_ms INTEGER,operation TEXT);
             INSERT INTO task_inbox VALUES(1,1,'a','DONE'),(2,2,'a','DONE'),
-                (3,3,'a','DONE'),(4,4,'a','READY');
+                (3,3,'a','DONE'),(4,4,'a','READY'),(5,5,'a','DONE');
             INSERT INTO task_audit VALUES(1,10,'complete'),(2,10,'complete'),
-                (2,11,'redrive'),(3,10,'complete'),(4,10,'complete');
+                (2,11,'redrive'),(3,10,'complete'),(4,10,'complete'),(5,20,'complete');
         """)
     with closing(sqlite3.connect(inbox)) as conn, conn:
         conn.execute("ALTER TABLE task_inbox ADD COLUMN envelope_json TEXT")
@@ -174,10 +178,11 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
     assert not backup.recover_interrupted_restore(tmp_path, inbox)
     assert backup._prune_horizon(events) == backup._prune_horizon(inbox) == (1, 20, 1)
     with closing(sqlite3.connect(inbox)) as conn, conn:
-        assert conn.execute("SELECT task_id FROM task_inbox ORDER BY task_id").fetchall() == [(2,), (3,), (4,)]
+        assert conn.execute("SELECT task_id FROM task_inbox ORDER BY task_id").fetchall() == [(2,), (3,), (4,), (5,)]
         assert conn.execute("SELECT count(*) FROM task_audit WHERE task_id=2").fetchone()[0] == 2
+        assert conn.execute("SELECT at_ms FROM task_audit WHERE task_id=5").fetchall() == [(20,)]
     with closing(sqlite3.connect(events)) as conn, conn:
-        assert conn.execute("SELECT event_id FROM inbox_outbox ORDER BY event_id").fetchall() == [(2,), (3,), (4,)]
+        assert conn.execute("SELECT event_id FROM inbox_outbox ORDER BY event_id").fetchall() == [(2,), (3,), (4,), (5,)]
         assert conn.execute("SELECT * FROM task_resume_retirement").fetchall() == [(1, "a", "wait-1", 1)]
 
 
@@ -351,14 +356,24 @@ def test_prune_removes_destination_bindings_and_keeps_busy_wal_retryable(tmp_pat
     wal_conn.execute("CREATE TABLE wal_probe (value INTEGER)")
     wal_conn.commit()
     (state / "restore_journal.json").write_text(json.dumps({"operation": "prune", "inbox_path": str(inbox), "target_horizon": [1, 20, 0], "task_ids": [], "outbox_keys": []}))
-    original_checkpoint = backup._checkpoint_live_database
-    monkeypatch.setattr(backup, "_checkpoint_live_database", lambda p: (_ for _ in ()).throw(ValueError("WAL checkpoint busy")))
-    with pytest.raises(ValueError, match="busy"):
-        backup.recover_interrupted_restore(tmp_path, inbox)
-    assert (state / "restore_journal.json").exists()
-    assert not (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists()
-    wal_conn.close()
-    monkeypatch.setattr(backup, "_checkpoint_live_database", original_checkpoint)
+    # A live writer prevents SQLite's TRUNCATE checkpoint from succeeding.
+    wal_conn.execute("BEGIN IMMEDIATE")
+    wal_conn.execute("INSERT INTO wal_probe VALUES (1)")
+    original_connect = backup._connect
+    def bounded_connect(path, *, readonly=False):
+        conn = original_connect(path, readonly=readonly)
+        conn.execute("PRAGMA busy_timeout=100")
+        return conn
+    monkeypatch.setattr(backup, "_connect", bounded_connect)
+    try:
+        with pytest.raises(ValueError, match="checkpoint is busy"):
+            backup.recover_interrupted_restore(tmp_path, inbox)
+        assert (state / "restore_journal.json").exists()
+        assert not (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists()
+    finally:
+        wal_conn.rollback()
+        wal_conn.close()
+    monkeypatch.setattr(backup, "_connect", original_connect)
     assert backup.recover_interrupted_restore(tmp_path, inbox)
     assert not (state / "restore_journal.json").exists()
 

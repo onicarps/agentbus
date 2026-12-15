@@ -144,6 +144,7 @@ def test_parity_oracle_routes_and_detects_damage(tmp_path: Path, signed_handoff)
             assert {tuple(row) for row in inbox._conn.execute(
                 "SELECT recipient, target_runner FROM task_inbox WHERE json_type(envelope_json, '$.payload.resume') = 'object'"
             )} == {("codex", "runner-codex"), ("pi", "runner-pi")}
+            assert inbox._conn.execute("SELECT count(*) FROM task_inbox WHERE json_type(envelope_json, '$.payload.resume') IS NULL AND target_runner IS NULL").fetchone()[0] == 598
             assert not inbox._conn.execute("SELECT 1 FROM sqlite_master WHERE name='task_shadow_mode'").fetchone()
             report = verify_inbox_shadow_parity(store._conn, inbox._conn)
             assert not any(vars(report).values())
@@ -263,6 +264,7 @@ def test_untargeted_resume_is_quarantined_and_parity_stays_clean(tmp_path: Path,
         install_capture(store._conn, [("codex", "agy")])
         with TaskInbox(path):
             pass
+        _save_resume_wait(tmp_path, "codex")
         payload = {"from": "agy", "to": "codex", "summary": "resume", "resume": {"event_id": 1}}
         event_id = store._conn.execute(
             "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status,identity_envelope) VALUES(?,?,?,?,?,?,?,?)",
