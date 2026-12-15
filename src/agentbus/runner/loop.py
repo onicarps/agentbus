@@ -516,6 +516,7 @@ def process_envelope(
     lease_check: Callable[[], None] | None = None,
     phase: dict[str, bool] | None = None,
     retained_wake_check: Callable[[], WakeEnvelope] | None = None,
+    execution_intent: Path | None = None,
 ) -> dict[str, Any]:
     """Run one wake; record reached lifecycle phases in ``phase`` if given.
 
@@ -718,6 +719,8 @@ def process_envelope(
                     return sla_result
             if lease_lost is not None and lease_lost.is_set():
                 raise _LeaseLostError("inbox lease lost before adapter execution")
+            if execution_intent is not None:
+                write_synced_json(execution_intent, {"event_id": wake.event_id, "recipient": cfg.producer_id})
             phase["adapter_started"] = True
             try:
                 result = adapter.start_turn(wake, budget_remaining=remaining)
@@ -775,6 +778,9 @@ def process_envelope(
         "result": asdict(result), "scan_from_event_id": scan_from_event_id,
     })
     phase["checkpointed"] = True
+    if execution_intent is not None:
+        execution_intent.unlink(missing_ok=True)
+        sync_directory(execution_intent.parent)
     reply_to = wake.from_agent or "agy"
     if not reply_to or reply_to == cfg.producer_id:
         reply_to = wake.from_agent or "all"
@@ -1318,12 +1324,16 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     lost.set()
                     raise _LeaseLostError("inbox lease lost")
 
-            if not checkpoint.is_file() and _unknown_outcome_markers(checkpoint):
+            intent_key = hashlib.sha256(
+                f"{path.resolve()}\0{cfg.producer_id}\0{details['event_id']}".encode()
+            ).hexdigest()
+            intent = root / ".agentbus" / "execution-intents" / f"{intent_key}.json"
+            if not checkpoint.is_file() and (intent.exists() or _unknown_outcome_markers(checkpoint)):
                 raise ValueError(_UNKNOWN_OUTCOME_REASON)
             result = process_envelope(root, cfg, wake, store=store, budget=budget,
                                       done_path=Path(), done=set(), resume_only=checkpoint.is_file(),
                                       lease_lost=lost, lease_check=check_lease, phase=phase,
-                                      retained_wake_check=retained_wake_check)
+                                      retained_wake_check=retained_wake_check, execution_intent=intent)
             if result.get("status") == "sla_pending":
                 retry = True
         except _LeaseLostError:
@@ -1398,6 +1408,10 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         if not ok:
             raise RuntimeError("inbox quarantine fence rejected")
         _clear_unknown_outcome(checkpoint)
+        if "intent" in locals():
+            intent.unlink(missing_ok=True)
+            if intent.parent.exists():
+                sync_directory(intent.parent)
         return [{"event_id": details["event_id"], "status": "quarantined", "reason": reason}]
     finally:
         if inbox:

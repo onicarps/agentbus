@@ -1684,3 +1684,22 @@ def test_stale_retained_source_runs_but_default_read_rejects(tmp_path, monkeypat
     result = run_once(tmp_path, config(tmp_path))
     assert result[0]['status'] == 'processed'
     assert started == [True]
+
+
+def test_execution_intent_quarantines_across_runs_dirs(tmp_path, monkeypatch):
+    import hashlib
+
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    inbox_path = (tmp_path / cfg.intake.inbox_path).resolve()
+    key = hashlib.sha256(f'{inbox_path}\0{cfg.producer_id}\0{event_id}'.encode()).hexdigest()
+    marker = tmp_path / '.agentbus' / 'execution-intents' / f'{key}.json'
+    loop.write_synced_json(marker, {'event_id': event_id, 'recipient': cfg.producer_id})
+    cfg.runs_dir = '.agentbus/other-runs'
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
+    result = run_once(tmp_path, cfg)
+    assert result[0]['status'] == 'quarantined'
+    assert result[0]['reason'] == 'adapter outcome unknown: checkpoint not durable'
+    assert not started
+    assert not marker.exists()
