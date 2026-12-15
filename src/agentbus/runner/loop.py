@@ -1512,6 +1512,16 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 return [{"event_id": details["event_id"], "status": "retry_pending"}]
             retry = True
         if retry:
+            if intent is not None and not phase.get("adapter_started"):
+                # A failed intent write (e.g. its directory sync) can leave the
+                # file behind although the adapter never started; the next
+                # claim would mistake this safe retry for an unknown outcome.
+                try:
+                    _clear_execution_intent(intent, expected={
+                        "event_id": details["event_id"], "recipient": cfg.producer_id, **intent_owner,
+                    })
+                except OSError:
+                    log.exception("could not clear unused execution intent event_id=%s", details["event_id"])
             try:
                 checkpointed = bool(checkpoint is not None and (phase.get("checkpointed") or checkpoint.is_file()))
                 checkpoint_runner_id = cfg.runner_id if checkpointed else None

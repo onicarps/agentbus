@@ -2290,3 +2290,41 @@ def test_pre_execution_quarantine_clears_own_intent_and_stays_redrivable(tmp_pat
     res = run_once(tmp_path, cfg)
     assert res[0]['status'] == 'processed' and res[0]['ok']
     assert started == [event_id]
+
+
+def test_intent_directory_sync_failure_clears_own_intent_and_retries_once(tmp_path, monkeypatch):
+    import agentbus.wake_mailbox as wake_mailbox
+
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    orig_sync = wake_mailbox.sync_directory
+    failed = []
+
+    def failing_sync(path):
+        # The intent is already renamed into place when its directory sync
+        # fails, so the failed write leaves this claim's intent on disk.
+        if Path(path).name == 'execution-intents' and not failed:
+            failed.append(Path(path))
+            assert len(_intent_files(tmp_path)) == 1
+            raise OSError('directory fsync failed')
+        return orig_sync(path)
+
+    monkeypatch.setattr(wake_mailbox, 'sync_directory', failing_sync)
+    res = run_once(tmp_path, cfg)
+    assert failed
+    assert res[0]['status'] == 'retry_deferred'
+    assert started == []
+    assert _intent_files(tmp_path) == []
+    assert not list(tmp_path.rglob('outcome-unknown.json'))
+    with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'READY'
+    _make_task_available(tmp_path)
+    res = run_once(tmp_path, cfg)
+    assert res[0]['status'] == 'processed' and res[0]['ok']
+    assert started == [event_id]
+    assert _intent_files(tmp_path) == []
+    with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
