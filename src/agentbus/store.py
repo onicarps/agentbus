@@ -2215,6 +2215,7 @@ class EventStore:
             "event_count": count,
             "total_events": count,
             "latest_event_id": latest or 0,
+            "checkpoint_event_id": int(self._meta("checkpoint_event_id") or 0),
             "pending_approval_count": pending,
             "pending_count": pending,
             "sla_active_count": sla_active,

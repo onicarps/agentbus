@@ -3452,23 +3452,35 @@ def test_heartbeat_waits_for_inflight_foreground_renewal(tmp_path, monkeypatch):
     setup_task(tmp_path)
     cfg = config(tmp_path, lease_ms=120, renew_interval_ms=20)
     observed = []
+    heartbeat_entered = threading.Event()
+    foreground = threading.Event()
+    heartbeat_ready = threading.Event()
     original_renew = TaskInbox.renew
     def renew(self, claim, **kwargs):
         if threading.current_thread() is threading.main_thread() and not observed:
             observed.append('started')
-            time.sleep(.08)
-            return True
+            result = original_renew(self, claim, **kwargs)
+            foreground.set()
+            assert heartbeat_ready.wait(2)
+            return result
         return original_renew(self, claim, **kwargs)
     def process(*args, **kwargs):
-        time.sleep(.08)
+        assert heartbeat_entered.wait(2)
         kwargs['lease_check']()
         observed.append(kwargs['lease_lost'].is_set())
         raise ValueError('stop after lease observation')
+    def wait_for_heartbeat(stop, delay):
+        heartbeat_entered.set()
+        if not foreground.wait(2):
+            return True
+        heartbeat_ready.set()
+        return stop.is_set()
     monkeypatch.setattr(TaskInbox, 'renew', renew)
-    monkeypatch.setattr(loop, '_wait_for_heartbeat', lambda stop, delay: stop.wait(.12))
+    monkeypatch.setattr(loop, '_wait_for_heartbeat', wait_for_heartbeat)
     monkeypatch.setattr(loop, 'process_envelope', process)
-    with pytest.raises((ValueError, RuntimeError)):
-        run_once(tmp_path, cfg)
+    results = run_once(tmp_path, cfg)
+    assert results[0]['status'] == 'quarantined'
+    assert results[0]['reason'] == 'stop after lease observation'
     assert observed == ['started', False]
 
 
@@ -3490,3 +3502,22 @@ def test_final_renewal_revocation_sets_lost(monkeypatch, sla_path):
         loop._final_start_gate(None, SimpleNamespace(source='task_inbox'), '', deadline=None,
                                cleared=False, retained=False, inbox=True, retained_wake_check=None,
                                lease_check=renew, lease_lost=lost)
+
+
+def test_reserved_intent_survives_lost_lease_and_successor_retries(tmp_path, monkeypatch):
+    import hashlib
+
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    path = (tmp_path / cfg.intake.inbox_path).resolve()
+    key = hashlib.sha256(f'{path}\0{cfg.producer_id}\0{event_id}'.encode()).hexdigest()
+    intent = tmp_path / '.agentbus' / 'execution-intents' / f'{key}.json'
+    intent.parent.mkdir(parents=True, exist_ok=True)
+    intent.write_text(json.dumps({'event_id': event_id, 'recipient': cfg.producer_id,
+                                  'owner': 'expired', 'fence': 1, 'stage': 'reserved'}))
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **kw:
+                        started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
+    assert started == [event_id]
+    assert not intent.exists()

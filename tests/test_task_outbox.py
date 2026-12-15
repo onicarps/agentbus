@@ -3262,3 +3262,12 @@ def test_resume_intake_threads_high_water_mark(tmp_path, monkeypatch):
         deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id,
                               payload=payload, causation_id=1, high_water_mark=7)
         assert observed == [7]
+
+
+def test_resume_inbox_rejects_existing_directory(tmp_path):
+    from types import SimpleNamespace
+    from agentbus.task_outbox import _resume_wait_inbox
+    wait = SimpleNamespace(intake_hint={"mode": "task_inbox", "inbox_path": "directory"})
+    (tmp_path / "directory").mkdir()
+    with pytest.raises(ValueError, match="invalid resume inbox"):
+        _resume_wait_inbox(wait, tmp_path)

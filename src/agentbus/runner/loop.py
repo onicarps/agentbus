@@ -895,7 +895,7 @@ def process_envelope(
                     return sla_result
             if lease_lost is not None and lease_lost.is_set():
                 raise _LeaseLostError("inbox lease lost before adapter execution")
-            intent_body = {"event_id": wake.event_id, "recipient": cfg.producer_id, **(execution_intent_owner or {})}
+            intent_body = {"event_id": wake.event_id, "recipient": cfg.producer_id, **(execution_intent_owner or {}), "stage": "reserved"}
             # The live read and the intent sync can outlast the lease, the SLA
             # deadline or the retained wake's trust, so ownership is renewed only
             # here, at the last point before the adapter can produce effects. A
@@ -907,11 +907,14 @@ def process_envelope(
                     ensure_directory(execution_intent.parent)
                     _reserve_execution_intent(execution_intent, intent_body)
                     reserved = True
-                    if lease_check is not None:
-                        lease_check()
-                    if lease_lost is not None and lease_lost.is_set():
-                        raise _LeaseLostError("inbox lease lost before intent sync")
-                    write_synced_json(execution_intent, intent_body)
+                    with _resume_lock(execution_intent, suffix=".lock"):
+                        if json.loads(execution_intent.read_text(encoding="utf-8")) != intent_body:
+                            raise _LeaseLostError("execution reservation changed")
+                        if lease_check is not None:
+                            lease_check()
+                        if lease_lost is not None and lease_lost.is_set():
+                            raise _LeaseLostError("inbox lease lost before intent sync")
+                        write_synced_json(execution_intent, intent_body)
                 halted = _final_start_gate(
                     store, wake, wake_digest, deadline=deadline, cleared=cleared,
                     retained=recheck_retained, inbox=cfg.intake.mode == "task_inbox", retained_wake_check=retained_wake_check,
@@ -928,6 +931,17 @@ def process_envelope(
                 if execution_intent is not None:
                     _clear_execution_intent(execution_intent, expected=intent_body)
                 return halted
+            if execution_intent is not None:
+                with _resume_lock(execution_intent, suffix=".lock"):
+                    current = json.loads(execution_intent.read_text(encoding="utf-8"))
+                    if current != intent_body:
+                        raise _LeaseLostError("execution reservation changed")
+                    if lease_check is not None:
+                        lease_check()
+                    if lease_lost is not None and lease_lost.is_set():
+                        raise _LeaseLostError("inbox lease lost before adapter execution")
+                    intent_body = {**intent_body, "stage": "started"}
+                    write_synced_json(execution_intent, intent_body)
             phase["adapter_started"] = True
             try:
                 result = adapter.start_turn(wake, budget_remaining=remaining)
@@ -1385,10 +1399,18 @@ def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> list[d
                 raise ValueError("invalid restored runner checkpoint")
             observation = store.get_verified_event(wake.event_id, enforce_replay_window=False)
             if observation[0] is None:
-                raise ValueError("restored source event unavailable")
-            current = rehydrate_wake(workspace, store, wake, allow_ineligible=True, observation=observation)
-            if current is None or _wake_digest(current) != saved["wake_digest"]:
-                raise ValueError("restored source event does not match checkpoint")
+                checkpoint_id = (
+                    int(store._meta("checkpoint_event_id") or 0)
+                    if hasattr(store, "_meta")
+                    else int((store.status() or {}).get("checkpoint_event_id") or 0)
+                )
+                if observation[1].reason != "event_not_found" or wake.event_id > checkpoint_id:
+                    raise ValueError("restored source event unavailable")
+                current = wake
+            else:
+                current = rehydrate_wake(workspace, store, wake, allow_ineligible=True, observation=observation)
+                if current is None or _wake_digest(current) != saved["wake_digest"]:
+                    raise ValueError("restored source event does not match checkpoint")
             if cfg.intake.mode == "task_inbox" and current.to != cfg.producer_id:
                 continue
             if not result.get("suppress_ack"):
@@ -1685,7 +1707,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     prior_intent = None
                 if isinstance(prior_intent, dict):
                     pair = {"owner": prior_intent.get("owner"), "fence": prior_intent.get("fence")}
-                    if (pair in (details.get("prestart_safe") or ())
+                    if ((prior_intent.get("stage") == "reserved" or pair in (details.get("prestart_safe") or ()))
                             and prior_intent.get("event_id") == details["event_id"]
                             and prior_intent.get("recipient") == cfg.producer_id):
                         cleanup_failed = False
@@ -1816,7 +1838,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 cleanup_failed = False
                 try:
                     _clear_execution_intent(intent, expected={
-                        "event_id": details["event_id"], "recipient": cfg.producer_id, **intent_owner,
+                        "event_id": details["event_id"], "recipient": cfg.producer_id, **intent_owner, "stage": "reserved",
                     })
                 except OSError:
                     log.exception("could not clear unused execution intent event_id=%s", details["event_id"])
@@ -1854,7 +1876,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             _clear_unknown_outcome(checkpoint)
             if intent is not None:
                 _clear_execution_intent(intent, expected={
-                    "event_id": details["event_id"], "recipient": cfg.producer_id, **intent_owner,
+                    "event_id": details["event_id"], "recipient": cfg.producer_id, **intent_owner, "stage": "reserved",
                 })
         return [{"event_id": details["event_id"], "status": "quarantined", "reason": reason}]
     finally:

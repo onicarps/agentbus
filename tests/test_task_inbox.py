@@ -1247,7 +1247,7 @@ def test_sla_retry_can_move_to_another_runner(tmp_path, monkeypatch):
 def test_upgrade_reinstalls_missing_legacy_resume_triggers(tmp_path):
     path = tmp_path / 'inbox.db'
     with TaskInbox(path) as inbox:
-        envelope = {'payload': {'resume': {'wait_id': 'legacy'}}}
+        envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'legacy'}}}
         task = inbox.enqueue(1, 'codex', envelope)
         inbox.enqueue(1, 'codex', envelope, target_runner='runner-a')
         inbox._conn.execute('DROP TRIGGER task_legacy_resume_audit_no_update')
@@ -1268,7 +1268,7 @@ def test_upgrade_reinstalls_missing_legacy_resume_triggers(tmp_path):
 @pytest.mark.parametrize("payload", [None, ["resume"], "resume", 7])
 def test_non_object_payload_does_not_block_claims(tmp_path, payload):
     with TaskInbox(tmp_path / "inbox.db") as inbox:
-        gated = inbox.enqueue(1, "codex", {"payload": {"resume": {"wait_id": "missing"}}})
+        gated = inbox.enqueue(1, "codex", {"topic": "okf/handoff", "payload": {"resume": {"wait_id": "missing"}}})
         odd = inbox.enqueue(2, "codex", {"payload": payload})
         ordinary = inbox.enqueue(3, "codex", {"payload": {"task": "example"}})
         first = inbox.claim("codex", "worker", runner_id="codex")
@@ -1362,9 +1362,11 @@ def test_checkpoint_owner_survives_timeout_after_requeue(tmp_path, monkeypatch):
 
 
 def test_legacy_scan_releases_write_lock_between_pages(tmp_path, monkeypatch):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+    WaitStore(tmp_path).create(runner_id='other', producer_id='codex', chain_key='1', origin_event_id=1, predicate=WaitPredicate(), wait_id='other', timeout_hours=1)
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
         for event in range(1, 131):
-            inbox.enqueue(event, 'codex', {'payload': {'resume': {'wait_id': 'missing'}}})
+            inbox.enqueue(event, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'other'}}})
         eligible = inbox.enqueue(131, 'codex', {})
         from agentbus.runner.wait_store import WaitStore
 
@@ -1387,6 +1389,7 @@ def test_legacy_scan_releases_write_lock_between_pages(tmp_path, monkeypatch):
         claim = inbox.claim('codex', 'worker', runner_id='codex')
         assert claim.task_id == eligible
         assert [count for count in lookup_counts if count] == [64, 64, 2]
+        assert inbox._conn.execute("SELECT count(*) FROM task_inbox WHERE event_id <= 130 AND status='READY'").fetchone()[0] == 130
 
 
 def test_review_clock_recovery_delivered_requires_reconciliation(tmp_path):
@@ -1404,7 +1407,7 @@ def test_review_clock_recovery_delivered_requires_reconciliation(tmp_path):
 
 def test_review_expired_legacy_resume_and_timeout_replay(tmp_path):
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
-        envelope = {'payload': {'resume': {'wait_id': 'missing'}}, 'expires_at_ms': 10}
+        envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'missing'}}, 'expires_at_ms': 10}
         task = inbox.enqueue(1, 'codex', envelope)
         assert inbox.claim('codex', 'worker', now_ms=11, runner_id='a') is None
         assert inbox.task_details(task)['status'] == 'CANCELLED'
@@ -1446,8 +1449,10 @@ def test_review_reclaim_samples_clock_inside_write(tmp_path, monkeypatch, quaran
 
 
 def test_claim_scan_retry_does_not_skip_rolled_back_cancellation(tmp_path, monkeypatch):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+    WaitStore(tmp_path).create(runner_id='other', producer_id='codex', chain_key='1', origin_event_id=1, predicate=WaitPredicate(), wait_id='other', timeout_hours=1)
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
-        inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'missing'}}})
+        inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'other'}}})
         cancelled = inbox.enqueue(2, 'codex', {'expires_at_ms': 10})
         eligible = inbox.enqueue(3, 'codex', {})
         original = inbox._source_expiry
@@ -1472,7 +1477,7 @@ def test_legacy_resume_rejects_other_inbox(tmp_path, monkeypatch):
                            intake_hint={'mode': 'task_inbox', 'inbox_path': 'other.db'})
     monkeypatch.setattr(WaitStore, 'load', lambda *_: wait)
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
-        task = inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'w'}}})
+        task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}}})
         assert inbox.claim('codex', 'worker', runner_id='runner') is None
         assert inbox.task_details(task)['status'] == 'READY'
         wait.intake_hint['inbox_path'] = str(tmp_path / 'inbox.db')
@@ -1539,7 +1544,7 @@ def test_legacy_resume_rechecks_expiry_after_wait_load(tmp_path, monkeypatch):
         return wait
     monkeypatch.setattr(WaitStore, 'load', load)
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
-        task = inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'w'}},
+        task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}},
                                           'expires_at_ms': int((current[0] + 1) * 1000)})
         monkeypatch.setattr(inbox, '_check_clock', lambda now: now)
         monkeypatch.setattr(inbox_module.time, 'time', lambda: current[0])
@@ -1612,7 +1617,7 @@ def test_legacy_resume_source_deadline_crosses_during_read(tmp_path, monkeypatch
     monkeypatch.setattr(WaitStore, 'load', lambda *_: SimpleNamespace(
         wait_id='w', producer_id='codex', runner_id='runner', intake_hint=None))
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
-        task = inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'w'}}})
+        task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}}})
         monkeypatch.setattr(inbox, '_check_clock', lambda now: now)
         monkeypatch.setattr(inbox_module.time, 'time', lambda: current[0])
         calls = [0]
@@ -1669,7 +1674,7 @@ def test_legacy_resume_rereads_cleared_source_after_wait(tmp_path, monkeypatch):
     deadline = (current[0] + 1) / 86400 + 2440587.5
     monkeypatch.setattr(WaitStore, 'load', lambda *_: SimpleNamespace(wait_id='w', producer_id='codex', runner_id='runner', intake_hint=None))
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
-        inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'w'}}})
+        inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}}})
         monkeypatch.setattr(inbox, '_check_clock', lambda now: now)
         monkeypatch.setattr(inbox_module.time, 'time', lambda: current[0])
         calls = []
@@ -1759,7 +1764,7 @@ def test_claim_rejects_oversized_runner(tmp_path):
 
 def test_redrive_preserves_legacy_resume_binding(tmp_path):
     with TaskInbox(tmp_path / "inbox.db") as inbox:
-        envelope = {"payload": {"resume": {"wait_id": "legacy"}}}
+        envelope = {"topic": "okf/handoff", "payload": {"resume": {"wait_id": "legacy"}}}
         task = inbox.enqueue(1, "codex", envelope)
         inbox.enqueue(1, "codex", envelope, target_runner="one")
         inbox._conn.execute("UPDATE task_inbox SET status='QUARANTINE' WHERE task_id=?", (task,))
@@ -1776,7 +1781,7 @@ def test_legacy_resume_replay_after_checkpoint_owner(tmp_path):
     WaitStore(tmp_path).create(runner_id='runner', producer_id='codex', chain_key='1',
                                origin_event_id=1, predicate=WaitPredicate(), wait_id='legacy', timeout_hours=1)
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
-        envelope = {'payload': {'resume': {'wait_id': 'legacy'}}}
+        envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'legacy'}}}
         task = inbox.enqueue(1, 'codex', envelope)
         claim = inbox.claim('codex', 'worker', runner_id='runner')
         assert inbox.enqueue(1, 'codex', envelope, target_runner='runner') == task
@@ -1785,7 +1790,7 @@ def test_legacy_resume_replay_after_checkpoint_owner(tmp_path):
         with pytest.raises(InboxConflict):
             inbox.enqueue(1, 'codex', envelope, target_runner='other')
         with pytest.raises(InboxConflict):
-            inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'other'}}}, target_runner='runner')
+            inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'other'}}}, target_runner='runner')
 
 
 def test_legacy_resume_first_replay_after_checkpoint(tmp_path):
@@ -1794,7 +1799,7 @@ def test_legacy_resume_first_replay_after_checkpoint(tmp_path):
     WaitStore(tmp_path).create(runner_id='runner', producer_id='codex', chain_key='1',
                                origin_event_id=1, predicate=WaitPredicate(), wait_id='legacy', timeout_hours=1)
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
-        envelope = {'payload': {'resume': {'wait_id': 'legacy'}}}
+        envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'legacy'}}}
         task = inbox.enqueue(1, 'codex', envelope)
         claim = inbox.claim('codex', 'worker', runner_id='runner')
         assert inbox.record_checkpoint_owner(claim, runner_id='runner')
@@ -1802,7 +1807,7 @@ def test_legacy_resume_first_replay_after_checkpoint(tmp_path):
         with pytest.raises(InboxConflict):
             inbox.enqueue(1, 'codex', envelope, target_runner='other')
         with pytest.raises(InboxConflict):
-            inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'other'}}}, target_runner='runner')
+            inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'other'}}}, target_runner='runner')
 
 
 @pytest.mark.parametrize('operation', ['checkpoint_owner', 'redrive'])
@@ -1841,7 +1846,7 @@ def test_legacy_wait_disposition_and_capacity(tmp_path, monkeypatch, case):
         monkeypatch.setattr(WaitStore, 'load', unavailable)
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
         wait_id = '../invalid' if case == 'invalid' else 'legacy'
-        task = inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': wait_id}}})
+        task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': wait_id}}})
         ordinary = inbox.enqueue(2, 'codex', {}) if case == 'deep' else None
         claimed = inbox.claim('codex', 'worker', runner_id='runner')
         assert (claimed.task_id if claimed else None) == ordinary
@@ -1881,3 +1886,13 @@ def test_fresh_inbox_initializes_before_restore_lock_downgrade(tmp_path, monkeyp
     monkeypatch.setattr(restore_lock, 'downgrade_exclusive_restore_lock', observe)
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path):
         assert initialized
+
+
+@pytest.mark.parametrize("envelope", [
+    {"topic": "other", "payload": {"resume": {"wait_id": "missing"}}},
+    {"topic": "okf/handoff", "payload": {"resume": {"value": 1}}},
+])
+def test_ordinary_resume_payload_is_opaque(tmp_path, envelope):
+    with TaskInbox(tmp_path / "inbox.db", workspace=tmp_path) as inbox:
+        task = inbox.enqueue(1, "codex", envelope)
+        assert inbox.claim("codex", "worker", runner_id="codex").task_id == task

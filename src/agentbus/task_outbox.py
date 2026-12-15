@@ -870,7 +870,8 @@ def _resume_wait_inbox(wait, workspace: Path) -> Path | None:
 
     try:
         configured = joined.parent.resolve() / joined.name
-        if joined.is_symlink() or not configured.is_relative_to(workspace.resolve()):
+        if (joined.is_symlink() or (joined.exists() and not joined.is_file())
+                or not configured.is_relative_to(workspace.resolve())):
             raise ValueError("invalid resume inbox")
         require_inbox_workspace(configured, workspace)
     except (OSError, RuntimeError) as exc:

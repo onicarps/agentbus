@@ -205,3 +205,38 @@ def test_quarantine_rejects_type_coercion_in_signed_payload():
                        'identity_envelope': {'signed': signed, 'signature': 'sig'}})
     with pytest.raises(ValueError, match='identity mismatch'):
         _validate_quarantine_body(body, hashlib.sha256(body.encode()).hexdigest(), 1, 'codex', body)
+
+
+def test_restore_ack_after_source_retention_prunes_event(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from agentbus import task_backup
+    from agentbus.task_inbox import TaskInbox
+    import agentbus.store as store_module
+
+    cfg = setup(tmp_path)
+    eid = publish(tmp_path, 'work')
+    enqueue_wake(tmp_path / '.agentbus/WAKE.hermes.json', {'event_id': eid})
+    with TaskInbox(tmp_path / 'inbox.db'):
+        pass
+    with EventStore(tmp_path) as store:
+        snap = task_backup.backup_paired_databases(store.db_path, tmp_path / 'inbox.db', tmp_path / 'snapshot')
+    class Adapter:
+        def start_turn(self, *args, **kwargs):
+            return TurnResult(summary='finished')
+    monkeypatch.setattr(loop, 'get_adapter', lambda *a, **kw: Adapter())
+    loop.run_once(tmp_path, cfg)
+    task_backup.restore_paired_databases(tmp_path, tmp_path / 'inbox.db', snap, actor='op', reason='test')
+    marker = _restore_ack_marker(tmp_path, cfg, eid)
+    assert marker.exists()
+    class Future(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(timezone.utc) + timedelta(days=30)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        with monkeypatch.context() as patch:
+            patch.setattr(store_module, 'datetime', Future)
+            assert store.prune_expired() > 0
+        assert store.get_verified_event(eid)[0] is None
+        assert len(loop._reconcile_restore_acks(tmp_path, cfg, store)) == 1
+    assert not marker.exists()
+    assert len(_companion_acks(tmp_path, eid)) == 1

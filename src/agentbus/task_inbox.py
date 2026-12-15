@@ -1001,7 +1001,9 @@ class TaskInbox(_TaskInspection):
                 expired = (expired or deadline_elapsed) and not checkpointed_retry
                 if not expired:
                     wait_loaded = False
-                    if candidate["target_runner"] is None and isinstance(resume, dict):
+                    if (candidate["target_runner"] is None and envelope.get("topic") == "okf/handoff"
+                            and isinstance(resume, dict) and isinstance(resume.get("wait_id"), str)
+                            and resume["wait_id"]):
                         from agentbus.runner.wait_store import WaitStore
 
                         wait_loaded = True
