@@ -1712,7 +1712,7 @@ def _unstick_checkpoint_holders(workspace: Path, event_id: int, recipient: str, 
         expected.source = "task_inbox"
     holders = set()
     for path in sorted((workspace / ".agentbus").glob("runner.*.yaml")):
-        if not stat.S_ISREG(path.lstat().st_mode):
+        if not stat.S_ISREG(path.resolve(strict=True).stat().st_mode):
             raise ValueError(f"runner config is not a regular file: {path}")
         try:
             cfg = load_runner_config(path)

@@ -565,3 +565,5 @@ def test_service_match_shebang_interpreter_argument():
     assert _service_match_score({}, ["/usr/bin/python", "-u", "/opt/bin/runner", "--once"], spec) == 90
     assert _service_match_score({}, ["/usr/bin/python", "/opt/bin/runner", "--once"], spec) == 90
     assert _service_match_score({}, ["/usr/bin/python", "-u", "/opt/bin/runner", "--other"], spec) == 0
+    assert _service_match_score({}, ["echo", "/opt/bin/runner", "--once"], spec) == 0
+    assert _service_match_score({}, ["/bin/sh", "/opt/bin/runner", "--once"], spec) == 90

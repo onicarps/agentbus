@@ -916,3 +916,20 @@ def test_unstick_rejects_unrelated_checkpoint(tmp_path, mismatch):
         'wake': asdict(wake), 'wake_digest': _wake_digest(wake),
         'result': {'status': 'ok', 'summary': 'done'}, 'scan_from_event_id': 0}))
     assert _unstick_checkpoint_holders(tmp_path, 1, 'worker', json.dumps(record)) == set()
+
+
+def test_unstick_accepts_config_symlink_and_rejects_invalid_targets(tmp_path):
+    from agentbus.cli import _unstick_checkpoint_holders
+    ab = tmp_path / '.agentbus'
+    ab.mkdir()
+    target = tmp_path / 'config.yaml'
+    target.write_text('runner_id: one\nproducer_id: worker\naccept_to: [worker]\nintake:\n  mode: task_inbox\n')
+    link = ab / 'runner.one.yaml'
+    link.symlink_to(target)
+    assert _unstick_checkpoint_holders(tmp_path, 1, 'worker', '{}') == set()
+    target.unlink()
+    with pytest.raises(OSError):
+        _unstick_checkpoint_holders(tmp_path, 1, 'worker', '{}')
+    target.mkdir()
+    with pytest.raises(ValueError):
+        _unstick_checkpoint_holders(tmp_path, 1, 'worker', '{}')

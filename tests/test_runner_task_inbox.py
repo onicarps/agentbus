@@ -2950,7 +2950,7 @@ def test_foreground_renewal_extends_heartbeat_deadline(tmp_path, monkeypatch):
     import sqlite3
     from types import SimpleNamespace
     setup_task(tmp_path)
-    cfg = config(tmp_path, lease_ms=400, renew_interval_ms=40)
+    cfg = config(tmp_path, lease_ms=40_000, renew_interval_ms=40)
     original_renew = TaskInbox.renew
     original_process = loop.process_envelope
     heartbeat_errors = []
@@ -2971,9 +2971,9 @@ def test_foreground_renewal_extends_heartbeat_deadline(tmp_path, monkeypatch):
             raise sqlite3.OperationalError('busy')
         return original_renew(self, *args, **kwargs)
     def process(*args, **kwargs):
-        clock[0] += .25
+        clock[0] += 25
         kwargs['lease_check']()
-        clock[0] += .25
+        clock[0] += 25
         heartbeat_allowed.set()
         assert heartbeat_observed.wait(5)
         assert not kwargs['lease_lost'].is_set()
@@ -3159,10 +3159,15 @@ def test_heartbeat_retries_transient_renewal(tmp_path, monkeypatch):
     import sqlite3
 
     setup_task(tmp_path)
-    cfg = config(tmp_path, lease_ms=1000, renew_interval_ms=30)
+    cfg = config(tmp_path, lease_ms=3000, renew_interval_ms=600)
     original_renew = TaskInbox.renew
     original_process = loop.process_envelope
     failures = []
+    delays = []
+    original_wait = loop._wait_for_heartbeat
+    def wait(stop, delay):
+        delays.append(delay)
+        return original_wait(stop, delay)
     renewed = threading.Event()
     def renew(self, *args, **kwargs):
         if threading.current_thread() is not threading.main_thread() and not failures:
@@ -3175,10 +3180,13 @@ def test_heartbeat_retries_transient_renewal(tmp_path, monkeypatch):
     def slow(*args, **kwargs):
         assert renewed.wait(timeout=5), 'background renewal did not recover'
         return original_process(*args, **kwargs)
+    monkeypatch.setattr(loop, '_wait_for_heartbeat', wait)
     monkeypatch.setattr(TaskInbox, 'renew', renew)
     monkeypatch.setattr(loop, 'process_envelope', slow)
     assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
     assert failures == [True]
+    assert delays[0] > 0.5
+    assert delays[1] <= 0.1
 
 
 def test_broker_turn_holds_shared_restore_lock(tmp_path, monkeypatch):
@@ -3410,3 +3418,11 @@ def test_final_gate_renews_after_last_trust_read(monkeypatch, sla_path, renewal_
     else:
         with pytest.raises(loop._LeaseLostError):
             run()
+
+
+def test_inbox_rejects_excessive_lease_before_open(tmp_path, monkeypatch):
+    cfg = config(tmp_path)
+    cfg.intake.lease_ms = 10**12 + 1
+    monkeypatch.setattr(loop, 'EventStore', lambda *args: pytest.fail('store opened'))
+    with pytest.raises(ValueError, match='lease'):
+        loop._run_inbox_once(tmp_path, cfg)

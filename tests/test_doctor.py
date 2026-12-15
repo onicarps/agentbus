@@ -603,3 +603,25 @@ def test_schema_registry_broker_only_unreadable(tmp_path, monkeypatch):
     assert doctor.check_schema_registry(tmp_path).status == 'WARN'
     monkeypatch.setattr(doctor, '_broker_only_source', lambda workspace: False)
     assert doctor.check_schema_registry(tmp_path).status == 'FAIL'
+
+
+@pytest.mark.parametrize('broker,readable,expected', [(True, False, 'WARN'), (True, True, 'FAIL'), (False, False, 'FAIL')])
+def test_capture_sidecar_access_classification(tmp_path, monkeypatch, broker, readable, expected):
+    import sqlite3
+    workspace = initialized_workspace(tmp_path)
+    with closing(EventStore(workspace)):
+        pass
+    source = workspace / '.agentbus' / 'events.db'
+    sidecar = Path(str(source) + '-wal')
+    sidecar.touch()
+    config = workspace / '.agentbus' / 'runner.test.yaml'
+    config.write_text('runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: task_inbox\n' +
+                      ('  broker_socket: .agentbus/broker.sock\n' if broker else ''))
+    def denied(*args, **kwargs):
+        raise sqlite3.OperationalError('cannot open database')
+    monkeypatch.setattr('agentbus.doctor.sqlite3.connect', denied)
+    monkeypatch.setattr('agentbus.doctor.os.access', lambda path, mode: readable or Path(path) != sidecar)
+    result = check_task_inbox(workspace)
+    assert result.status == expected
+    if expected == 'WARN':
+        assert 'health was not verified' in result.message

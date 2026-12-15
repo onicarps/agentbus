@@ -617,3 +617,16 @@ def test_legacy_candidate_transient_sqlite_error_continues_batch(tmp_path, monke
     results = run_once(tmp_path, cfg)
     assert results == [{'status': 'processed'}, {'status': 'wait_tick', 'id': 'tick'}]
     assert processed == [2]
+
+@pytest.mark.parametrize('runner_id,valid', [('a' * 237, True), ('a' * 238, False), ('é' * 118, True), ('é' * 119, False)])
+def test_runner_id_state_filename_limit(tmp_path, runner_id, valid):
+    from agentbus.runner.config import runner_state_path
+    path = _write_runner_yaml(tmp_path / 'runner.yaml', runner_id=runner_id)
+    if valid:
+        assert load_runner_config(path).runner_id == runner_id
+        assert runner_state_path(tmp_path, runner_id).name
+    else:
+        with pytest.raises(ValueError, match='255'):
+            load_runner_config(path)
+        with pytest.raises(ValueError, match='255'):
+            runner_state_path(tmp_path, runner_id)

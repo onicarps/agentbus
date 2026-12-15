@@ -752,7 +752,9 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                         if not details["routes"]:
                             raise ValueError("capture has no routes")
             except (PermissionError, sqlite3.OperationalError):
-                if not (broker_inboxes - direct_inboxes) or direct_inboxes or os.access(source, os.R_OK):
+                if (not (broker_inboxes - direct_inboxes) or direct_inboxes
+                        or all(os.access(p, os.R_OK) for p in (source, Path(str(source) + "-wal"),
+                               Path(str(source) + "-shm")) if p.exists())):
                     raise
                 source_unreadable = True
         shadow = False

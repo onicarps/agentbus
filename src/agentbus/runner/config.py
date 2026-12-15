@@ -89,8 +89,7 @@ def load_runner_config(path: Path) -> RunnerConfig:
 
     runner_id = str(raw.get("runner_id") or "").strip()
     producer_id = str(raw.get("producer_id") or "").strip()
-    if not runner_id or len(runner_id) > 500:
-        raise ValueError("runner_id required and must be at most 500 characters")
+    validate_runner_id(runner_id)
     if not producer_id:
         raise ValueError("producer_id required")
 
@@ -192,5 +191,11 @@ def runner_done_path(workspace: Path, runner_id: str) -> Path:
     return workspace / ".agentbus" / f"runner.{runner_id}.done.ids"
 
 
+def validate_runner_id(runner_id: str) -> None:
+    if not isinstance(runner_id, str) or not runner_id.strip() or len(f"runner.{runner_id}.state.lock".encode("utf-8")) > 255:
+        raise ValueError("runner_id required and state lock filename must fit 255 UTF-8 bytes")
+
+
 def runner_state_path(workspace: Path, runner_id: str) -> Path:
+    validate_runner_id(runner_id)
     return workspace / ".agentbus" / f"runner.{runner_id}.state.json"

@@ -1436,7 +1436,7 @@ def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
         raise ValueError("intake.inbox_path must be confined to workspace")
     lease = cfg.intake.lease_ms
     interval = cfg.intake.renew_interval_ms
-    if type(lease) is not int or type(interval) is not int or lease <= 1 or not 0 < interval < lease:
+    if type(lease) is not int or type(interval) is not int or not 1 < lease <= 10**12 or not 0 < interval < lease:
         raise ValueError("invalid inbox lease or renewal interval")
     if cfg.producer_id not in cfg.accept_to:
         raise ValueError("inbox recipient must be accepted by runner")
@@ -1502,10 +1502,11 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             try:
                 if not broker:
                     other = TaskInbox(path, workspace=root)
+                delay = interval / 1000
                 while True:
                     with deadline_lock:
                         remaining = max(0, confirmed_deadline - time.monotonic())
-                    if _wait_for_heartbeat(stop, min(interval / 1000, remaining)):
+                    if _wait_for_heartbeat(stop, min(delay, remaining)):
                         return
                     with deadline_lock:
                         if time.monotonic() >= confirmed_deadline:
@@ -1517,11 +1518,13 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                               else other.renew(claim, lease_ms=lease))
                     except (BrokerTransportError, sqlite3.Error, OSError):
                         log.exception("transient inbox lease renewal error")
+                        delay = min(interval / 1000, 0.1)
                         continue
                     if not ok:
                         lost.set()
                         return
                     extend_deadline(renewal_started)
+                    delay = interval / 1000
             except Exception:
                 log.exception("inbox lease renewal failed")
                 lost.set()

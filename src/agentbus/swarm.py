@@ -428,7 +428,10 @@ def _service_match_score(
     if _command_matches(actual, expected):
         return 90
     # A kernel shebang inserts its interpreter before the configured script.
-    if expected and any(
+    interpreter = ntpath.basename(actual[0]).lower() if actual else ""
+    if interpreter.endswith(".exe"):
+        interpreter = interpreter[:-4]
+    if expected and re.fullmatch(r"(?:sh|bash|dash|zsh|ksh|python(?:[0-9.]+)?)", interpreter) and any(
         len(actual) > index and ntpath.basename(actual[index]) == ntpath.basename(expected[0])
         and actual[index + 1:] == expected[1:] for index in (1, 2)
     ):
