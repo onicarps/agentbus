@@ -9,7 +9,7 @@ from click.testing import CliRunner
 import pytest
 
 from agentbus.cli import main
-from agentbus.task_inbox import TaskInbox
+from agentbus.task_inbox import TaskInbox, _CURRENT_SCHEMA_VERSION
 from agentbus.restore_lock import acquire_exclusive_restore_lock, release_restore_lock
 
 
@@ -389,7 +389,8 @@ def _unsupported_inbox(path, kind, journal_mode="delete"):
                     "CREATE TABLE task_audit (audit_id INTEGER PRIMARY KEY, task_id INTEGER, at_ms INTEGER, "
                     "actor TEXT, operation TEXT, detail_json TEXT)"
                 )
-                conn.execute(f"PRAGMA user_version = {7 if kind == 'missing_column' else 6}")
+                version = _CURRENT_SCHEMA_VERSION if kind == "missing_column" else 6
+                conn.execute(f"PRAGMA user_version = {version}")
             conn.commit()
     path.chmod(0o600)
 
