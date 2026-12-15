@@ -26,12 +26,16 @@ def test_capture_install_rejects_selected_shadow_inbox(tmp_path):
         pass
     with TaskInbox(tmp_path / ".agentbus" / "task_inbox.db", workspace=tmp_path):
         pass
-    shadow = tmp_path / ".agentbus" / "shadow.db"
+    shadow = tmp_path / ".agentbus" / "selected.db"
     with TaskInbox(shadow, workspace=tmp_path) as inbox:
         inbox._conn.execute("CREATE TABLE task_shadow_mode (id INTEGER)")
     result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(shadow), "capture-install", "--route", "codex:agy"])
     assert result.exit_code != 0
     assert "shadow" in result.stderr.lower()
+    with sqlite3.connect(shadow) as db:
+        db.execute("DROP TABLE task_shadow_mode")
+    control = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(shadow), "capture-install", "--route", "codex:agy"])
+    assert control.exit_code == 0, control.output
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError("gone"), PermissionError("denied")])
@@ -719,10 +723,13 @@ def test_capture_status_ignores_quarantined_pin(tmp_path):
 
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         install_capture(store._conn, [('codex', 'agy')])
-        store.publish(topic='test', producer_id='agy', schema_version='1.0',
-                      payload={'body': 'pending'}, skip_rbac=True)
-        event_id = store._conn.execute('SELECT max(event_id) FROM events').fetchone()[0]
-        store._conn.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (0, 'codex', '{}', 'QUARANTINE')")
+        older, _ = store.publish(topic='test', producer_id='agy', schema_version='1.0',
+                              payload={'body': 'quarantined'}, skip_rbac=True)
+        newer, _ = store.publish(topic='test', producer_id='agy', schema_version='1.0',
+                              payload={'body': 'pending'}, skip_rbac=True)
+        assert 0 < older.event_id < newer.event_id
+        event_id = newer.event_id
+        store._conn.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (?, 'codex', '{}', 'QUARANTINE')", (older.event_id,))
         store._conn.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (?, 'codex', '{}', 'PENDING')", (event_id,))
         store._conn.commit()
     result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'capture-status'])

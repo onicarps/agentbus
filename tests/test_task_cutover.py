@@ -65,6 +65,11 @@ def test_cutover_accepts_valid_explicit_inbox(tmp_path, dry_run):
     assert not (tmp_path / ".agentbus" / "task_inbox.db").exists()
     if dry_run:
         assert inbox.read_bytes() == before
+        with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in ("inbox_capture_routes", "inbox_cutover_pending"):
+                if table in tables:
+                    assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
     else:
         with sqlite3.connect(inbox) as db:
             assert db.execute("SELECT recipient, sender FROM task_cutovers").fetchall() == [("codex", "agy")]

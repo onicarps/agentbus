@@ -2065,7 +2065,6 @@ def test_prune_horizon_snapshot_immutable_live_reads_wal(tmp_path, monkeypatch):
         conn.execute("UPDATE task_prune_horizon SET max_event_id=5")
         conn.commit()
         assert _prune_horizon(live) == (5, 4, 0)
-        assert _prune_horizon(live, immutable=True) == (3, 4, 0)
         original_connect = sqlite3.connect
         checked = []
 
@@ -2077,6 +2076,8 @@ def test_prune_horizon_snapshot_immutable_live_reads_wal(tmp_path, monkeypatch):
                 super().close()
 
         def connect_checked(*args, **kwargs):
+            assert args[0] == snapshot.as_uri() + "?mode=ro&immutable=1"
+            assert kwargs.get("uri") is True
             return original_connect(*args, **kwargs, factory=SnapshotConnection)
 
         monkeypatch.setattr(sqlite3, "connect", connect_checked)
