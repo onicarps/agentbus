@@ -1345,7 +1345,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
                     route_count = len(routes)
                 try:
                     inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_cutovers (recipient TEXT NOT NULL, sender TEXT NOT NULL, source_event_id INTEGER NOT NULL, done_max INTEGER NOT NULL, timestamp TEXT NOT NULL)")
-                    inbox._conn.execute("INSERT INTO task_cutovers VALUES (?,?,?,?,?)", (recipient, sender, latest, max(done, default=0), timestamp))
+                    inbox._conn.execute("INSERT INTO task_cutovers SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM task_cutovers WHERE recipient=? AND sender=? AND source_event_id=?)", (recipient, sender, latest, max(done, default=0), timestamp, recipient, sender, latest))
                 except sqlite3.Error as exc:
                     raise RuntimeError("capture is active but cutover watermark write failed; inspect and recover before retrying") from exc
                 with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:

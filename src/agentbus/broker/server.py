@@ -140,106 +140,109 @@ class BrokerApplication:
             producer, _binding = self._binding(peer)
             if operation.startswith("task_"):
                 return self._handle_task(producer, operation, body)
-            if operation == "publish":
-                allowed = {
-                    "topic",
-                    "producer_id",
-                    "schema_version",
-                    "payload",
-                    "causation_id",
-                    "idempotency_key",
-                    "sla_timeout_minutes",
-                    "trace_id",
-                    "parent_span_id",
-                    "identity_envelope",
-                    "action",
-                }
-                self._require_fields(
-                    body, allowed, {"topic", "producer_id", "schema_version", "payload"}
-                )
-                if body["producer_id"] != producer:
-                    raise IdentityError("peer_producer_mismatch")
-                event, duplicate = self.store.publish(
-                    topic=body["topic"],
-                    producer_id=producer,
-                    schema_version=body["schema_version"],
-                    payload=body["payload"],
-                    causation_id=body.get("causation_id"),
-                    idempotency_key=body.get("idempotency_key"),
-                    sla_timeout_minutes=body.get("sla_timeout_minutes"),
-                    trace_id=body.get("trace_id"),
-                    parent_span_id=body.get("parent_span_id"),
-                    identity_envelope=body.get("identity_envelope"),
-                    action=body.get("action"),
-                    auto_sign=False,
-                )
-                return {"event": event.to_dict(), "duplicate": duplicate}
-            if operation == "poll":
-                self._require_fields(body, {"topic", "since_id", "limit"}, {"topic"})
-                return self.store.poll(
-                    str(body["topic"]),
-                    since_id=int(body.get("since_id", 0)),
-                    limit=int(body.get("limit", 50)),
-                )
-            if operation == "get_event":
-                self._require_fields(body, {"event_id", "enforce_replay_window"}, {"event_id"})
-                enforce = body.get("enforce_replay_window", True)
-                if type(enforce) is not bool:
-                    raise BrokerProtocolError("invalid_broker_operation_fields")
-                event, verification = self.store.get_verified_event(
-                    int(body["event_id"]), enforce_replay_window=enforce
-                )
-                return {
-                    "event": event.to_dict() if event is not None else None,
-                    "verified": verification.verified,
-                    "reason": verification.reason,
-                }
-            if operation == "verify_inbox_receipt":
-                self._require_fields(body, {"event_id", "recipient", "envelope_json"}, {"event_id", "recipient", "envelope_json"})
-                if body["recipient"] != producer:
-                    raise IdentityError("task_recipient_not_authorized")
-                if type(body["event_id"]) is not int or not isinstance(body["envelope_json"], str):
-                    raise BrokerProtocolError("invalid_broker_operation_fields")
-                return self.store.verify_inbox_receipt(body["event_id"], producer, body["envelope_json"])
-            if operation == "verify_event":
-                self._require_fields(body, {"event_id"}, {"event_id"})
-                result = self.store.verify_event(int(body["event_id"]))
-                return {
-                    "verified": result.verified,
-                    "producer_id": result.producer_id,
-                    "key_id": result.key_id,
-                    "policy_version": result.policy_version,
-                    "reason": result.reason,
-                }
-            if operation == "latest_event_id":
-                self._require_fields(body, set(), set())
-                return self.store.latest_event_id()
-            if operation == "expire_sla_breaches":
-                self._require_fields(body, {"defer_notice_errors"}, set())
-                defer = body.get("defer_notice_errors", False)
-                if type(defer) is not bool:
-                    raise BrokerProtocolError("invalid_broker_operation_fields")
-                return self.store.expire_sla_breaches(_defer_notice_errors=defer)
-            if operation == "status":
-                self._require_fields(body, set(), set())
-                return self.store.status(producer_id=producer)
-            if operation == "wake_notify":
-                self._require_fields(body, {"event_id"}, {"event_id"})
-                event, verification = self.store.get_verified_event(
-                    int(body["event_id"])
-                )
-                if event is None or not verification.verified:
-                    raise IdentityError("wake_event_not_verified")
-                return {"accepted": True, "event_id": event.event_id}
-            if operation == "admin_import":
-                self._require_fields(body, {"bundle_path"}, {"bundle_path"})
-                if producer != "identity-admin":
-                    raise IdentityError("identity_admin_principal_required")
-                candidate = Path(str(body["bundle_path"])).resolve()
-                staging = (self.workspace / ".agentbus" / "identity" / "incoming").resolve()
-                if staging not in candidate.parents:
-                    raise IdentityError("admin_bundle_outside_staging")
-                return import_signed_policy(self.workspace, candidate)
+        return self._handle_store(producer, operation, body)
+
+    def _handle_store(self, producer: str, operation: str, body: dict) -> Any:
+        if operation == "publish":
+            allowed = {
+                "topic",
+                "producer_id",
+                "schema_version",
+                "payload",
+                "causation_id",
+                "idempotency_key",
+                "sla_timeout_minutes",
+                "trace_id",
+                "parent_span_id",
+                "identity_envelope",
+                "action",
+            }
+            self._require_fields(
+                body, allowed, {"topic", "producer_id", "schema_version", "payload"}
+            )
+            if body["producer_id"] != producer:
+                raise IdentityError("peer_producer_mismatch")
+            event, duplicate = self.store.publish(
+                topic=body["topic"],
+                producer_id=producer,
+                schema_version=body["schema_version"],
+                payload=body["payload"],
+                causation_id=body.get("causation_id"),
+                idempotency_key=body.get("idempotency_key"),
+                sla_timeout_minutes=body.get("sla_timeout_minutes"),
+                trace_id=body.get("trace_id"),
+                parent_span_id=body.get("parent_span_id"),
+                identity_envelope=body.get("identity_envelope"),
+                action=body.get("action"),
+                auto_sign=False,
+            )
+            return {"event": event.to_dict(), "duplicate": duplicate}
+        if operation == "poll":
+            self._require_fields(body, {"topic", "since_id", "limit"}, {"topic"})
+            return self.store.poll(
+                str(body["topic"]),
+                since_id=int(body.get("since_id", 0)),
+                limit=int(body.get("limit", 50)),
+            )
+        if operation == "get_event":
+            self._require_fields(body, {"event_id", "enforce_replay_window"}, {"event_id"})
+            enforce = body.get("enforce_replay_window", True)
+            if type(enforce) is not bool:
+                raise BrokerProtocolError("invalid_broker_operation_fields")
+            event, verification = self.store.get_verified_event(
+                int(body["event_id"]), enforce_replay_window=enforce
+            )
+            return {
+                "event": event.to_dict() if event is not None else None,
+                "verified": verification.verified,
+                "reason": verification.reason,
+            }
+        if operation == "verify_inbox_receipt":
+            self._require_fields(body, {"event_id", "recipient", "envelope_json"}, {"event_id", "recipient", "envelope_json"})
+            if body["recipient"] != producer:
+                raise IdentityError("task_recipient_not_authorized")
+            if type(body["event_id"]) is not int or not isinstance(body["envelope_json"], str):
+                raise BrokerProtocolError("invalid_broker_operation_fields")
+            return self.store.verify_inbox_receipt(body["event_id"], producer, body["envelope_json"])
+        if operation == "verify_event":
+            self._require_fields(body, {"event_id"}, {"event_id"})
+            result = self.store.verify_event(int(body["event_id"]))
+            return {
+                "verified": result.verified,
+                "producer_id": result.producer_id,
+                "key_id": result.key_id,
+                "policy_version": result.policy_version,
+                "reason": result.reason,
+            }
+        if operation == "latest_event_id":
+            self._require_fields(body, set(), set())
+            return self.store.latest_event_id()
+        if operation == "expire_sla_breaches":
+            self._require_fields(body, {"defer_notice_errors"}, set())
+            defer = body.get("defer_notice_errors", False)
+            if type(defer) is not bool:
+                raise BrokerProtocolError("invalid_broker_operation_fields")
+            return self.store.expire_sla_breaches(_defer_notice_errors=defer)
+        if operation == "status":
+            self._require_fields(body, set(), set())
+            return self.store.status(producer_id=producer)
+        if operation == "wake_notify":
+            self._require_fields(body, {"event_id"}, {"event_id"})
+            event, verification = self.store.get_verified_event(
+                int(body["event_id"])
+            )
+            if event is None or not verification.verified:
+                raise IdentityError("wake_event_not_verified")
+            return {"accepted": True, "event_id": event.event_id}
+        if operation == "admin_import":
+            self._require_fields(body, {"bundle_path"}, {"bundle_path"})
+            if producer != "identity-admin":
+                raise IdentityError("identity_admin_principal_required")
+            candidate = Path(str(body["bundle_path"])).resolve()
+            staging = (self.workspace / ".agentbus" / "identity" / "incoming").resolve()
+            if staging not in candidate.parents:
+                raise IdentityError("admin_bundle_outside_staging")
+            return import_signed_policy(self.workspace, candidate)
         raise BrokerProtocolError("unsupported_broker_operation")
 
     def _handle_task(self, principal: str, operation: str, body: dict) -> Any:

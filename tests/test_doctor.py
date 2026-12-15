@@ -296,3 +296,12 @@ def test_inbox_readiness_warns_for_shadow_and_rejects_unsafe_sidecar(tmp_path: P
         sidecar.unlink(missing_ok=True)
         sidecar.symlink_to(workspace / 'outside')
         assert check_task_inbox(workspace).status == 'FAIL'
+
+
+def test_task_inbox_nonfinite_runner_config(tmp_path):
+    workspace = initialized_workspace(tmp_path)
+    (workspace / '.agentbus' / 'runner.test.yaml').write_text(
+        'runner_id: r\nproducer_id: codex\naccept_to: [codex]\n'
+        'intake: {mode: task_inbox}\nbudget: {max_turns_per_chain: .inf}\n'
+    )
+    assert check_task_inbox(workspace).status == 'FAIL'

@@ -199,3 +199,22 @@ def test_cutover_broadcast_queue_respects_runner_destinations(tmp_path, accept_a
     assert (result.exit_code != 0) == accept_all, result.output
     if accept_all:
         assert "undrained webhook event 42" in result.stderr
+
+
+def test_cutover_retry_after_watermark_insert(tmp_path):
+    import sqlite3
+
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        store.publish(topic='test', producer_id='agy', schema_version='1.0', payload={}, skip_rbac=True)
+    state = tmp_path / '.agentbus'
+    args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy']
+    runner = _runner()
+    first = runner.invoke(main, args)
+    assert first.exit_code == 0, first.output
+    with closing(sqlite3.connect(state / 'events.db')) as db:
+        db.execute('INSERT INTO inbox_cutover_pending VALUES (?,?,?,?)', ('codex', 'agy', str((state / 'task_inbox.db').resolve()), 1))
+        db.commit()
+    second = runner.invoke(main, args)
+    assert second.exit_code == 0, second.output
+    with closing(sqlite3.connect(state / 'task_inbox.db')) as db:
+        assert db.execute('SELECT source_event_id FROM task_cutovers').fetchall() == [(1,)]

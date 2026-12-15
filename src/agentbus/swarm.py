@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import signal
 import sqlite3
@@ -247,16 +248,15 @@ def _pid_alive(pid: int) -> bool:
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
         kernel.OpenProcess.restype = wintypes.HANDLE
-        kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
-        kernel.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
         kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
         kernel.CloseHandle.restype = wintypes.BOOL
-        handle = kernel.OpenProcess(0x1000, False, pid)
+        handle = kernel.OpenProcess(0x00100000, False, pid)
         if not handle:
             return ctypes.get_last_error() == 5
         try:
-            code = wintypes.DWORD()
-            return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+            return kernel.WaitForSingleObject(handle, 0) == 0x102
         finally:
             kernel.CloseHandle(handle)
     if not _IS_WINDOWS:
@@ -346,21 +346,19 @@ def _config_argument(argv: list[str]) -> str | None:
 
 
 def _command_matches(actual: list[str], expected: list[str]) -> bool:
-    """Match a service command inside interpreter/wrapper-prefixed argv."""
-    if not actual or not expected:
-        return False
-    for start in range(len(actual) - len(expected) + 1):
-        candidate = actual[start : start + len(expected)]
-        if candidate == expected:
-            return True
-        # A config may say `agentbus ...`, while the process has the absolute
-        # venv script path.  Only relax the executable token comparison.
-        if (
-            Path(candidate[0]).name == Path(expected[0]).name
-            and candidate[1:] == expected[1:]
-        ):
-            return True
-    return False
+    """Match executable and arguments after supported launcher prefixes."""
+    def unwrap(argv: list[str]) -> list[str]:
+        argv = list(argv)
+        if argv and Path(argv[0]).name == "env":
+            argv.pop(0)
+        while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
+            argv.pop(0)
+        if len(argv) >= 3 and re.fullmatch(r"python(?:[0-9.]+)?", Path(argv[0]).name) and argv[1] == "-m":
+            argv = argv[2:]
+        return argv
+
+    actual, expected = unwrap(actual), unwrap(expected)
+    return bool(actual and expected and Path(actual[0]).name == Path(expected[0]).name and actual[1:] == expected[1:])
 
 
 def _service_match_score(

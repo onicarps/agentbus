@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import math
 import re
 from typing import Any
 
@@ -140,6 +141,12 @@ def load_runner_config(path: Path) -> RunnerConfig:
     broker_socket = intake_raw.get("broker_socket")
     if "broker_socket" in intake_raw and (not isinstance(broker_socket, str) or not broker_socket.strip()):
         raise ValueError("intake.broker_socket must be a non-empty string")
+
+    for name, value in (("budget.max_turns_per_chain", budget_raw.get("max_turns_per_chain", 10)),
+                        ("budget.max_event_age_hours", budget_raw.get("max_event_age_hours", 24)),
+                        ("poll_interval_ms", raw.get("poll_interval_ms", 1000))):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{name} must be finite")
 
     return RunnerConfig(
         version=str(raw.get("version") or "1.0"),

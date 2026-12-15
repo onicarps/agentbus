@@ -511,3 +511,34 @@ def test_tick_publication_does_not_block_renew_and_close_waits(tmp_path, monkeyp
         closing.result(timeout=5)
     with pytest.raises(BrokerProtocolError, match='broker_shutdown'):
         app.handle(peer, 'tick_waits', {})
+
+
+def test_blocked_publish_does_not_block_renew_or_close_early(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    peer = _peer(username)
+    app.inbox.enqueue(1, 'codex', {'message': 'work'})
+    claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'worker', 'lease_ms': 1000})
+    entered, release = threading.Event(), threading.Event()
+    from types import SimpleNamespace
+
+    def blocked(**kwargs):
+        entered.set()
+        assert release.wait(5)
+        return SimpleNamespace(to_dict=lambda: {}), False
+
+    monkeypatch.setattr(app.store, 'publish', blocked)
+    body = {'topic': 'test', 'producer_id': 'codex', 'schema_version': '1.0', 'payload': {}}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        publish = pool.submit(app.handle, peer, 'publish', body)
+        try:
+            assert entered.wait(5)
+            assert pool.submit(app.handle, peer, 'task_renew', {**claim, 'lease_ms': 1000}).result(timeout=0.8)
+            closing = pool.submit(app.close)
+            assert not closing.done()
+        finally:
+            release.set()
+        publish.result(timeout=5)
+        closing.result(timeout=5)

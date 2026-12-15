@@ -433,3 +433,10 @@ def test_legacy_candidate_live_read_oserror_keeps_pending_and_ticks(tmp_path, mo
     assert ticks == [True]
     done = loop.load_done_ids(loop._done_path(tmp_path, cfg), strict=True)
     assert events[0].event_id not in done and events[1].event_id in done
+
+
+@pytest.mark.parametrize('field', ['max_turns_per_chain', 'max_event_age_hours'])
+def test_runner_rejects_nonfinite_budget(tmp_path, field):
+    config = _write_runner_yaml(tmp_path / 'runner.yaml', budget={field: float('inf')})
+    with pytest.raises(ValueError, match='finite'):
+        load_runner_config(config)

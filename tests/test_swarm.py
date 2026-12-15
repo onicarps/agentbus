@@ -379,3 +379,39 @@ def test_inbox_exclusivity_resolves_relative_workspace_once(tmp_path: Path, monk
     _write_swarm(workspace, {'new': 'agentbus run --config .agentbus/new.yaml'})
     monkeypatch.chdir(tmp_path)
     load_swarm_config(Path('workspace'))
+
+
+def test_command_matches_only_executable_and_supported_wrappers():
+    from agentbus.swarm import _command_matches
+
+    expected = ['agentbus', 'run', '--config', 'new.yaml']
+    assert _command_matches(['env', 'FOO=bar', '/usr/bin/agentbus', 'run', '--config', 'new.yaml'], expected)
+    assert not _command_matches(['echo', *expected], expected)
+
+
+def test_windows_pid_alive_uses_process_wait(monkeypatch):
+    import ctypes
+    import agentbus.swarm as swarm
+
+    class Call:
+        def __init__(self, result):
+            self.result = result
+            self.calls = []
+
+        def __call__(self, *args):
+            self.calls.append(args)
+            return self.result
+
+    class Kernel:
+        OpenProcess = Call(123)
+        WaitForSingleObject = Call(0x102)
+        CloseHandle = Call(1)
+
+    kernel = Kernel()
+    monkeypatch.setattr(swarm.sys, 'platform', 'win32')
+    monkeypatch.setattr(ctypes, 'WinDLL', lambda *args, **kwargs: kernel, raising=False)
+    assert swarm._pid_alive(42)
+    assert kernel.OpenProcess.calls == [(0x00100000, False, 42)]
+    kernel.WaitForSingleObject.result = 0
+    assert not swarm._pid_alive(42)
+    assert len(kernel.CloseHandle.calls) == 2
