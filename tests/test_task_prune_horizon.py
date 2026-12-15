@@ -497,6 +497,8 @@ def test_retention_prune_backup_and_restore_preserves_retired_resume(tmp_path, m
     assert waits.load("wait-retired").resume_event_id == res_ev.event_id
     assert waits.load("wait-lost").status == "pending"
     assert waits.load("wait-lost").resume_event_id is None
+    assert waits.load("wait-lost").resume_published is False
+    assert waits.load("wait-lost").intake_delivered is False
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")

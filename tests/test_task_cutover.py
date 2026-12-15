@@ -336,3 +336,9 @@ def test_cutover_wake_staging_and_strict_json(tmp_path, name, content, ok):
     result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover',
                                     '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
     assert (result.exit_code == 0) == ok, result.output
+    if 'NaN' in content:
+        assert 'invalid JSON constant: NaN' in result.stderr
+        (directory / name).write_text('{"event_id": 1, "value": 0}')
+        control = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover',
+                                         '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
+        assert control.exit_code == 0, control.output

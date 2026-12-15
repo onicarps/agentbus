@@ -50,6 +50,8 @@ def test_checkpoint_redrive_allows_terminal_source_and_envelope(tmp_path, monkey
         now = int(time.time() * 1000)
         assert not inbox.redrive_quarantined(task, now_ms=now, actor='op', reason='retry')
         assert inbox.redrive_quarantined(task, now_ms=now, actor='op', reason='reconciled', reconciled_unknown_outcome=True)
+        retry = inbox.claim('codex', 'worker', now_ms=now, runner_id='runner', reconcile_sla=True)
+        assert retry is not None and retry.task_id == task
 
 
 def test_old_retry_deferral_does_not_exempt_later_expired_attempt(tmp_path, monkeypatch):

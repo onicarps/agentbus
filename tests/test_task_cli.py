@@ -383,7 +383,7 @@ def _unsupported_inbox(path, kind, journal_mode="delete"):
                     "CREATE TABLE task_audit (audit_id INTEGER PRIMARY KEY, task_id INTEGER, at_ms INTEGER, "
                     "actor TEXT, operation TEXT, detail_json TEXT)"
                 )
-                conn.execute("PRAGMA user_version = 6")
+                conn.execute(f"PRAGMA user_version = {7 if kind == 'missing_column' else 6}")
             conn.commit()
     path.chmod(0o600)
 
@@ -397,6 +397,7 @@ def _unsupported_inbox(path, kind, journal_mode="delete"):
     ("legacy_version", "delete"),
     ("legacy_version", "wal"),
     ("missing_column", "delete"),
+    ("v6_requires_migration", "delete"),
 ])
 @pytest.mark.parametrize("command", [["list"], ["show", "1"]])
 def test_task_inspection_refuses_unsupported_inbox_without_mutation(tmp_path, kind, journal_mode, command):
@@ -411,6 +412,10 @@ def test_task_inspection_refuses_unsupported_inbox_without_mutation(tmp_path, ki
     assert result.exit_code == 1, result.output
     assert "Traceback" not in result.stderr
     assert "inbox" in result.stderr and "schema" in result.stderr
+    if kind == "missing_column":
+        assert "required columns are missing" in result.stderr
+    if kind == "v6_requires_migration":
+        assert "version 6 requires migration" in result.stderr
     assert not isinstance(result.exception, (sqlite3.Error, OverflowError))
     after = _tree(workspace)
     if journal_mode == "wal":
@@ -697,7 +702,7 @@ def test_task_cli_unstick_requires_reconciling_unknown_adapter_outcome(tmp_path)
         assert json.loads(audit["detail_json"]) == {"reason": "retry", "reconciled_unknown_outcome": True}
 
 
-@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "1e20"])
 def test_route_rejects_nonfinite_interval_before_start(tmp_path, monkeypatch, value):
     from agentbus import source_connection
 
@@ -729,10 +734,15 @@ def test_capture_status_ignores_quarantined_pin(tmp_path):
 
 def test_capture_status_reads_one_snapshot(tmp_path, monkeypatch):
     from agentbus import source_connection
+    from agentbus.sqlite_safety import UnsafeSQLiteRuntimeError
     from agentbus.store import EventStore
 
-    with closing(EventStore(tmp_path, auto_prune=False)):
-        pass
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
+    try:
+        with closing(EventStore(tmp_path, auto_prune=False)):
+            pass
+    except UnsafeSQLiteRuntimeError as exc:
+        pytest.skip(str(exc))
     result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "capture-install", "--route", "codex:agy"])
     assert result.exit_code == 0, result.output
     db_path = tmp_path / ".agentbus" / "events.db"
