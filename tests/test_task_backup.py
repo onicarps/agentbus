@@ -2106,7 +2106,8 @@ def test_cross_workspace_restore_refuses_live_resume_retirement(tmp_path):
 
 @pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
 @pytest.mark.parametrize('other_recipient', [False, True])
-def test_prune_sla_marker_only_after_last_delivery(tmp_path, other_recipient):
+@pytest.mark.parametrize('mismatch', [False, True])
+def test_prune_sla_marker_only_after_last_delivery(tmp_path, other_recipient, mismatch):
     from agentbus.task_backup import prune_terminal_tasks
 
     state = tmp_path / '.agentbus'
@@ -2115,24 +2116,37 @@ def test_prune_sla_marker_only_after_last_delivery(tmp_path, other_recipient):
     events = state / 'events.db'
     with sqlite3.connect(events) as conn:
         conn.executescript("""
-            CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT);
+            CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT, envelope_digest TEXT, envelope_json TEXT);
             CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);
             CREATE TABLE inbox_outbox_adoption(event_id INTEGER, recipient TEXT);
             CREATE TABLE inbox_outbox_timeout_delivered(event_id INTEGER, recipient TEXT);
             CREATE TABLE inbox_outbox_sla_cleared(event_id INTEGER);
-            INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED');
+            INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED',NULL,NULL);
             INSERT INTO inbox_outbox_sla_cleared VALUES(1);
         """)
         conn.execute("INSERT INTO inbox_outbox_destinations VALUES(1,'a',?)", (str(inbox),))
         if other_recipient:
-            conn.execute("INSERT INTO inbox_outbox VALUES(1,'b','PENDING')")
+            conn.execute("INSERT INTO inbox_outbox VALUES(1,'b','PENDING',NULL,NULL)")
     with TaskInbox(inbox, workspace=tmp_path) as ti:
         tid = ti.enqueue(1, 'a', {'ok': True})
         ti._conn.execute("UPDATE task_inbox SET status='DONE' WHERE task_id=?", (tid,))
         ti._conn.execute("INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(?,10,'op','complete','{}')", (tid,))
         ti._conn.execute('UPDATE task_audit SET at_ms=10 WHERE task_id=?', (tid,))
         ti._conn.commit()
+        envelope = ti._conn.execute('SELECT envelope_json FROM task_inbox WHERE task_id=?', (tid,)).fetchone()[0]
+    import hashlib
+    with sqlite3.connect(events) as conn:
+        conn.execute("UPDATE inbox_outbox SET envelope_digest=?, envelope_json=? WHERE recipient='a'", (hashlib.sha256(envelope.encode()).hexdigest(), envelope))
+    if mismatch:
+        with sqlite3.connect(events) as conn:
+            conn.execute("UPDATE inbox_outbox SET envelope_digest=? WHERE recipient='a'", ('0' * 64,))
+        with pytest.raises(ValueError, match='receipt mismatch'):
+            prune_terminal_tasks(tmp_path, inbox, 20)
+        assert not (state / 'restore_journal.json').exists()
+        with sqlite3.connect(inbox) as conn:
+            assert conn.execute('SELECT count(*) FROM task_inbox').fetchone()[0] == 1
+        return
     prune_terminal_tasks(tmp_path, inbox, 20)
     with sqlite3.connect(events) as conn:
-        assert conn.execute("SELECT count(*) FROM inbox_outbox WHERE recipient='a'").fetchone()[0] == 0
+        assert conn.execute("SELECT event_id,recipient,state FROM inbox_outbox ORDER BY recipient").fetchall() == ([(1, "b", "PENDING")] if other_recipient else [])
         assert conn.execute('SELECT count(*) FROM inbox_outbox_sla_cleared').fetchone()[0] == int(other_recipient)

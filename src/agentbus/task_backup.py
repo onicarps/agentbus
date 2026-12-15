@@ -1610,6 +1610,10 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
             or any(not isinstance(k, list) or len(k) != 2 or type(k[0]) is not int
                    or k[0] <= 0 or not isinstance(k[1], str) or not k[1] for k in keys)):
         raise ValueError("invalid prune journal")
+    digests = journal.get("receipt_digests")
+    if digests is not None and (not isinstance(digests, list) or len(digests) != len(ids)
+                                or any(not isinstance(d, str) or len(d) != 64 for d in digests)):
+        raise ValueError("invalid prune journal receipt digests")
     key_set = {(event_id, recipient) for event_id, recipient in keys}
     retired = journal.get("retired_resumes", [])
     if not isinstance(retired, list) or any(
@@ -1625,6 +1629,10 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
             row = conn.execute("SELECT event_id,recipient,status FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
             if row is not None and (row[:2] != (event_id, recipient) or row[2] not in ("DONE", "CANCELLED")):
                 raise ValueError("prune journal task changed")
+            if row is not None and digests is not None:
+                envelope = conn.execute("SELECT envelope_json FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()[0]
+                if hashlib.sha256(envelope.encode("utf-8")).hexdigest() != digests[ids.index(task_id)]:
+                    raise ValueError("prune journal receipt changed")
             if conn.execute("SELECT 1 FROM task_audit WHERE task_id=? AND (operation IN ('clock_recover','restore','redrive','legacy_resume_target') OR operation LIKE 'restore_%')", (task_id,)).fetchone():
                 raise ValueError("prune journal task has protected audit")
     if retired:
@@ -1724,11 +1732,18 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
         live = [_prune_horizon(events), _prune_horizon(inbox)]
         horizon = [max(max(r[1] for r in selected), *(v[0] for v in live)), max(cutoff_ms, *(v[1] for v in live)), max(v[2] for v in live) + 1]
         retired = []
+        receipt_digests = []
         with closing(_connect(inbox, readonly=True)) as ic, closing(_connect(events, readonly=True)) as ec:
             inbox_columns = {r[1] for r in ic.execute("PRAGMA table_info(task_inbox)")}
             outbox_columns = {r[1] for r in ec.execute("PRAGMA table_info(inbox_outbox)")}
             event_columns = {r[1] for r in ec.execute("PRAGMA table_info(events)")}
             for task_id, event_id, recipient in selected:
+                receipt = ic.execute("SELECT envelope_json FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()[0]
+                source = ec.execute("SELECT envelope_digest,envelope_json FROM inbox_outbox WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()
+                digest = hashlib.sha256(receipt.encode("utf-8")).hexdigest()
+                if source is None or source[0] != digest or (source[1] is not None and source[1] != receipt):
+                    raise ValueError(f"prune delivered receipt mismatch for {event_id}/{recipient}")
+                receipt_digests.append(digest)
                 candidates = []
                 if "envelope_json" in inbox_columns:
                     candidates.append(ic.execute("SELECT envelope_json FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()[0])
@@ -1752,7 +1767,7 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
                             break
                     except (TypeError, ValueError, AttributeError):
                         continue
-        journal = {"retired_resumes": retired, "operation": "prune", "inbox_path": str(inbox), "target_horizon": horizon, "task_ids": [r[0] for r in selected], "outbox_keys": [[r[1], r[2]] for r in selected]}
+        journal = {"receipt_digests": receipt_digests, "retired_resumes": retired, "operation": "prune", "inbox_path": str(inbox), "target_horizon": horizon, "task_ids": [r[0] for r in selected], "outbox_keys": [[r[1], r[2]] for r in selected]}
         _write_restore_journal(state, journal)
         _finish_prune(state, events, inbox, journal)
         return result

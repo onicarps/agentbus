@@ -688,6 +688,11 @@ def _source_timed_out(connection: sqlite3.Connection, event_id: int, recipient: 
     ).fetchone() is not None
 
 
+def _clear_wait_retry(connection: sqlite3.Connection, event_id: int, recipient: str) -> None:
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_wait_retries'").fetchone():
+        connection.execute("DELETE FROM inbox_outbox_wait_retries WHERE event_id=? AND recipient=?", (event_id, recipient))
+
+
 def _quarantine_delivery(
     connection: sqlite3.Connection, event_id: int, recipient: str,
     original: str, canonical: str, digest: str, reason: str, *, clear_wait_retry: bool = False,
@@ -1239,6 +1244,7 @@ def _route_pending_locked(
                                 (receipt[0], receipt_digest, event_id, recipient, envelope_json),
                             )
                             if cursor.rowcount:
+                                _clear_wait_retry(connection, event_id, recipient)
                                 connection.execute("DELETE FROM inbox_outbox_backpressure WHERE event_id=? AND recipient=?",
                                                    (event_id, recipient))
                             _commit(connection)
@@ -1385,6 +1391,7 @@ def _route_pending_locked(
                     (canonical, digest, event_id, recipient, envelope_json),
                 )
                 if cursor.rowcount:
+                    _clear_wait_retry(connection, event_id, recipient)
                     connection.execute("DELETE FROM inbox_outbox_backpressure WHERE event_id=? AND recipient=?", (event_id, recipient))
                     if expired:
                         connection.execute(

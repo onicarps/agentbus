@@ -3101,3 +3101,32 @@ def test_quarantine_retry_cleanup_rolls_back_together(tmp_path):
         assert conn.execute('SELECT COUNT(*) FROM inbox_outbox_quarantine').fetchone()[0] == 0
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_resume_ack_clears_retry_atomically(tmp_path, recovery):
+    from agentbus.runner.wait_store import WaitStore
+
+    path = tmp_path / "resume.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                                 payload=_resume_payload("w_retry"), skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, path, workspace=tmp_path) == 0
+        _save_inbox_wait(tmp_path, "w_retry", path)
+        if recovery:
+            assert route_pending(store._conn, path, workspace=tmp_path) == 1
+            store._conn.execute("UPDATE inbox_outbox SET state='PENDING',envelope_digest=NULL WHERE event_id=?", (event.event_id,))
+            store._conn.execute("INSERT INTO inbox_outbox_wait_retries VALUES (?, 'codex', 1)", (event.event_id,))
+            store._conn.commit()
+            WaitStore(tmp_path).path_for("w_retry").unlink()
+        store._conn.execute("CREATE TRIGGER reject_retry_delete BEFORE DELETE ON inbox_outbox_wait_retries BEGIN SELECT RAISE(ABORT, 'retry delete'); END")
+        store._conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="retry delete"):
+            route_pending(store._conn, path, workspace=tmp_path)
+        assert store._conn.execute("SELECT state FROM inbox_outbox WHERE event_id=?", (event.event_id,)).fetchone()[0] == "PENDING"
+        assert store._conn.execute("SELECT attempts FROM inbox_outbox_wait_retries WHERE event_id=?", (event.event_id,)).fetchone()[0] == 1
+        store._conn.execute("DROP TRIGGER reject_retry_delete")
+        store._conn.commit()
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+        assert store._conn.execute("SELECT 1 FROM inbox_outbox_wait_retries WHERE event_id=?", (event.event_id,)).fetchone() is None
