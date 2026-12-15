@@ -469,3 +469,41 @@ def test_cutover_accounting_holds_writer_lock_and_rolls_back(tmp_path):
         assert not store._conn.execute("SELECT 1 FROM sqlite_master WHERE name IN "
                                        "('inbox_capture_routes', 'inbox_capture_insert', "
                                        "'inbox_cutover_pending')").fetchall()
+
+
+@pytest.mark.parametrize('dry_run', [True, False])
+def test_cutover_preserves_prior_route_evidence(tmp_path, dry_run):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'codex', 'summary': 'work'},
+                                 skip_rbac=True, skip_intercept=True)
+    done = tmp_path / 'done'
+    done.write_text(f'{event.event_id}\n')
+    base = ['task', '--workspace', str(tmp_path), 'cutover', '--sender', 'agy']
+    first = _runner().invoke(main, [*base, '--recipient', 'codex', '--done-file', str(done)])
+    assert first.exit_code == 0, first.output
+    second = _runner().invoke(main, [*base, '--recipient', 'factory'] + (['--dry-run'] if dry_run else []))
+    assert second.exit_code == 0, second.output
+
+
+@pytest.mark.parametrize('dry_run', [True, False])
+def test_cutover_rejects_outbox_bound_to_other_inbox(tmp_path, dry_run):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_outbox import install_capture
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [('codex', 'agy')], workspace=tmp_path)
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'codex', 'summary': 'work'},
+                                 skip_rbac=True, skip_intercept=True)
+        store._conn.execute('INSERT INTO inbox_outbox_destinations VALUES (?,?,?)',
+                            (event.event_id, 'codex', str(tmp_path / 'other.db')))
+        store._conn.commit()
+    args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy']
+    result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
+    assert result.exit_code != 0
+    assert f'unaccounted eligible source event {event.event_id}' in result.stderr

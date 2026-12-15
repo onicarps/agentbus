@@ -166,7 +166,7 @@ def _require_regular_runner_config(path: Path) -> None:
 
 
 def _broker_only_source(workspace: Path) -> bool:
-    """Return true only when all configured task inbox runners use a broker."""
+    """Return true only when all configured runners access the source through a broker."""
     from agentbus.runner.config import load_runner_config
 
     found = False
@@ -174,17 +174,21 @@ def _broker_only_source(workspace: Path) -> bool:
         for path in (workspace / ".agentbus").glob("runner.*.yaml"):
             _require_regular_runner_config(path)
             raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or not isinstance(raw.get("intake"), dict):
-                continue
-            if str(raw["intake"].get("mode", "")).strip() != "task_inbox":
-                continue
+            if not isinstance(raw, dict):
+                return False
             cfg = load_runner_config(path)
-            if not cfg.intake.broker_socket:
+            if cfg.intake.mode != "task_inbox" or not cfg.intake.broker_socket:
                 return False
             found = True
     except (OSError, ValueError, TypeError, yaml.YAMLError):
         return False
     return found
+
+
+def _source_unreadable(source: Path) -> bool:
+    return any(not os.access(path, os.R_OK) for path in
+               (source, Path(str(source) + "-wal"), Path(str(source) + "-shm"))
+               if path.exists())
 
 
 def check_database(workspace: Path) -> DiagnosticCheck:
@@ -211,7 +215,7 @@ def check_database(workspace: Path) -> DiagnosticCheck:
         busy = configured_busy if configured_busy > 0 else (10000 if os.name == "nt" else 5000)
     except (OSError, sqlite3.Error) as exc:
         if (isinstance(exc, (OSError, sqlite3.OperationalError))
-                and not os.access(db, os.R_OK) and _broker_only_source(workspace)):
+                and _source_unreadable(db) and _broker_only_source(workspace)):
             return DiagnosticCheck("database", "WARN", "broker source is unreadable; health was not verified")
         return DiagnosticCheck("database", "FAIL", f"database inspection failed: {exc}")
     required_columns = {
@@ -388,7 +392,7 @@ def check_schema_registry(workspace: Path) -> DiagnosticCheck:
                 raise ValueError("empty topic name")
     except Exception as exc:
         if (isinstance(exc, (OSError, sqlite3.OperationalError))
-                and not os.access(db, os.R_OK) and _broker_only_source(workspace)):
+                and _source_unreadable(db) and _broker_only_source(workspace)):
             return DiagnosticCheck("schema_registry", "WARN", "broker-only schema source is unreadable")
         return DiagnosticCheck("schema_registry", "FAIL", f"schema registry invalid: {exc}")
     return DiagnosticCheck("schema_registry", "OK", f"validated {len(rows)} registered schema(s)")
@@ -752,9 +756,8 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                         if not details["routes"]:
                             raise ValueError("capture has no routes")
             except (PermissionError, sqlite3.OperationalError):
-                if (not (broker_inboxes - direct_inboxes) or direct_inboxes
-                        or all(os.access(p, os.R_OK) for p in (source, Path(str(source) + "-wal"),
-                               Path(str(source) + "-shm")) if p.exists())):
+                if (not _broker_only_source(workspace)
+                        or not _source_unreadable(source)):
                     raise
                 source_unreadable = True
         shadow = False

@@ -919,17 +919,35 @@ def test_unstick_rejects_unrelated_checkpoint(tmp_path, mismatch):
 
 
 def test_unstick_accepts_config_symlink_and_rejects_invalid_targets(tmp_path):
+    from dataclasses import asdict
     from agentbus.cli import _unstick_checkpoint_holders
+    from agentbus.runner.intake import envelope_from_queue_record
+    from agentbus.runner.loop import _wake_digest
+    from agentbus.workspace_identity import ensure_workspace_id
+    from test_runner_task_inbox import _symlink_or_skip
+
     ab = tmp_path / '.agentbus'
     ab.mkdir()
     target = tmp_path / 'config.yaml'
-    target.write_text('runner_id: one\nproducer_id: worker\naccept_to: [worker]\nintake:\n  mode: task_inbox\n')
+    target.write_text('runner_id: one\nproducer_id: worker\naccept_to: [worker]\nintake:\n  mode: task_inbox\nruns_dir: runs-one\n')
     link = ab / 'runner.one.yaml'
-    link.symlink_to(target)
-    assert _unstick_checkpoint_holders(tmp_path, 1, 'worker', '{}') == set()
+    _symlink_or_skip(link, str(target))
+    record = {'event_id': 1, 'topic': 'okf/handoff', 'producer_id': 'sender',
+              'payload': {'from': 'sender', 'to': 'worker', 'summary': 'work'}}
+    wake = envelope_from_queue_record(record)
+    wake.source = 'task_inbox'
+    checkpoint = tmp_path / 'runs-one' / 'one' / '1' / 'turn.json'
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text(json.dumps({'runner_id': 'one', 'workspace_id': ensure_workspace_id(tmp_path),
+        'wake': asdict(wake), 'wake_digest': _wake_digest(wake),
+        'result': {'status': 'ok', 'summary': 'done'}, 'scan_from_event_id': 0}))
+    assert _unstick_checkpoint_holders(tmp_path, 1, 'worker', json.dumps(record)) == {'one'}
     target.unlink()
     with pytest.raises(OSError):
         _unstick_checkpoint_holders(tmp_path, 1, 'worker', '{}')
-    target.mkdir()
+    link.unlink()
+    directory = tmp_path / 'directory'
+    directory.mkdir()
+    _symlink_or_skip(link, str(directory), target_is_directory=True)
     with pytest.raises(ValueError):
         _unstick_checkpoint_holders(tmp_path, 1, 'worker', '{}')

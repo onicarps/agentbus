@@ -93,6 +93,10 @@ def test_clock_recovery_does_not_start_a_second_external_operation(tmp_path, mon
     # second worker starting it, while the old completion is fenced out.
     assert effects == ["old worker external effect"] and completions == [False]
     with TaskInbox(path) as operator:
+        assert not operator.redrive_quarantined(
+            task_id, now_ms=int(value[0] * 1000), actor="op", reason="not reconciled",
+        )
+        assert operator.task_details(task_id)["status"] == "QUARANTINE"
         assert operator.redrive_quarantined(
             task_id, now_ms=int(value[0] * 1000), actor="op",
             reason="old worker stopped; external outcome reconciled with idempotency key", reconciled_unknown_outcome=True,

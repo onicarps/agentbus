@@ -1358,22 +1358,38 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
         def check_accounted(source, watermark, selected_routes, inbox_connection):
             tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             eligibility = CAPTURE_ELIGIBILITY.replace("NEW.", "e.")
+            inbox_tables = ({row[0] for row in inbox_connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")} if inbox_connection is not None else set())
             for route_recipient, route_sender in selected_routes:
+                prior_watermark = 0
+                if "task_cutovers" in inbox_tables:
+                    row = inbox_connection.execute(
+                        "SELECT MAX(source_event_id) FROM task_cutovers WHERE recipient=? AND sender=?",
+                        (route_recipient, route_sender),
+                    ).fetchone()
+                    prior_watermark = row[0] or 0
                 events = source.execute(
                     f"SELECT e.event_id FROM events e JOIN (SELECT ? AS recipient, ? AS sender) r "
                     f"WHERE e.event_id <= ? AND {eligibility}",
                     (route_recipient, route_sender, watermark),
                 )
                 for (event_id,) in events:
+                    if event_id <= prior_watermark:
+                        continue
                     if route_recipient == recipient and any(event_id in ledger for ledger in active_ledgers):
                         continue
                     if "inbox_outbox" in tables and source.execute(
                         "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=?", (event_id, route_recipient)
                     ).fetchone():
-                        continue
+                        if "inbox_outbox_destinations" not in tables or not source.execute(
+                            "SELECT 1 FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                            (event_id, route_recipient),
+                        ).fetchone() or source.execute(
+                            "SELECT 1 FROM inbox_outbox_destinations WHERE event_id=? AND recipient=? AND inbox_path=?",
+                            (event_id, route_recipient, str(path.resolve())),
+                        ).fetchone():
+                            continue
                     if inbox_connection is not None:
-                        inbox_tables = {row[0] for row in inbox_connection.execute(
-                            "SELECT name FROM sqlite_master WHERE type='table'")}
                         if any(inbox_connection.execute(
                             f"SELECT 1 FROM {table} WHERE event_id=? AND recipient=?", (event_id, route_recipient)
                         ).fetchone() for table in ("task_inbox", "task_restore_completions") if table in inbox_tables):

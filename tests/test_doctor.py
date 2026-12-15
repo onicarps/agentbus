@@ -625,3 +625,26 @@ def test_capture_sidecar_access_classification(tmp_path, monkeypatch, broker, re
     assert result.status == expected
     if expected == 'WARN':
         assert 'health was not verified' in result.message
+
+
+@pytest.mark.parametrize('include_direct', [False, True])
+def test_mixed_runner_source_access_is_consistent(tmp_path, monkeypatch, include_direct):
+    import sqlite3
+    import agentbus.doctor as doctor
+
+    workspace = initialized_workspace(tmp_path)
+    state = workspace / '.agentbus'
+    (state / 'runner.broker.yaml').write_text(
+        'runner_id: broker\nproducer_id: codex\naccept_to: [codex]\n'
+        'intake:\n  mode: task_inbox\n  broker_socket: .agentbus/broker.sock\n')
+    if include_direct:
+        (state / 'runner.direct.yaml').write_text(
+            'runner_id: direct\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: wake_file\n')
+    def denied(*args, **kwargs):
+        raise sqlite3.OperationalError('unreadable')
+    monkeypatch.setattr(doctor.sqlite3, 'connect', denied)
+    monkeypatch.setattr(doctor, '_read_database_header', denied)
+    monkeypatch.setattr(doctor.os, 'access', lambda *args: False)
+    expected = 'FAIL' if include_direct else 'WARN'
+    assert [check(workspace).status for check in
+            (doctor.check_database, doctor.check_schema_registry, doctor.check_task_inbox)] == [expected] * 3
