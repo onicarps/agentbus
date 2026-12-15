@@ -80,7 +80,7 @@ def _advance_prune_horizon(
                max(generation, *(item[2] for item in previous)))
     for path in (events, inbox):
         with closing(_connect(path)) as conn:
-            conn.execute("PRAGMA synchronous=EXTRA" if path == events else "PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA synchronous=EXTRA")
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
@@ -1358,8 +1358,16 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
                             envelope = json.loads(receipt[0])
                             payload = envelope.get("payload", {})
                             resume = payload.get("resume", {})
-                            queued = ((bool(source) or (envelope.get("source") == "resume" and envelope.get("topic") == "okf/handoff" and receipt[1] == (current.runner_id or current.producer_id)))
-                                      and envelope.get("producer_id") == "agentbus" and payload.get("to") == current.producer_id
+                            try:
+                                causation = int(current.chain_key)
+                            except (TypeError, ValueError):
+                                causation = current.origin_event_id
+                            direct = (not source and envelope.get("source") == "resume"
+                                      and envelope.get("topic") == "okf/handoff"
+                                      and receipt[1] == (current.runner_id or current.producer_id)
+                                      and ("causation_id" not in envelope or envelope["causation_id"] == causation))
+                            queued = ((direct or (bool(source) and envelope.get("producer_id") == "agentbus"))
+                                      and payload.get("to") == current.producer_id
                                       and resume.get("wait_id") == current.wait_id and resume.get("chain_key") == current.chain_key
                                       and resume.get("origin_event_id") == current.origin_event_id
                                       and ((source and current.fulfilled_by is None) or resume.get("fulfilled_by") == current.fulfilled_by))
@@ -1679,7 +1687,7 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
         retirement_workspace_id = None
     _advance_prune_horizon(events, inbox, *horizon)
     with closing(_connect(inbox)) as conn:
-        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA synchronous=EXTRA")
         conn.execute("PRAGMA foreign_keys=ON")
         with conn:
             for task_id, (event_id, recipient) in zip(ids, keys, strict=True):

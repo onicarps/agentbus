@@ -866,12 +866,15 @@ def _resume_wait_inbox(wait, workspace: Path) -> Path | None:
         raise ValueError("invalid resume inbox")
     raw_path = Path(raw_hint)
     joined = raw_path if raw_path.is_absolute() else workspace / raw_path
-    configured = joined.parent.resolve() / joined.name
-    if joined.is_symlink() or not configured.is_relative_to(workspace.resolve()):
-        raise ValueError("invalid resume inbox")
     from agentbus.restore_lock import require_inbox_workspace
 
-    require_inbox_workspace(configured, workspace)
+    try:
+        configured = joined.parent.resolve() / joined.name
+        if joined.is_symlink() or not configured.is_relative_to(workspace.resolve()):
+            raise ValueError("invalid resume inbox")
+        require_inbox_workspace(configured, workspace)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("invalid resume inbox") from exc
     return configured
 
 

@@ -3057,6 +3057,16 @@ def test_resume_inbox_rejects_nested_workspace_and_accepts_new_local_path(tmp_pa
         _resume_wait_inbox(local, tmp_path)
 
 
+def test_resume_inbox_rejects_symlink_loop(tmp_path):
+    from types import SimpleNamespace
+    from agentbus.task_outbox import _resume_wait_inbox
+
+    (tmp_path / 'loop').symlink_to('loop')
+    wait = SimpleNamespace(intake_hint={'mode': 'task_inbox', 'inbox_path': 'loop/inbox.db'})
+    with pytest.raises(ValueError, match='invalid resume inbox'):
+        _resume_wait_inbox(wait, tmp_path)
+
+
 @pytest.mark.parametrize("start_at_bound", [False, True])
 def test_resume_stale_receipt_free_binding_recovers_when_only_destination_runs(tmp_path, start_at_bound):
     a, b = tmp_path / "a.db", tmp_path / "b.db"

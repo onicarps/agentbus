@@ -2206,7 +2206,7 @@ def test_reconcile_keeps_queued_resume_after_event_pruned(tmp_path, status):
 
 @pytest.mark.parametrize("status", ["READY", "QUARANTINE", "DONE"])
 @pytest.mark.parametrize("outbox_tables", [False, True])
-@pytest.mark.parametrize("alter", [None, "source", "topic", "producer_id", "to", "wait_id", "chain_key", "origin_event_id", "fulfilled_by", "target_runner"])
+@pytest.mark.parametrize("alter", [None, "no_producer", "source", "topic", "to", "wait_id", "chain_key", "origin_event_id", "fulfilled_by", "target_runner", "causation_id"])
 def test_reconcile_direct_resume_receipt(tmp_path, status, alter, outbox_tables):
     from agentbus import task_backup
     from agentbus.runner.wait_store import WaitPredicate, WaitStore
@@ -2221,7 +2221,9 @@ def test_reconcile_direct_resume_receipt(tmp_path, status, alter, outbox_tables)
         envelope = {"source": "resume", "topic": "okf/handoff", "producer_id": "agentbus",
                     "payload": {"to": "bob", "resume": {"wait_id": "direct", "chain_key": "chain",
                                                             "origin_event_id": 1, "fulfilled_by": 7}}}
-        if alter in ("source", "topic", "producer_id"):
+        if alter == "no_producer":
+            del envelope["producer_id"]
+        elif alter in ("source", "topic", "causation_id"):
             envelope[alter] = "wrong"
         elif alter == "to":
             envelope["payload"][alter] = "wrong"
@@ -2232,4 +2234,4 @@ def test_reconcile_direct_resume_receipt(tmp_path, status, alter, outbox_tables)
         if outbox_tables:
             store._conn.executescript("CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT, envelope_digest TEXT, envelope_json TEXT); CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);")
         task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"inbox_path": str(inbox_path)})
-        assert waits.load("direct").status == ("fulfilled" if alter is None else "pending")
+        assert waits.load("direct").status == ("fulfilled" if alter in (None, "no_producer") else "pending")

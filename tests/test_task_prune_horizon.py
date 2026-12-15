@@ -83,6 +83,23 @@ def test_horizon_retry_reconciles_partial_write_and_never_regresses(tmp_path):
     assert _prune_horizon(events) == _prune_horizon(inbox) == (25, 200, 1)
 
 
+def test_horizon_commits_use_extra_synchronous(tmp_path, monkeypatch):
+    from agentbus import task_backup
+
+    events, inbox = tmp_path / 'events', tmp_path / 'inbox'
+    _database(events)
+    _database(inbox)
+    original = task_backup._connect
+    settings = []
+    def connect(*args, **kwargs):
+        conn = original(*args, **kwargs)
+        conn.set_trace_callback(lambda sql: settings.append(sql))
+        return conn
+    monkeypatch.setattr(task_backup, '_connect', connect)
+    _advance_prune_horizon(events, inbox, 1, 1)
+    assert sum(sql == 'PRAGMA synchronous=EXTRA' for sql in settings) == 2
+
+
 def test_snapshot_with_same_watermark_but_older_generation_rejected(tmp_path):
     events, inbox = tmp_path / "events", tmp_path / "inbox"
     snapshot = tmp_path / "snapshot"

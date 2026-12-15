@@ -3308,9 +3308,8 @@ def test_synthetic_final_trust_rechecks_protected_mode(tmp_path, monkeypatch):
 
 
 def test_claimed_timeout_survives_source_prune(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    event_id = setup_task(tmp_path)
     cfg = config(tmp_path)
+    event_id = _captured_handoff(tmp_path, cfg)
     original_claim = TaskInbox.claim
     def timeout_after_claim(self, *args, **kwargs):
         claim = original_claim(self, *args, **kwargs)
@@ -3326,10 +3325,10 @@ def test_claimed_timeout_survives_source_prune(tmp_path, monkeypatch):
         if requested == event_id:
             reads.append(requested)
             if len(reads) > 1:
-                return None, SimpleNamespace(reason='event_not_found')
+                self._conn.execute('DELETE FROM events WHERE event_id=?', (event_id,))
+                self._conn.commit()
         return get_verified(self, requested, **kwargs)
     monkeypatch.setattr(EventStore, 'get_verified_event', pruned)
-    monkeypatch.setattr(EventStore, 'verify_inbox_receipt', lambda *args: True)
     started = []
     monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
     assert run_once(tmp_path, cfg)[0]['status'] == 'sla_expired'

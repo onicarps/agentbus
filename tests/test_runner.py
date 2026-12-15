@@ -617,6 +617,10 @@ def test_legacy_candidate_transient_sqlite_error_continues_batch(tmp_path, monke
     results = run_once(tmp_path, cfg)
     assert results == [{'status': 'processed'}, {'status': 'wait_tick', 'id': 'tick'}]
     assert processed == [2]
+    assert 1 not in loop.load_done_ids(loop._done_path(tmp_path, cfg), strict=True)
+    monkeypatch.setattr(loop, 'rehydrate_wake', lambda workspace, store, candidate, **kwargs: candidate)
+    run_once(tmp_path, cfg)
+    assert processed.count(1) == 1
 
 @pytest.mark.parametrize('runner_id,valid', [('a' * 237, True), ('a' * 238, False), ('é' * 118, True), ('é' * 119, False)])
 def test_runner_id_state_filename_limit(tmp_path, runner_id, valid):
