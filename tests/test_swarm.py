@@ -241,6 +241,12 @@ def test_inbox_exclusivity_skips_database_without_legacy(tmp_path: Path):
     load_swarm_config(tmp_path)
 
 
+@pytest.mark.parametrize("command", ["status", "sleep", "wake", "init"])
+def test_non_consuming_worker_commands_do_not_require_worker_config(tmp_path: Path, command: str):
+    _write_swarm(tmp_path, {"worker": f"agentbus worker {command}"})
+    load_swarm_config(tmp_path)
+
+
 def test_inbox_exclusivity_uses_service_cwd_and_ignores_other_run_commands(tmp_path: Path):
     config_dir = tmp_path / "configs"
     config_dir.mkdir()

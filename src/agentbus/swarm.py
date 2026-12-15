@@ -126,7 +126,10 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
             continue
         args = _parse_command(service.command)
         is_runner = _command_matches(args, ["agentbus", "run"])
-        is_worker = _command_matches(args, ["agentbus", "worker"])
+        is_worker = any(
+            _command_matches(args, ["agentbus", "worker", command])
+            for command in ("up", "once")
+        )
         if not (is_runner or is_worker):
             continue
         name = _config_argument(args)
