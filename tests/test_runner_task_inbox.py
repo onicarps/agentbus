@@ -568,7 +568,7 @@ def test_lost_lease_before_suppress_ack_skips_budget(tmp_path, monkeypatch):
     assert budget.remaining(f'event-{event_id}') == 5
 
 
-def test_pruned_checkpoint_resumes_with_matching_wake_digest(tmp_path):
+def test_pruned_checkpoint_resumes_with_matching_wake_digest(tmp_path, monkeypatch):
     from agentbus.identity import bootstrap_workspace_identity, enroll_identity
     from agentbus.task_outbox import install_capture, route_pending
 
@@ -581,18 +581,46 @@ def test_pruned_checkpoint_resumes_with_matching_wake_digest(tmp_path):
                                  payload={'from': 'agy', 'to': 'hermes', 'summary': 'work'},
                                  skip_rbac=True, skip_intercept=True)
         assert route_pending(store._conn, tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) == 1
-        with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
-            claim = inbox.claim('hermes', 'worker')
-            assert claim is not None
-            live = loop.rehydrate_wake(tmp_path, store, loop.envelope_from_queue_record(json.loads(claim.envelope_json)),
-                                       allow_ineligible=True, observation=store.get_verified_event(event.event_id))
-            digest = loop._wake_digest(live)
+    started = []
+    orig_start = EchoAdapter.start_turn
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **k: started.append(wake.event_id) or orig_start(self, wake, **k))
+    orig_ack = loop.publish_companion_ack
+
+    def ack_unavailable(*args, **kwargs):
+        raise OSError('ack storage unavailable')
+
+    # First run: the live source drives the turn, the checkpoint is written,
+    # and the ACK fails before the claim can complete.
+    monkeypatch.setattr(loop, 'publish_companion_ack', ack_unavailable)
+    cfg = config(tmp_path)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'retry_deferred'
+    checkpoints = list(tmp_path.rglob('turn.json'))
+    assert len(checkpoints) == 1
+    assert started == [event.event_id]
+
+    with EventStore(tmp_path, auto_prune=False) as store:
         store._conn.execute('DELETE FROM events WHERE event_id=?', (event.event_id,))
         store._conn.commit()
+        assert store._conn.execute(
+            "SELECT state FROM inbox_outbox WHERE event_id=? AND recipient='hermes'", (event.event_id,),
+        ).fetchone()[0] == 'DELIVERED'
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
-        retained = loop.envelope_from_queue_record(json.loads(claim.envelope_json))
-        retained.source = 'task_inbox'
-        assert loop._wake_digest(retained) == digest
+        assert inbox.list_tasks()[0]['status'] == 'READY'
+        envelope_json = inbox._conn.execute('SELECT envelope_json FROM task_inbox').fetchone()[0]
+        inbox._conn.execute('UPDATE task_inbox SET available_ms=0')
+        inbox._conn.commit()
+    retained = loop.envelope_from_queue_record(json.loads(envelope_json))
+    retained.source = 'task_inbox'
+    assert loop._wake_digest(retained) == json.loads(checkpoints[0].read_text())['wake_digest']
+
+    # Retry through the retained receipt replays the checkpoint, not the adapter.
+    monkeypatch.setattr(loop, 'publish_companion_ack', orig_ack)
+    res = run_once(tmp_path, cfg)
+    assert res[0]['status'] == 'processed' and res[0]['ok']
+    assert started == [event.event_id]
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 
 def test_defer_retry_schedules_future_available_ms_for_successor(tmp_path):
@@ -836,6 +864,128 @@ def test_transient_sqlite_lock_before_turn_defers_retry(tmp_path, monkeypatch):
     assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'retry_deferred'
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'READY'
+
+
+def _make_task_available(ws):
+    with TaskInbox(ws / '.agentbus/task_inbox.db', workspace=ws) as inbox:
+        inbox._conn.execute('UPDATE task_inbox SET available_ms=0')
+        inbox._conn.commit()
+
+
+def test_transient_sqlite_lock_on_live_read_defers_retry(tmp_path, monkeypatch):
+    import sqlite3
+
+    setup_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    orig_read = EventStore.get_verified_event
+    main = threading.get_ident()
+    reads = 0
+
+    def locked_live_read(self, eid):
+        nonlocal reads
+        if threading.get_ident() == main:
+            reads += 1
+            if reads == 2:  # the live read inside process_envelope
+                raise sqlite3.OperationalError('database is locked')
+        return orig_read(self, eid)
+
+    monkeypatch.setattr(EventStore, 'get_verified_event', locked_live_read)
+    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'retry_deferred'
+    assert reads == 2
+    assert started == []
+    assert not list(tmp_path.rglob('turn.json'))
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'READY'
+
+
+def test_final_lease_broker_unavailable_defers_before_adapter(tmp_path, monkeypatch):
+    from agentbus.client import BrokerTransportError
+
+    setup_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+
+    def fail_final_check(call, renew):
+        if call == 2:  # the final check immediately before start_turn
+            raise BrokerTransportError('broker_unavailable')
+        return renew()
+
+    patch_main_thread_renew(monkeypatch, fail_final_check)
+    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'retry_deferred'
+    assert started == []
+    assert not list(tmp_path.rglob('turn.json'))
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'READY'
+
+
+@pytest.mark.parametrize('failure', [
+    OSError('fsync failed'),
+    __import__('sqlite3').OperationalError('database is locked'),
+])
+def test_checkpoint_failure_after_adapter_quarantines(tmp_path, monkeypatch, failure):
+    event_id = setup_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    orig_write = loop.write_synced_json
+
+    def fail_checkpoint(path, data):
+        if Path(path).name == 'turn.json':
+            raise failure
+        return orig_write(path, data)
+
+    monkeypatch.setattr(loop, 'write_synced_json', fail_checkpoint)
+    cfg = config(tmp_path)
+    res = run_once(tmp_path, cfg)
+    assert res[0]['status'] == 'quarantined'
+    assert 'adapter outcome unknown' in res[0]['reason']
+    assert started == [event_id]
+    assert not list(tmp_path.rglob('turn.json'))
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
+    _make_task_available(tmp_path)
+    monkeypatch.setattr(loop, 'write_synced_json', orig_write)
+    assert run_once(tmp_path, cfg) == []
+    assert started == [event_id]
+
+
+@pytest.mark.parametrize('failure', ['oserror', 'broker_unavailable'])
+def test_failure_after_durable_checkpoint_retries_and_completes_once(tmp_path, monkeypatch, failure):
+    from agentbus.client import BrokerTransportError
+
+    event_id = setup_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    failed = []
+    orig_ack = loop.publish_companion_ack
+    if failure == 'oserror':
+        def ack_once(*args, **kwargs):
+            if not failed:
+                failed.append(True)
+                raise OSError('ack storage unavailable')
+            return orig_ack(*args, **kwargs)
+
+        monkeypatch.setattr(loop, 'publish_companion_ack', ack_once)
+    else:
+        def fail_ack_check(call, renew):
+            if call == 3 and not failed:  # the ACK-phase check after the checkpoint
+                failed.append(True)
+                raise BrokerTransportError('broker_unavailable')
+            return renew()
+
+        patch_main_thread_renew(monkeypatch, fail_ack_check)
+    cfg = config(tmp_path)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'retry_deferred'
+    assert failed == [True]
+    assert list(tmp_path.rglob('turn.json'))
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'READY'
+    _make_task_available(tmp_path)
+    res = run_once(tmp_path, cfg)
+    assert res[0]['status'] == 'processed' and res[0]['ok']
+    assert started == [event_id]
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 
 def test_deliver_resume_intake_binds_unbound_pending_row(tmp_path):

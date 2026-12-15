@@ -483,7 +483,15 @@ def process_envelope(
     resume_only: bool = False,
     lease_lost: threading.Event | None = None,
     lease_check: Callable[[], None] | None = None,
+    phase: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
+    """Run one wake; record reached lifecycle phases in ``phase`` if given.
+
+    ``adapter_started`` means the adapter may have produced effects;
+    ``checkpointed`` means a durable turn.json holds the adapter outcome.
+    """
+    if phase is None:
+        phase = {}
     if wake.event_id in done:
         return {"event_id": wake.event_id, "status": "already_done"}
 
@@ -532,6 +540,7 @@ def process_envelope(
                 or _wake_digest(WakeEnvelope(**saved_wake)) != wake_digest):
             raise ValueError("runner completion identity mismatch")
         # Retain freshly authenticated input; only the outcome is resumed.
+        phase["checkpointed"] = True
     else:
         event = _event_headers(wake)
         deadline = _parse_iso_utc(str(event.get("sla_deadline") or ""))
@@ -632,6 +641,7 @@ def process_envelope(
                 lease_check()
             if lease_lost is not None and lease_lost.is_set():
                 raise _LeaseLostError("inbox lease lost before adapter execution")
+            phase["adapter_started"] = True
             try:
                 result = adapter.start_turn(wake, budget_remaining=remaining)
             except _LeaseLostError:
@@ -687,6 +697,7 @@ def process_envelope(
         "workspace_id": workspace_id, "wake_digest": wake_digest,
         "result": asdict(result), "scan_from_event_id": scan_from_event_id,
     })
+    phase["checkpointed"] = True
     reply_to = wake.from_agent or "agy"
     if not reply_to or reply_to == cfg.producer_id:
         reply_to = wake.from_agent or "all"
@@ -1118,7 +1129,18 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         result = None
         error = None
         retry = False
-        entered_turn = False
+        phase: dict[str, bool] = {}
+
+        def defer_or_hold(exc: BaseException) -> tuple[bool, str | None]:
+            # Retry only when no adapter effect can be lost: before the
+            # adapter starts, or once its outcome is durably checkpointed.
+            if not phase.get("adapter_started") or phase.get("checkpointed"):
+                return True, None
+            return False, (
+                "adapter outcome unknown: checkpoint not durable "
+                f"({type(exc).__name__}: {exc})"
+            )
+
         try:
             record = json.loads(details["envelope_json"])
             if not isinstance(record, dict) or record.get("event_id") != details["event_id"]:
@@ -1217,28 +1239,27 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     lost.set()
                     raise _LeaseLostError("inbox lease lost")
 
-            entered_turn = True
             result = process_envelope(root, cfg, wake, store=store, budget=budget,
                                       done_path=Path(), done=set(), resume_only=checkpoint.is_file(),
-                                      lease_lost=lost, lease_check=check_lease)
+                                      lease_lost=lost, lease_check=check_lease, phase=phase)
         except _LeaseLostError:
             lost.set()
         except BrokerTransportError as exc:
             if str(exc) == "broker_unavailable":
-                log.exception("inbox broker unavailable; claim retained")
-                retry = True
+                log.exception("inbox broker unavailable")
+                retry, error = defer_or_hold(exc)
             else:
                 log.exception("inbox broker error")
                 error = str(exc) or type(exc).__name__
-        except OSError:
-            log.exception("inbox infrastructure failure deferred")
-            retry = True
+        except OSError as exc:
+            log.exception("inbox infrastructure failure")
+            retry, error = defer_or_hold(exc)
         except sqlite3.Error as exc:
             from agentbus.retry import is_transient_sqlite_error
 
-            if not entered_turn and is_transient_sqlite_error(exc):
-                log.exception("inbox transient sqlite error deferred")
-                retry = True
+            if is_transient_sqlite_error(exc):
+                log.exception("inbox transient sqlite error")
+                retry, error = defer_or_hold(exc)
             else:
                 log.exception("inbox turn failed")
                 error = str(exc) or type(exc).__name__
