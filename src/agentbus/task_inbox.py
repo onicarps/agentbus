@@ -121,9 +121,9 @@ _TASK_COLUMNS = frozenset({
     "task_id", "event_id", "recipient", "envelope_json", "status", "available_ms",
     "owner", "lease_until_ms", "fence", "attempts",
 })
-_CURRENT_TASK_COLUMNS = _TASK_COLUMNS | {"consecutive_crashes", "consecutive_unknown", "delivered", "target_runner"}
+_CURRENT_TASK_COLUMNS = _TASK_COLUMNS | {"consecutive_crashes", "consecutive_unknown", "delivered", "target_runner", "pending_sla_reconcile"}
 _AUDIT_COLUMNS = frozenset({"audit_id", "task_id", "at_ms", "actor", "operation", "detail_json"})
-_CURRENT_SCHEMA_VERSION = 6
+_CURRENT_SCHEMA_VERSION = 7
 
 
 class _TaskInspection:
@@ -292,7 +292,7 @@ class TaskInbox(_TaskInspection):
         self._conn.execute("PRAGMA synchronous = FULL")
         self._conn.execute("PRAGMA foreign_keys = ON")
         version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, 3, 4, 5, 6):
+        if version not in (0, 1, 2, 3, 4, 5, 6, 7):
             raise ValueError("unsupported inbox schema version")
         if (
             version == 0
@@ -310,40 +310,49 @@ class TaskInbox(_TaskInspection):
 
         def initialize() -> None:
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5, 6):
+            if version not in (0, 1, 2, 3, 4, 5, 6, 7):
                 raise ValueError("unsupported inbox schema version")
-            if version in (1, 2, 3, 4, 5, 6):
+            if version in (1, 2, 3, 4, 5, 6, 7):
                 columns = {
                     row["name"]
                     for row in self._conn.execute("PRAGMA table_info(task_inbox)")
                 }
                 if not _TASK_COLUMNS.issubset(columns):
                     raise ValueError("incompatible inbox schema")
-            if version in (2, 3, 4, 5, 6):
+            if version in (2, 3, 4, 5, 6, 7):
                 audit_columns = {
                     row["name"]
                     for row in self._conn.execute("PRAGMA table_info(task_audit)")
                 }
                 if not _AUDIT_COLUMNS.issubset(audit_columns):
                     raise ValueError("incompatible inbox audit schema")
-                if version in (3, 4, 5, 6):
+                if version in (3, 4, 5, 6, 7):
                     if not {"consecutive_crashes", "consecutive_unknown"}.issubset(
                         columns
                     ):
                         raise ValueError("incompatible inbox schema")
-                    if version in (4, 5, 6):
+                    if version in (4, 5, 6, 7):
                         if version >= 5 and "delivered" not in columns:
                             raise ValueError("incompatible inbox schema")
-                        if version == 6:
+                        if version in (6, 7):
                             if "target_runner" not in columns:
                                 raise ValueError("incompatible inbox schema")
+                            if version == 7:
+                                if "pending_sla_reconcile" not in columns:
+                                    raise ValueError("incompatible inbox schema")
+                                return
+                            self._conn.execute("ALTER TABLE task_inbox ADD COLUMN pending_sla_reconcile INTEGER NOT NULL DEFAULT 0")
+                            self._conn.execute("UPDATE task_inbox SET pending_sla_reconcile=1 WHERE status IN ('READY','CLAIMED') AND EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id AND a.operation='retry_deferred' AND COALESCE(json_extract(a.detail_json,'$.checkpointed'),0)=0 AND a.audit_id=(SELECT MAX(b.audit_id) FROM task_audit b WHERE b.task_id=a.task_id AND b.operation IN ('retry_deferred','requeue_expired','complete','quarantine')))")
+                            self._conn.execute("PRAGMA user_version = 7")
                             return
                         if version == 4 and "delivered" not in columns:
                             self._conn.execute("ALTER TABLE task_inbox ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0")
                             self._conn.execute("UPDATE task_inbox SET delivered=1 WHERE status='CLAIMED'")
                         if "target_runner" not in columns:
                             self._conn.execute("ALTER TABLE task_inbox ADD COLUMN target_runner TEXT")
-                        self._conn.execute("PRAGMA user_version = 6")
+                        if "pending_sla_reconcile" not in columns:
+                            self._conn.execute("ALTER TABLE task_inbox ADD COLUMN pending_sla_reconcile INTEGER NOT NULL DEFAULT 0")
+                        self._conn.execute("PRAGMA user_version = 7")
                         return
                     self._conn.execute("CREATE TEMP TABLE inbox_saved_audit AS SELECT * FROM task_audit")
                     self._conn.execute("DROP TABLE task_audit")
@@ -460,10 +469,12 @@ class TaskInbox(_TaskInspection):
                 self._conn.execute("UPDATE task_inbox SET delivered=1 WHERE status='CLAIMED'")
             if "target_runner" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(task_inbox)")}:
                 self._conn.execute("ALTER TABLE task_inbox ADD COLUMN target_runner TEXT")
+            if "pending_sla_reconcile" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(task_inbox)")}:
+                self._conn.execute("ALTER TABLE task_inbox ADD COLUMN pending_sla_reconcile INTEGER NOT NULL DEFAULT 0")
             self._protect_audit()
-            self._conn.execute("PRAGMA user_version = 6")
+            self._conn.execute("PRAGMA user_version = 7")
 
-        if version == 6:
+        if version == 7:
             initialize()
         else:
             self._write(initialize)
@@ -865,7 +876,7 @@ class TaskInbox(_TaskInspection):
             # after this read sees already-active work and must not preempt it.
             while True:
                 candidate = self._conn.execute(
-                    "SELECT task_id,event_id,envelope_json,fence,target_runner,available_ms FROM task_inbox "
+                    "SELECT task_id,event_id,envelope_json,fence,target_runner,available_ms,pending_sla_reconcile FROM task_inbox "
                     "WHERE recipient=? AND status='READY' AND available_ms<=? "
                     "AND (target_runner IS NULL OR target_runner=?) "
                     "AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id "
@@ -910,12 +921,7 @@ class TaskInbox(_TaskInspection):
                     source_deadline is not None
                     and source_deadline <= now / 86_400_000 + 2_440_587.5
                 )
-                if deadline_elapsed and not expired and reconcile_sla and runner_id and self._conn.execute(
-                    "SELECT 1 FROM task_audit WHERE task_id=? AND operation='retry_deferred' "
-                    "AND json_extract(detail_json,'$.fence')=? "
-                    "AND COALESCE(json_extract(detail_json,'$.checkpointed'),0)=0 LIMIT 1",
-                    (candidate["task_id"], candidate["fence"] - 1),
-                ).fetchone():
+                if deadline_elapsed and not expired and reconcile_sla and runner_id and candidate["pending_sla_reconcile"]:
                     # A runner released this task to retry and rechecks the
                     # SLA itself, committing the source timeout before it
                     # completes. Until that commits or a reply clears the SLA,
@@ -979,19 +985,20 @@ class TaskInbox(_TaskInspection):
         # FULL commit itself can consume a short lease. Re-read the committed
         # generation before handing out a capability; no worker has seen it yet.
         row = self._conn.execute(
-            "SELECT status,owner,fence,lease_until_ms,"
+            "SELECT status,owner,fence,lease_until_ms,pending_sla_reconcile,"
             "(SELECT high_water_ms FROM task_clock WHERE id=1) "
             "FROM task_inbox WHERE task_id=?", (claim.task_id,),
         ).fetchone()
         now = int(time.time() * 1000) if now_ms is None else now_ms
         if row is None or tuple(row[:3]) != ("CLAIMED", claim.owner, claim.fence):
             return None
-        now = max(now, row[4])
+        pending_reconcile = row[4]
+        now = max(now, row[5])
         if row[3] > now:
             def mark_delivered() -> int | None:
                 current = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
                 marked = self._conn.execute(
-                    "UPDATE task_inbox SET delivered=1 WHERE task_id=? AND event_id=? AND recipient=? "
+                    "UPDATE task_inbox SET delivered=1, pending_sla_reconcile=0 WHERE task_id=? AND event_id=? AND recipient=? "
                     "AND status='CLAIMED' AND owner=? AND fence=? AND lease_until_ms>? RETURNING lease_until_ms",
                     (claim.task_id, claim.event_id, claim.recipient, claim.owner, claim.fence, current),
                 ).fetchone()
@@ -1013,9 +1020,9 @@ class TaskInbox(_TaskInspection):
                     # as a worker crash, while never touching a successor.
                     def undo_delivery_marker() -> None:
                         self._conn.execute(
-                            "UPDATE task_inbox SET delivered=0 WHERE task_id=? "
+                            "UPDATE task_inbox SET delivered=0,pending_sla_reconcile=? WHERE task_id=? "
                             "AND status='CLAIMED' AND owner=? AND fence=?",
-                            (claim.task_id, claim.owner, claim.fence),
+                            (pending_reconcile, claim.task_id, claim.owner, claim.fence),
                         )
                     try:
                         self._write(undo_delivery_marker)
@@ -1032,10 +1039,10 @@ class TaskInbox(_TaskInspection):
         def retire_undelivered() -> None:
             current = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
             changed = self._conn.execute(
-                "UPDATE task_inbox SET status='READY',owner=NULL,lease_until_ms=NULL,delivered=0,"
+                "UPDATE task_inbox SET status='READY',owner=NULL,lease_until_ms=NULL,delivered=0,pending_sla_reconcile=MAX(pending_sla_reconcile,?),"
                 "available_ms=?,fence=fence+1 WHERE task_id=? AND status='CLAIMED' "
                 "AND owner=? AND fence=? AND lease_until_ms<=?",
-                (current, claim.task_id, claim.owner, claim.fence, current),
+                (pending_reconcile, current, claim.task_id, claim.owner, claim.fence, current),
             ).rowcount
             if changed:
                 self._audit(claim.task_id, current, claim.owner, "claim_undelivered",
@@ -1052,7 +1059,12 @@ class TaskInbox(_TaskInspection):
             current = self._check_clock(int(time.time() * 1000))
             changed = self._conn.execute(
                 "UPDATE task_inbox SET status='READY',owner=NULL,lease_until_ms=NULL,"
-                "delivered=0,available_ms=?,fence=fence+1 WHERE task_id=? "
+                "delivered=0,pending_sla_reconcile=CASE WHEN EXISTS ("
+                "SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id "
+                "AND a.audit_id=(SELECT MAX(b.audit_id) FROM task_audit b WHERE b.task_id=a.task_id "
+                "AND b.operation IN ('retry_deferred','requeue_expired','complete','quarantine')) "
+                "AND a.operation='retry_deferred' AND COALESCE(json_extract(a.detail_json,'$.checkpointed'),0)=0"
+                ") THEN 1 ELSE pending_sla_reconcile END,available_ms=?,fence=fence+1 WHERE task_id=? "
                 "AND status='CLAIMED' AND owner=? AND fence=?",
                 (current, claim.task_id, claim.owner, claim.fence),
             ).rowcount
@@ -1193,10 +1205,10 @@ class TaskInbox(_TaskInspection):
             now = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
             changed = self._conn.execute(
                 "UPDATE task_inbox SET status='READY', owner=NULL, lease_until_ms=NULL, "
-                "delivered=0, available_ms=?, fence=fence+1, target_runner=COALESCE(?,target_runner) WHERE task_id=? AND status='CLAIMED' "
+                "delivered=0, pending_sla_reconcile=?, available_ms=?, fence=fence+1, target_runner=COALESCE(?,target_runner) WHERE task_id=? AND status='CLAIMED' "
                 "AND owner=? AND fence=? AND event_id=? AND recipient=? "
                 "AND (? IS NULL OR target_runner IS NULL OR target_runner=?)",
-                (now + delay_ms, checkpoint_runner_id, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, checkpoint_runner_id, checkpoint_runner_id),
+                (int(checkpoint_runner_id is None), now + delay_ms, checkpoint_runner_id, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, checkpoint_runner_id, checkpoint_runner_id),
             ).rowcount == 1
             if changed:
                 self._audit(claim.task_id, now, claim.owner, "retry_deferred",
@@ -1240,7 +1252,7 @@ class TaskInbox(_TaskInspection):
             now = self._check_clock(now)
             changed = (
                 self._conn.execute(
-                    "UPDATE task_inbox SET status='DONE', owner=NULL, lease_until_ms=NULL "
+                    "UPDATE task_inbox SET status='DONE', owner=NULL, lease_until_ms=NULL, pending_sla_reconcile=0 "
                     "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND event_id=? AND recipient=?",
                     (claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient),
                 ).rowcount
@@ -1274,7 +1286,7 @@ class TaskInbox(_TaskInspection):
                 return False
             changed = (
                 self._conn.execute(
-                    "UPDATE task_inbox SET status=CASE WHEN delivered=1 AND ?=0 AND consecutive_crashes+1>=2 THEN 'POISON_QUARANTINE' ELSE 'READY' END, consecutive_crashes=consecutive_crashes+delivered*(1-?), consecutive_unknown=consecutive_unknown+delivered*(1-?), owner=NULL, lease_until_ms=NULL, available_ms=? "
+                    "UPDATE task_inbox SET status=CASE WHEN delivered=1 AND ?=0 AND consecutive_crashes+1>=2 THEN 'POISON_QUARANTINE' ELSE 'READY' END, consecutive_crashes=consecutive_crashes+delivered*(1-?), consecutive_unknown=consecutive_unknown+delivered*(1-?), owner=NULL, lease_until_ms=NULL, pending_sla_reconcile=CASE WHEN delivered=1 THEN 0 ELSE pending_sla_reconcile END, available_ms=? "
                     "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND event_id=? AND recipient=? AND lease_until_ms<=?",
                     (int(checkpoint), int(checkpoint), int(checkpoint), now, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, now),
                 ).rowcount
@@ -1310,7 +1322,7 @@ class TaskInbox(_TaskInspection):
         def operation() -> bool:
             now = self._check_clock(int(time.time() * 1000))
             changed = self._conn.execute(
-                "UPDATE task_inbox SET status='QUARANTINE',owner=NULL,lease_until_ms=NULL "
+                "UPDATE task_inbox SET status='QUARANTINE',owner=NULL,lease_until_ms=NULL,pending_sla_reconcile=0 "
                 "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND event_id=? AND recipient=?",
                 (claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient),
             ).rowcount == 1
@@ -1341,7 +1353,7 @@ class TaskInbox(_TaskInspection):
                 return False
             changed = (
                 self._conn.execute(
-                    "UPDATE task_inbox SET status='QUARANTINE',owner=NULL,lease_until_ms=NULL "
+                    "UPDATE task_inbox SET status='QUARANTINE',owner=NULL,lease_until_ms=NULL,pending_sla_reconcile=0 "
                     "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND event_id=? AND recipient=? AND lease_until_ms<=?",
                     (claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, now),
                 ).rowcount
@@ -1376,7 +1388,7 @@ class TaskInbox(_TaskInspection):
 
         def operation() -> bool:
             now = self._check_clock(now_ms)
-            row = self._conn.execute("SELECT event_id,recipient,fence FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
+            row = self._conn.execute("SELECT event_id,recipient,fence,status,delivered FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
             if row is None:
                 return False
             checkpoint = self._checkpoint_retry(task_id, row[2])
@@ -1397,7 +1409,7 @@ class TaskInbox(_TaskInspection):
                 "WHERE task_id=? AND operation='quarantine' ORDER BY audit_id DESC LIMIT 1",
                 (task_id,),
             ).fetchone()
-            if last_quarantine is not None and last_quarantine[0] == "unknown" and not reconciled_unknown_outcome:
+            if not reconciled_unknown_outcome and ((last_quarantine is not None and last_quarantine[0] == "unknown") or (row[3] == "POISON_QUARANTINE" and row[4] and (last_quarantine is None or last_quarantine[0] not in ("safe", "reconciled")))):
                 return False
             changed = (
                 self._conn.execute(

@@ -509,3 +509,45 @@ def test_legacy_sla_read_error_isolates_candidate_and_ticks(tmp_path, monkeypatc
     assert ticks == [True]
     done = loop.load_done_ids(loop._done_path(tmp_path, cfg), strict=True)
     assert events[0].event_id not in done and events[1].event_id in done
+
+
+def test_final_gate_rechecks_retained_trust_after_renewal():
+    from agentbus.runner import loop
+    from agentbus.runner.types import WakeEnvelope
+
+    wake = WakeEnvelope(1, 'okf/handoff', 'agy', 'hermes', 'work', {}, 'inbox', identity_verified=True)
+    revoked = [False]
+    def check():
+        return WakeEnvelope(1, 'okf/handoff', 'agy', 'hermes', 'work', {}, 'inbox', identity_verified=not revoked[0])
+    def renew():
+        revoked[0] = True
+    with pytest.raises(ValueError, match='unauthorized'):
+        loop._final_start_gate(None, wake, loop._wake_digest(wake), deadline=None, cleared=False,
+                               retained=True, inbox=True, retained_wake_check=check,
+                               lease_check=renew, lease_lost=None)
+
+
+def test_legacy_expire_oserror_isolates_candidate_and_ticks(tmp_path, monkeypatch):
+    from agentbus.runner import loop
+
+    with EventStore(tmp_path) as store:
+        events = [store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                payload={'from': 'agy', 'to': 'hermes', 'summary': str(i)},
+                                skip_rbac=True)[0] for i in range(2)]
+    for event in events:
+        _enqueue(tmp_path, event.event_id)
+    cfg = load_runner_config(_write_runner_yaml(tmp_path / 'runner.yaml'))
+    collect = loop.collect_pending
+    def set_deadline(*args):
+        result = collect(*args)
+        with EventStore(tmp_path) as store:
+            store._conn.execute("UPDATE events SET sla_cleared=0, sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (events[0].event_id,))
+            store._conn.commit()
+        return result
+    monkeypatch.setattr(loop, 'collect_pending', set_deadline)
+    monkeypatch.setattr(EventStore, 'expire_sla_breaches', lambda *a, **kw: (_ for _ in ()).throw(OSError('notice unavailable')))
+    ticks = []
+    monkeypatch.setattr(loop, 'tick_waits', lambda *args: ticks.append(True) or [])
+    result = run_once(tmp_path, cfg)
+    assert [(item['event_id'], item['status']) for item in result] == [(events[1].event_id, 'processed')]
+    assert ticks == [True]

@@ -541,6 +541,25 @@ def _final_start_gate(
     Returns an SLA result when the turn must not start; raises when the lease
     or the retained wake's identity/trust no longer holds.
     """
+    _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
+    if lease_check is not None:
+        lease_check()
+    if lease_lost is not None and lease_lost.is_set():
+        raise _LeaseLostError("inbox lease lost before adapter execution")
+    if deadline is not None and not cleared and deadline < datetime.now(timezone.utc):
+        sla_result = _sla_expiry_result(store, wake, inbox=inbox)
+        if sla_result is not None:
+            return sla_result
+        if lease_check is not None:
+            lease_check()
+    if lease_lost is not None and lease_lost.is_set():
+        raise _LeaseLostError("inbox lease lost before adapter execution")
+    _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
+    return None
+
+
+def _verify_final_trust(store: Any, wake: WakeEnvelope, wake_digest: str, *, retained: bool,
+                        inbox: bool, retained_wake_check: Callable[[], WakeEnvelope] | None) -> None:
     if not retained and wake.source.endswith(":store") and hasattr(store, "get_verified_event"):
         try:
             event, verification = (store.get_verified_event(wake.event_id, enforce_replay_window=False)
@@ -564,21 +583,6 @@ def _final_start_gate(
             raise ValueError("inbox retained event mismatch")
         if was_verified and not refreshed.identity_verified:
             raise ValueError("inbox retained event unauthorized")
-    if lease_check is not None:
-        lease_check()
-    if lease_lost is not None and lease_lost.is_set():
-        raise _LeaseLostError("inbox lease lost before adapter execution")
-    if lease_check is not None:
-        lease_check()
-    if deadline is not None and not cleared and deadline < datetime.now(timezone.utc):
-        sla_result = _sla_expiry_result(store, wake, inbox=inbox)
-        if sla_result is not None:
-            return sla_result
-        if lease_check is not None:
-            lease_check()
-    if lease_lost is not None and lease_lost.is_set():
-        raise _LeaseLostError("inbox lease lost before adapter execution")
-    return None
 
 
 def _sla_expiry_result(store: Any, wake: WakeEnvelope, *, inbox: bool = False) -> dict[str, Any] | None:
@@ -588,11 +592,11 @@ def _sla_expiry_result(store: Any, wake: WakeEnvelope, *, inbox: bool = False) -
     the source PUBLISHED as its retry intent; completing the task then would
     discard it. A missing row (synthetic or pruned wake) has nothing to retry.
     """
-    if inbox:
-        store.expire_sla_breaches(_defer_notice_errors=True, inbox_event_id=wake.event_id)
-    else:
-        store.expire_sla_breaches(_defer_notice_errors=True)
     try:
+        if inbox:
+            store.expire_sla_breaches(_defer_notice_errors=True, inbox_event_id=wake.event_id)
+        else:
+            store.expire_sla_breaches(_defer_notice_errors=True)
         if hasattr(store, "get_verified_event"):
             event, verification = (store.get_verified_event(wake.event_id, enforce_replay_window=False)
                                    if inbox else store.get_verified_event(wake.event_id))

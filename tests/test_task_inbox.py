@@ -826,7 +826,7 @@ def test_legacy_migration_rolls_back_if_audit_protection_cannot_be_restored(tmp_
         with pytest.raises(sqlite3.IntegrityError, match="immutable"):
             connection.execute("DELETE FROM task_audit WHERE operation='restore'")
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 7
 
 
 def test_task_inspection_filters_and_paginates_without_payload(tmp_path: Path) -> None:
@@ -933,7 +933,7 @@ def test_v2_migration_preserves_tasks_and_audit(tmp_path: Path) -> None:
         """)
     path.chmod(0o600)
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 7
         assert tuple(inbox._conn.execute(
             "SELECT event_id,recipient,envelope_json,status,available_ms,fence,attempts FROM task_inbox"
         ).fetchone()) == (1, "codex", '{"task":1}', "DONE", 23, 7, 4)
@@ -1433,3 +1433,38 @@ def test_clock_recovery_undelivered_replaces_old_unknown_audit(tmp_path):
         assert inbox.claim('codex', 'second', _deliver=False)
         inbox.recover_clock(actor='op', reason='second')
         assert inbox.redrive_quarantined(task, now_ms=int(time.time() * 1000), actor='op', reason='retry')
+
+
+def test_pending_sla_survives_undelivered_requeue(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        first = inbox.claim('codex', 'worker', now_ms=100, runner_id='runner')
+        assert inbox.defer_retry(first, now_ms=101, delay_ms=0)
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (False, 2_440_587.5))
+        grant = inbox.claim('codex', 'worker', now_ms=102, lease_ms=10, runner_id='runner', reconcile_sla=True, _deliver=False)
+        assert inbox.requeue_expired(grant, now_ms=112, actor='reaper')
+        retry = inbox.claim('codex', 'worker', now_ms=113, runner_id='runner', reconcile_sla=True)
+        assert retry.task_id == task
+
+
+def test_legacy_delivered_poison_requires_reconciliation(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        inbox._conn.execute("UPDATE task_inbox SET status='POISON_QUARANTINE', delivered=1 WHERE task_id=?", (task,))
+        assert not inbox.redrive_quarantined(task, now_ms=100, actor='op', reason='retry')
+        assert inbox.redrive_quarantined(task, now_ms=100, actor='op', reason='reviewed', reconciled_unknown_outcome=True)
+
+
+def test_v6_migration_preserves_pending_sla_through_undelivered_grant(tmp_path, monkeypatch):
+    path = tmp_path / 'inbox.db'
+    with TaskInbox(path) as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, runner_id='runner')
+        assert inbox.defer_retry(claim, now_ms=101, delay_ms=0)
+        grant = inbox.claim('codex', 'worker', now_ms=102, lease_ms=10, runner_id='runner', _deliver=False)
+        assert inbox.requeue_expired(grant, now_ms=112, actor='reaper')
+        inbox._conn.execute('ALTER TABLE task_inbox DROP COLUMN pending_sla_reconcile')
+        inbox._conn.execute('PRAGMA user_version=6')
+    with TaskInbox(path) as inbox:
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (False, 2_440_587.5))
+        assert inbox.claim('codex', 'worker', now_ms=113, runner_id='runner', reconcile_sla=True).task_id == task

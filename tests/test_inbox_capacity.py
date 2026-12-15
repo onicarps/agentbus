@@ -76,7 +76,7 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
         inbox._conn.execute("PRAGMA user_version=4")
         assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 4
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 7
         after = [dict(row) for row in inbox._conn.execute("SELECT * FROM task_inbox")]
         assert [{key: row[key] for key in old} for row, old in zip(after, before, strict=True)] == before
         assert all(row["target_runner"] is None for row in after)

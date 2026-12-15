@@ -405,7 +405,7 @@ def test_final_gate_checks_sla_after_last_renewal(monkeypatch):
     class Clock:
         @staticmethod
         def now(tz):
-            return deadline + timedelta(seconds=1) if len(checks) == 2 else deadline - timedelta(seconds=1)
+            return deadline + timedelta(seconds=1) if len(checks) == 1 else deadline - timedelta(seconds=1)
     monkeypatch.setattr(loop, 'datetime', Clock)
     monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: {'status': 'sla_expired'})
     result = loop._final_start_gate(None, SimpleNamespace(source='resume'), '',
@@ -2182,8 +2182,8 @@ def test_retained_wake_still_trusted_runs_after_final_recheck(tmp_path, monkeypa
     res = run_once(tmp_path, config(tmp_path))
     assert res[0]['status'] == 'processed' and res[0]['ok']
     assert started == [(event.event_id, 'task_inbox', True)]
-    # Checked once at claim and once more after the intent became durable.
-    assert receipts == [0, 1]
+    # Checked at claim and on both sides of the final lease renewal.
+    assert receipts == [0, 1, 1]
     assert _intent_files(tmp_path) == []
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'DONE'
