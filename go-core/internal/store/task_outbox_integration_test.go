@@ -656,6 +656,10 @@ SELECT topic,producer_id,timestamp,schema_version,payload,'verified' FROM events
 	if err := s.db.QueryRow("SELECT count(*) FROM inbox_outbox").Scan(&captured); err != nil || captured != 1 {
 		t.Fatalf("unsigned publish changed capture count=%d err=%v", captured, err)
 	}
+	var capturedID int64
+	if err := s.db.QueryRow("SELECT event_id FROM inbox_outbox").Scan(&capturedID); err != nil || capturedID != id {
+		t.Fatalf("captured event id=%d, want %d, err=%v", capturedID, id, err)
+	}
 	if err := s.db.QueryRow("SELECT count(*) FROM events").Scan(&events); err != nil {
 		t.Fatal(err)
 	}

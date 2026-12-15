@@ -102,8 +102,15 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
                           "UPDATE task_audit SET actor='changed'",
                           "UPDATE task_audit SET detail_json='{\"runner_id\":\"runner-b\"}'",
                           "DELETE FROM task_audit"):
+            before_row = tuple(inbox._conn.execute(
+                "SELECT * FROM task_audit WHERE operation='legacy_resume_target'"
+            ).fetchone())
             with pytest.raises(sqlite3.IntegrityError):
                 inbox._conn.execute(statement + " WHERE operation='legacy_resume_target'")
+            after_row = inbox._conn.execute(
+                "SELECT * FROM task_audit WHERE audit_id=?", (before_row[0],)
+            ).fetchone()
+            assert after_row is not None and tuple(after_row) == before_row
         assert inbox._conn.execute("UPDATE task_audit SET actor='changed' WHERE operation='control'").rowcount == 1
         assert inbox._conn.execute("UPDATE task_audit SET detail_json='{}' WHERE operation='control'").rowcount == 1
         assert inbox._conn.execute("DELETE FROM task_audit WHERE operation='control'").rowcount == 1

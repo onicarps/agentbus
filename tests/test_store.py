@@ -2,11 +2,38 @@
 
 from __future__ import annotations
 
+import functools
+import os
+import subprocess
+import sys
+import tempfile
+
 import pytest
 
 from agentbus.schemas import validate_payload
 from agentbus.sqlite_safety import sqlite_runtime_safe
 from agentbus.store import EventStore
+
+
+def process_timeout(test):
+    """Run lock-sensitive cases in a killable pytest process."""
+    @functools.wraps(test)
+    def run(*args, **kwargs):
+        if os.environ.get("AGENTBUS_LOCK_TEST_CHILD") == test.__name__:
+            return test(*args, **kwargs)
+        env = os.environ.copy()
+        env["AGENTBUS_LOCK_TEST_CHILD"] = test.__name__
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q",
+                 f"--basetemp={tempfile.gettempdir()}/codex-pytest-child-{os.getpid()}",
+                 f"{__file__}::{test.__name__}"],
+                env=env, capture_output=True, text=True, timeout=12,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(f"{test.__name__} exceeded the process timeout")
+        assert result.returncode == 0, result.stdout + result.stderr
+    return run
 
 
 @pytest.fixture
@@ -138,6 +165,7 @@ def test_existing_wal_remains_usable_when_switch_is_locked(tmp_path, monkeypatch
         first.close()
 
 
+@process_timeout
 def test_concurrent_verification_transactions_are_serialized(store, monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -212,6 +240,7 @@ def test_verified_event_uses_authoritative_verdict_after_revocation(store, monke
     assert loaded.verification_reason == "key_revoked"
 
 
+@process_timeout
 def test_failed_publish_does_not_rollback_concurrent_verification(store, monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -294,6 +323,7 @@ def test_failed_publish_does_not_rollback_concurrent_verification(store, monkeyp
     assert all(owned and not released for owned, released in rollback_observations)
 
 
+@process_timeout
 def test_concurrent_publish_and_verified_read_same_store(store):
     from concurrent.futures import ThreadPoolExecutor
     import threading
@@ -363,6 +393,7 @@ def test_prune_holds_source_mutex_during_precheck(store, monkeypatch):
 
 
 
+@process_timeout
 def test_approve_serializes_transaction_with_verified_read(store):
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -416,6 +447,7 @@ def test_approve_serializes_transaction_with_verified_read(store):
     assert store.get_event(event.event_id).status == STATUS_PUBLISHED
 
 
+@process_timeout
 def test_mark_projected_waits_for_source_transaction_mutex(store, monkeypatch):
     import threading
     from agentbus.source_connection import _SourceConnection
@@ -464,15 +496,26 @@ def test_duplicate_stored_ack_ignores_expired_replay_window(store, monkeypatch, 
     from types import SimpleNamespace
     from agentbus.identity import VerificationResult
 
+    from agentbus.runner.loop import companion_ack_payload
+    from agentbus.runner.types import WakeEnvelope
+
+    wake = WakeEnvelope(1, 'okf/handoff', 'agy', 'codex', 'work', {}, 'wake_file')
+    payload = companion_ack_payload(producer_id='codex', reply_to='agy', summary=summary, wake=wake)
     args = dict(topic='okf/handoff', producer_id='codex', schema_version='1.0',
-                payload={'from': 'codex', 'to': 'agy', 'summary': summary},
+                payload=payload,
                 idempotency_key='ack-key', skip_rbac=True)
     event, _ = store.publish(**args)
-    store._conn.execute("UPDATE events SET identity_envelope='{}' WHERE event_id=?", (event.event_id,))
+    ordinary_args = {**args, 'payload': {'from': 'codex', 'to': 'agy', 'summary': 'ordinary'},
+                     'idempotency_key': 'ordinary-key'}
+    ordinary, _ = store.publish(**ordinary_args)
+    store._conn.execute("UPDATE events SET identity_envelope='{}' WHERE event_id IN (?, ?)",
+                        (event.event_id, ordinary.event_id))
+    replay_checks = []
     monkeypatch.setattr('agentbus.store.load_trust_state', lambda *a, **k: SimpleNamespace(mode='protected'))
     monkeypatch.setattr('agentbus.store.topic_restricted', lambda *a: True)
     def verify(*args, **kwargs):
-        good = not kwargs.get('enforce_replay_window', True)
+        replay_checks.append(kwargs.get('enforce_replay_window', True))
+        good = not replay_checks[-1]
         return VerificationResult(good, 'codex', 'key', 1, None if good else 'expired')
     monkeypatch.setattr('agentbus.store.verify_envelope', verify)
     original = store._authoritative_event_from_row
@@ -484,11 +527,20 @@ def test_duplicate_stored_ack_ignores_expired_replay_window(store, monkeypatch, 
     duplicate, repeated = store.publish(**args)
     assert repeated and duplicate.event_id == event.event_id
     assert duplicate.verification_status == 'verified'
+    from agentbus.identity import IdentityError
+    with pytest.raises(IdentityError):
+        store.publish(**ordinary_args)
+    assert replay_checks[-1] is True
 
 
 def test_concurrent_duplicate_lookup_ignores_replay_window(store, monkeypatch):
+    from agentbus.runner.loop import companion_ack_payload
+    from agentbus.runner.types import WakeEnvelope
+
+    wake = WakeEnvelope(1, 'okf/handoff', 'agy', 'codex', 'work', {}, 'wake_file')
+    payload = companion_ack_payload(producer_id='codex', reply_to='agy', summary='RUNNER_ACK: done', wake=wake)
     args = dict(topic='okf/handoff', producer_id='codex', schema_version='1.0',
-                payload={'from': 'codex', 'to': 'agy', 'summary': 'work'},
+                payload=payload,
                 idempotency_key='race-key', skip_rbac=True)
     winner, _ = store.publish(**args)
     conn = store._conn
