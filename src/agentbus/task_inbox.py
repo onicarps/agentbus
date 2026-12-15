@@ -407,7 +407,11 @@ class TaskInbox(_TaskInspection):
                         from agentbus.task_backup import _prune_horizon, _validate_live_database_paths
 
                         _validate_live_database_paths(events)
-                        horizon = _prune_horizon(events)
+                        horizon = _prune_horizon(
+                            events, immutable=not any(
+                                Path(f"{events}{ext}").exists() for ext in ("-wal", "-shm", "-journal")
+                            ),
+                        )
                         if horizon != (0, 0, 0):
                             self._conn.execute(
                                 "CREATE TABLE task_prune_horizon ("

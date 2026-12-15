@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from agentbus import store as store_module, task_backup, task_inbox
+from agentbus import store as store_module, task_backup, task_inbox, task_outbox
 from agentbus.identity import bootstrap_workspace_identity, enroll_identity
 from agentbus.store import EventStore, STATUS_PENDING
 from agentbus.source_connection import open_source_connection
@@ -483,6 +483,8 @@ def test_existing_capture_gains_terminal_retention_without_reinstall(tmp_path, m
             route_pending(store._conn, path, workspace=tmp_path)
         # Simulate the complete older capture schema, not a corrupted current
         # schema whose pending-timeout triggers still reference the ledger.
+        for trigger in task_outbox._DESTINATION_TRIGGERS:
+            store._conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
         for name in ("capture", "insert", "update", "delete"):
             store._conn.execute("DROP TRIGGER inbox_timeout_pending_" + name)
         store._conn.execute("DROP TABLE inbox_outbox_timeout_pending")

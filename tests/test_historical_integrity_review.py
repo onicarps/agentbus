@@ -10,7 +10,7 @@ from dataclasses import replace
 
 import pytest
 
-from agentbus import task_backup, workspace_identity
+from agentbus import task_backup, task_outbox, workspace_identity
 from agentbus.store import EventStore
 from agentbus.task_broker import TaskBroker
 from agentbus.task_inbox import TaskInbox
@@ -239,6 +239,8 @@ def test_timeout_priority_does_not_scan_unrelated_or_delivered_history(tmp_path,
 
 
 def _remove_pending_timeout_schema(connection):
+    for trigger in task_outbox._DESTINATION_TRIGGERS:
+        connection.execute(f"DROP TRIGGER IF EXISTS {trigger}")
     for name in ("capture", "insert", "update", "delete"):
         connection.execute("DROP TRIGGER inbox_timeout_pending_" + name)
     connection.execute("DROP TABLE inbox_outbox_timeout_pending")

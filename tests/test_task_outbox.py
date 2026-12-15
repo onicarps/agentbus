@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from agentbus import task_outbox
 from agentbus.identity import bootstrap_workspace_identity, enroll_identity
 from agentbus.store import STATUS_PENDING, EventStore
 from agentbus.source_connection import open_source_connection
@@ -2239,6 +2240,8 @@ def test_timed_out_source_without_matching_binding_cannot_be_claimed(tmp_path, b
         if binding == "absent":
             conn.execute("DELETE FROM inbox_outbox_destinations")
         elif binding == "absent_schema":
+            for trigger in task_outbox._DESTINATION_TRIGGERS:
+                conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
             conn.execute("DROP TRIGGER inbox_timeout_delivered_capture")
             conn.execute("DROP TRIGGER inbox_timeout_delivered_ack")
             conn.execute("DROP TABLE inbox_outbox_destinations")
