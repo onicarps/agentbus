@@ -135,6 +135,8 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
             for command in ("up", "once")
         )
         if not (is_runner or is_worker):
+            if re.search(r"(?:^|[ /])agentbus(?:\s+run\b|\s+worker\s+(?:up|once)\b)", " ".join(args)):
+                raise ValueError(f"service {service.name} has an unsupported agentbus launcher")
             continue
         cwd = workspace.resolve()
         if service.cwd:
@@ -425,6 +427,9 @@ def _service_match_score(
         return 100
     expected = _parse_command(spec.command)
     if _command_matches(actual, expected):
+        return 90
+    # Process supervisors can retain their own prefix before the configured argv.
+    if "--" in actual and _command_matches(actual[actual.index("--") + 1:], expected):
         return 90
     # A kernel shebang inserts its interpreter before the configured script.
     interpreter = ntpath.basename(actual[0]).lower() if actual else ""

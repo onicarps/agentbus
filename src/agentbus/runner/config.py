@@ -196,7 +196,9 @@ def runner_done_path(workspace: Path, runner_id: str) -> Path:
 
 
 def validate_runner_id(runner_id: str) -> None:
-    if not isinstance(runner_id, str) or not re.fullmatch(r"[^\W_][\w.-]*", runner_id) or len(f"runner.{runner_id}.state.json.events.jsonl".encode("utf-8")) > 255:
+    from agentbus.runner.artifacts import is_reserved_runner_id
+
+    if not isinstance(runner_id, str) or not re.fullmatch(r"[^\W_][\w.-]*", runner_id) or is_reserved_runner_id(runner_id) or len(f"runner.{runner_id}.state.json.events.jsonl".encode("utf-8")) > 255:
         raise ValueError("runner_id required and state ledger filename must fit 255 UTF-8 bytes")
 
 

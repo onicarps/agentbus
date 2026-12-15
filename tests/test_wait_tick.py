@@ -151,3 +151,19 @@ def test_tick_skips_wait_corrupted_during_scan(tmp_path, monkeypatch):
                       skip_rbac=True, skip_intercept=True)
         assert wait_tick.tick_waits(tmp_path, store, waits=waits) == []
     assert path.read_text() == corrupted
+
+
+def test_blank_legacy_runner_claims_producer_delivery(tmp_path):
+    waits = WaitStore(tmp_path)
+    with pytest.raises(ValueError, match="runner_id"):
+        waits.create(runner_id="", producer_id="r", chain_key="c", origin_event_id=1, predicate=WaitPredicate())
+    wait = waits.create(runner_id="r", producer_id="r", chain_key="c", origin_event_id=0, predicate=WaitPredicate(from_any=["sender"]), wait_id="legacy")
+    path = waits.path_for(wait.wait_id)
+    data = json.loads(path.read_text())
+    data["runner_id"] = ""
+    path.write_text(json.dumps(data))
+    with EventStore(tmp_path) as store:
+        event, _ = store.publish(topic="okf/handoff", producer_id="sender", schema_version="1.0", payload={"from": "sender", "to": "r", "summary": "reply"}, skip_rbac=True, skip_intercept=True)
+        result = wait_tick.tick_waits(tmp_path, store, waits=waits, producer_id="r")
+    assert result and result[0]["fulfilled_by"] == event.event_id
+    assert waits.load("legacy").status == "fulfilled"

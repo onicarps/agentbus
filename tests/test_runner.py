@@ -645,3 +645,18 @@ def test_direct_intake_uses_lease_derived_renewal(tmp_path):
     direct = IntakeConfig(mode="task_inbox", lease_ms=90)
     loaded = load_runner_config(_write_runner_yaml(tmp_path / "runner.yaml", intake={"mode": "task_inbox", "lease_ms": 90}))
     assert direct.renew_interval_ms == loaded.intake.renew_interval_ms == 30
+
+
+@pytest.mark.parametrize("runner_id,valid", [("CON", False), ("nul.txt", False), ("COM¹", False), ("LPT².log", False), ("équipe", True)])
+def test_runner_device_names(tmp_path, runner_id, valid):
+    from agentbus.runner.artifacts import runner_artifact_dir
+    from agentbus.runner.config import validate_runner_id
+
+    if valid:
+        validate_runner_id(runner_id)
+        assert runner_artifact_dir(tmp_path, {"_runner_id": runner_id}, 1, fallback_runner_id="r").parent.name == runner_id
+    else:
+        with pytest.raises(ValueError):
+            validate_runner_id(runner_id)
+        with pytest.raises(ValueError):
+            runner_artifact_dir(tmp_path, {"_runner_id": runner_id}, 1, fallback_runner_id="r")

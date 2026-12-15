@@ -514,7 +514,7 @@ def test_legacy_python_recipient_matching_is_exact(tmp_path, recipient, overlap)
     ab.mkdir()
     for name, mode in [('new', 'task_inbox'), ('old', 'wake_file')]:
         (ab / f'{name}.yaml').write_text(yaml.safe_dump({
-            'runner_id': name, 'producer_id': 'codex', 'accept_to': [recipient],
+            'runner_id': name, 'producer_id': 'codex', 'accept_to': ['codex' if name == 'new' else recipient],
             'intake': {'mode': mode},
         }))
     _write_swarm(tmp_path, {'new': 'agentbus run --config .agentbus/new.yaml',
@@ -572,3 +572,24 @@ def test_service_match_shebang_interpreter_argument():
 def test_env_split_unrelated_service_is_allowed(tmp_path):
     _write_swarm(tmp_path, {'x': 'env -S sleep 60'})
     load_swarm_config(tmp_path)
+
+
+def test_shell_wrapped_runner_rejected(tmp_path):
+    _write_swarm(tmp_path, {"old": "sh -c 'exec agentbus run --config old.yaml'"})
+    with pytest.raises(ValueError, match="unsupported agentbus launcher"):
+        load_swarm_config(tmp_path)
+
+
+def test_discovery_supervisor_prefix(tmp_path, monkeypatch):
+    import os
+    import agentbus.swarm as swarm
+
+    if swarm._IS_WINDOWS or not Path("/proc").is_dir():
+        pytest.skip("process discovery requires procfs")
+    (tmp_path / "old.yaml").write_text("runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: wake_file\n")
+    _write_swarm(tmp_path, {"runner": "agentbus run --config old.yaml"})
+    config = load_swarm_config(tmp_path)
+    pid = os.getpid()
+    monkeypatch.setattr(swarm, "_proc_environment", lambda candidate: {"AGENTBUS_WORKSPACE": str(tmp_path.resolve())} if candidate == pid else {})
+    monkeypatch.setattr(swarm, "_proc_command", lambda candidate: ["tini", "--", "/venv/bin/agentbus", "run", "--config", "old.yaml"])
+    assert swarm.discover_processes(tmp_path, config)["runner"]["pid"] == pid

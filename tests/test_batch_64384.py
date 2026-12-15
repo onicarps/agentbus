@@ -159,7 +159,7 @@ def test_restored_suspend_ack_waits_for_checkpoint_wait_registration(tmp_path, m
     assert calls == [eid]
 
 
-@pytest.mark.parametrize('registration', ['matching', 'foreign_origin', 'foreign_runner', 'missing'])
+@pytest.mark.parametrize('registration', ['matching', 'foreign_origin', 'foreign_runner', 'missing', 'different_wait'])
 def test_restored_suspend_ack_requires_matching_wait_registration(tmp_path, monkeypatch, registration):
     from agentbus.runner.wait_store import WaitStore
     cfg, eid, marker, calls = _restored_suspend(tmp_path, monkeypatch, loop.register_wait_from_await_drop)
@@ -171,8 +171,11 @@ def test_restored_suspend_ack_requires_matching_wait_registration(tmp_path, monk
     elif registration == 'foreign_runner':
         wait.runner_id = 'other-runner'
         waits.save(wait)
-    elif registration == 'missing':
+    elif registration in ('missing', 'different_wait'):
         waits.path_for(wait.wait_id).unlink()
+        if registration == 'different_wait':
+            wait.wait_id = 'different-wait'
+            waits.save(wait)
     monkeypatch.setattr(loop, 'get_adapter', lambda *a, **kw: pytest.fail('turn re-executed'))
     results = [r for r in loop.run_once(tmp_path, cfg) if r['status'] != 'wait_tick']
     acks = _companion_acks(tmp_path, eid)
