@@ -255,8 +255,14 @@ not be checkpointed is quarantined as unknown and keeps its execution intent and
 `outcome-unknown.json` evidence. Generic `task unstick` refuses such a task;
 after reconciling its effects and before running `task unstick` with
 `--reconciled-unknown-outcome`, remove both the `execution-intents/<sha>.json`
-record and every `outcome-unknown.json` marker. Claiming while either artifact
-remains re-quarantines the task.
+record and only the `outcome-unknown.json` markers belonging to that task.
+Identify the intent by its JSON `event_id` and `recipient` and the SHA-256 of
+the resolved inbox path, recipient and event ID joined with NUL bytes,
+and identify markers by their event directory and saved task evidence; preserve
+evidence for all other tasks. Claiming while either artifact remains
+re-quarantines the task. The runner writes the outcome marker when it handles
+an adapter failure; if it stops first, `quarantine_expired` can leave only the
+execution intent, and generic `task unstick` still refuses the task.
 
 File-mode await resumes use the same mailbox before snapshot replacement.
 Their idempotent mailbox commit precedes `intake_delivered` progress, without

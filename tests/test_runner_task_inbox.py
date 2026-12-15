@@ -330,6 +330,7 @@ def test_wait_registration_retry_uses_checkpoint(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(('reason', 'expected'), [
     ('broker_unavailable', 'retry_deferred'),
+    ('broker_store_busy', 'retry_deferred'),
     ('invalid_broker_response', 'quarantined'),
 ])
 def test_broker_rehydration_errors_are_classified(tmp_path, monkeypatch, reason, expected):
@@ -682,13 +683,14 @@ def test_defer_retry_schedules_future_available_ms_for_successor(tmp_path):
         assert retried is not None and retried.task_id == first_id
 
 
-def test_preturn_lease_broker_unavailable_defers_without_checkpoint(tmp_path, monkeypatch):
+@pytest.mark.parametrize('reason', ['broker_unavailable', 'broker_store_busy'])
+def test_preturn_lease_broker_unavailable_defers_without_checkpoint(tmp_path, monkeypatch, reason):
     from agentbus.client import BrokerTransportError
 
     setup_task(tmp_path)
     def fail_on_preturn(call, renew):
         if call == 1:
-            raise BrokerTransportError('broker_unavailable')
+            raise BrokerTransportError(reason)
         return renew()
 
     patch_main_thread_renew(monkeypatch, fail_on_preturn)
@@ -2800,3 +2802,34 @@ def test_broker_cleared_sla_survives_pruning(tmp_path, monkeypatch, broker_start
     monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True) or TurnResult(ok=True, summary='done'))
     assert run_once(ws, cfg)[0]['status'] == 'processed'
     assert started == [True]
+
+
+def test_final_gate_rechecks_lease_after_final_sla_clear(monkeypatch):
+    from types import SimpleNamespace
+    event = SimpleNamespace(status='TIMEOUT_FAILED', sla_deadline=None, sla_cleared=False)
+    monkeypatch.setattr(loop, '_verify_final_trust', lambda *a, **k: event)
+    monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: None)
+    checks = []
+    def check():
+        checks.append(1)
+        if len(checks) == 2:
+            raise loop._LeaseLostError('lost during final SLA check')
+    with pytest.raises(loop._LeaseLostError, match='final SLA'):
+        loop._final_start_gate(None, SimpleNamespace(source='resume'), '', deadline=None, cleared=False,
+            retained=False, inbox=True, retained_wake_check=None, lease_check=check, lease_lost=None)
+
+
+def test_restore_ack_skips_non_dict_wake_raw(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
+    artifact = loop.runner_artifact_dir(tmp_path, {'runs_dir': cfg.runs_dir, '_runner_id': cfg.runner_id},
+                                       event_id, fallback_runner_id=cfg.runner_id)
+    checkpoint = artifact / 'turn.json'
+    saved = json.loads(checkpoint.read_text())
+    saved['wake']['raw'] = []
+    checkpoint.write_text(json.dumps(saved))
+    (artifact / 'restore-ack.json').write_text(json.dumps({'event_id': event_id}))
+    with EventStore(tmp_path) as store:
+        assert loop._reconcile_restore_acks(tmp_path, cfg, store) == []
+    assert (artifact / 'restore-ack.json').exists()

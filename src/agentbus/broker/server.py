@@ -80,6 +80,7 @@ class BrokerApplication:
         self._task_sessions: dict[str, str] = {}
         self._lock = threading.RLock()
         self._store_lock = threading.RLock()
+        self._sla_completion_lock = threading.Lock()
         self._closed = False
 
     def close(self) -> None:
@@ -141,6 +142,12 @@ class BrokerApplication:
             return self._handle_locked(peer, operation, body)
 
     def _handle_locked(self, peer: PeerCredentials, operation: str, body: dict) -> Any:
+        if operation == "task_complete":
+            with self._sla_completion_lock:
+                return self._handle_locked_inner(peer, operation, body)
+        return self._handle_locked_inner(peer, operation, body)
+
+    def _handle_locked_inner(self, peer: PeerCredentials, operation: str, body: dict) -> Any:
         with self._lock:
             if self._closed:
                 raise BrokerProtocolError("broker_shutdown")
@@ -229,14 +236,15 @@ class BrokerApplication:
             event_id = body["event_id"]
             if type(event_id) is not int or event_id <= 0:
                 raise BrokerProtocolError("invalid_broker_operation_fields")
-            with self._lock:
-                if self._closed:
-                    raise BrokerProtocolError("broker_shutdown")
-                if self.inbox is None or not self.inbox._conn.execute(
-                    "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=? AND status='CLAIMED' LIMIT 1",
-                    (event_id, producer),
-                ).fetchone():
-                    raise IdentityError("task_recipient_not_authorized")
+            with self._sla_completion_lock:
+                with self._lock:
+                    if self._closed:
+                        raise BrokerProtocolError("broker_shutdown")
+                    if self.inbox is None or not self.inbox._conn.execute(
+                        "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=? AND status='CLAIMED' LIMIT 1",
+                        (event_id, producer),
+                    ).fetchone():
+                        raise IdentityError("task_recipient_not_authorized")
                 return self.store.inbox_sla_cleared(event_id)
         if operation == "expire_sla_breaches":
             self._require_fields(body, {"defer_notice_errors", "inbox_event_id"}, set())
@@ -248,17 +256,18 @@ class BrokerApplication:
                 raise BrokerProtocolError("invalid_broker_operation_fields")
             if event_id is None:
                 return self.store.expire_sla_breaches(_defer_notice_errors=defer)
-            with self._lock:
-                if self._closed:
-                    raise BrokerProtocolError("broker_shutdown")
-                if self.inbox is None:
-                    raise IdentityError("broker_inbox_not_configured")
-                claimed = self.inbox._conn.execute(
-                    "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=? AND status='CLAIMED' LIMIT 1",
-                    (event_id, producer),
-                ).fetchone()
-                if claimed is None:
-                    raise IdentityError("task_recipient_not_authorized")
+            with self._sla_completion_lock:
+                with self._lock:
+                    if self._closed:
+                        raise BrokerProtocolError("broker_shutdown")
+                    if self.inbox is None:
+                        raise IdentityError("broker_inbox_not_configured")
+                    claimed = self.inbox._conn.execute(
+                        "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=? AND status='CLAIMED' LIMIT 1",
+                        (event_id, producer),
+                    ).fetchone()
+                    if claimed is None:
+                        raise IdentityError("task_recipient_not_authorized")
                 return self.store.expire_sla_breaches(_defer_notice_errors=defer, inbox_event_id=event_id)
         if operation == "status":
             self._require_fields(body, set(), set())

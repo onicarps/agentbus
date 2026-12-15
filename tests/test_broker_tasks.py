@@ -395,7 +395,8 @@ def test_broker_expire_sla_breaches_restricts_inbox_event_id(tmp_path, monkeypat
         calls = []
         original = app.store.expire_sla_breaches
         def track_expiry(**kwargs):
-            assert app._lock._is_owned()
+            assert not app._lock._is_owned()
+            assert app._sla_completion_lock.locked()
             calls.append(kwargs)
             return original(**kwargs)
         monkeypatch.setattr(app.store, 'expire_sla_breaches', track_expiry)
@@ -565,3 +566,38 @@ def test_retract_undelivered_grant_holds_lock_and_respects_close(tmp_path, monke
     assert app.retract_undelivered_grant(claim) is True
     app.close()
     assert app.retract_undelivered_grant(claim) is False
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix broker requires POSIX')
+@pytest.mark.parametrize('operation', ['inbox_sla_cleared', 'expire_sla_breaches'])
+def test_sla_store_allows_renew_but_fences_completion(tmp_path, monkeypatch, operation):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    peer = _peer(username)
+    entered, release = threading.Event(), threading.Event()
+    try:
+        app.inbox.enqueue(1, 'codex', {})
+        cap = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w'})
+        def blocked(*args, **kwargs):
+            entered.set()
+            assert release.wait(3)
+            return False
+        monkeypatch.setattr(app.store, operation, blocked)
+        body = {'event_id': 1} if operation == 'inbox_sla_cleared' else {'inbox_event_id': 1}
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            sla = pool.submit(app.handle, peer, operation, body)
+            try:
+                assert entered.wait(3)
+                completion = pool.submit(app.handle, peer, 'task_complete', cap)
+                renewal = pool.submit(app.handle, peer, 'task_renew', {**cap, 'lease_ms': 30000})
+                assert renewal.result(timeout=2)
+                assert not completion.done()
+            finally:
+                release.set()
+            sla.result(timeout=3)
+            assert completion.result(timeout=3)
+    finally:
+        app.close()

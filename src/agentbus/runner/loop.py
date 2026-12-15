@@ -561,7 +561,13 @@ def _final_start_gate(
         final_deadline = _parse_iso_utc(str(event.sla_deadline or ""))
         if event.status == "TIMEOUT_FAILED" or (final_deadline is not None and not event.sla_cleared
                                                 and final_deadline < datetime.now(timezone.utc)):
-            return _sla_expiry_result(store, wake, inbox=inbox)
+            result = _sla_expiry_result(store, wake, inbox=inbox)
+            if result is not None:
+                return result
+            if lease_check is not None:
+                lease_check()
+            if lease_lost is not None and lease_lost.is_set():
+                raise _LeaseLostError("inbox lease lost before adapter execution")
     return None
 
 
@@ -1317,6 +1323,8 @@ def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> list[d
             marker_data = json.loads(marker.read_text(encoding="utf-8"))
             wake = WakeEnvelope(**saved["wake"])
             result = saved["result"]
+            if not isinstance(wake.raw, dict):
+                raise ValueError("invalid restored runner wake")
             if (marker_data != {"event_id": wake.event_id}
                     or marker.parent.name != str(wake.event_id)
                     or saved.get("runner_id") != cfg.runner_id
@@ -1542,7 +1550,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     lost.set()
                     raise _LeaseLostError("inbox lease lost") from exc
                 except BrokerTransportError as exc:
-                    if str(exc) == "broker_unavailable":
+                    if str(exc) in {"broker_unavailable", "broker_store_busy"}:
                         raise
                     lost.set()
                     raise _LeaseLostError("inbox lease lost") from exc
@@ -1609,7 +1617,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         except _LeaseLostError:
             lost.set()
         except BrokerTransportError as exc:
-            if str(exc) == "broker_unavailable":
+            if str(exc) in {"broker_unavailable", "broker_store_busy"}:
                 log.exception("inbox broker unavailable")
                 retry, error = defer_or_hold(exc)
             else:
@@ -1674,7 +1682,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 released = (broker.task_defer_retry(claim, checkpoint_runner_id=checkpoint_runner_id) if broker
                             else inbox.defer_retry(claim, checkpoint_runner_id=checkpoint_runner_id))
             except BrokerTransportError as exc:
-                if str(exc) != "broker_unavailable":
+                if str(exc) not in {"broker_unavailable", "broker_store_busy"}:
                     raise
                 return [{"event_id": details["event_id"], "status": "retry_pending"}]
             except OSError:
