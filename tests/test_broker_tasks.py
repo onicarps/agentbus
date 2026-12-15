@@ -554,6 +554,7 @@ def test_socket_response_keeps_store_slot_and_retracts_failed_claim(tmp_path, mo
         thread.join()
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix broker requires POSIX')
 def test_retract_undelivered_grant_holds_lock_and_respects_close(tmp_path, monkeypatch):
     workspace, _, _ = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')

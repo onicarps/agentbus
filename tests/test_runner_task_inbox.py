@@ -2686,6 +2686,10 @@ def test_resume_retirement_shortcut_requires_local_workspace(tmp_path, retiremen
     deliver_resume_intake(tmp_path, wait, resume_event_id=123,
                           payload={'from': 'agentbus', 'to': cfg.producer_id, 'summary': 'resume'}, causation_id=1)
     assert (tmp_path / '.agentbus/custom.db').exists() == delivered
+    if delivered:
+        with TaskInbox(tmp_path / '.agentbus/custom.db') as inbox:
+            rows = inbox._conn.execute('SELECT event_id, recipient, status FROM task_inbox').fetchall()
+            assert [tuple(row) for row in rows] == [(123, cfg.producer_id, 'READY')]
 
 
 def test_final_gate_checks_live_status_and_lease_after_last_read(monkeypatch):
@@ -2694,16 +2698,17 @@ def test_final_gate_checks_live_status_and_lease_after_last_read(monkeypatch):
 
     lost = threading.Event()
     reads = []
-    event = SimpleNamespace(status='TIMEOUT_FAILED', sla_deadline=None, sla_cleared=False)
     class Store:
         workspace = None
         def get_verified_event(self, *args, **kwargs):
             reads.append(1)
-            return event, SimpleNamespace(verified=True)
+            status = 'PUBLISHED' if len(reads) == 1 else 'TIMEOUT_FAILED'
+            return SimpleNamespace(status=status, sla_deadline=None, sla_cleared=False), SimpleNamespace(verified=True)
     wake = SimpleNamespace(source='wake:store', event_id=1, identity_verified=True)
     monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: {'status': 'sla_expired'})
     assert loop._final_start_gate(Store(), wake, '', deadline=None, cleared=False,
         retained=False, inbox=True, retained_wake_check=None, lease_check=None, lease_lost=lost) == {'status': 'sla_expired'}
+    assert len(reads) == 2
     reads.clear()
     def check():
         lost.set()

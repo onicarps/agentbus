@@ -95,10 +95,12 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
                 "task_legacy_resume_audit_no_delete"} <= objects
         for operation in ("legacy_resume_target", "control"):
             inbox._conn.execute(
-                "INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(?,0,'test',?,'{}')",
-                (first, operation),
+                "INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(?,0,'test',?,?)",
+                (first, operation, '{"runner_id":"runner-a"}'),
             )
-        for statement in ("UPDATE task_audit SET actor='changed'", "UPDATE task_audit SET detail_json='{}'", "DELETE FROM task_audit"):
+        for statement in ("UPDATE task_audit SET actor='changed'",
+                          "UPDATE task_audit SET detail_json='{\"runner_id\":\"runner-b\"}'",
+                          "DELETE FROM task_audit"):
             with pytest.raises(sqlite3.IntegrityError):
                 inbox._conn.execute(statement + " WHERE operation='legacy_resume_target'")
         assert inbox._conn.execute("UPDATE task_audit SET actor='changed' WHERE operation='control'").rowcount == 1

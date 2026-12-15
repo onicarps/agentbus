@@ -400,13 +400,30 @@ def test_approve_serializes_transaction_with_verified_read(store):
     assert store.get_event(event.event_id).status == STATUS_PUBLISHED
 
 
-def test_mark_projected_waits_for_source_transaction_mutex(store):
+def test_mark_projected_waits_for_source_transaction_mutex(store, monkeypatch):
     import threading
+    from agentbus.source_connection import _SourceConnection
 
     event, _ = store.publish(
         topic='okf/handoff', producer_id='grok', schema_version='1.0',
         payload={'from': 'grok', 'to': 'agy', 'summary': 'projection'},
     )
+    operations = []
+    original_execute = _SourceConnection.execute
+    original_executemany = _SourceConnection.executemany
+    original_commit = _SourceConnection.commit
+    def execute(conn, *args, **kwargs):
+        operations.append(('execute', store._source_lifetime.mutex._is_owned()))
+        return original_execute(conn, *args, **kwargs)
+    def executemany(conn, *args, **kwargs):
+        operations.append(('executemany', store._source_lifetime.mutex._is_owned()))
+        return original_executemany(conn, *args, **kwargs)
+    def commit(conn, *args, **kwargs):
+        operations.append(('commit', store._source_lifetime.mutex._is_owned()))
+        return original_commit(conn, *args, **kwargs)
+    monkeypatch.setattr(_SourceConnection, 'execute', execute)
+    monkeypatch.setattr(_SourceConnection, 'executemany', executemany)
+    monkeypatch.setattr(_SourceConnection, 'commit', commit)
     entered = threading.Event()
     finished = threading.Event()
     def project():
@@ -420,4 +437,7 @@ def test_mark_projected_waits_for_source_transaction_mutex(store):
         assert not finished.wait(0.1)
     worker.join(2)
     assert finished.is_set()
+    assert operations and operations[0][0] in ('execute', 'executemany')
+    assert operations[-1][0] == 'commit'
+    assert all(owned for _, owned in operations)
     assert store._conn.execute('SELECT projected_to_log FROM events WHERE event_id=?', (event.event_id,)).fetchone()[0] == 1
