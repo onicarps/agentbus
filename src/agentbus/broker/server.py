@@ -160,6 +160,16 @@ class BrokerApplication:
                 return self._handle_task(producer, operation, body)
         return self._handle_store(producer, operation, body)
 
+    def _inbox_sla_eligible(self, candidate: int) -> bool:
+        with self._lock:
+            if (self.inbox._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_restore_completions'").fetchone()
+                    and self.inbox._conn.execute("SELECT 1 FROM task_restore_completions WHERE event_id=? LIMIT 1", (candidate,)).fetchone()):
+                return False
+            rows = self.inbox._conn.execute(
+                "SELECT status FROM task_inbox WHERE event_id=?", (candidate,),
+            ).fetchall()
+            return not rows or all(row[0] == "CLAIMED" for row in rows)
+
     def _handle_store(self, producer: str, operation: str, body: dict) -> Any:
         if operation == "publish":
             allowed = {
@@ -197,11 +207,13 @@ class BrokerApplication:
             return {"event": event.to_dict(), "duplicate": duplicate}
         if operation == "poll":
             self._require_fields(body, {"topic", "since_id", "limit"}, {"topic"})
-            return self.store.poll(
-                str(body["topic"]),
-                since_id=int(body.get("since_id", 0)),
-                limit=int(body.get("limit", 50)),
-            )
+            with self._sla_completion_lock:
+                return self.store.poll(
+                    str(body["topic"]),
+                    since_id=int(body.get("since_id", 0)),
+                    limit=int(body.get("limit", 50)),
+                    _inbox_eligible=self._inbox_sla_eligible if self.inbox is not None else None,
+                )
         if operation == "get_event":
             self._require_fields(body, {"event_id", "enforce_replay_window"}, {"event_id"})
             enforce = body.get("enforce_replay_window", True)
@@ -276,17 +288,10 @@ class BrokerApplication:
                 raise BrokerProtocolError("invalid_broker_operation_fields")
             with self._sla_completion_lock:
                 if event_id is None:
-                    def eligible(candidate):
-                        with self._lock:
-                            rows = self.inbox._conn.execute(
-                                "SELECT status FROM task_inbox WHERE event_id=?", (candidate,),
-                            ).fetchall()
-                            return not rows or all(row[0] == "CLAIMED" for row in rows)
-
                     if self.inbox is None:
                         return self.store.expire_sla_breaches(_defer_notice_errors=defer)
                     return self.store.expire_sla_breaches(
-                        _defer_notice_errors=defer, _inbox_eligible=eligible,
+                        _defer_notice_errors=defer, _inbox_eligible=self._inbox_sla_eligible,
                     )
                 with self._lock:
                     if self._closed:

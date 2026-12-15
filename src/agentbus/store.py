@@ -1644,9 +1644,9 @@ class EventStore:
         events = self._authoritative_events_from_rows([row], enforce_replay_window=enforce_replay_window)
         return events[0] if events else None
 
-    def poll(self, topic: str, since_id: int = 0, limit: int = 50) -> dict:
+    def poll(self, topic: str, since_id: int = 0, limit: int = 50, *, _inbox_eligible=None) -> dict:
         self.expire_pending()
-        self.expire_sla_breaches(_defer_notice_errors=True)
+        self.expire_sla_breaches(_defer_notice_errors=True, _inbox_eligible=_inbox_eligible)
         ids = [row[0] for row in self._conn.execute(
             "SELECT event_id FROM events WHERE topic = ? AND event_id > ? AND status = ? "
             "ORDER BY event_id ASC LIMIT ?", (topic, since_id, STATUS_PUBLISHED, limit + 1),

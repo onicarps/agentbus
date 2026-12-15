@@ -177,7 +177,8 @@ def test_cutover_install_error_does_not_write_watermark(tmp_path, monkeypatch):
     inbox = tmp_path / ".agentbus" / "task_inbox.db"
     if inbox.exists():
         with closing(sqlite3.connect(inbox)) as db:
-            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='task_cutovers'").fetchone()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='task_cutovers'").fetchone():
+                assert not db.execute("SELECT 1 FROM task_cutovers LIMIT 1").fetchone()
 
 
 def test_cutover_invalid_inbox_does_not_install_capture(tmp_path):
@@ -439,4 +440,32 @@ def test_cutover_refuses_unaccounted_eligible_source(tmp_path, dry_run):
     if not dry_run:
         import sqlite3
         with sqlite3.connect(tmp_path / '.agentbus' / 'events.db') as db:
-            assert db.execute('SELECT source_event_id FROM inbox_cutover_pending').fetchone() == (event.event_id,)
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN "
+                                  "('inbox_capture_routes', 'inbox_cutover_pending', 'inbox_capture_insert')").fetchall()
+        with closing(EventStore(tmp_path, auto_prune=False)) as store:
+            store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                          payload={'from': 'agy', 'to': 'codex', 'summary': 'new work'},
+                          skip_rbac=True, skip_intercept=True)
+
+
+def test_cutover_accounting_holds_writer_lock_and_rolls_back(tmp_path):
+    import sqlite3
+    from agentbus.task_outbox import install_capture
+
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        db_path = tmp_path / '.agentbus' / 'events.db'
+        def refuse(connection, watermark, routes):
+            assert connection.in_transaction
+            assert watermark == 0
+            assert routes == [('codex', 'agy')]
+            with sqlite3.connect(db_path, timeout=0) as concurrent:
+                with pytest.raises(sqlite3.OperationalError, match='locked'):
+                    concurrent.execute('BEGIN IMMEDIATE')
+            raise ValueError('unaccounted')
+        with pytest.raises(ValueError, match='unaccounted'):
+            install_capture(store._conn, [('codex', 'agy')], workspace=tmp_path,
+                            watermark_out={}, cutover_key=('codex', 'agy', 'inbox'),
+                            before_commit=refuse)
+        assert not store._conn.execute("SELECT 1 FROM sqlite_master WHERE name IN "
+                                       "('inbox_capture_routes', 'inbox_capture_insert', "
+                                       "'inbox_cutover_pending')").fetchall()

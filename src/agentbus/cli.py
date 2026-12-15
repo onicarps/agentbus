@@ -1408,13 +1408,12 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                         source, sorted(routes), workspace=workspace, replace_routes=True,
                         inbox_path=path, merge_existing_routes=True, watermark_out=watermark,
                         cutover_key=cutover_key,
+                        before_commit=lambda conn, mark, installed: check_accounted(
+                            conn, mark, installed, inbox._conn),
                     )
                 if watermark:
                     latest = watermark["source_event_id"]
                     route_count = watermark["routes"]
-                    with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
-                        installed_routes = source.execute("SELECT recipient,sender FROM inbox_capture_routes").fetchall()
-                        check_accounted(source, latest, installed_routes, inbox._conn)
                 else:
                     latest = 0
                     route_count = len(routes)
@@ -1695,7 +1694,7 @@ def task_show(ctx: click.Context, task_id: int, show_envelope: bool) -> None:
     click.echo(json.dumps(row))
 
 
-def _unstick_checkpoint_holders(workspace: Path, event_id: int, recipient: str) -> set[str]:
+def _unstick_checkpoint_holders(workspace: Path, event_id: int, recipient: str, envelope_json: str) -> set[str]:
     """Find preserved checkpoints; malformed discovery evidence stops recovery."""
     import stat
     import yaml
@@ -1705,6 +1704,12 @@ def _unstick_checkpoint_holders(workspace: Path, event_id: int, recipient: str) 
     from agentbus.runner.loop import _wake_digest
     from agentbus.workspace_identity import ensure_workspace_id
 
+    from agentbus.runner.intake import envelope_from_queue_record
+
+    record = json.loads(envelope_json)
+    expected = envelope_from_queue_record(record) if isinstance(record, dict) and record.get("event_id") is not None else None
+    if expected is not None:
+        expected.source = "task_inbox"
     holders = set()
     for path in sorted((workspace / ".agentbus").glob("runner.*.yaml")):
         if not stat.S_ISREG(path.lstat().st_mode):
@@ -1727,13 +1732,16 @@ def _unstick_checkpoint_holders(workspace: Path, event_id: int, recipient: str) 
             wake = WakeEnvelope(**saved["wake"])
             result = saved["result"]
             if (saved.get("runner_id") != cfg.runner_id or saved.get("workspace_id") != ensure_workspace_id(workspace)
-                    or wake.event_id != event_id or saved.get("wake_digest") != _wake_digest(wake)
+                    or wake.event_id != event_id
+                    or saved.get("wake_digest") != _wake_digest(wake)
                     or not isinstance(result, dict) or not isinstance(result.get("summary"), str)
                     or result.get("status") not in {"ok", "error", "suspended"}
                     or type(saved.get("scan_from_event_id")) is not int):
                 raise ValueError("checkpoint identity or result mismatch")
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
             raise ValueError(f"invalid checkpoint {checkpoint}: {exc}") from exc
+        if wake.to != recipient or (expected is not None and _wake_digest(wake) != _wake_digest(expected)):
+            continue
         holders.add(cfg.runner_id)
     return holders
 
@@ -1770,13 +1778,13 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
                     source.execute("PRAGMA synchronous=EXTRA")
                 with TaskInbox(ctx.obj["inbox_path"], workspace=workspace) as inbox:
                     row = inbox._conn.execute(
-                        "SELECT event_id,recipient,fence FROM task_inbox WHERE task_id=? "
+                        "SELECT event_id,recipient,fence,envelope_json FROM task_inbox WHERE task_id=? "
                         "AND status IN ('QUARANTINE','POISON_QUARANTINE')", (task_id,),
                     ).fetchone()
                     if row is None:
                         changed = False
                     else:
-                        holders = _unstick_checkpoint_holders(workspace, row[0], row[1])
+                        holders = _unstick_checkpoint_holders(workspace, row[0], row[1], row[3])
                         if len(holders) > 1 and target_runner is None:
                             raise ValueError("checkpoint holders conflict with target runner; resolve before unstick")
                         if target_runner is None and holders:

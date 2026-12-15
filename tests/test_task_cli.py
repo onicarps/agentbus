@@ -829,21 +829,30 @@ def test_unstick_reports_expired_source_sla(tmp_path, monkeypatch, reconciled):
 
 
 @pytest.mark.parametrize('selected', ['one', 'two', 'external'])
-def test_unstick_pins_preserved_checkpoint_across_runs_dirs(tmp_path, selected):
+def test_unstick_pins_preserved_checkpoint_across_runs_dirs(tmp_path, selected, monkeypatch):
     from dataclasses import asdict
     from agentbus.runner.loop import _wake_digest
-    from agentbus.runner.types import WakeEnvelope
+    from agentbus.runner import load_runner_config, run_once
+    from agentbus.runner.intake import envelope_from_queue_record, rehydrate_wake
+    from agentbus.runner.adapters.echo import EchoAdapter
+    from agentbus.store import EventStore
     from agentbus.workspace_identity import ensure_workspace_id
 
     ab = tmp_path / '.agentbus'
     ab.mkdir()
     path = ab / 'task_inbox.db'
     (ab / 'runner.one.yaml').write_text('runner_id: one\nproducer_id: worker\naccept_to: [worker]\nintake:\n  mode: task_inbox\nruns_dir: runs-one\n')
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='sender', schema_version='1.0',
+            payload={'from': 'sender', 'to': 'worker', 'summary': 'work'}, skip_rbac=True, skip_intercept=True)
+        record = event.to_dict()
+        candidate = envelope_from_queue_record(record)
+        candidate.source = 'task_inbox'
+        wake = rehydrate_wake(tmp_path, store, candidate, allow_ineligible=True)
     with TaskInbox(path, workspace=tmp_path) as inbox:
-        task_id = inbox.enqueue(1, 'worker', {})
+        task_id = inbox.enqueue(1, 'worker', record)
         claim = inbox.claim('worker', 'owner', lease_ms=60000, runner_id='one')
         assert inbox.quarantine_claim(claim, actor='owner', reason='unknown', unknown_outcome=True)
-    wake = WakeEnvelope(1, 'topic', 'sender', 'worker', 'summary', {}, 'wake_file')
     checkpoint = tmp_path / 'runs-one' / 'one' / '1' / 'turn.json'
     checkpoint.parent.mkdir(parents=True)
     checkpoint.write_text(json.dumps({'runner_id': 'one', 'workspace_id': ensure_workspace_id(tmp_path),
@@ -862,6 +871,48 @@ def test_unstick_pins_preserved_checkpoint_across_runs_dirs(tmp_path, selected):
     with TaskInbox(path, workspace=tmp_path) as inbox:
         assert inbox.task_details(task_id)['target_runner'] == selected
         assert inbox.claim('worker', 'other', runner_id='two' if selected == 'one' else 'one') is None
-        assert inbox.claim('worker', 'holder', runner_id=selected).task_id == task_id
         audit = inbox._conn.execute("SELECT detail_json FROM task_audit WHERE operation='redrive'").fetchone()
         assert json.loads(audit[0])['target_runner'] == selected
+    config_path = ab / f'runner.{selected}.yaml'
+    if selected == 'external':
+        config_path.write_text('runner_id: external\nproducer_id: worker\naccept_to: [worker]\nintake:\n  mode: task_inbox\nruns_dir: runs-external\n')
+    calls = []
+    original = EchoAdapter.start_turn
+    def track(self, *args, **kwargs):
+        calls.append(True)
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(EchoAdapter, 'start_turn', track)
+    outcome = run_once(tmp_path, load_runner_config(config_path))
+    assert outcome[0]['status'] == 'processed', outcome
+    assert calls == ([True] if selected == 'external' else [])
+    if selected != 'external':
+        assert outcome[0]['summary'] == 'done'
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert inbox.task_details(task_id)['status'] == 'DONE'
+
+
+@pytest.mark.parametrize('mismatch', ['recipient', 'digest'])
+def test_unstick_rejects_unrelated_checkpoint(tmp_path, mismatch):
+    from dataclasses import asdict
+    from agentbus.cli import _unstick_checkpoint_holders
+    from agentbus.runner.intake import envelope_from_queue_record
+    from agentbus.runner.loop import _wake_digest
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    ab = tmp_path / '.agentbus'
+    ab.mkdir()
+    (ab / 'runner.one.yaml').write_text('runner_id: one\nproducer_id: worker\naccept_to: [worker]\nintake:\n  mode: task_inbox\nruns_dir: runs-one\n')
+    record = {'event_id': 1, 'topic': 'okf/handoff', 'producer_id': 'sender',
+              'payload': {'from': 'sender', 'to': 'worker', 'summary': 'work'}}
+    wake = envelope_from_queue_record(record)
+    wake.source = 'task_inbox'
+    if mismatch == 'recipient':
+        wake.to = 'other'
+    else:
+        wake.summary = 'unrelated'
+    checkpoint = tmp_path / 'runs-one' / 'one' / '1' / 'turn.json'
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text(json.dumps({'runner_id': 'one', 'workspace_id': ensure_workspace_id(tmp_path),
+        'wake': asdict(wake), 'wake_digest': _wake_digest(wake),
+        'result': {'status': 'ok', 'summary': 'done'}, 'scan_from_event_id': 0}))
+    assert _unstick_checkpoint_holders(tmp_path, 1, 'worker', json.dumps(record)) == set()

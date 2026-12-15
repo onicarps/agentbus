@@ -402,6 +402,29 @@ def test_broker_operational_error_requires_unreadable_path(tmp_path, monkeypatch
     assert check_task_inbox(workspace).status == expected
 
 
+
+def test_inbox_readiness_warns_on_unsafe_broker_sqlite(tmp_path, monkeypatch):
+    from agentbus.sqlite_safety import UnsafeSQLiteRuntimeError
+    from agentbus.task_inbox import TaskInbox, TaskInboxReader
+
+    workspace = initialized_workspace(tmp_path)
+    inbox = workspace / '.agentbus' / 'task_inbox.db'
+    with TaskInbox(inbox, workspace=workspace):
+        pass
+    config = workspace / '.agentbus' / 'runner.broker.yaml'
+    config.write_text('runner_id: r\nproducer_id: codex\naccept_to: [codex]\n'
+                      'intake:\n  mode: task_inbox\n  broker_socket: .agentbus/broker.sock\n')
+
+    def unsafe(*args, **kwargs):
+        raise UnsafeSQLiteRuntimeError('unsafe runtime')
+
+    monkeypatch.setattr(TaskInboxReader, '__init__', unsafe)
+    result = check_task_inbox(workspace)
+    assert result.status == 'WARN'
+    assert 'health was not verified' in result.message
+    config.write_text('runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: task_inbox\n')
+    assert check_task_inbox(workspace).status == 'FAIL'
+
 def test_unreadable_broker_does_not_hide_other_corrupt_inbox(tmp_path, monkeypatch):
     import sqlite3
     from agentbus.task_inbox import TaskInbox, TaskInboxReader

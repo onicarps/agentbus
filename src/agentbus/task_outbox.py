@@ -15,7 +15,7 @@ import secrets
 import time
 import sqlite3
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, closing
 from heapq import merge
 from itertools import islice
@@ -327,6 +327,7 @@ def install_capture(
     max_pending_bytes: int | None = None, inbox_path: Path | None = None,
     merge_existing_routes: bool = False, watermark_out: dict[str, int] | None = None,
     cutover_key: tuple[str, str, str] | None = None,
+    before_commit: Callable[[sqlite3.Connection, int, list[tuple[str, str]]], None] | None = None,
 ) -> None:
     """Install immutable routes for future eligible events in a quiesced store.
 
@@ -357,7 +358,7 @@ def install_capture(
         _install_capture_locked(connection, items, replace_routes=replace_routes,
                                 max_pending=max_pending, max_pending_bytes=max_pending_bytes,
                                 merge_existing_routes=merge_existing_routes,
-                                watermark_out=watermark_out, cutover_key=cutover_key)
+                                watermark_out=watermark_out, cutover_key=cutover_key, before_commit=before_commit)
 
 
 
@@ -386,6 +387,7 @@ def _install_capture_locked(
     max_pending: int | None = None, max_pending_bytes: int | None = None,
     merge_existing_routes: bool = False, watermark_out: dict[str, int] | None = None,
     cutover_key: tuple[str, str, str] | None = None,
+    before_commit: Callable[[sqlite3.Connection, int, list[tuple[str, str]]], None] | None = None,
 ) -> None:
     # A trigger is atomic with its source write, but NORMAL WAL commits need
     # not survive power loss. EXTRA also syncs DELETE-mode journal removal.
@@ -396,7 +398,7 @@ def _install_capture_locked(
         if mode.lower() != "delete":
             raise ValueError("capture installation requires durable journaling")
     connection.execute("PRAGMA synchronous=EXTRA")
-    connection.execute("BEGIN EXCLUSIVE")
+    connection.execute("BEGIN IMMEDIATE")
     try:
         has_outbox = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'"
@@ -420,6 +422,9 @@ def _install_capture_locked(
         connection.execute("""CREATE TABLE IF NOT EXISTS inbox_capture_routes (
             recipient TEXT NOT NULL, sender TEXT NOT NULL,
             PRIMARY KEY(recipient, sender))""")
+        connection.execute("""CREATE TABLE IF NOT EXISTS inbox_cutover_pending (
+            recipient TEXT NOT NULL, sender TEXT NOT NULL, inbox TEXT NOT NULL,
+            source_event_id INTEGER NOT NULL, PRIMARY KEY(recipient, sender, inbox))""")
         # Version 1 discarded delivered envelopes. Preserve those legacy rows,
         # but they cannot be made replayable by this migration.
         if version is not None and version[0] == 1:
@@ -625,6 +630,11 @@ def _install_capture_locked(
                 connection.execute("INSERT OR IGNORE INTO inbox_cutover_pending VALUES (?,?,?,?)", (*cutover_key, watermark_out["source_event_id"]))
                 watermark_out["source_event_id"] = connection.execute("SELECT source_event_id FROM inbox_cutover_pending WHERE recipient=? AND sender=? AND inbox=?", cutover_key).fetchone()[0]
             watermark_out["routes"] = len(items)
+        if before_commit is not None:
+            current_watermark = watermark_out["source_event_id"] if watermark_out is not None else connection.execute(
+                "SELECT COALESCE(MAX(event_id),0) FROM events"
+            ).fetchone()[0]
+            before_commit(connection, current_watermark, items)
         _commit(connection)
     except BaseException:
         _rollback(connection)
@@ -1101,7 +1111,7 @@ def _route_pending_locked(
     _routing_indexes(connection)
     _commit(connection)
     # Snapshot rows and artifacts together before touching inbox.db.
-    connection.execute("BEGIN")
+    connection.execute("BEGIN IMMEDIATE")
     try:
         row = connection.execute("SELECT recipient FROM inbox_outbox_router_cursor WHERE singleton=1").fetchone()
         last_recipient = row[0] if row else ""

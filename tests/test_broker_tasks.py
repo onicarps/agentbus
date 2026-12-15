@@ -972,7 +972,21 @@ def test_unscoped_expiry_preserves_finished_inbox_task(tmp_path):
         app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
         app.store._conn.commit()
         assert app.handle(_peer(username), 'expire_sla_breaches', {}) == []
+        app.handle(_peer(username), 'poll', {'topic': 'okf/handoff'})
         assert app.store.get_event(event.event_id).status == 'PUBLISHED'
         assert app.store._conn.execute("SELECT count(*) FROM events WHERE topic='okf/dead-letter'").fetchone()[0] == 0
+    finally:
+        app.close()
+
+
+def test_sla_excludes_pruned_restore_completions(tmp_path):
+    workspace, _, _ = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    try:
+        assert app._inbox_sla_eligible(17)
+        app.inbox._conn.execute('CREATE TABLE task_restore_completions(event_id INTEGER, recipient TEXT)')
+        app.inbox._conn.execute("INSERT INTO task_restore_completions VALUES (17, 'codex')")
+        assert not app._inbox_sla_eligible(17)
+        assert app._inbox_sla_eligible(18)
     finally:
         app.close()

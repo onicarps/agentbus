@@ -758,6 +758,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
         shadow = False
         unreadable = []
         from agentbus.task_inbox import TaskInboxReader
+        from agentbus.sqlite_safety import UnsafeSQLiteRuntimeError
         found_inbox = False
         for inbox in sorted(inboxes):
             try:
@@ -769,6 +770,11 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 if os.name == "posix" and inbox.stat().st_mode & 0o7777 != 0o600:
                     raise ValueError("inbox permissions must be 0600")
                 reader_context = TaskInboxReader(inbox, workspace=workspace)
+            except UnsafeSQLiteRuntimeError:
+                if inbox not in broker_inboxes or inbox in direct_inboxes:
+                    raise
+                unreadable.append(str(inbox))
+                continue
             except (PermissionError, sqlite3.OperationalError):
                 if inbox not in broker_inboxes or inbox in direct_inboxes or os.access(inbox, os.R_OK):
                     raise
