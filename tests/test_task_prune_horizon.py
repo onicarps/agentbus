@@ -140,6 +140,8 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
     monkeypatch.setattr(backup, "_finish_prune", crash)
     with pytest.raises(RuntimeError, match="simulated interruption"):
         backup.prune_terminal_tasks(tmp_path, inbox, 20)
+    with closing(sqlite3.connect(inbox)) as conn:
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_task_audit_task_id'").fetchone()
     assert json.loads((state / "restore_journal.json").read_text())["retired_resumes"] == [{"event_id": 1, "recipient": "a", "wait_id": "wait-1"}]
     monkeypatch.setattr(backup, "_finish_prune", original)
     connect = backup._connect
@@ -555,3 +557,32 @@ def test_legacy_resume_audit_blocks_selection_and_recovery_horizon(tmp_path):
     with pytest.raises(ValueError, match="protected audit"):
         backup._finish_prune(state, events, inbox, journal)
     assert _prune_horizon(events) == _prune_horizon(inbox) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("unsafe_target", ["events", "inbox"])
+def test_prune_checks_both_sqlite_modes_before_selection(tmp_path, monkeypatch, unsafe_target):
+    import agentbus.task_backup as backup
+    from agentbus.store import EventStore
+    from agentbus.task_inbox import TaskInbox
+
+    inbox = tmp_path / ".agentbus" / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False), TaskInbox(inbox, workspace=tmp_path):
+        pass
+    events = tmp_path / ".agentbus" / "events.db"
+    calls = []
+    original = backup._connect
+
+    def connect(path, **kwargs):
+        calls.append(path)
+        return original(path, **kwargs)
+
+    def check(*, journal_mode):
+        if len(calls) == (1 if unsafe_target == "events" else 2):
+            raise RuntimeError("unsafe runtime")
+
+    monkeypatch.setattr(backup, "_connect", connect)
+    monkeypatch.setattr(backup, "require_safe_sqlite", check)
+    with pytest.raises(RuntimeError, match="unsafe runtime"):
+        backup.prune_terminal_tasks(tmp_path, inbox, 10, dry_run=True)
+    assert calls == ([events] if unsafe_target == "events" else [events, inbox])
+    assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()

@@ -1241,7 +1241,8 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
         wake = wake_file or workspace / ".agentbus" / f"WAKE.{recipient}.json"
         done_path = done_file or workspace / ".agentbus" / f"runner.{recipient}.done.ids"
         from agentbus.runner.config import load_runner_config
-        from agentbus.runner.intake import iter_queue_envelopes
+        from agentbus.runner.intake import envelope_from_queue_record
+        from agentbus.wake_mailbox import reject_json_constant
         from agentbus.runner.loop import _done_path, _queue_path, _wake_file_path
 
         queue_runners = []
@@ -1292,9 +1293,26 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
         done = read_done(done_path)
         for cfg in queue_runners:
             queue_done = read_done(_done_path(workspace, cfg))
-            for envelope in iter_queue_envelopes(_queue_path(workspace, cfg), queue_done):
-                if envelope.to in cfg.accept_to:
-                    raise ValueError(f"undrained webhook event {envelope.event_id}")
+            queue = _queue_path(workspace, cfg)
+            try:
+                with queue.open("rb") as stream:
+                    for number, line in enumerate(stream, 1):
+                        try:
+                            if not line.endswith(b"\n"):
+                                raise ValueError("truncated record")
+                            record = json.loads(line.decode("utf-8"), parse_constant=reject_json_constant)
+                            envelope = envelope_from_queue_record(record) if isinstance(record, dict) else None
+                            if envelope is None:
+                                raise ValueError("invalid envelope")
+                        except (ValueError, UnicodeError, RecursionError) as exc:
+                            raise ValueError(f"invalid webhook queue {queue} line {number}: {exc}") from exc
+                        if envelope.event_id not in queue_done and envelope.to in cfg.accept_to:
+                            raise ValueError(f"undrained webhook event {envelope.event_id}")
+            except FileNotFoundError:
+                if queue.exists() or queue.is_symlink():
+                    raise ValueError(f"unreadable webhook queue {queue}") from None
+            except OSError as exc:
+                raise ValueError(f"unreadable webhook queue {queue}: {exc}") from exc
 
         def check_wake(entry):
             if entry.is_symlink() or not entry.is_file():
@@ -1463,7 +1481,7 @@ def _finite_interval(ctx, param, value):
 
 @task_group.command("route")
 @click.option("--once", is_flag=True, help="Route one bounded batch and exit.")
-@click.option("--interval", type=click.FloatRange(min=0.1), default=1.0, show_default=True, callback=_finite_interval)
+@click.option("--interval", type=click.FloatRange(min=0.1, max=86400), default=1.0, show_default=True, callback=_finite_interval)
 @click.option("--batch-size", type=click.IntRange(1, 1000), default=100, show_default=True)
 @click.option("--high-water-mark", type=click.IntRange(min=1), default=100, show_default=True)
 @click.pass_context

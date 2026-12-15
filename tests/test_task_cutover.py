@@ -284,3 +284,19 @@ def test_cutover_dry_run_rejects_symlinked_events(tmp_path):
                                     '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
     assert result.exit_code != 0
     assert 'symlink' in result.stderr
+
+
+@pytest.mark.parametrize("body", [b'{bad}\n', b'{"event_id": 42}', b'\xff\n', b'{}\n'])
+def test_cutover_rejects_corrupt_queue(tmp_path, body):
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    state = tmp_path / ".agentbus"
+    (state / "runner.codex.yaml").write_text(
+        "runner_id: codex\nproducer_id: codex\naccept_to: [codex]\n"
+        "intake:\n  mode: webhook_queue\n  queue_path: .agentbus/queue.jsonl\n"
+        "  done_path: .agentbus/queue.done\n"
+    )
+    (state / "queue.jsonl").write_bytes(body)
+    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--dry-run"])
+    assert result.exit_code != 0
+    assert "queue.jsonl line 1" in result.stderr

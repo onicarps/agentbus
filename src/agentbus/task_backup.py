@@ -1666,6 +1666,9 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
             raise ValueError("unresolved restore state requires recovery")
         for live in (raw_events, raw_inbox, events, inbox):
             _validate_live_database_paths(live)
+        for path in (events, inbox):
+            with closing(_connect(path, readonly=True)) as conn:
+                require_safe_sqlite(journal_mode=conn.execute("PRAGMA journal_mode").fetchone()[0].lower())
         with closing(_connect(events, readonly=True)) as conn:
             capture = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
                                    "(name GLOB 'inbox_outbox*' OR name GLOB 'inbox_capture*') LIMIT 1").fetchone()
@@ -1677,7 +1680,7 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
             if not required <= tables:
                 raise ValueError("incomplete inbox capture tables")
         with closing(_connect(inbox, readonly=True)) as conn:
-            rows = conn.execute("SELECT t.task_id,t.event_id,t.recipient FROM task_inbox t WHERE t.status IN ('DONE','CANCELLED') AND EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=t.task_id AND a.operation IN ('complete','timeout_cancelled','claim_timeout_cancelled','timeout_expired')) AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=t.task_id AND (a.at_ms>=? OR a.operation IN ('clock_recover','restore','redrive','legacy_resume_target') OR a.operation LIKE 'restore_%')) ORDER BY t.task_id", (cutoff_ms,)).fetchall()
+            rows = conn.execute("SELECT t.task_id,t.event_id,t.recipient FROM task_inbox t JOIN (SELECT task_id FROM task_audit GROUP BY task_id HAVING max(CASE WHEN operation IN ('complete','timeout_cancelled','claim_timeout_cancelled','timeout_expired') THEN 1 ELSE 0 END)=1 AND max(CASE WHEN at_ms>=? OR operation IN ('clock_recover','restore','redrive','legacy_resume_target') OR operation LIKE 'restore_%' THEN 1 ELSE 0 END)=0) a ON a.task_id=t.task_id WHERE t.status IN ('DONE','CANCELLED') ORDER BY t.task_id", (cutoff_ms,)).fetchall()
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_restore_completions'").fetchone():
                 rows = [r for r in rows if not conn.execute(
                     "SELECT 1 FROM task_restore_completions WHERE task_id=? OR (event_id=? AND recipient=?)",
@@ -1688,6 +1691,8 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
         result = {"tasks": len(selected), "outbox": len(selected)}
         if dry_run or not selected:
             return result
+        with closing(_connect(inbox)) as conn, conn:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_task_audit_task_id ON task_audit(task_id)")
         live = [_prune_horizon(events), _prune_horizon(inbox)]
         horizon = [max(max(r[1] for r in selected), *(v[0] for v in live)), max(cutoff_ms, *(v[1] for v in live)), max(v[2] for v in live) + 1]
         retired = []

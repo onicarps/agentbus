@@ -247,8 +247,10 @@ Do not run multiple independent consumers against one runner state/done ledger.
 
 Task-inbox runners sync an execution intent before the adapter starts. Once the
 turn checkpoint is durable, the runner binds the task to itself (`target_runner`)
-before removing that intent, so only that runner, which holds the checkpoint,
-can reclaim the task to finish its bookkeeping. An adapter outcome that could
+before removing that intent. The broker authenticates the producer and passes the
+request runner_id to the inbox, which compares it with target_runner. Reclaim
+therefore uses runner-ID affinity, not cryptographic proof of checkpoint ownership.
+Operators must preserve checkpoints alongside that runner’s state. An adapter outcome that could
 not be checkpointed is quarantined as unknown and keeps its execution intent and
 `outcome-unknown.json` evidence. Generic `task unstick` refuses such a task;
 after reconciling its effects, pass `--reconciled-unknown-outcome`. The runner

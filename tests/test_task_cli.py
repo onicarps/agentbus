@@ -207,13 +207,17 @@ def test_restore_cli_recovery_and_argument_validation(tmp_path):
 
 
 def test_task_cli_inspection_and_audited_redrive(tmp_path):
+    from agentbus.store import EventStore
+
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
     path = tmp_path / "inbox.db"
-    with TaskInbox(path) as inbox:
+    with TaskInbox(path, workspace=tmp_path) as inbox:
         task_id = inbox.enqueue(1, "worker", {"secret": "private-value"})
         claim = inbox.claim("worker", "owner", now_ms=1, lease_ms=1)
         assert inbox.quarantine_expired(claim, now_ms=2, actor="operator", reason="unknown outcome")
     runner = _runner()
-    prefix = ["task", "--inbox", str(path)]
+    prefix = ["task", "--workspace", str(tmp_path), "--inbox", str(path)]
     listing = runner.invoke(main, prefix + ["list", "--limit", "1"])
     assert listing.exit_code == 0, listing.output
     assert json.loads(listing.stdout)[0]["task_id"] == task_id
@@ -227,7 +231,7 @@ def test_task_cli_inspection_and_audited_redrive(tmp_path):
     assert json.loads(shown.stdout)["envelope"]["secret"] == "private-value"
     blank = runner.invoke(main, prefix + ["unstick", str(task_id), "--reason", " ", "--actor", "op"])
     assert blank.exit_code != 0
-    done = runner.invoke(main, prefix + ["unstick", str(task_id), "--reason", "investigated", "--actor", "op"])
+    done = runner.invoke(main, prefix + ["unstick", str(task_id), "--reason", "investigated", "--actor", "op", "--reconciled-unknown-outcome"])
     assert done.exit_code == 0, done.output
     with TaskInbox(path) as inbox:
         assert inbox.task_details(task_id)["status"] == "READY"
@@ -732,3 +736,10 @@ def test_capture_status_reads_one_snapshot(tmp_path, monkeypatch):
         return False
 
     assert any(has_snapshot(statements) for statements in traces), traces
+
+
+def test_route_rejects_excessive_interval(tmp_path):
+    (tmp_path / "inbox.db").touch()
+    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(tmp_path / "inbox.db"), "route", "--once", "--interval=1e20"])
+    assert result.exit_code != 0
+    assert "interval" in result.stderr
