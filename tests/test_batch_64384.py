@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from agentbus.runner import loop
@@ -77,6 +79,110 @@ def test_restore_done_checkpoint_ack_reconciliation(tmp_path, monkeypatch, suppr
     with EventStore(tmp_path) as store:
         ack = store._conn.execute('SELECT count(*) FROM events WHERE scoped_idempotency_key=?', (f'runner-ack:{cfg.runner_id}:{eid}',)).fetchone()[0]
     assert ack == (0 if suppress else 1)
+
+
+def _restore_ack_marker(tmp_path, cfg, eid):
+    return loop.runner_artifact_dir(
+        tmp_path, {'runs_dir': cfg.runs_dir, '_runner_id': cfg.runner_id}, eid, fallback_runner_id=cfg.runner_id,
+    ) / 'restore-ack.json'
+
+
+def _companion_acks(tmp_path, eid):
+    with EventStore(tmp_path) as store:
+        rows = store._conn.execute(
+            "SELECT payload FROM events WHERE causation_id=? AND producer_id='hermes'", (eid,)).fetchall()
+    return [json.loads(row[0])['summary'] for row in rows]
+
+
+def _restored_suspend(tmp_path, monkeypatch, register):
+    """Run one suspended turn after a snapshot, then restore that snapshot."""
+    from agentbus import task_backup
+    from agentbus.task_inbox import TaskInbox
+    cfg = setup(tmp_path)
+    eid = publish(tmp_path, 'work')
+    enqueue_wake(tmp_path / '.agentbus/WAKE.hermes.json', {'event_id': eid})
+    with TaskInbox(tmp_path / 'inbox.db'):
+        pass
+    with EventStore(tmp_path) as store:
+        snap = task_backup.backup_paired_databases(store.db_path, tmp_path / 'inbox.db', tmp_path / 'snapshot')
+    calls = []
+
+    class Adapter:
+        def start_turn(self, wake, **kw):
+            calls.append(wake.event_id)
+            return TurnResult(ok=True, status='suspended', summary='waiting', detail={'await': {}})
+    monkeypatch.setattr(loop, 'get_adapter', lambda *a, **kw: Adapter())
+    monkeypatch.setattr(loop, 'register_wait_from_await_drop', register)
+    loop.run_once(tmp_path, cfg)
+    task_backup.restore_paired_databases(tmp_path, tmp_path / 'inbox.db', snap, actor='op', reason='test')
+    marker = _restore_ack_marker(tmp_path, cfg, eid)
+    assert marker.exists()
+    assert _companion_acks(tmp_path, eid) == []
+    return cfg, eid, marker, calls
+
+
+def test_restored_suspend_ack_waits_for_checkpoint_wait_registration(tmp_path, monkeypatch):
+    from agentbus.runner.wait_store import WaitStore
+    register = loop.register_wait_from_await_drop
+
+    def unavailable(*args, **kwargs):
+        raise OSError('temporary failure')
+    cfg, eid, marker, calls = _restored_suspend(tmp_path, monkeypatch, unavailable)
+    assert calls == [eid]
+    assert WaitStore(tmp_path).list_waits(status=None) == []
+    with EventStore(tmp_path) as store:
+        assert loop._reconcile_restore_acks(tmp_path, cfg, store) == []
+    assert marker.exists()
+    assert _companion_acks(tmp_path, eid) == []
+
+    acks_at_registration = []
+
+    def recorded(*args, **kwargs):
+        acks_at_registration.append(_companion_acks(tmp_path, eid))
+        return register(*args, **kwargs)
+    monkeypatch.setattr(loop, 'register_wait_from_await_drop', recorded)
+    results = [r for r in loop.run_once(tmp_path, cfg) if r['status'] != 'wait_tick']
+    assert [(r['event_id'], r['status']) for r in results] == [(eid, 'suspended')]
+    assert acks_at_registration == [[]]
+    assert calls == [eid]
+    waits = WaitStore(tmp_path).list_waits(status=None)
+    assert [(w.wait_id, w.origin_event_id) for w in waits] == [(results[0]['wait_id'], eid)]
+    acks = _companion_acks(tmp_path, eid)
+    assert len(acks) == 1 and acks[0].startswith('RUNNER_SUSPEND:')
+    loop.run_once(tmp_path, cfg)
+    assert not marker.exists()
+    assert _companion_acks(tmp_path, eid) == acks
+    assert calls == [eid]
+
+
+@pytest.mark.parametrize('registration', ['matching', 'foreign_origin', 'foreign_runner', 'missing'])
+def test_restored_suspend_ack_requires_matching_wait_registration(tmp_path, monkeypatch, registration):
+    from agentbus.runner.wait_store import WaitStore
+    cfg, eid, marker, calls = _restored_suspend(tmp_path, monkeypatch, loop.register_wait_from_await_drop)
+    waits = WaitStore(tmp_path)
+    [wait] = waits.list_waits(status=None)
+    if registration == 'foreign_origin':
+        wait.origin_event_id = eid + 100
+        waits.save(wait)
+    elif registration == 'foreign_runner':
+        wait.runner_id = 'other-runner'
+        waits.save(wait)
+    elif registration == 'missing':
+        waits.path_for(wait.wait_id).unlink()
+    monkeypatch.setattr(loop, 'get_adapter', lambda *a, **kw: pytest.fail('turn re-executed'))
+    results = [r for r in loop.run_once(tmp_path, cfg) if r['status'] != 'wait_tick']
+    acks = _companion_acks(tmp_path, eid)
+    if registration == 'matching':
+        assert len(acks) == 1 and acks[0].startswith('RUNNER_SUSPEND:')
+        assert [(r['event_id'], r['status'], r['turn_status']) for r in results] == [
+            (eid, 'restored_ack', 'suspended')]
+        assert results[0]['ack_event_id'] is not None
+        assert not marker.exists()
+    else:
+        assert acks == []
+        assert results == []
+        assert marker.exists()
+    assert calls == [eid]
 
 
 def test_quarantine_rejects_type_coercion_in_signed_payload():

@@ -1164,7 +1164,7 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
             if conflict:
                 raise ValueError(f"legacy runner conflicts with inbox capture for: {', '.join(sorted(conflict))}")
         pending = collect_pending(workspace, cfg, done, store)
-        _reconcile_restore_acks(workspace, cfg, store)
+        results.extend(_reconcile_restore_acks(workspace, cfg, store))
         for candidate in pending:
             # Earlier turns can change a later event's status, identity or
             # deadline. Never execute the batch's previously hydrated copy.
@@ -1210,10 +1210,37 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
     return results
 
 
-def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> None:
-    """Republish durable restored outcomes without reopening or executing a task."""
+def _restored_wait_registered(workspace: Path, cfg: RunnerConfig, wake: WakeEnvelope, result: dict) -> bool:
+    """Whether a restored suspended outcome has its own durable wait."""
+    from agentbus.runner.wait_store import WaitStore
+
+    detail = result.get("detail")
+    await_data = detail.get("await") if isinstance(detail, dict) else None
+    if not isinstance(await_data, dict):
+        return False
+    wait_id = await_data.get("wait_id")
+    try:
+        # Registration lets the await data override these identities.
+        origin = int(await_data.get("origin_event_id") or wake.event_id)
+        runner_id = str(await_data.get("runner_id") or cfg.runner_id)
+        waits = WaitStore(workspace)
+        wait = waits.load(wait_id) if isinstance(wait_id, str) else None
+    except (TypeError, ValueError):
+        return False
+    if (wait is None or wait.wait_id != wait_id
+            or wait.origin_event_id != origin or wait.runner_id != runner_id):
+        return False
+    return waits.confirm_registration(wait_id) is not None
+
+
+def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> list[dict[str, Any]]:
+    """Republish durable restored outcomes without reopening or executing a task.
+
+    Returns one result per ACK this call newly published.
+    """
     from agentbus.workspace_identity import ensure_workspace_id
 
+    published: list[dict[str, Any]] = []
     root = runner_artifact_dir(workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
                                1, fallback_runner_id=cfg.runner_id).parent
     for marker in sorted(root.glob("*/restore-ack.json")):
@@ -1246,6 +1273,11 @@ def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> None:
                     if reply_to in BROADCAST_TO:
                         reply_to = "agy"
                 suspended = result["status"] == "suspended"
+                if suspended and not _restored_wait_registered(workspace, cfg, current, result):
+                    # The suspended checkpoint is written before its wait is
+                    # registered. Keep the marker: checkpoint recovery registers
+                    # the wait from it without restarting the adapter.
+                    continue
                 pub = publish_companion_ack(
                     store, workspace=workspace, cfg=cfg, wake=current,
                     reply_to=reply_to, summary=result["summary"],
@@ -1256,10 +1288,17 @@ def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> None:
                 )
                 if not pub.get("ok"):
                     continue
+                if not pub.get("duplicate"):
+                    published.append({
+                        "event_id": wake.event_id, "status": "restored_ack",
+                        "turn_status": result["status"], "ack_event_id": pub["event"].event_id,
+                        "summary": result["summary"],
+                    })
             marker.unlink()
             sync_directory(marker.parent)
         except (ValueError, TypeError, KeyError, OSError):
             log.exception("invalid or unavailable restored runner checkpoint marker %s", marker)
+    return published
 
 
 def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
@@ -1278,6 +1317,7 @@ def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
     broker = BrokerTransport(root, root / socket) if socket else None
     store = broker if broker else EventStore(root)
     try:
+        # Inbox runs report claim outcomes only; restored ACKs are a side effect.
         _reconcile_restore_acks(root, cfg, store)
         results = _process_inbox_claim(root, cfg, path, lease, interval, broker, store)
         results.extend({"status": "wait_tick", **wr} for wr in (broker.tick_waits() if broker else tick_waits(root, store)))

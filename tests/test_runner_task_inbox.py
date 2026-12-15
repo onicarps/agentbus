@@ -1794,6 +1794,61 @@ def test_restore_ack_preserve_live_done_without_claim(tmp_path, monkeypatch):
         assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 
+def test_restored_suspend_ack_waits_for_inbox_checkpoint_wait_registration(tmp_path, monkeypatch):
+    from agentbus import task_backup
+    from agentbus.runner.wait_store import WaitStore
+
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    path = tmp_path / cfg.intake.inbox_path
+    with EventStore(tmp_path) as store:
+        backup = task_backup.backup_paired_databases(store.db_path, path, tmp_path / 'backup')
+    calls = []
+    def suspend(self, wake, budget_remaining):
+        calls.append(wake.event_id)
+        return TurnResult(ok=True, status='suspended', summary='waiting', detail={'await': {}})
+    monkeypatch.setattr(EchoAdapter, 'start_turn', suspend)
+    register = loop.register_wait_from_await_drop
+    def unavailable(*args, **kwargs):
+        raise OSError('temporary failure')
+    monkeypatch.setattr(loop, 'register_wait_from_await_drop', unavailable)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'retry_deferred'
+    task_backup.restore_paired_databases(tmp_path, path, backup, actor='operator', reason='recover')
+    marker = loop.runner_artifact_dir(
+        tmp_path, {'runs_dir': cfg.runs_dir, '_runner_id': cfg.runner_id},
+        event_id, fallback_runner_id=cfg.runner_id,
+    ) / 'restore-ack.json'
+    assert marker.exists()
+    assert WaitStore(tmp_path).list_waits(status=None) == []
+
+    def acks():
+        with EventStore(tmp_path) as store:
+            rows = store._conn.execute(
+                "SELECT payload FROM events WHERE causation_id=? AND producer_id='hermes'", (event_id,)).fetchall()
+        return [json.loads(row[0])['summary'] for row in rows]
+    with EventStore(tmp_path) as store:
+        loop._reconcile_restore_acks(tmp_path, cfg, store)
+    assert marker.exists()
+    assert acks() == []
+
+    acks_at_registration = []
+    def recorded(*args, **kwargs):
+        acks_at_registration.append(acks())
+        return register(*args, **kwargs)
+    monkeypatch.setattr(loop, 'register_wait_from_await_drop', recorded)
+    result = run_once(tmp_path, cfg)
+    assert [r['status'] for r in result] == ['suspended']
+    assert acks_at_registration == [[]]
+    assert calls == [event_id]
+    assert [w.origin_event_id for w in WaitStore(tmp_path).list_waits(status=None)] == [event_id]
+    published = acks()
+    assert len(published) == 1 and published[0].startswith('RUNNER_SUSPEND:')
+    assert run_once(tmp_path, cfg) == []
+    assert not marker.exists()
+    assert acks() == published
+    assert calls == [event_id]
+
+
 def _intent_files(ws):
     return sorted((ws / '.agentbus' / 'execution-intents').glob('*.json'))
 
