@@ -2838,3 +2838,44 @@ def test_restore_ack_skips_non_dict_wake_raw(tmp_path, monkeypatch):
     with EventStore(tmp_path) as store:
         assert loop._reconcile_restore_acks(tmp_path, cfg, store) == []
     assert (artifact / 'restore-ack.json').exists()
+
+
+def test_final_gate_rechecks_lease_after_last_trust_read(monkeypatch):
+    from types import SimpleNamespace
+
+    reads = []
+    def verify(*args, **kwargs):
+        reads.append(True)
+        return None
+    def check():
+        if len(reads) == 2:
+            raise loop._LeaseLostError('expired during final read')
+    monkeypatch.setattr(loop, '_verify_final_trust', verify)
+    with pytest.raises(loop._LeaseLostError, match='expired during final read'):
+        loop._final_start_gate(None, SimpleNamespace(source='task_inbox'), '', deadline=None,
+            cleared=False, retained=False, inbox=True, retained_wake_check=None,
+            lease_check=check, lease_lost=None)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_broker_busy_completion_defers_checkpoint_and_ticks(tmp_path, monkeypatch, broker_start):
+    from agentbus.client import BrokerTransportError
+
+    ws, event, app, server, thread, cfg = _broker_signed_inbox(tmp_path, broker_start)
+    started, ticks = [], []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    original = BrokerTransport.task_complete
+    def busy(self, capability):
+        if not ticks:
+            raise BrokerTransportError('broker_store_busy')
+        return original(self, capability)
+    monkeypatch.setattr(BrokerTransport, 'task_complete', busy)
+    monkeypatch.setattr(BrokerTransport, 'tick_waits', lambda self: ticks.append(True) or [])
+    assert run_once(ws, cfg)[0]['status'] == 'retry_deferred'
+    assert ticks and list(ws.rglob('turn.json'))
+    assert app.inbox.list_tasks()[0]['status'] == 'READY'
+    app.inbox._conn.execute('UPDATE task_inbox SET available_ms=0')
+    app.inbox._conn.commit()
+    assert run_once(ws, cfg)[0]['status'] == 'processed'
+    assert started == [event.event_id]
+    assert app.inbox.list_tasks()[0]['status'] == 'DONE'

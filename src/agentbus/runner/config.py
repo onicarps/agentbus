@@ -110,7 +110,7 @@ def load_runner_config(path: Path) -> RunnerConfig:
 
     lease_ms = intake_raw.get("lease_ms", 60_000)
     renew_ms = intake_raw.get("renew_interval_ms", max(1, lease_ms // 3) if type(lease_ms) is int else 0)
-    if type(lease_ms) is not int or type(renew_ms) is not int or not 1 < lease_ms <= 10**12 or not 0 < renew_ms < lease_ms:
+    if mode == "task_inbox" and (type(lease_ms) is not int or type(renew_ms) is not int or not 1 < lease_ms <= 10**12 or not 0 < renew_ms < lease_ms):
         raise ValueError("invalid intake lease or renewal interval")
 
     adapter_raw = raw.get("adapter") or {}
@@ -135,11 +135,11 @@ def load_runner_config(path: Path) -> RunnerConfig:
         raise ValueError("accept_to must be a non-empty list")
 
     inbox_path = intake_raw.get("inbox_path", ".agentbus/task_inbox.db")
-    if not isinstance(inbox_path, str):
+    if mode == "task_inbox" and not isinstance(inbox_path, str):
         raise ValueError("intake.inbox_path must be a string")
 
     broker_socket = intake_raw.get("broker_socket")
-    if "broker_socket" in intake_raw and (not isinstance(broker_socket, str) or not broker_socket.strip()):
+    if mode == "task_inbox" and "broker_socket" in intake_raw and (not isinstance(broker_socket, str) or not broker_socket.strip()):
         raise ValueError("intake.broker_socket must be a non-empty string")
 
     for name, value in (("budget.max_turns_per_chain", budget_raw.get("max_turns_per_chain", 10)),

@@ -441,3 +441,30 @@ def test_mark_projected_waits_for_source_transaction_mutex(store, monkeypatch):
     assert operations[-1][0] == 'commit'
     assert all(owned for _, owned in operations)
     assert store._conn.execute('SELECT projected_to_log FROM events WHERE event_id=?', (event.event_id,)).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('summary', ['RUNNER_ACK: done', 'RUNNER_SUSPEND: waiting'])
+def test_duplicate_stored_ack_ignores_expired_replay_window(store, monkeypatch, summary):
+    from types import SimpleNamespace
+    from agentbus.identity import VerificationResult
+
+    args = dict(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                payload={'from': 'codex', 'to': 'agy', 'summary': summary},
+                idempotency_key='ack-key', skip_rbac=True)
+    event, _ = store.publish(**args)
+    store._conn.execute("UPDATE events SET identity_envelope='{}' WHERE event_id=?", (event.event_id,))
+    monkeypatch.setattr('agentbus.store.load_trust_state', lambda *a, **k: SimpleNamespace(mode='protected'))
+    monkeypatch.setattr('agentbus.store.topic_restricted', lambda *a: True)
+    def verify(*args, **kwargs):
+        good = not kwargs.get('enforce_replay_window', True)
+        return VerificationResult(good, 'codex', 'key', 1, None if good else 'expired')
+    monkeypatch.setattr('agentbus.store.verify_envelope', verify)
+    original = store._authoritative_event_from_row
+    def stored(row, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr('agentbus.store.identity_configured', lambda workspace: True)
+            return original(row, **kwargs)
+    monkeypatch.setattr(store, '_authoritative_event_from_row', stored)
+    duplicate, repeated = store.publish(**args)
+    assert repeated and duplicate.event_id == event.event_id
+    assert duplicate.verification_status == 'verified'

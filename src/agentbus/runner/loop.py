@@ -568,6 +568,10 @@ def _final_start_gate(
                 lease_check()
             if lease_lost is not None and lease_lost.is_set():
                 raise _LeaseLostError("inbox lease lost before adapter execution")
+    if lease_check is not None:
+        lease_check()
+    if lease_lost is not None and lease_lost.is_set():
+        raise _LeaseLostError("inbox lease lost before adapter execution")
     return None
 
 
@@ -1742,6 +1746,8 @@ def _complete_fenced_claim(broker, inbox, claim) -> str:
     except PermissionError:
         raise  # stale fence: never a clean retry
     except BrokerTransportError as exc:
+        if str(exc) == "broker_store_busy":
+            return "retry"
         if str(exc) != "broker_unavailable":
             raise
         return _recheck_remote_completion(broker, claim)

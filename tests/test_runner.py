@@ -557,3 +557,11 @@ def test_legacy_expire_oserror_isolates_candidate_and_ticks(tmp_path, monkeypatc
     assert ticks == [True]
     assert expiry_calls
     assert loop.load_done_ids(loop._done_path(tmp_path, cfg), strict=True) == {events[1].event_id}
+
+
+def test_wake_file_ignores_unused_inbox_settings(tmp_path):
+    cfg = load_runner_config(_write_runner_yaml(tmp_path / 'runner.yaml', intake={
+        'mode': 'wake_file', 'inbox_path': 42, 'broker_socket': '',
+        'lease_ms': 'unused', 'renew_interval_ms': -1,
+    }))
+    assert cfg.intake.mode == 'wake_file'

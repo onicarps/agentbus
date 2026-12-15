@@ -1242,7 +1242,7 @@ class EventStore:
                 ).fetchone()
                 if replay is not None:
                     raise _identity_error()("identity_nonce_replay")
-            duplicate = self._authoritative_event_from_row(existing)
+            duplicate = self._authoritative_event_from_row(existing, enforce_replay_window=False)
             if duplicate is None:
                 raise _identity_error()("403 Forbidden: unverified_duplicate_record")
             return duplicate, True
@@ -1614,8 +1614,10 @@ class EventStore:
             authoritative.append(event)
         return authoritative
 
-    def _authoritative_event_from_row(self, row: sqlite3.Row) -> Event | None:
-        events = self._authoritative_events_from_rows([row])
+    def _authoritative_event_from_row(
+        self, row: sqlite3.Row, *, enforce_replay_window: bool = True
+    ) -> Event | None:
+        events = self._authoritative_events_from_rows([row], enforce_replay_window=enforce_replay_window)
         return events[0] if events else None
 
     def poll(self, topic: str, since_id: int = 0, limit: int = 50) -> dict:
