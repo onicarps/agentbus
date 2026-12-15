@@ -667,6 +667,7 @@ def test_prune_changed_task_cannot_advance_horizon(tmp_path, event_id, recipient
     assert _prune_horizon(events) == _prune_horizon(inbox) == (0, 0, 0)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_prune_recovery_marks_corrupt_in_checkpoint_named_directory(tmp_path, monkeypatch):
     from agentbus import task_backup as backup
     from agentbus.restore_lock import DatabaseInconsistentError

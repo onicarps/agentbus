@@ -1,3 +1,5 @@
+import pytest
+
 from agentbus.runner import wait_tick
 from agentbus.runner.wait_store import WaitPredicate, WaitStore
 from agentbus.store import EventStore
@@ -55,3 +57,24 @@ def test_delivered_unbound_outbox_does_not_duplicate_resume(tmp_path):
     with pytest.raises(ValueError, match="delivery unavailable"):
         wait_tick.deliver_resume_intake(tmp_path, wait, resume_event_id=2, payload={}, causation_id=None)
     assert not (tmp_path / ".agentbus" / "inbox.db").exists()
+
+
+@pytest.mark.parametrize("data", [b"\xff", b"{", b"[]", b'{"wait_id":"w"}', b"[" * 2000])
+def test_corrupt_wait_is_not_overwritten(tmp_path, data):
+    waits = WaitStore(tmp_path)
+    wait = waits.create(runner_id="r", producer_id="r", chain_key="c", origin_event_id=1,
+                        predicate=WaitPredicate(), wait_id="w")
+    path = waits.path_for("w")
+    path.write_bytes(data)
+    if data != b'{"wait_id":"w"}':
+        assert waits.load("w") is None
+    for action in (
+        lambda: waits.create(runner_id="r", producer_id="r", chain_key="c", origin_event_id=1,
+                             predicate=WaitPredicate(), wait_id="w"),
+        lambda: waits.mark_terminal(wait, status="fulfilled"),
+        lambda: waits.confirm_registration("w"),
+        lambda: waits.save(wait),
+    ):
+        with pytest.raises((ValueError, RecursionError)):
+            action()
+        assert path.read_bytes() == data

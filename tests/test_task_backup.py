@@ -2144,12 +2144,21 @@ def test_prune_sla_marker_only_after_last_delivery(tmp_path, other_recipient, mi
             conn.execute("UPDATE inbox_outbox SET envelope_digest=? WHERE recipient='a'", ('0' * 64,))
             before_rows = conn.execute('SELECT * FROM inbox_outbox ORDER BY recipient').fetchall()
             before_sla = conn.execute('SELECT * FROM inbox_outbox_sla_cleared').fetchall()
+        with sqlite3.connect(inbox) as conn:
+            before_inbox = conn.execute("SELECT * FROM task_inbox ORDER BY task_id").fetchall()
+            before_audit = conn.execute("SELECT * FROM task_audit ORDER BY audit_id").fetchall()
         from agentbus.task_backup import _prune_horizon
         horizons = [_prune_horizon(path) for path in (events, inbox)]
         for dry_run in (True, False):
             with pytest.raises(ValueError, match='receipt mismatch'):
                 prune_terminal_tasks(tmp_path, inbox, 20, dry_run=dry_run)
             assert [_prune_horizon(path) for path in (events, inbox)] == horizons
+            with sqlite3.connect(events) as conn:
+                assert conn.execute("SELECT * FROM inbox_outbox ORDER BY recipient").fetchall() == before_rows
+                assert conn.execute("SELECT * FROM inbox_outbox_sla_cleared").fetchall() == before_sla
+            with sqlite3.connect(inbox) as conn:
+                assert conn.execute("SELECT * FROM task_inbox ORDER BY task_id").fetchall() == before_inbox
+                assert conn.execute("SELECT * FROM task_audit ORDER BY audit_id").fetchall() == before_audit
         assert not (state / 'restore_journal.json').exists()
         with sqlite3.connect(events) as conn:
             assert conn.execute('SELECT * FROM inbox_outbox ORDER BY recipient').fetchall() == before_rows
@@ -2163,7 +2172,8 @@ def test_prune_sla_marker_only_after_last_delivery(tmp_path, other_recipient, mi
         assert conn.execute('SELECT count(*) FROM inbox_outbox_sla_cleared').fetchone()[0] == int(other_recipient)
 
 
-def test_reconcile_keeps_queued_resume_after_event_pruned(tmp_path):
+@pytest.mark.parametrize("status", ["READY", "QUARANTINE"])
+def test_reconcile_keeps_queued_resume_after_event_pruned(tmp_path, status):
     from agentbus import task_backup
     from agentbus.runner.wait_store import WaitPredicate, WaitStore
 
@@ -2178,13 +2188,43 @@ def test_reconcile_keeps_queued_resume_after_event_pruned(tmp_path):
             "wait_id": "queued", "chain_key": "chain", "origin_event_id": 1}}}
         inbox.enqueue(50, "bob", envelope)
         receipt = inbox._conn.execute("SELECT envelope_json FROM task_inbox").fetchone()[0]
+        inbox._conn.execute("UPDATE task_inbox SET status=?", (status,))
         store._conn.executescript("CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT, envelope_digest TEXT, envelope_json TEXT); CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);")
         store._conn.execute("INSERT INTO inbox_outbox VALUES(50,'bob','DELIVERED',?,?)", (hashlib.sha256(receipt.encode()).hexdigest(), receipt))
         store._conn.execute("INSERT INTO inbox_outbox_destinations VALUES(50,'bob',?)", (str(inbox_path),))
         task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"inbox_path": str(inbox_path)})
         restored = waits.load("queued")
         assert restored.status == "fulfilled" and restored.resume_published and restored.resume_event_id == 50
-        assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == "READY"
+        assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == status
         store._conn.execute("UPDATE inbox_outbox SET envelope_digest='invalid'")
         task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"inbox_path": str(inbox_path)})
         assert waits.load("queued").status == "pending"
+
+
+@pytest.mark.parametrize("status", ["READY", "QUARANTINE"])
+@pytest.mark.parametrize("alter", [None, "source", "topic", "producer_id", "to", "wait_id", "chain_key", "origin_event_id", "fulfilled_by", "target_runner"])
+def test_reconcile_direct_resume_receipt(tmp_path, status, alter):
+    from agentbus import task_backup
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    inbox_path = tmp_path / "inbox.db"
+    waits = WaitStore(tmp_path)
+    with EventStore(tmp_path, auto_prune=False) as store, TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+        wait = waits.create(runner_id="runner", producer_id="bob", chain_key="chain", origin_event_id=1,
+                            predicate=WaitPredicate(), wait_id="direct")
+        wait.status, wait.resume_event_id, wait.fulfilled_by = "fulfilled", 50, 7
+        waits.save(wait)
+        envelope = {"source": "resume", "topic": "okf/handoff", "producer_id": "agentbus",
+                    "payload": {"to": "bob", "resume": {"wait_id": "direct", "chain_key": "chain",
+                                                            "origin_event_id": 1, "fulfilled_by": 7}}}
+        if alter in ("source", "topic", "producer_id"):
+            envelope[alter] = "wrong"
+        elif alter == "to":
+            envelope["payload"][alter] = "wrong"
+        elif alter in ("wait_id", "chain_key", "origin_event_id", "fulfilled_by"):
+            envelope["payload"]["resume"][alter] = "wrong"
+        inbox.enqueue(50, "bob", envelope, target_runner="wrong" if alter == "target_runner" else "runner")
+        inbox._conn.execute("UPDATE task_inbox SET status=?", (status,))
+        store._conn.executescript("CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT, envelope_digest TEXT, envelope_json TEXT); CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);")
+        task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"inbox_path": str(inbox_path)})
+        assert waits.load("direct").status == ("fulfilled" if alter is None else "pending")

@@ -1344,19 +1344,24 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
                             "WHERE o.event_id=? AND o.recipient=? AND o.state='DELIVERED' AND d.inbox_path=?",
                             (current.resume_event_id, current.producer_id, journal["inbox_path"]),
                         ).fetchone()
+                        delivered = source or connection.execute(
+                            "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='DELIVERED'",
+                            (current.resume_event_id, current.producer_id),
+                        ).fetchone()
                         with closing(_connect(Path(journal["inbox_path"]), readonly=True)) as inbox:
                             receipt = inbox.execute(
-                                "SELECT envelope_json FROM task_inbox WHERE event_id=? AND recipient=? AND status='READY'",
+                                "SELECT envelope_json,target_runner FROM task_inbox WHERE event_id=? AND recipient=? AND status IN ('READY','QUARANTINE')",
                                 (current.resume_event_id, current.producer_id),
                             ).fetchone()
-                        if source and receipt and source[0] == hashlib.sha256(receipt[0].encode("utf-8")).hexdigest() and (source[1] is None or source[1] == receipt[0]):
+                        if receipt and ((not delivered) or (source and source[0] == hashlib.sha256(receipt[0].encode("utf-8")).hexdigest() and (source[1] is None or source[1] == receipt[0]))):
                             envelope = json.loads(receipt[0])
                             payload = envelope.get("payload", {})
                             resume = payload.get("resume", {})
-                            queued = (envelope.get("producer_id") == "agentbus" and payload.get("to") == current.producer_id
+                            queued = ((bool(source) or (envelope.get("source") == "resume" and envelope.get("topic") == "okf/handoff" and receipt[1] == (current.runner_id or current.producer_id)))
+                                      and envelope.get("producer_id") == "agentbus" and payload.get("to") == current.producer_id
                                       and resume.get("wait_id") == current.wait_id and resume.get("chain_key") == current.chain_key
                                       and resume.get("origin_event_id") == current.origin_event_id
-                                      and (current.fulfilled_by is None or resume.get("fulfilled_by") == current.fulfilled_by))
+                                      and ((source and current.fulfilled_by is None) or resume.get("fulfilled_by") == current.fulfilled_by))
                     except (sqlite3.Error, TypeError, ValueError, AttributeError):
                         queued = False
                 completed = not exists and (retired or _completed_resume(workspace, current, journal))
