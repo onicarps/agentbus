@@ -675,6 +675,10 @@ def process_envelope(
             # the last point before the adapter can produce effects.
             if lease_check is not None:
                 lease_check()
+            deadline = live_deadline if live_event is not None else recheck
+            cleared = live_event.sla_cleared if live_event is not None else _event_headers(wake).get("sla_cleared")
+            if deadline is not None and not cleared and deadline < datetime.now(timezone.utc):
+                return _sla_expiry_result(store, wake)
             if lease_lost is not None and lease_lost.is_set():
                 raise _LeaseLostError("inbox lease lost before adapter execution")
             phase["adapter_started"] = True
@@ -1093,7 +1097,7 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
                     marker = replay_markers[candidate.event_id]
                     marker.unlink()
                     sync_directory(marker.parent)
-            except (ValueError, TypeError, KeyError, WaitRegistrationError):
+            except (OSError, ValueError, TypeError, KeyError, WaitRegistrationError):
                 log.exception("invalid or unavailable runner candidate event_id=%s", candidate.event_id)
         # Wait plane: resolve timeouts + fulfillments (lost-wakeup safe)
         wait_results = tick_waits(workspace, store)
@@ -1318,21 +1322,19 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 log.exception("could not record unknown adapter outcome")
         if worker.is_alive() or lost.is_set():
             raise RuntimeError("inbox lease renewal lost or did not stop; claim retained")
+        if not retry and error is None and result.get("ack_spillover"):
+            # Retry the durable checkpoint even when the adapter returned an error.
+            retry = True
         if (not retry and error is None
                 and result.get("status") in {"processed", "suspended", "skipped", "sla_expired"}
                 and result.get("ok", True)):
-            if result.get("ack_spillover"):
-                # The turn is durably checkpointed; only the companion ACK
-                # spilled. Replay the checkpoint instead of quarantining.
-                retry = True
-            else:
-                completion = _complete_fenced_claim(broker, inbox, claim)
-                if completion == "completed":
-                    _clear_unknown_outcome(checkpoint)
-                    return [result]
-                if completion == "held":
-                    return [{"event_id": details["event_id"], "status": "retry_pending"}]
-                retry = True
+            completion = _complete_fenced_claim(broker, inbox, claim)
+            if completion == "completed":
+                _clear_unknown_outcome(checkpoint)
+                return [result]
+            if completion == "held":
+                return [{"event_id": details["event_id"], "status": "retry_pending"}]
+            retry = True
         if retry:
             try:
                 checkpointed = bool(checkpoint is not None and (phase.get("checkpointed") or checkpoint.is_file()))

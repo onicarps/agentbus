@@ -394,3 +394,10 @@ def test_run_loop_contains_unexpected_iteration_error(
     with pytest.raises(KeyboardInterrupt):
         run_loop(tmp_path, cfg)
     assert calls == 2
+
+
+@pytest.mark.parametrize("mode", ["direct", "broker"])
+def test_lease_upper_bound(tmp_path, mode):
+    path = _write_runner_yaml(tmp_path / "runner.yaml", intake={"mode": "task_inbox", "transport": mode, "lease_ms": 10**12 + 1})
+    with pytest.raises(ValueError, match="lease"):
+        load_runner_config(path)

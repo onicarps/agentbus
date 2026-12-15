@@ -137,8 +137,12 @@ def deliver_resume_intake(
                             state, dest = outbox_row
                             if (state in {"PENDING", "DELIVERED"}) and dest == str(path):
                                 return
+                            if dest is not None and dest != str(path):
+                                raise ValueError("resume outbox destination conflict")
                             if state == "PENDING" and dest is None:
                                 bind_pending = True
+                            else:
+                                raise ValueError("resume outbox delivery unavailable")
                     else:
                         pending_row = connection.execute(
                             "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='PENDING'",
@@ -174,12 +178,27 @@ def deliver_resume_intake(
                         if dest_row and dest_row[0] == str(path):
                             _rollback(source_conn)
                             return
+                        if dest_row:
+                            raise ValueError("resume outbox destination conflict")
+                    if current:
+                        raise ValueError("resume outbox delivery unavailable")
                     _rollback(source_conn)
                 except DeliveryDestinationConflict:
                     _rollback(source_conn)
+                    raise
                 except BaseException:
                     _rollback(source_conn)
                     raise
+        if db_path.exists():
+            with contextlib.closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+                has_retirements = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_resume_retirement'"
+                ).fetchone()
+                if has_retirements and connection.execute(
+                    "SELECT 1 FROM task_resume_retirement WHERE event_id=? AND recipient=? AND wait_id=?",
+                    (resume_event_id, producer, getattr(wait, "wait_id", None)),
+                ).fetchone():
+                    return
         envelope = {
             **headers,
             "event_id": resume_event_id,

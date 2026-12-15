@@ -109,7 +109,7 @@ def load_runner_config(path: Path) -> RunnerConfig:
 
     lease_ms = intake_raw.get("lease_ms", 60_000)
     renew_ms = intake_raw.get("renew_interval_ms", max(1, lease_ms // 3) if type(lease_ms) is int else 0)
-    if type(lease_ms) is not int or type(renew_ms) is not int or lease_ms <= 1 or not 0 < renew_ms < lease_ms:
+    if type(lease_ms) is not int or type(renew_ms) is not int or not 1 < lease_ms <= 10**12 or not 0 < renew_ms < lease_ms:
         raise ValueError("invalid intake lease or renewal interval")
 
     adapter_raw = raw.get("adapter") or {}

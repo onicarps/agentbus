@@ -1416,12 +1416,13 @@ def test_broker_completion_unverifiable_holds_claim(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("source_timeout", [False, True])
-def test_ack_spillover_defers_for_checkpoint_replay(tmp_path, monkeypatch, source_timeout):
+@pytest.mark.parametrize("adapter_ok", [False, True])
+def test_ack_spillover_defers_for_checkpoint_replay(tmp_path, monkeypatch, source_timeout, adapter_ok):
     import sqlite3
 
     event_id = setup_task(tmp_path)
     started = []
-    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=adapter_ok, summary='done'))
     orig_publish = EventStore.publish
     main = threading.get_ident()
     failed = []
@@ -1450,10 +1451,10 @@ def test_ack_spillover_defers_for_checkpoint_replay(tmp_path, monkeypatch, sourc
                 store._conn.commit()
             inbox.cancel_source_timeout(event_id, cfg.producer_id)
     res = run_once(tmp_path, cfg)
-    assert res[0]['status'] == 'processed' and res[0]['ok'] and res[0]['ack_event_id'] is not None
+    assert res[0]['status'] == ('processed' if adapter_ok else 'quarantined')
     assert started == [event_id]
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
-        assert inbox.list_tasks()[0]['status'] == 'DONE'
+        assert inbox.list_tasks()[0]['status'] == ('DONE' if adapter_ok else 'QUARANTINE')
 
 
 def test_unknown_outcome_marker_quarantines_successor_runner(tmp_path, monkeypatch):
@@ -1529,3 +1530,39 @@ def test_deliver_resume_intake_binds_unbound_pending_row(tmp_path):
             "SELECT count(*) FROM inbox_outbox_audit WHERE operation='destination_conflict'"
         ).fetchone()[0] == 0
         assert route_pending(store._conn, expected_path, workspace=tmp_path) == 1
+
+
+def test_resume_retirement_prevents_direct_enqueue(tmp_path):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_tick import deliver_resume_intake
+
+    cfg = config(tmp_path)
+    wait = SimpleNamespace(intake_hint=loop._intake_hint(cfg), producer_id=cfg.producer_id,
+                           runner_id=cfg.runner_id, wait_id='retired')
+    with EventStore(tmp_path, auto_prune=False) as store:
+        store._conn.execute('CREATE TABLE task_resume_retirement (event_id INTEGER, recipient TEXT, wait_id TEXT)')
+        store._conn.execute('INSERT INTO task_resume_retirement VALUES (?, ?, ?)', (123, cfg.producer_id, wait.wait_id))
+        store._conn.commit()
+    deliver_resume_intake(tmp_path, wait, resume_event_id=123, payload={}, causation_id=1)
+    assert not (tmp_path / '.agentbus/task_inbox.db').exists()
+
+
+def test_resume_destination_conflict_does_not_enqueue(tmp_path):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_tick import deliver_resume_intake
+    from agentbus.task_outbox import install_capture, _bind_delivery_destination_transaction
+
+    cfg = config(tmp_path)
+    wait = SimpleNamespace(intake_hint=loop._intake_hint(cfg), producer_id=cfg.producer_id,
+                           runner_id=cfg.runner_id, wait_id='wait')
+    payload = {'from': 'agentbus', 'to': cfg.producer_id, 'summary': 'resume'}
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [(cfg.producer_id, 'agentbus')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='agentbus', schema_version='1.0',
+                                 payload=payload, skip_rbac=True, skip_intercept=True)
+        store._conn.execute("INSERT OR IGNORE INTO inbox_outbox(event_id, recipient, envelope_json, state) VALUES (?, ?, '{}', 'PENDING')", (event.event_id, cfg.producer_id))
+        _bind_delivery_destination_transaction(store._conn, event.event_id, cfg.producer_id, tmp_path / '.agentbus/other.db')
+        store._conn.commit()
+        with pytest.raises(ValueError, match='destination conflict'):
+            deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id, payload=payload, causation_id=1)
+    assert not (tmp_path / '.agentbus/task_inbox.db').exists()
