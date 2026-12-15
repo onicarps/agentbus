@@ -88,7 +88,24 @@ def test_inbox_readiness_detects_incomplete_capture_and_corruption(tmp_path: Pat
     elif problem == "wrong_version":
         assert "schema" in result.message
     elif problem == "missing":
-        assert "missing" in result.message
+        assert "unknown" in result.message
+        assert result.details["inbox_paths"] == []
+
+
+def test_inbox_readiness_reports_runtime_error(tmp_path, monkeypatch):
+    from agentbus.task_inbox import TaskInbox, TaskInboxReader
+
+    workspace = initialized_workspace(tmp_path)
+    with TaskInbox(workspace / ".agentbus" / "task_inbox.db", workspace=workspace):
+        pass
+
+    def unsafe(*args, **kwargs):
+        raise RuntimeError("unsafe SQLite runtime")
+
+    monkeypatch.setattr(TaskInboxReader, "__init__", unsafe)
+    result = check_task_inbox(workspace)
+    assert result.status == "FAIL"
+    assert "unsafe SQLite runtime" in result.message
 
 
 def test_inbox_readiness_checks_custom_runner_path(tmp_path: Path) -> None:

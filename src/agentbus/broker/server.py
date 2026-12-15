@@ -402,6 +402,12 @@ class _BrokerHandler(socketserver.BaseRequestHandler):
                 "ok": True,
                 "result": result,
             }
+            try:
+                encoded_response = encode_frame(response)
+            except BrokerProtocolError as exc:
+                if operation == "task_show" and str(exc) == "invalid_broker_frame_size":
+                    raise BrokerProtocolError("task_show_frame_too_large") from exc
+                raise
         except Exception as exc:
             if isinstance(exc, (IdentityError, BrokerProtocolError, ValueError)):
                 code = str(exc) or type(exc).__name__
@@ -414,7 +420,10 @@ class _BrokerHandler(socketserver.BaseRequestHandler):
                 "error": {"code": code[:256]},
             }
         try:
-            send_frame(self.request, response)
+            if response["ok"]:
+                self.request.sendall(encoded_response)
+            else:
+                send_frame(self.request, response)
         except OSError:
             return
 

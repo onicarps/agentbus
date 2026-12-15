@@ -675,7 +675,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 from agentbus.restore_lock import require_inbox_workspace
                 require_inbox_workspace(configured, workspace)
             inboxes.add(configured)
-        if not inboxes or inbox.exists() or inbox.is_symlink():
+        if inbox.exists() or inbox.is_symlink():
             inboxes.add(inbox)
         details["inbox_paths"] = [str(path) for path in sorted(inboxes)]
         if source.exists():
@@ -725,9 +725,11 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
         details["inbox"] = any(path.exists() for path in inboxes)
         if shadow:
             return DiagnosticCheck("task_inbox", "WARN", "shadow inbox available for inspection only; unavailable for live routing", details)
-        if (details["capture"] or runner_configured) and any(not path.is_file() for path in inboxes):
+        if details["capture"] and not inboxes:
+            return DiagnosticCheck("task_inbox", "WARN", "capture configured; inbox destination unknown", details)
+        if runner_configured and any(not path.is_file() for path in inboxes):
             return DiagnosticCheck("task_inbox", "WARN", "a configured inbox is missing", details)
-    except (OSError, sqlite3.Error, TypeError, ValueError, yaml.YAMLError) as exc:
+    except (OSError, sqlite3.Error, TypeError, ValueError, RuntimeError, yaml.YAMLError) as exc:
         return DiagnosticCheck("task_inbox", "FAIL", str(exc), details)
     return DiagnosticCheck("task_inbox", "OK", "inbox and capture inspected" if details["capture"] or details["inbox"] else "inbox not configured", details)
 

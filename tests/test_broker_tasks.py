@@ -14,6 +14,33 @@ from test_broker import _peer, _workspace
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_show_oversized_quarantined_task_returns_framed_error(tmp_path):
+    from agentbus.broker.protocol import MAX_FRAME_BYTES
+
+    workspace, _, _ = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    task_id = app.inbox.enqueue(1, 'codex', {'message': 'small'})
+    app.inbox._conn.execute(
+        "UPDATE task_inbox SET status='QUARANTINE', envelope_json=? WHERE task_id=?",
+        ('{"message":"' + 'x' * MAX_FRAME_BYTES + '"}', task_id),
+    )
+    socket_dir = tmp_path / 'socket'
+    socket_dir.mkdir(mode=0o700)
+    server = BrokerServer(socket_dir / 's', app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = BrokerTransport(workspace, server.socket_path)
+    try:
+        with pytest.raises(BrokerTransportError, match='task_show_frame_too_large'):
+            client.task_show(task_id)
+        assert client.task_list()[0]['status'] == 'QUARANTINE'
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_socket_task_lifecycle_and_isolation(tmp_path):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
