@@ -222,3 +222,35 @@ def test_cutover_retry_after_watermark_insert(tmp_path):
     assert second.exit_code == 0, second.output
     with closing(sqlite3.connect(state / 'task_inbox.db')) as db:
         assert db.execute('SELECT source_event_id FROM task_cutovers').fetchall() == [(1,)]
+
+
+def test_cutover_dry_run_validates_new_inbox_lock_domain(tmp_path):
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--dry-run", "--inbox"]
+    invalid = tmp_path / "nested" / ".agentbus" / "new.db"
+    result = _runner().invoke(main, args + [str(invalid)])
+    assert result.exit_code != 0
+    assert "lock domain" in result.output
+    valid = tmp_path / "new.db"
+    result = _runner().invoke(main, args + [str(valid)])
+    assert result.exit_code == 0, result.output
+    assert not valid.exists()
+
+
+def test_cutover_standalone_runner_configs(tmp_path):
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    config = tmp_path / "runner.yaml"
+    config.write_text("runner_id: codex\nproducer_id: codex\naccept_to: [codex]\n"
+                      "intake:\n  mode: webhook_queue\n  queue_path: .agentbus/queue.jsonl\n"
+                      "  done_path: .agentbus/queue.done\n")
+    state = tmp_path / ".agentbus"
+    (state / "queue.jsonl").write_text(json.dumps({"event_id": 42, "to": "codex"}) + "\n")
+    args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--dry-run", "--runner-config", str(config), "--runner-config", str(config)]
+    result = _runner().invoke(main, args)
+    assert result.exit_code != 0
+    assert "undrained webhook event 42" in result.output
+    (state / "queue.done").write_text("42\n")
+    result = _runner().invoke(main, args)
+    assert result.exit_code == 0, result.output

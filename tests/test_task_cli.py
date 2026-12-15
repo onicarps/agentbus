@@ -683,3 +683,39 @@ def test_task_cli_unstick_requires_reconciling_unknown_adapter_outcome(tmp_path)
         assert inbox.task_details(task_id)["status"] == "READY"
         audit = inbox._conn.execute("SELECT detail_json FROM task_audit WHERE operation='redrive'").fetchone()
         assert json.loads(audit["detail_json"]) == {"reason": "retry", "reconciled_unknown_outcome": True}
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_route_rejects_nonfinite_interval_before_start(tmp_path, monkeypatch, value):
+    from agentbus import source_connection
+
+    monkeypatch.setattr(source_connection, "open_source_connection", lambda *a, **kw: pytest.fail("routing started"))
+    (tmp_path / "inbox.db").touch()
+    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(tmp_path / "inbox.db"), "route", "--once", f"--interval={value}"])
+    assert result.exit_code != 0
+    assert "interval" in result.output
+
+
+def test_capture_status_reads_one_snapshot(tmp_path, monkeypatch):
+    from agentbus import source_connection
+    from agentbus.store import EventStore
+
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "capture-install", "--route", "codex:agy"])
+    assert result.exit_code == 0, result.output
+    original = source_connection.open_source_connection
+    statements = []
+
+    def traced(*args, **kwargs):
+        conn = original(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(source_connection, "open_source_connection", traced)
+    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "capture-status"])
+    assert result.exit_code == 0, result.output
+    begin = next(i for i, sql in enumerate(statements) if sql == "BEGIN DEFERRED")
+    rollback = next(i for i, sql in enumerate(statements) if sql == "ROLLBACK")
+    assert begin < next(i for i, sql in enumerate(statements) if "min(event_id)" in sql) < rollback
+    assert begin < next(i for i, sql in enumerate(statements) if "GROUP BY recipient" in sql) < rollback

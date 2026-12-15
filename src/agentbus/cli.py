@@ -7,6 +7,7 @@ import importlib
 import io
 import json
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -1210,9 +1211,10 @@ def _task_child_workspace(ctx: click.Context, workspace: str | None, path: Path 
 @click.option("--inbox", "inbox_path", type=click.Path(path_type=Path, dir_okay=False))
 @click.option("--wake-file", type=click.Path(path_type=Path, dir_okay=False))
 @click.option("--done-file", type=click.Path(path_type=Path, dir_okay=False))
+@click.option("--runner-config", "runner_configs", multiple=True, type=click.Path(path_type=Path, exists=True, dir_okay=False), help="Additional standalone runner config; may be repeated.")
 @click.option("--dry-run", is_flag=True)
 @click.pass_context
-def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_run):
+def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runner_configs, dry_run):
     """Prepare a cutover while all publishers and workers are stopped."""
     import re
     import stat
@@ -1220,6 +1222,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
 
     import yaml
 
+    from agentbus.restore_lock import require_inbox_workspace
     from agentbus.source_connection import open_source_connection
     from agentbus.swarm import _pid_alive
     from agentbus.task_inbox import TaskInbox, TaskInboxReader
@@ -1234,6 +1237,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
         path = inbox_path or ctx.obj["inbox_path"] or workspace / ".agentbus" / "task_inbox.db"
         if not path.resolve().is_relative_to(workspace.resolve()):
             raise ValueError("inbox path must be inside the selected workspace")
+        require_inbox_workspace(path, workspace)
         wake = wake_file or workspace / ".agentbus" / f"WAKE.{recipient}.json"
         done_path = done_file or workspace / ".agentbus" / f"runner.{recipient}.done.ids"
         from agentbus.runner.config import load_runner_config
@@ -1242,7 +1246,9 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
 
         queue_runners = []
 
-        for config_path in (workspace / ".agentbus").glob("runner.*.yaml"):
+        config_paths = sorted({p.resolve() for p in (workspace / ".agentbus").glob("runner.*.yaml")} |
+                              {p.resolve() for p in runner_configs})
+        for config_path in config_paths:
             try:
                 cfg = load_runner_config(config_path)
             except (TypeError, yaml.YAMLError) as exc:
@@ -1412,24 +1418,28 @@ def task_capture_status(ctx: click.Context) -> None:
             click.echo(json.dumps(result))
             return
         with contextlib.closing(open_source_connection(workspace, autocommit=True)) as connection:
-            installed = bool(connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
-            ).fetchone())
-            result = {"installed": installed}
-            if installed:
-                result["routes"] = [list(row) for row in connection.execute(
-                    "SELECT recipient,sender FROM inbox_capture_routes ORDER BY recipient,sender")]
-                result["pinned_event_id"] = connection.execute(
-                    "SELECT min(event_id) FROM inbox_outbox WHERE state IN ('PENDING','QUARANTINE')"
-                ).fetchone()[0]
-                result["pin_age_seconds"] = connection.execute(
-                    "SELECT max(0, (julianday('now') - julianday(timestamp)) * 86400) "
-                    "FROM events WHERE event_id=?", (result["pinned_event_id"],)
-                ).fetchone()
-                result["pin_age_seconds"] = (result["pin_age_seconds"][0]
-                                             if result["pin_age_seconds"] else None)
-                result["backlog_by_recipient"] = dict(connection.execute(
-                    "SELECT recipient,count(*) FROM inbox_outbox WHERE state='PENDING' GROUP BY recipient"))
+            connection.execute("BEGIN DEFERRED")
+            try:
+                installed = bool(connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
+                ).fetchone())
+                result = {"installed": installed}
+                if installed:
+                    result["routes"] = [list(row) for row in connection.execute(
+                        "SELECT recipient,sender FROM inbox_capture_routes ORDER BY recipient,sender")]
+                    result["pinned_event_id"] = connection.execute(
+                        "SELECT min(event_id) FROM inbox_outbox WHERE state IN ('PENDING','QUARANTINE')"
+                    ).fetchone()[0]
+                    result["pin_age_seconds"] = connection.execute(
+                        "SELECT max(0, (julianday('now') - julianday(timestamp)) * 86400) "
+                        "FROM events WHERE event_id=?", (result["pinned_event_id"],)
+                    ).fetchone()
+                    result["pin_age_seconds"] = (result["pin_age_seconds"][0]
+                                                 if result["pin_age_seconds"] else None)
+                    result["backlog_by_recipient"] = dict(connection.execute(
+                        "SELECT recipient,count(*) FROM inbox_outbox WHERE state='PENDING' GROUP BY recipient"))
+            finally:
+                connection.execute("ROLLBACK")
             db_path = Path(connection.execute("PRAGMA database_list").fetchone()[2])
             result["db_bytes"] = db_path.stat().st_size
             wal = Path(str(db_path) + "-wal")
@@ -1443,9 +1453,15 @@ def task_capture_status(ctx: click.Context) -> None:
         raise _task_error(exc) from exc
 
 
+def _finite_interval(ctx, param, value):
+    if not math.isfinite(value):
+        raise click.BadParameter("must be finite", ctx=ctx, param=param)
+    return value
+
+
 @task_group.command("route")
 @click.option("--once", is_flag=True, help="Route one bounded batch and exit.")
-@click.option("--interval", type=click.FloatRange(min=0.1), default=1.0, show_default=True)
+@click.option("--interval", type=click.FloatRange(min=0.1), default=1.0, show_default=True, callback=_finite_interval)
 @click.option("--batch-size", type=click.IntRange(1, 1000), default=100, show_default=True)
 @click.option("--high-water-mark", type=click.IntRange(min=1), default=100, show_default=True)
 @click.pass_context
