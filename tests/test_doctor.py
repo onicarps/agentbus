@@ -273,3 +273,26 @@ def test_inbox_readiness_rejects_nested_workspace(tmp_path: Path) -> None:
     result = check_task_inbox(workspace)
     assert result.status == "FAIL"
     assert "workspace" in result.message
+
+
+def test_inbox_readiness_warns_for_shadow_and_rejects_unsafe_sidecar(tmp_path: Path) -> None:
+    import os
+    import sqlite3
+    from agentbus.task_inbox import TaskInbox
+
+    workspace = initialized_workspace(tmp_path)
+    path = workspace / '.agentbus' / 'task_inbox.db'
+    with TaskInbox(path, workspace=workspace):
+        pass
+    conn = sqlite3.connect(path)
+    conn.execute('CREATE TABLE task_shadow_mode (marker INTEGER)')
+    conn.commit()
+    conn.close()
+    result = check_task_inbox(workspace)
+    assert result.status == 'WARN'
+    assert 'inspection only' in result.message
+    if os.name == 'posix':
+        sidecar = Path(str(path) + '-wal')
+        sidecar.unlink(missing_ok=True)
+        sidecar.symlink_to(workspace / 'outside')
+        assert check_task_inbox(workspace).status == 'FAIL'

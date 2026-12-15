@@ -1287,7 +1287,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
         for cfg in queue_runners:
             queue_done = read_done(_done_path(workspace, cfg))
             for envelope in iter_queue_envelopes(_queue_path(workspace, cfg), queue_done):
-                if envelope.to == recipient:
+                if envelope.to in cfg.accept_to:
                     raise ValueError(f"undrained webhook event {envelope.event_id}")
 
         def check_wake(entry):
@@ -1372,7 +1372,8 @@ def task_capture_install(
         workspace = ctx.obj["workspace"]
         with contextlib.closing(open_source_connection(workspace, autocommit=True)) as connection:
             install_capture(connection, pairs, workspace=workspace, replace_routes=replace_routes,
-                            max_pending=max_pending, max_pending_bytes=max_pending_bytes)
+                            max_pending=max_pending, max_pending_bytes=max_pending_bytes,
+                            inbox_path=ctx.obj["inbox_path"])
         click.echo(json.dumps({"installed": True, "routes": len(set(pairs))}))
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
@@ -1389,13 +1390,20 @@ def task_capture_status(ctx: click.Context) -> None:
     try:
         inbox_path = ctx.obj["inbox_path"] or workspace / ".agentbus" / "task_inbox.db"
         inbox_wal = Path(str(inbox_path) + "-wal")
+
+        def wal_size(path: Path) -> int:
+            try:
+                return path.stat().st_size
+            except FileNotFoundError:
+                return 0
+
         if not db_file.exists() and not db_file.is_symlink():
             result = {
                 "installed": False,
                 "db_bytes": None,
                 "wal_bytes": 0,
                 "inbox_db_bytes": inbox_path.stat().st_size if inbox_path.exists() else None,
-                "inbox_wal_bytes": inbox_wal.stat().st_size if inbox_wal.exists() else 0,
+                "inbox_wal_bytes": wal_size(inbox_wal),
             }
             click.echo(json.dumps(result))
             return
@@ -1421,11 +1429,11 @@ def task_capture_status(ctx: click.Context) -> None:
             db_path = Path(connection.execute("PRAGMA database_list").fetchone()[2])
             result["db_bytes"] = db_path.stat().st_size
             wal = Path(str(db_path) + "-wal")
-            result["wal_bytes"] = wal.stat().st_size if wal.exists() else 0
+            result["wal_bytes"] = wal_size(wal)
             inbox_path = ctx.obj["inbox_path"] or workspace / ".agentbus" / "task_inbox.db"
             inbox_wal = Path(str(inbox_path) + "-wal")
             result["inbox_db_bytes"] = inbox_path.stat().st_size if inbox_path.exists() else None
-            result["inbox_wal_bytes"] = inbox_wal.stat().st_size if inbox_wal.exists() else 0
+            result["inbox_wal_bytes"] = wal_size(inbox_wal)
         click.echo(json.dumps(result))
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc

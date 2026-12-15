@@ -304,7 +304,7 @@ def _unsupported_inbox(path, kind, journal_mode="delete"):
                     "CREATE TABLE task_inbox (task_id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER, "
                     "recipient TEXT, envelope_json TEXT, status TEXT, available_ms INTEGER, owner TEXT, "
                     "lease_until_ms INTEGER, fence INTEGER, attempts INTEGER, consecutive_crashes INTEGER, "
-                    "consecutive_unknown INTEGER)"
+                    "consecutive_unknown INTEGER, delivered INTEGER)"
                 )
                 conn.execute(
                     "CREATE TABLE task_audit (audit_id INTEGER PRIMARY KEY, task_id INTEGER, at_ms INTEGER, "

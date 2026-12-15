@@ -699,6 +699,8 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                     details["routes"] = conn.execute("SELECT count(*) FROM inbox_capture_routes").fetchone()[0]
                     if not details["routes"]:
                         raise ValueError("capture has no routes")
+        shadow = False
+        from agentbus.task_inbox import TaskInboxReader
         for inbox in inboxes:
             if not inbox.exists() and not inbox.is_symlink():
                 continue
@@ -706,10 +708,12 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 raise ValueError("inbox is not a regular unlinked database")
             if os.name == "posix" and inbox.stat().st_mode & 0o7777 != 0o600:
                 raise ValueError("inbox permissions must be 0600")
-            with closing(sqlite3.connect(f"{inbox.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
+            with TaskInboxReader(inbox, workspace=workspace) as reader:
+                conn = reader._conn
                 integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                shadow = shadow or "task_shadow_mode" in tables
                 details.update(integrity=integrity, inbox_version=version)
                 from agentbus.task_inbox import _AUDIT_COLUMNS, _CURRENT_SCHEMA_VERSION, _CURRENT_TASK_COLUMNS
                 if integrity != ["ok"] or version != _CURRENT_SCHEMA_VERSION or not {"task_inbox", "task_audit"} <= tables:
@@ -719,6 +723,8 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                     if not required <= columns:
                         raise ValueError("incompatible inbox schema: required columns are missing")
         details["inbox"] = any(path.exists() for path in inboxes)
+        if shadow:
+            return DiagnosticCheck("task_inbox", "WARN", "shadow inbox available for inspection only; unavailable for live routing", details)
         if (details["capture"] or runner_configured) and any(not path.is_file() for path in inboxes):
             return DiagnosticCheck("task_inbox", "WARN", "a configured inbox is missing", details)
     except (OSError, sqlite3.Error, TypeError, ValueError, yaml.YAMLError) as exc:

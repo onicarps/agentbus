@@ -141,9 +141,10 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
                 raise ValueError(f"service {service.name} requires an explicit config")
             path = Path(name)
             if not path.is_absolute():
-                cwd = Path(service.cwd) if service.cwd else workspace
-                if not cwd.is_absolute():
-                    cwd = workspace / cwd
+                cwd = workspace.resolve()
+                if service.cwd:
+                    service_cwd = Path(service.cwd)
+                    cwd = service_cwd if service_cwd.is_absolute() else cwd / service_cwd
                 path = cwd.resolve() / path
         if is_runner:
             runner = load_runner_config(path)
@@ -239,6 +240,25 @@ def _write_state(workspace: Path, state: dict[str, Any]) -> None:
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if sys.platform.startswith("win"):
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            code = wintypes.DWORD()
+            return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+        finally:
+            kernel.CloseHandle(handle)
     if not _IS_WINDOWS:
         # Prefer /proc when present (Linux) so zombies (state Z) count as dead.
         # Fall back to os.kill(0) on macOS/BSD where /proc is unavailable.

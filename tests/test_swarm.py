@@ -233,7 +233,8 @@ def test_inbox_excludes_legacy_runner_and_worker(tmp_path: Path):
     load_swarm_config(tmp_path)
 
 
-def test_inbox_exclusivity_skips_database_without_legacy(tmp_path: Path):
+def test_inbox_exclusivity_skips_database_without_legacy(tmp_path: Path, monkeypatch):
+    import agentbus.swarm as swarm_mod
     ab = tmp_path / ".agentbus"
     ab.mkdir()
     (ab / "events.db").write_text("not a database")
@@ -242,6 +243,9 @@ def test_inbox_exclusivity_skips_database_without_legacy(tmp_path: Path):
         "intake": {"mode": "task_inbox"},
     }))
     _write_swarm(tmp_path, {"new": "agentbus run --config .agentbus/new.yaml"})
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("exclusivity validation opened the events database")
+    monkeypatch.setattr(swarm_mod.sqlite3, "connect", unexpected_open)
     load_swarm_config(tmp_path)
 
 
@@ -361,3 +365,17 @@ def test_consuming_worker_missing_config_reports_value_error(tmp_path: Path):
     _write_swarm(tmp_path, {"old": "agentbus worker once"})
     with pytest.raises(ValueError, match="worker config does not exist"):
         load_swarm_config(tmp_path)
+
+
+def test_inbox_exclusivity_resolves_relative_workspace_once(tmp_path: Path, monkeypatch):
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    ab = workspace / '.agentbus'
+    ab.mkdir()
+    (ab / 'new.yaml').write_text(yaml.safe_dump({
+        'runner_id': 'new', 'producer_id': 'codex', 'accept_to': ['codex'],
+        'intake': {'mode': 'task_inbox'},
+    }))
+    _write_swarm(workspace, {'new': 'agentbus run --config .agentbus/new.yaml'})
+    monkeypatch.chdir(tmp_path)
+    load_swarm_config(Path('workspace'))
