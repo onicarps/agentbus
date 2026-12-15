@@ -83,6 +83,7 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
         assert all(row["target_runner"] is None for row in after)
         assert all(row["pending_sla_reconcile"] == 0 for row in after)
         assert inbox._conn.execute("SELECT delivered FROM task_inbox WHERE task_id=?", (first,)).fetchone()[0] == 1
+        assert inbox._conn.execute("SELECT delivered FROM task_inbox WHERE task_id=?", (second,)).fetchone()[0] == 0
         assert [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_audit ORDER BY audit_id")] == audit
         index = inbox._conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='index' AND name='task_active'"

@@ -539,6 +539,8 @@ def test_discovery_python_debug_flag_without_service_marker(tmp_path, monkeypatc
     monkeypatch.setattr(swarm, "_proc_environment", lambda candidate: {"AGENTBUS_WORKSPACE": str(tmp_path.resolve())} if candidate == pid else {})
     monkeypatch.setattr(swarm, "_proc_command", lambda candidate: ["python", "-d", "/venv/bin/agentbus", "run", "--config", "runner.yaml"])
     assert swarm.discover_processes(tmp_path, config)["runner"]["pid"] == pid
+    monkeypatch.setattr(swarm, "_proc_command", lambda candidate: ["unrelated-command"])
+    assert "runner" not in swarm.discover_processes(tmp_path, config)
 
 
 def test_discovery_shebang_without_service_marker(tmp_path, monkeypatch):
@@ -553,3 +555,5 @@ def test_discovery_shebang_without_service_marker(tmp_path, monkeypatch):
     monkeypatch.setattr(swarm, "_proc_environment", lambda candidate: {"AGENTBUS_WORKSPACE": str(tmp_path.resolve())} if candidate == pid else {})
     monkeypatch.setattr(swarm, "_proc_command", lambda candidate: ["/bin/sh", "/opt/bin/watch-service", "--once"])
     assert swarm.discover_processes(tmp_path, config)["watcher"]["pid"] == pid
+    monkeypatch.setattr(swarm, "_proc_command", lambda candidate: ["unrelated-command"])
+    assert "watcher" not in swarm.discover_processes(tmp_path, config)

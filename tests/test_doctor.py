@@ -69,7 +69,7 @@ def test_inbox_readiness_detects_incomplete_capture_and_corruption(tmp_path: Pat
         store.close()
     assert check_task_inbox(workspace).status == "OK"
     if problem in {"insert", "approval", "retain", "empty_routes"}:
-        with sqlite3.connect(workspace / ".agentbus" / "events.db") as conn:
+        with closing(sqlite3.connect(workspace / ".agentbus" / "events.db")) as conn, conn:
             if problem == "empty_routes":
                 conn.execute("DELETE FROM inbox_capture_routes")
             else:
@@ -77,7 +77,7 @@ def test_inbox_readiness_detects_incomplete_capture_and_corruption(tmp_path: Pat
     elif problem == "corrupt":
         inbox_path.write_bytes(b"not a sqlite database")
     elif problem == "wrong_version":
-        with sqlite3.connect(inbox_path) as conn:
+        with closing(sqlite3.connect(inbox_path)) as conn, conn:
             conn.execute("PRAGMA user_version=999")
     else:
         inbox_path.unlink()
@@ -266,17 +266,17 @@ def test_inbox_readiness_rejects_dangling_symlink(tmp_path: Path) -> None:
     assert check_task_inbox(workspace).status == 'FAIL'
 
 
-def test_inbox_readiness_rejects_missing_columns(tmp_path: Path) -> None:
+@pytest.mark.parametrize("table,column", [("task_inbox", "delivered"), ("task_audit", "detail_json")])
+def test_inbox_readiness_rejects_missing_columns(tmp_path: Path, table: str, column: str) -> None:
     import sqlite3
-    from agentbus.task_inbox import _CURRENT_SCHEMA_VERSION
+    from agentbus.task_inbox import TaskInbox
 
     workspace = initialized_workspace(tmp_path)
     path = workspace / '.agentbus' / 'task_inbox.db'
-    with sqlite3.connect(path) as conn:
-        conn.execute(f'PRAGMA user_version={_CURRENT_SCHEMA_VERSION}')
-        conn.execute('CREATE TABLE task_inbox (task_id INTEGER PRIMARY KEY)')
-        conn.execute('CREATE TABLE task_audit (audit_id INTEGER PRIMARY KEY)')
-    path.chmod(0o600)
+    with TaskInbox(path, workspace=workspace):
+        pass
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(f'ALTER TABLE {table} DROP COLUMN {column}')
     result = check_task_inbox(workspace)
     assert result.status == 'FAIL'
     assert 'required columns' in result.message
@@ -376,7 +376,7 @@ def test_inbox_readiness_requires_maintenance_tables(tmp_path, table):
     workspace = initialized_workspace(tmp_path)
     with closing(EventStore(workspace)) as store:
         install_capture(store._conn, [('codex', 'agy')], workspace=workspace)
-    with sqlite3.connect(workspace / '.agentbus' / 'events.db') as conn:
+    with closing(sqlite3.connect(workspace / '.agentbus' / 'events.db')) as conn, conn:
         conn.execute(f'DROP TABLE {table}')
     assert check_task_inbox(workspace).status == 'FAIL'
 
@@ -461,7 +461,7 @@ def test_inbox_readiness_detects_trigger_without_capture_tables(tmp_path: Path) 
     import sqlite3
 
     workspace = initialized_workspace(tmp_path)
-    with sqlite3.connect(workspace / '.agentbus' / 'events.db') as conn:
+    with closing(sqlite3.connect(workspace / '.agentbus' / 'events.db')) as conn, conn:
         conn.execute('CREATE TRIGGER inbox_capture_insert AFTER INSERT ON events BEGIN SELECT 1; END')
     result = check_task_inbox(workspace)
     assert result.status == 'FAIL'
@@ -538,7 +538,7 @@ def test_capture_missing_outbox_state(tmp_path):
     workspace = initialized_workspace(tmp_path)
     with EventStore(workspace, auto_prune=False) as store:
         install_capture(store._conn, [("codex", "agy")], workspace=workspace)
-    with sqlite3.connect(workspace / ".agentbus" / "events.db") as conn:
+    with closing(sqlite3.connect(workspace / ".agentbus" / "events.db")) as conn, conn:
         conn.execute("ALTER TABLE inbox_outbox RENAME TO old_outbox")
         conn.execute("CREATE TABLE inbox_outbox (event_id INTEGER, recipient TEXT, envelope_json TEXT, envelope_digest TEXT)")
     result = check_task_inbox(workspace)
