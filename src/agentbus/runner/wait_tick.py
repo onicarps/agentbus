@@ -691,7 +691,7 @@ def tick_waits(
             cursor_blocked = True
 
     # Legacy global cursor is informational; per-wait cursors govern continuation.
-    if topic_end and not cursor_blocked:
+    if producer_id is None and topic_end and not cursor_blocked:
         max_seen = max(topic_end.values())
         if cursor_ceiling is not None:
             max_seen = min(max_seen, cursor_ceiling)

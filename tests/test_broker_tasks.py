@@ -622,6 +622,7 @@ def test_sla_store_allows_renew_but_fences_completion(tmp_path, monkeypatch, ope
         app.close()
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix broker requires POSIX')
 def test_single_connection_rejects_inbox(tmp_path):
     workspace, _, _ = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
@@ -632,6 +633,7 @@ def test_single_connection_rejects_inbox(tmp_path):
         app.close()
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix broker requires POSIX')
 def test_broker_tick_waits_scopes_pending_and_recovery(tmp_path, monkeypatch):
     from datetime import datetime, timezone
     from types import SimpleNamespace
@@ -694,6 +696,10 @@ def test_socket_completion_busy_leaves_capacity_for_renewal(tmp_path, monkeypatc
                 assert entered.wait(2)
                 with pytest.raises(BrokerTransportError, match='broker_store_busy'):
                     client.task_complete(cap)
+                deadline = time.monotonic() + 2
+                while server._connection_slots._value < 1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert server._connection_slots._value >= 1
                 assert client.task_renew(cap, lease_ms=30000)
             finally:
                 release.set()

@@ -254,8 +254,10 @@ Operators must preserve checkpoints alongside that runner’s state. An adapter 
 not be checkpointed is quarantined as unknown and keeps its execution intent and
 `outcome-unknown.json` evidence. Generic `task unstick` refuses such a task;
 after reconciling its effects and before running `task unstick` with
-`--reconciled-unknown-outcome`, remove both the `execution-intents/<sha>.json`
-record and only the `outcome-unknown.json` markers belonging to that task.
+`--reconciled-unknown-outcome`, remove both the workspace-relative
+`.agentbus/execution-intents/<sha>.json` record and only the
+`runs_dir/<runner_id>/<event_id>/outcome-unknown.json` markers belonging to
+that task, using the runner’s configured `runs_dir`.
 Identify the intent by its JSON `event_id` and `recipient` and the SHA-256 of
 the resolved inbox path, recipient and event ID joined with NUL bytes,
 and identify markers by their event directory and saved task evidence; preserve
