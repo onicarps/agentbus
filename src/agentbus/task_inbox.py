@@ -529,8 +529,11 @@ class TaskInbox(_TaskInspection):
                     return
                 if "delivery_target_runner" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(task_inbox)")}:
                     self._conn.execute("ALTER TABLE task_inbox ADD COLUMN delivery_target_runner TEXT")
-                    # Preserve the previous conflict behavior where provenance is ambiguous.
-                    self._conn.execute("UPDATE task_inbox SET delivery_target_runner=target_runner")
+                    self._conn.execute("""UPDATE task_inbox SET delivery_target_runner=target_runner
+                        WHERE NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id
+                            AND a.operation IN ('checkpoint_owner','redrive'))
+                        OR EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id
+                            AND a.operation='legacy_resume_target')""")
                 self._conn.execute("PRAGMA user_version = 8")
             self._write(migrate_delivery_target)
         if not self._conn.execute(
@@ -707,7 +710,14 @@ class TaskInbox(_TaskInspection):
                     (existing["task_id"],),
                 ).fetchone()
                 resume = envelope.get("payload", {}).get("resume") if isinstance(envelope.get("payload"), dict) else None
-                legacy_resume = (existing["target_runner"] is None and target_runner is not None
+                checkpoint_binding = self._conn.execute(
+                    "SELECT 1 FROM task_audit WHERE task_id=? AND operation='checkpoint_owner' "
+                    "AND json_extract(detail_json,'$.runner_id')=? LIMIT 1",
+                    (existing["task_id"], target_runner),
+                ).fetchone()
+                legacy_resume = ((existing["target_runner"] is None or
+                                  (existing["delivery_target_runner"] is None and checkpoint_binding
+                                   and existing["target_runner"] == target_runner)) and target_runner is not None
                                  and isinstance(resume, dict) and isinstance(resume.get("wait_id"), str)
                                  and bool(resume["wait_id"]) and (existing["envelope_json"] == data
                                  or (expired and existing["envelope_json"] == original)))
@@ -992,10 +1002,26 @@ class TaskInbox(_TaskInspection):
                         from agentbus.runner.wait_store import WaitStore
 
                         wait_loaded = True
+                        missing_wait = False
                         try:
-                            wait = WaitStore(self.workspace).load(resume.get("wait_id")) if self.workspace else None
-                        except (OSError, ValueError, TypeError, OverflowError, UnicodeDecodeError):
+                            store = WaitStore(self.workspace) if self.workspace else None
+                            wait = store.load(resume.get("wait_id")) if store else None
+                            if store and wait is None:
+                                wait = store._load_strict(resume.get("wait_id"))
+                                missing_wait = wait is None
+                        except OSError:
                             wait = None
+                        except (ValueError, TypeError, OverflowError, UnicodeDecodeError):
+                            wait = None
+                            missing_wait = True
+                        if missing_wait:
+                            self._conn.execute("UPDATE task_inbox SET status='QUARANTINE' WHERE task_id=?", (candidate["task_id"],))
+                            self._audit(candidate["task_id"], now, owner, "quarantine",
+                                        {"reason": "missing_wait", "adapter_outcome": "safe"})
+                            cancelled += 1
+                            if cancelled >= 64:
+                                return (batch_limit, local_cursor)
+                            continue
                         try:
                             from agentbus.task_outbox import _resume_wait_inbox
                             configured = _resume_wait_inbox(wait, self.workspace) if wait else None

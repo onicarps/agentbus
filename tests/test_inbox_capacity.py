@@ -90,6 +90,7 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
             "SELECT sql FROM sqlite_master WHERE type='index' AND name='task_active'"
         ).fetchone()
         assert index is not None
+        assert "WHERE status IN ('READY','CLAIMED')" in index[0]
         objects = {row[0] for row in inbox._conn.execute(
             "SELECT name FROM sqlite_master WHERE type IN ('index', 'trigger')"
         )}

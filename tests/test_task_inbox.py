@@ -1651,6 +1651,8 @@ def test_delivery_reread_withholds_quarantine_preserves_requeue(tmp_path, monkey
             broker._claims['token'] = (session, delivered)
             with pytest.raises(PermissionError):
                 broker.renew(session, capability, lease_ms=100)
+            capability = BrokerClaim(delivered, 'token2')
+            broker._claims['token2'] = (session, delivered)
             with pytest.raises(PermissionError):
                 broker.complete(session, capability)
             successor = inbox.claim('codex', 'successor', now_ms=102)
@@ -1784,3 +1786,59 @@ def test_legacy_resume_replay_after_checkpoint_owner(tmp_path):
             inbox.enqueue(1, 'codex', envelope, target_runner='other')
         with pytest.raises(InboxConflict):
             inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'other'}}}, target_runner='runner')
+
+
+def test_legacy_resume_first_replay_after_checkpoint(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    WaitStore(tmp_path).create(runner_id='runner', producer_id='codex', chain_key='1',
+                               origin_event_id=1, predicate=WaitPredicate(), wait_id='legacy', timeout_hours=1)
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        envelope = {'payload': {'resume': {'wait_id': 'legacy'}}}
+        task = inbox.enqueue(1, 'codex', envelope)
+        claim = inbox.claim('codex', 'worker', runner_id='runner')
+        assert inbox.record_checkpoint_owner(claim, runner_id='runner')
+        assert inbox.enqueue(1, 'codex', envelope, target_runner='runner') == task
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', envelope, target_runner='other')
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'other'}}}, target_runner='runner')
+
+
+@pytest.mark.parametrize('operation', ['checkpoint_owner', 'redrive'])
+def test_v7_migration_preserves_untargeted_delivery(tmp_path, operation):
+    path = tmp_path / 'inbox.db'
+    with TaskInbox(path) as inbox:
+        task = inbox.enqueue(1, 'codex', {'body': 'direct'})
+        inbox._conn.execute("UPDATE task_inbox SET target_runner='runner' WHERE task_id=?", (task,))
+        inbox._audit(task, 1, 'worker', operation, {'runner_id': 'runner'})
+        inbox._conn.execute('ALTER TABLE task_inbox DROP COLUMN delivery_target_runner')
+        inbox._conn.execute('PRAGMA user_version=7')
+    with TaskInbox(path) as inbox:
+        assert inbox.enqueue(1, 'codex', {'body': 'direct'}) == task
+        assert inbox._conn.execute('SELECT delivery_target_runner FROM task_inbox WHERE task_id=?', (task,)).fetchone()[0] is None
+
+
+@pytest.mark.parametrize('case', ['missing', 'invalid', 'transient', 'other'])
+def test_legacy_wait_disposition_and_capacity(tmp_path, monkeypatch, case):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    if case == 'other':
+        WaitStore(tmp_path).create(runner_id='other', producer_id='codex', chain_key='1',
+                                   origin_event_id=1, predicate=WaitPredicate(), wait_id='legacy', timeout_hours=1)
+    if case == 'transient':
+        def unavailable(*args):
+            raise OSError('temporarily unavailable')
+        monkeypatch.setattr(WaitStore, 'load', unavailable)
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        wait_id = '../invalid' if case == 'invalid' else 'legacy'
+        task = inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': wait_id}}})
+        assert inbox.claim('codex', 'worker', runner_id='runner') is None
+        if case in ('missing', 'invalid'):
+            assert inbox.task_details(task)['status'] == 'QUARANTINE'
+            audit = inbox._conn.execute("SELECT detail_json FROM task_audit WHERE task_id=? AND operation='quarantine'", (task,)).fetchone()
+            assert json.loads(audit[0]) == {'reason': 'missing_wait', 'adapter_outcome': 'safe'}
+            assert inbox.enqueue(2, 'codex', {}, max_depth=1) is not None
+        else:
+            assert inbox.task_details(task)['status'] == 'READY'
+            assert inbox.enqueue(2, 'codex', {}, max_depth=1) is None
