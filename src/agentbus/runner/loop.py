@@ -574,6 +574,8 @@ def _final_start_gate(
         sla_result = _sla_expiry_result(store, wake, inbox=inbox)
         if sla_result is not None:
             return sla_result
+        if lease_check is not None:
+            lease_check()
     if lease_lost is not None and lease_lost.is_set():
         raise _LeaseLostError("inbox lease lost before adapter execution")
     return None
@@ -1418,7 +1420,8 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         phase: dict[str, bool] = {}
         checkpoint: Path | None = None
         intent: Path | None = None
-        intent_owner = {"owner": details["owner"], "fence": details["fence"], "runner_id": cfg.runner_id}
+        intent_owner = {"owner": details["owner"], "fence": details["fence"],
+                        "runner_id": cfg.runner_id, "runs_dir": cfg.runs_dir}
 
         def defer_or_hold(exc: BaseException) -> tuple[bool, str | None]:
             # Retry only when no adapter effect can be lost: before the
@@ -1544,10 +1547,15 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     prior_id = intent_data.get("runner_id") if isinstance(intent_data, dict) else None
                     if not isinstance(prior_id, str) or not prior_id:
                         raise ValueError("missing runner id")
+                    prior_runs_dir = intent_data.get("runs_dir", cfg.runs_dir)
+                    if not isinstance(prior_runs_dir, str) or not prior_runs_dir:
+                        raise ValueError("invalid prior runs directory")
                     prior = runner_artifact_dir(
-                        root, {"runs_dir": cfg.runs_dir, "_runner_id": prior_id},
+                        root, {"runs_dir": prior_runs_dir, "_runner_id": prior_id},
                         wake.event_id, fallback_runner_id=cfg.runner_id,
                     ) / "turn.json"
+                    if not prior.resolve().is_relative_to(root.resolve()):
+                        raise ValueError("prior checkpoint outside workspace")
                     saved = json.loads(prior.read_text(encoding="utf-8"))
                     from agentbus.workspace_identity import ensure_workspace_id
                     if (not isinstance(saved, dict) or saved.get("runner_id") != prior_id
