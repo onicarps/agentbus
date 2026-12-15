@@ -76,6 +76,8 @@ def test_cutover_accepts_valid_explicit_inbox(tmp_path, dry_run):
     else:
         with sqlite3.connect(inbox) as db:
             assert db.execute("SELECT recipient, sender FROM task_cutovers").fetchall() == [("codex", "agy")]
+        with sqlite3.connect(tmp_path / ".agentbus" / "events.db") as db:
+            assert db.execute("SELECT recipient, sender FROM inbox_capture_routes").fetchall() == [("codex", "agy")]
 
 
 @pytest.mark.parametrize("dry_run", [True, False])

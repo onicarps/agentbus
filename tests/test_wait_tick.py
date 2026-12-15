@@ -27,5 +27,13 @@ def test_producer_tick_preserves_legacy_cursor_for_other_producer(tmp_path, monk
         )
         assert wait_tick.tick_waits(tmp_path, store, waits=waits, producer_id='b') == []
         assert waits.get_cursor() == 0
+        reply, _ = store.publish(
+            topic='okf/handoff', producer_id='other', schema_version='1.0',
+            payload={'from': 'other', 'to': 'b', 'summary': 'reply'},
+            skip_rbac=True, skip_intercept=True,
+        )
+        result = wait_tick.tick_waits(tmp_path, store, waits=waits, producer_id='b')
+        assert [(item['wait_id'], item['fulfilled_by']) for item in result] == [('b', reply.event_id)]
+        assert waits.get_cursor() == 0
         result = wait_tick.tick_waits(tmp_path, store, waits=waits, producer_id='a')
         assert [(item['wait_id'], item['fulfilled_by']) for item in result] == [('a', event.event_id)]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -579,14 +580,23 @@ def test_concurrent_duplicate_lookup_ignores_replay_window(store, monkeypatch):
             return None
     class RaceConnection:
         missed = False
+        conflict = False
+        winner_lookup = False
         def __getattr__(self, name):
             return getattr(conn, name)
         def execute(self, sql, *args):
             if not self.missed and 'SELECT * FROM events' in sql and 'scoped_idempotency_key' in sql:
                 self.missed = True
                 return Empty()
-            return conn.execute(sql, *args)
-    monkeypatch.setattr(store, '_conn', RaceConnection())
+            if 'SELECT event_id FROM events' in sql and self.conflict:
+                self.winner_lookup = True
+            try:
+                return conn.execute(sql, *args)
+            except sqlite3.IntegrityError:
+                self.conflict = True
+                raise
+    race = RaceConnection()
+    monkeypatch.setattr(store, '_conn', race)
     original = store._authoritative_event_from_row
     calls = []
     def verify(row, **kwargs):
@@ -595,4 +605,5 @@ def test_concurrent_duplicate_lookup_ignores_replay_window(store, monkeypatch):
     monkeypatch.setattr(store, '_authoritative_event_from_row', verify)
     duplicate, repeated = store.publish(**args)
     assert repeated and duplicate.event_id == winner.event_id
+    assert race.missed and race.conflict and race.winner_lookup
     assert calls == [{'enforce_replay_window': False}]

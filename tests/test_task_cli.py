@@ -822,7 +822,8 @@ def test_route_rejects_excessive_interval(tmp_path):
     assert "interval" in result.stderr
 
 
-def test_unstick_reports_expired_source_sla(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reconciled", [False, True])
+def test_unstick_reports_expired_source_sla(tmp_path, monkeypatch, reconciled):
     import time
 
     path = tmp_path / "inbox.db"
@@ -831,7 +832,10 @@ def test_unstick_reports_expired_source_sla(tmp_path, monkeypatch):
         claim = inbox.claim("worker", "owner", lease_ms=60_000)
         assert inbox.quarantine_claim(claim, actor="owner", reason="unknown", unknown_outcome=True)
     monkeypatch.setattr(TaskInbox, "_source_expiry", lambda self, event, recipient: (False, time.time() / 86400 + 2440587.5 - 1))
-    result = _runner().invoke(main, ["task", "--inbox", str(path), "unstick", str(task_id), "--reason", "retry", "--actor", "op"])
+    args = ["task", "--inbox", str(path), "unstick", str(task_id), "--reason", "retry", "--actor", "op"]
+    result = _runner().invoke(main, args + (["--reconciled-unknown-outcome"] if reconciled else []))
     assert result.exit_code != 0
     assert "source SLA has expired" in result.stderr
     assert "--reconciled-unknown-outcome" not in result.stderr
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT status FROM task_inbox WHERE task_id = ?", (task_id,)).fetchone() == ("QUARANTINE",)
