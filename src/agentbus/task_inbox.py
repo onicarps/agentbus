@@ -819,10 +819,12 @@ class TaskInbox(_TaskInspection):
             raise ValueError("recipient, owner, and positive lease are required")
 
         batch_limit = object()
+        scan_cursor = None
 
         def operation() -> Claim | None | object:
+            nonlocal scan_cursor
             cancelled = 0
-            excluded = []
+            scanned = 0
             if self._conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_shadow_mode'"
             ).fetchone():
@@ -836,13 +838,15 @@ class TaskInbox(_TaskInspection):
             # after this read sees already-active work and must not preempt it.
             while True:
                 candidate = self._conn.execute(
-                    "SELECT task_id,event_id,envelope_json,fence,target_runner FROM task_inbox "
+                    "SELECT task_id,event_id,envelope_json,fence,target_runner,available_ms FROM task_inbox "
                     "WHERE recipient=? AND status='READY' AND available_ms<=? "
                     "AND (target_runner IS NULL OR target_runner=?) "
                     "AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id "
                     "AND a.operation='legacy_resume_target' AND json_extract(a.detail_json,'$.runner_id') IS NOT ?) "
-                    "AND task_id NOT IN (SELECT value FROM json_each(?)) "
-                    "ORDER BY available_ms,task_id LIMIT 1", (recipient, now, runner_id, runner_id, json.dumps(excluded)),
+                    "AND (? IS NULL OR (available_ms,task_id) > (?,?)) "
+                    "ORDER BY available_ms,task_id LIMIT 1", (recipient, now, runner_id, runner_id,
+                        scan_cursor[0] if scan_cursor else None,
+                        scan_cursor[0] if scan_cursor else None, scan_cursor[1] if scan_cursor else None),
                 ).fetchone()
                 if candidate is None:
                     return None
@@ -859,7 +863,10 @@ class TaskInbox(_TaskInspection):
                     except (OSError, ValueError, TypeError, OverflowError, UnicodeDecodeError):
                         wait = None
                     if wait is None or wait.producer_id != recipient or (wait.runner_id or recipient) != runner_id:
-                        excluded.append(candidate["task_id"])
+                        scan_cursor = (candidate["available_ms"], candidate["task_id"])
+                        scanned += 1
+                        if scanned >= 64:
+                            return batch_limit
                         continue
                 expired = envelope.get("status") == "TIMEOUT_FAILED" or any(
                     isinstance(envelope.get(key), (int, float))
@@ -1063,8 +1070,8 @@ class TaskInbox(_TaskInspection):
                 "UPDATE task_inbox SET status='CANCELLED' "
                 "WHERE event_id=? AND recipient=? AND status='READY' "
                 "AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id "
-                "AND a.operation='retry_deferred' "
-                "AND json_extract(a.detail_json,'$.checkpointed')=1) RETURNING task_id",
+                "AND (a.operation='checkpoint_owner' OR (a.operation='retry_deferred' "
+                "AND json_extract(a.detail_json,'$.checkpointed')=1))) RETURNING task_id",
                 (event_id, recipient),
             ).fetchone()
             if row is not None:
@@ -1135,8 +1142,9 @@ class TaskInbox(_TaskInspection):
             changed = self._conn.execute(
                 "UPDATE task_inbox SET status='READY', owner=NULL, lease_until_ms=NULL, "
                 "delivered=0, available_ms=?, fence=fence+1, target_runner=COALESCE(?,target_runner) WHERE task_id=? AND status='CLAIMED' "
-                "AND owner=? AND fence=? AND event_id=? AND recipient=?",
-                (now + delay_ms, checkpoint_runner_id, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient),
+                "AND owner=? AND fence=? AND event_id=? AND recipient=? "
+                "AND (? IS NULL OR target_runner IS NULL OR target_runner=?)",
+                (now + delay_ms, checkpoint_runner_id, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, checkpoint_runner_id, checkpoint_runner_id),
             ).rowcount == 1
             if changed:
                 self._audit(claim.task_id, now, claim.owner, "retry_deferred",

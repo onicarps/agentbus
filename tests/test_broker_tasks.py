@@ -373,3 +373,19 @@ def test_complete_eof_is_broker_unavailable(tmp_path, response):
     finally:
         thread.join(timeout=5)
     assert not thread.is_alive()
+
+
+@pytest.mark.parametrize('issued', [None, 'runner-a'])
+def test_broker_checkpoint_requires_issued_runner(tmp_path, issued):
+    from agentbus.task_broker import TaskBroker
+
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        inbox.enqueue(1, 'codex', {})
+        broker = TaskBroker(inbox)
+        session = broker.open_session('codex')
+        claim = broker.claim(session, 'codex', 'worker', runner_id=issued)
+        with pytest.raises(PermissionError):
+            broker.record_checkpoint_owner(session, claim, runner_id='runner-b')
+        with pytest.raises(PermissionError):
+            broker.defer_retry(session, claim, checkpoint_runner_id='runner-b')
+        assert broker.defer_retry(session, claim)

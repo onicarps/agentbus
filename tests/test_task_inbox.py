@@ -1224,3 +1224,44 @@ def test_unknown_outcome_quarantine_requires_explicit_reconciliation(tmp_path):
             "ORDER BY audit_id", (unknown,))]
     assert audits[0]["adapter_outcome"] == "unknown"
     assert audits[1] == {"reason": "effects reconciled", "reconciled_unknown_outcome": True}
+
+
+def test_checkpoint_defer_rejects_conflicting_target(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', runner_id='a', now_ms=100)
+        assert inbox.record_checkpoint_owner(claim, runner_id='a', now_ms=101)
+        assert not inbox.defer_retry(claim, checkpoint_runner_id='b', now_ms=102)
+        assert inbox.task_details(task)['status'] == 'CLAIMED'
+        assert inbox.defer_retry(claim, checkpoint_runner_id='a', now_ms=103)
+
+
+def test_checkpoint_owner_survives_timeout_after_requeue(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        pending = inbox.enqueue(2, 'codex', {})
+        claim = inbox.claim('codex', 'worker', runner_id='a', now_ms=100, lease_ms=10)
+        assert inbox.record_checkpoint_owner(claim, runner_id='a', now_ms=101)
+        assert inbox.requeue_expired(claim, now_ms=111, actor='reaper')
+        inbox.cancel_source_timeout(1, 'codex')
+        inbox.cancel_source_timeout(2, 'codex')
+        assert inbox.task_details(pending)['status'] == 'CANCELLED'
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (True, None))
+        assert inbox.claim('codex', 'worker', runner_id='a', now_ms=112).task_id == task
+
+
+def test_legacy_scan_releases_write_lock_between_pages(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        for event in range(1, 131):
+            inbox.enqueue(event, 'codex', {'payload': {'resume': {'wait_id': 'missing'}}})
+        eligible = inbox.enqueue(131, 'codex', {})
+        writes = 0
+        original = inbox._write
+        def counted(operation):
+            nonlocal writes
+            writes += 1
+            return original(operation)
+        monkeypatch.setattr(inbox, '_write', counted)
+        claim = inbox.claim('codex', 'worker', runner_id='codex')
+        assert claim.task_id == eligible
+        assert writes >= 4

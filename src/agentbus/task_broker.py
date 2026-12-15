@@ -133,6 +133,8 @@ class TaskBroker:
 
     def defer_retry(self, session: str, capability: BrokerClaim, *, checkpoint_runner_id: str | None = None) -> bool:
         claim = self._authorize(session, capability)
+        if checkpoint_runner_id is not None and checkpoint_runner_id != self._claim_runners.get(capability.claim_token):
+            raise PermissionError("checkpoint runner does not match claim")
         result = self._inbox.defer_retry(claim, checkpoint_runner_id=checkpoint_runner_id,
                                          runner_id=self._claim_runners.get(capability.claim_token))
         self._remove_claim(capability.claim_token)
@@ -141,6 +143,8 @@ class TaskBroker:
     def record_checkpoint_owner(self, session: str, capability: BrokerClaim, *, runner_id: str) -> bool:
         # The claim stays held: the runner still has to complete or defer it.
         claim = self._authorize(session, capability)
+        if not runner_id or runner_id != self._claim_runners.get(capability.claim_token):
+            raise PermissionError("checkpoint runner does not match claim")
         return self._inbox.record_checkpoint_owner(claim, runner_id=runner_id)
 
     def complete(self, session: str, capability: BrokerClaim) -> bool:
