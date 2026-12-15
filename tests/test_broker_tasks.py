@@ -669,9 +669,10 @@ def test_broker_tick_waits_scopes_pending_and_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr(wait_tick, '_publish_wait_timeout_dead_letter', publish_dead_letter)
     try:
         result = app.handle(_peer(username), 'tick_waits', {})
-        assert set(seen) == {'codex-pending', 'codex-fulfilling'}
+        expected = ['codex-fulfilling', 'codex-pending']
+        assert sorted(seen) == expected
         assert dead_letters == ['codex-pending']
-        assert {row['wait_id'] for row in result} == set(seen)
+        assert sorted(row['wait_id'] for row in result) == expected
         assert waits.load('agy-pending').status == 'pending'
         assert waits.load('agy-fulfilling').status == 'fulfilling'
     finally:
@@ -881,4 +882,30 @@ def test_policy_import_holds_binding_lock(tmp_path, monkeypatch):
             assert acquired.is_set()
     finally:
         release.set()
+        app.close()
+
+
+def test_get_event_replay_bypass_requires_recipient_delivery(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    flags = []
+    def verify(event_id, *, enforce_replay_window):
+        flags.append((event_id, enforce_replay_window))
+        return None, SimpleNamespace(verified=False, reason='test')
+    monkeypatch.setattr(app.store, 'get_verified_event', verify)
+    try:
+        app.handle(_peer(username), 'get_event', {'event_id': 1, 'enforce_replay_window': False})
+        app.inbox.enqueue(1, 'agy', {})
+        app.handle(_peer(username), 'get_event', {'event_id': 1, 'enforce_replay_window': False})
+        app.inbox.enqueue(1, 'codex', {})
+        app.handle(_peer(username), 'get_event', {'event_id': 1, 'enforce_replay_window': False})
+        app.handle(_peer(username), 'get_event', {'event_id': 1})
+        app.inbox._conn.execute('CREATE TABLE task_restore_completions(event_id INTEGER, recipient TEXT)')
+        app.inbox._conn.execute("INSERT INTO task_restore_completions VALUES (2, 'codex')")
+        app.inbox._has_restore_completions = True
+        app.handle(_peer(username), 'get_event', {'event_id': 2, 'enforce_replay_window': False})
+        assert flags == [(1, True), (1, True), (1, False), (1, True), (2, False)]
+    finally:
         app.close()

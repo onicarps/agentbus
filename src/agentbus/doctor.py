@@ -160,6 +160,11 @@ def check_sqlite_runtime(workspace: Path | None = None) -> DiagnosticCheck:
                             "events_journal": journal, "requested_journal": mode})
 
 
+def _require_regular_runner_config(path: Path) -> None:
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f"invalid runner configuration path: {path}")
+
+
 def _broker_only_source(workspace: Path) -> bool:
     """Return true only when all configured task inbox runners use a broker."""
     from agentbus.runner.config import load_runner_config
@@ -167,6 +172,7 @@ def _broker_only_source(workspace: Path) -> bool:
     found = False
     try:
         for path in (workspace / ".agentbus").glob("runner.*.yaml"):
+            _require_regular_runner_config(path)
             raw = yaml.safe_load(path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or not isinstance(raw.get("intake"), dict):
                 continue
@@ -685,8 +691,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
         from agentbus.runner.config import load_runner_config
 
         for config_path in (workspace / ".agentbus").glob("runner.*.yaml"):
-            if not stat.S_ISREG(config_path.stat().st_mode):
-                raise ValueError(f"invalid runner configuration path: {config_path}")
+            _require_regular_runner_config(config_path)
             raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or not isinstance(raw.get("intake"), dict) or str(raw["intake"].get("mode", "")).strip() != "task_inbox":
                 continue

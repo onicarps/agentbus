@@ -207,8 +207,24 @@ class BrokerApplication:
             enforce = body.get("enforce_replay_window", True)
             if type(enforce) is not bool:
                 raise BrokerProtocolError("invalid_broker_operation_fields")
+            event_id = int(body["event_id"])
+            if not enforce:
+                with self._lock:
+                    if self._closed:
+                        raise BrokerProtocolError("broker_shutdown")
+                    delivered = self.inbox is not None and (
+                        self.inbox._conn.execute(
+                            "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=? LIMIT 1",
+                            (event_id, producer),
+                        ).fetchone()
+                        or (self.inbox._has_restore_completions and self.inbox._conn.execute(
+                            "SELECT 1 FROM task_restore_completions WHERE event_id=? AND recipient=? LIMIT 1",
+                            (event_id, producer),
+                        ).fetchone())
+                    )
+                    enforce = not bool(delivered)
             event, verification = self.store.get_verified_event(
-                int(body["event_id"]), enforce_replay_window=enforce
+                event_id, enforce_replay_window=enforce
             )
             return {
                 "event": event.to_dict() if event is not None else None,

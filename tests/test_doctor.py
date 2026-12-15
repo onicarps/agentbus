@@ -544,3 +544,14 @@ def test_capture_missing_outbox_state(tmp_path):
     result = check_task_inbox(workspace)
     assert result.status == "FAIL"
     assert "outbox schema" in result.message
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO requires POSIX")
+def test_runner_fifo_is_rejected_before_read(tmp_path):
+    from agentbus.doctor import _broker_only_source
+
+    directory = tmp_path / ".agentbus"
+    directory.mkdir()
+    os.mkfifo(directory / "runner.blocked.yaml")
+    assert not _broker_only_source(tmp_path)
+    assert check_task_inbox(tmp_path).status == "FAIL"

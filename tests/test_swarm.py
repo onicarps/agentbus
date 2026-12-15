@@ -422,6 +422,7 @@ def test_command_matches_only_executable_and_supported_wrappers():
     assert _command_matches(['/venv/bin/python', '/venv/bin/agentbus', *expected[1:]], expected)
     assert _command_matches(['python', '-u', '-B', '-W', 'ignore', '-X', 'dev', '/venv/bin/agentbus', *expected[1:]], expected)
     assert _command_matches(['python', '-uB', '/venv/bin/agentbus', *expected[1:]], expected)
+    assert _command_matches(['python', '--', '/venv/bin/agentbus', *expected[1:]], expected, strict=True)
     assert _command_matches(['python', '-d', '/venv/bin/agentbus', *expected[1:]], expected)
     assert _command_matches(['python', '-d', '/venv/bin/agentbus', *expected[1:]], expected, strict=True)
     for flag in ('-b', '-bb'):
@@ -538,3 +539,17 @@ def test_discovery_python_debug_flag_without_service_marker(tmp_path, monkeypatc
     monkeypatch.setattr(swarm, "_proc_environment", lambda candidate: {"AGENTBUS_WORKSPACE": str(tmp_path.resolve())} if candidate == pid else {})
     monkeypatch.setattr(swarm, "_proc_command", lambda candidate: ["python", "-d", "/venv/bin/agentbus", "run", "--config", "runner.yaml"])
     assert swarm.discover_processes(tmp_path, config)["runner"]["pid"] == pid
+
+
+def test_discovery_shebang_without_service_marker(tmp_path, monkeypatch):
+    import os
+    import agentbus.swarm as swarm
+
+    if swarm._IS_WINDOWS or not Path("/proc").is_dir():
+        pytest.skip("process discovery requires procfs")
+    _write_swarm(tmp_path, {"watcher": "/opt/bin/watch-service --once"})
+    config = load_swarm_config(tmp_path)
+    pid = os.getpid()
+    monkeypatch.setattr(swarm, "_proc_environment", lambda candidate: {"AGENTBUS_WORKSPACE": str(tmp_path.resolve())} if candidate == pid else {})
+    monkeypatch.setattr(swarm, "_proc_command", lambda candidate: ["/bin/sh", "/opt/bin/watch-service", "--once"])
+    assert swarm.discover_processes(tmp_path, config)["watcher"]["pid"] == pid

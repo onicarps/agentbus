@@ -395,6 +395,9 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
             index = 1
             while index < len(argv):
                 flag = argv[index]
+                if flag == "--":
+                    index += 1
+                    break
                 if re.fullmatch(r"-[diuBbEOsSIqvPR]+", flag):
                     index += 1
                 elif flag in {"-W", "-X"} and index + 1 < len(argv):
@@ -423,6 +426,10 @@ def _service_match_score(
         return 100
     expected = _parse_command(spec.command)
     if _command_matches(actual, expected):
+        return 90
+    # A kernel shebang inserts its interpreter before the configured script.
+    if (len(actual) > 1 and expected and actual[1] == expected[0]
+            and actual[2:] == expected[1:]):
         return 90
     # Older launchers did not set AGENTBUS_SWARM_SERVICE and the Go worker
     # replaces `agentbus worker up` in argv.  Its workspace-scoped config path
