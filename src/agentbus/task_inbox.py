@@ -987,13 +987,13 @@ class TaskInbox(_TaskInspection):
                                 return (batch_limit, local_cursor)
                             continue
                     if wait_loaded and now_ms is None:
+                        source_expired, source_deadline = self._source_expiry(candidate["event_id"], recipient)
                         now = self._check_clock(int(time.time() * 1000))
                         expired = any(
                             isinstance(envelope.get(key), (int, float))
                             and not isinstance(envelope[key], bool) and envelope[key] <= now
                             for key in ("sla_deadline_ms", "expires_at_ms")
                         )
-                        source_expired, source_deadline = self._source_expiry(candidate["event_id"], recipient)
                         deadline_elapsed = source_deadline is not None and source_deadline <= now / 86_400_000 + 2_440_587.5
                         if deadline_elapsed and reconcile_sla and runner_id and candidate["pending_sla_reconcile"]:
                             deadline_elapsed = False
@@ -1083,6 +1083,8 @@ class TaskInbox(_TaskInspection):
                         )
                     raise
                 now = int(time.time() * 1000) if now_ms is None else now_ms
+                if row is not None and row[0] in ("QUARANTINE", "POISON_QUARANTINE"):
+                    return None
                 if (row is None or tuple(row[:3]) != ("CLAIMED", claim.owner, claim.fence)
                         or row[3] > max(now, row[4])):
                     return replace(claim, lease_until_ms=lease)

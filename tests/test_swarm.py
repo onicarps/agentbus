@@ -426,6 +426,8 @@ def test_command_matches_only_executable_and_supported_wrappers():
         assert _command_matches(['python', flag, '-m', 'agentbus', *expected[1:]], expected)
     assert not _command_matches(['python', '-bz', '-m', 'agentbus', *expected[1:]], expected)
     assert not _command_matches(['python', '-uBZ', '/venv/bin/agentbus', *expected[1:]], expected)
+    assert _command_matches(['python', '-R', '-m', 'agentbus', *expected[1:]], expected, strict=True)
+    assert _command_matches(['python', '-R', '-m', 'agentbus', *expected[1:]], expected)
     assert _command_matches(['python', '-OO', '-Xdev', '-m', 'agentbus', *expected[1:]], expected)
     assert not _command_matches(['python', '-u', 'echo', *expected], expected)
     assert not _command_matches(['npm', 'run', *expected], expected)

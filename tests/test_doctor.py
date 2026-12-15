@@ -454,3 +454,14 @@ def test_inbox_readiness_handles_denied_stat(tmp_path, monkeypatch):
         'runner_id: direct\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: task_inbox\n'
     )
     assert check_task_inbox(workspace).status == 'FAIL'
+
+
+def test_inbox_readiness_detects_trigger_without_capture_tables(tmp_path: Path) -> None:
+    import sqlite3
+
+    workspace = initialized_workspace(tmp_path)
+    with sqlite3.connect(workspace / '.agentbus' / 'events.db') as conn:
+        conn.execute('CREATE TRIGGER inbox_capture_insert AFTER INSERT ON events BEGIN SELECT 1; END')
+    result = check_task_inbox(workspace)
+    assert result.status == 'FAIL'
+    assert 'incomplete' in result.message

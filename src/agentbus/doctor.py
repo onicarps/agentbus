@@ -694,7 +694,9 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 capture_tables = {"inbox_capture_meta", "inbox_capture_routes", "inbox_outbox",
                                   "inbox_outbox_destinations", "inbox_outbox_adoption",
                                   "inbox_outbox_timeout_delivered"}
-                present = {name for kind, name in objects if kind == "table"} & capture_tables
+                capture_triggers = {"inbox_capture_insert", "inbox_capture_approval", "inbox_capture_retain"}
+                present = ({("table", name) for name in capture_tables}
+                           | {("trigger", name) for name in capture_triggers}) & objects
                 if present:
                     details["capture"] = True
                     required = {("table", name) for name in capture_tables} | {

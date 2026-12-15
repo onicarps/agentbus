@@ -1531,3 +1531,42 @@ def test_new_inbox_horizon_read_respects_restore_lock(tmp_path, monkeypatch, sou
     finally:
         if source_open:
             store.close()
+
+
+def test_legacy_resume_source_deadline_crosses_during_read(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_store import WaitStore
+    import agentbus.task_inbox as inbox_module
+
+    current = [time.time()]
+    deadline = (current[0] + 1) / 86400 + 2440587.5
+    monkeypatch.setattr(WaitStore, 'load', lambda *_: SimpleNamespace(
+        producer_id='codex', runner_id='runner', intake_hint=None))
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        task = inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'w'}}})
+        monkeypatch.setattr(inbox, '_check_clock', lambda now: now)
+        monkeypatch.setattr(inbox_module.time, 'time', lambda: current[0])
+        calls = [0]
+        def expiry(*_):
+            calls[0] += 1
+            if calls[0] == 2:
+                current[0] += 2
+            return False, deadline
+        monkeypatch.setattr(inbox, '_source_expiry', expiry)
+        assert inbox.claim('codex', 'worker', runner_id='runner') is None
+        assert inbox.task_details(task)['status'] == 'CANCELLED'
+
+
+@pytest.mark.parametrize('status', ['QUARANTINE', 'POISON_QUARANTINE', 'READY'])
+def test_delivery_reread_withholds_quarantine_preserves_requeue(tmp_path, monkeypatch, status):
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, _deliver=False)
+        original = inbox._write
+        def write_then_change(operation):
+            result = original(operation)
+            inbox._conn.execute('UPDATE task_inbox SET status=?,owner=NULL,lease_until_ms=NULL WHERE task_id=?', (status, claim.task_id))
+            return result
+        monkeypatch.setattr(inbox, '_write', write_then_change)
+        delivered = inbox._deliver_claim(claim, now_ms=101)
+        assert (delivered is not None) == (status == 'READY')
