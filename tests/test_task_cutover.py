@@ -416,4 +416,8 @@ def test_cutover_default_wake_uses_owning_runner_ledger(tmp_path):
     assert installed.exit_code == 0, installed.output
     with TaskInbox(state / 'task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox._conn.execute('SELECT done_max FROM task_cutovers').fetchone()[0] == 42
-    assert _runner().invoke(main, [*args, "--wake-file", str(wake)]).exit_code != 0
+    explicit = _runner().invoke(main, [*args, "--wake-file", str(wake)])
+    assert explicit.exit_code != 0
+    assert "undrained wake event 42" in explicit.stderr
+    explicit_done = _runner().invoke(main, [*args, "--wake-file", str(wake), "--done-file", str(state / "other.done")])
+    assert explicit_done.exit_code == 0, explicit_done.output

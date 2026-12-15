@@ -785,7 +785,7 @@ def test_capture_status_reads_one_snapshot(tmp_path, monkeypatch):
             return 0
 
         def trace(sql):
-            if "SELECT" in sql.upper() and "inbox_outbox" in sql.lower() and not mutated:
+            if "FROM events WHERE event_id=1" in sql and not mutated:
                 conn.set_progress_handler(commit_during_read, 1)
         conn.set_trace_callback(trace)
         return conn
@@ -795,10 +795,7 @@ def test_capture_status_reads_one_snapshot(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert mutated == [True]
     status = json.loads(result.output)
-    assert (status["pinned_event_id"], status["backlog_by_recipient"]) in (
-        (1, {"codex": 1}),
-        (2, {"agy": 1}),
-    )
+    assert (status["pinned_event_id"], status["backlog_by_recipient"]) == (1, {"codex": 1})
     with sqlite3.connect(db_path) as writer:
         assert writer.execute("SELECT event_id, recipient FROM inbox_outbox WHERE state='PENDING'").fetchall() == [(2, "agy")]
 
@@ -829,7 +826,7 @@ def test_unstick_reports_expired_source_sla(tmp_path, monkeypatch, reconciled):
         assert db.execute("SELECT status FROM task_inbox WHERE task_id = ?", (task_id,)).fetchone() == ("QUARANTINE",)
 
 
-@pytest.mark.parametrize('selected', ['one', 'external'])
+@pytest.mark.parametrize('selected', ['one', 'two', 'external'])
 def test_unstick_pins_preserved_checkpoint_across_runs_dirs(tmp_path, selected):
     from dataclasses import asdict
     from agentbus.runner.loop import _wake_digest
@@ -862,7 +859,7 @@ def test_unstick_pins_preserved_checkpoint_across_runs_dirs(tmp_path, selected):
     assert result.exit_code == 0, result.output
     with TaskInbox(path, workspace=tmp_path) as inbox:
         assert inbox.task_details(task_id)['target_runner'] == selected
-        assert inbox.claim('worker', 'other', runner_id='two') is None
+        assert inbox.claim('worker', 'other', runner_id='two' if selected == 'one' else 'one') is None
         assert inbox.claim('worker', 'holder', runner_id=selected).task_id == task_id
         audit = inbox._conn.execute("SELECT detail_json FROM task_audit WHERE operation='redrive'").fetchone()
         assert json.loads(audit[0])['target_runner'] == selected

@@ -2978,8 +2978,10 @@ def test_destination_pending_pages_skip_foreign_backlog_with_paused_timeout(tmp_
             "INSERT INTO inbox_outbox_timeout_pending VALUES('codex',?)",
             ((i,) for i in range(1, 2002)),
         )
-        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(2001,'codex',?)", (target,))
-        conn.execute("INSERT INTO inbox_outbox_backpressure VALUES(1,'codex','BACKPRESSURE_PAUSED')")
+        conn.execute("DELETE FROM inbox_outbox_timeout_pending WHERE event_id=2001")
+        conn.execute("INSERT INTO inbox_outbox_timeout_pending VALUES('codex',2003)")
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(2003,'codex',?)", (target,))
+        conn.execute("INSERT INTO inbox_outbox_backpressure VALUES(2001,'codex','BACKPRESSURE_PAUSED')")
         conn.commit()
         steps = [0]
         def progress():
@@ -2990,13 +2992,15 @@ def test_destination_pending_pages_skip_foreign_backlog_with_paused_timeout(tmp_
             page = _pending_page(conn, '', 2, target)
         finally:
             conn.set_progress_handler(None, 0)
-        assert [row[0] for row in page] == [2001, 2002]
+        assert [row[0] for row in page] == [2003, 2001]
         assert page[0][4:] == (1, True)
+        assert page[1][4:] == (0, True)
+        assert [(row[0], row[5]) for row in _pending_page(conn, "", 3, target)] == [(2003, True), (2001, True), (2002, True)]
         assert steps[0] < 20000
-        conn.execute("DELETE FROM inbox_outbox_timeout_pending WHERE event_id=2001")
-        assert conn.execute("SELECT is_timeout FROM inbox_outbox_bound_pending WHERE event_id=2001").fetchone()[0] == 0
-        conn.execute("DELETE FROM inbox_outbox_destinations WHERE event_id=2001")
-        assert conn.execute("SELECT is_timeout FROM inbox_outbox_unbound_pending WHERE event_id=2001").fetchone()[0] == 0
+        conn.execute("DELETE FROM inbox_outbox_timeout_pending WHERE event_id=2003")
+        assert conn.execute("SELECT is_timeout FROM inbox_outbox_bound_pending WHERE event_id=2003").fetchone()[0] == 0
+        conn.execute("DELETE FROM inbox_outbox_destinations WHERE event_id=2003")
+        assert conn.execute("SELECT is_timeout FROM inbox_outbox_unbound_pending WHERE event_id=2003").fetchone()[0] == 0
 
 
 def test_bound_delivery_index_installed_for_existing_triggers(tmp_path):
@@ -3097,11 +3101,16 @@ def test_quarantine_retry_cleanup_rolls_back_together(tmp_path):
             INSERT INTO inbox_outbox_wait_retries VALUES (1, 'codex', 3);
             CREATE TRIGGER stop_retry_delete BEFORE DELETE ON inbox_outbox_wait_retries BEGIN SELECT RAISE(ABORT, 'stop'); END;
         """)
-        with pytest.raises(sqlite3.IntegrityError):
+        with pytest.raises(sqlite3.IntegrityError, match="stop"):
             task_outbox._quarantine_delivery(conn, 1, 'codex', '{}', '{}', 'digest', 'missing')
         assert conn.execute('SELECT state FROM inbox_outbox').fetchone()[0] == 'PENDING'
         assert conn.execute('SELECT attempts FROM inbox_outbox_wait_retries').fetchone()[0] == 3
         assert conn.execute('SELECT COUNT(*) FROM inbox_outbox_quarantine').fetchone()[0] == 0
+        conn.execute('DROP TRIGGER stop_retry_delete')
+        assert task_outbox._quarantine_delivery(conn, 1, 'codex', '{}', '{}', 'digest', 'missing')
+        assert conn.execute('SELECT state FROM inbox_outbox').fetchone()[0] == 'QUARANTINED_DETACHED'
+        assert conn.execute('SELECT COUNT(*) FROM inbox_outbox_wait_retries').fetchone()[0] == 0
+        assert conn.execute('SELECT resolution FROM inbox_outbox_quarantine').fetchone()[0] == 'OPEN'
     finally:
         conn.close()
 
