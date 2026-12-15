@@ -401,6 +401,23 @@ class TaskInbox(_TaskInspection):
                     raise ValueError(
                         "unversioned inbox database; explicit migration is required"
                     )
+                if self.workspace is not None:
+                    events = self.workspace / ".agentbus" / "events.db"
+                    if events.is_file():
+                        from agentbus.task_backup import _prune_horizon, _validate_live_database_paths
+
+                        _validate_live_database_paths(events)
+                        horizon = _prune_horizon(events)
+                        if horizon != (0, 0, 0):
+                            self._conn.execute(
+                                "CREATE TABLE task_prune_horizon ("
+                                "singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+                                "max_event_id INTEGER NOT NULL, cutoff_ms INTEGER NOT NULL, "
+                                "prune_generation INTEGER NOT NULL DEFAULT 0)"
+                            )
+                            self._conn.execute(
+                                "INSERT INTO task_prune_horizon VALUES (1, ?, ?, ?)", horizon
+                            )
                 self._conn.execute("""CREATE TABLE task_inbox (
                 task_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_id INTEGER NOT NULL CHECK(event_id > 0),

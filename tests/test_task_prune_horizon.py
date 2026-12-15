@@ -587,3 +587,45 @@ def test_prune_checks_both_sqlite_modes_before_selection(tmp_path, monkeypatch, 
         backup.prune_terminal_tasks(tmp_path, inbox, 10, dry_run=True)
     assert calls == ([events] if unsafe_target == "events" else [events, inbox])
     assert not (tmp_path / ".agentbus" / "restore_journal.json").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
+def test_replacement_inbox_backup_respects_creation_horizon(tmp_path):
+    from agentbus import task_backup as backup
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.store import EventStore
+    from agentbus.task_inbox import TaskInbox
+    from agentbus.task_outbox import install_capture, route_pending
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, "agentbus", capabilities=("message",), topics=("okf/handoff",))
+    ensure_workspace_id(tmp_path)
+    state = tmp_path / ".agentbus"
+    events, original, replacement = state / "events.db", state / "inbox-a.db", state / "inbox-b.db"
+    with closing(EventStore(tmp_path, auto_prune=False)) as store, TaskInbox(original, workspace=tmp_path) as ti:
+        install_capture(store._conn, [("codex", "agentbus")])
+        store.publish(topic="okf/handoff", producer_id="agentbus", schema_version="1.0",
+                      payload={"from": "agentbus", "to": "codex", "summary": "task"},
+                      skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, original, workspace=tmp_path) == 1
+        claim = ti.claim("codex", "runner-1", runner_id="runner-1")
+        assert claim is not None and ti.complete(claim)
+        ti._conn.execute("UPDATE task_audit SET at_ms=10 WHERE task_id=?", (claim.task_id,))
+    stale = state / "stale.db"
+    with TaskInbox(stale, workspace=tmp_path):
+        pass
+    old = backup.backup_paired_databases(events, original, tmp_path / "old")
+    assert backup.prune_terminal_tasks(tmp_path, original, 20)["tasks"] == 1
+    horizon = _prune_horizon(events)
+    assert horizon != (0, 0, 0)
+    with TaskInbox(replacement, workspace=tmp_path):
+        assert _prune_horizon(replacement) == horizon
+    stale_snapshot = backup.backup_paired_databases(events, stale, tmp_path / "stale")
+    with pytest.raises(ValueError, match="snapshot predates task prune horizon"):
+        backup.restore_paired_databases(tmp_path, stale, stale_snapshot, actor="op", reason="stale inbox")
+    fresh = backup.backup_paired_databases(events, replacement, tmp_path / "fresh")
+    with pytest.raises(ValueError, match="snapshot predates task prune horizon"):
+        backup.restore_paired_databases(tmp_path, original, old, actor="op", reason="old snapshot")
+    backup.restore_paired_databases(tmp_path, replacement, fresh, actor="op", reason="fresh snapshot")
+    assert _prune_horizon(replacement) == horizon
