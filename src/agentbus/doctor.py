@@ -671,6 +671,9 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
             configured = joined.parent.resolve() / joined.name
             if not configured.is_relative_to(workspace.resolve()):
                 raise ValueError("configured inbox must be inside workspace")
+            if not cfg.intake.broker_socket:
+                from agentbus.restore_lock import require_inbox_workspace
+                require_inbox_workspace(configured, workspace)
             inboxes.add(configured)
         if not inboxes or inbox.exists() or inbox.is_symlink():
             inboxes.add(inbox)

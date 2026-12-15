@@ -237,7 +237,11 @@ def test_inbox_exclusivity_skips_database_without_legacy(tmp_path: Path):
     ab = tmp_path / ".agentbus"
     ab.mkdir()
     (ab / "events.db").write_text("not a database")
-    _write_swarm(tmp_path, {"web": "npm run dev"})
+    (ab / "new.yaml").write_text(yaml.safe_dump({
+        "runner_id": "new", "producer_id": "codex", "accept_to": ["codex"],
+        "intake": {"mode": "task_inbox"},
+    }))
+    _write_swarm(tmp_path, {"new": "agentbus run --config .agentbus/new.yaml"})
     load_swarm_config(tmp_path)
 
 
@@ -317,4 +321,34 @@ def test_worker_default_config_uses_workspace_root_when_cwd_set(tmp_path: Path):
         "old": {"command": "agentbus worker up", "cwd": "subdir"},
     })
     with pytest.raises(ValueError, match="overlap.*codex"):
+        load_swarm_config(tmp_path)
+
+
+@pytest.mark.parametrize("subscription,overlap", [
+    ({"topic": "okf/handoff"}, True),
+    ({"topic": "okf/handoff", "to": []}, True),
+    ({"to": ["codex"]}, True),
+    ({"to": ["other"]}, False),
+    ({"to": ["*"]}, False),
+    ({"topic": "other", "to": []}, False),
+])
+def test_worker_subscription_wildcard_exclusivity(tmp_path: Path, subscription, overlap):
+    ab = tmp_path / ".agentbus"
+    ab.mkdir()
+    (ab / "new.yaml").write_text(yaml.safe_dump({
+        "runner_id": "new", "producer_id": "codex", "accept_to": ["codex"],
+        "intake": {"mode": "task_inbox"},
+    }))
+    (ab / "worker.yaml").write_text(yaml.safe_dump({"subscribe": [subscription]}))
+    _write_swarm(tmp_path, {"new": "agentbus run --config .agentbus/new.yaml", "old": "agentbus worker once"})
+    if overlap:
+        with pytest.raises(ValueError, match="overlap.*codex"):
+            load_swarm_config(tmp_path)
+    else:
+        load_swarm_config(tmp_path)
+
+
+def test_consuming_worker_missing_config_reports_value_error(tmp_path: Path):
+    _write_swarm(tmp_path, {"old": "agentbus worker once"})
+    with pytest.raises(ValueError, match="worker config does not exist"):
         load_swarm_config(tmp_path)

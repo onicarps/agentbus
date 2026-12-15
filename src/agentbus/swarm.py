@@ -121,6 +121,7 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
 
     inbox: set[str] = set()
     legacy: set[str] = set()
+    wildcard = False
     for service in config.services.values():
         if not service.enabled:
             continue
@@ -151,14 +152,23 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
             else:
                 legacy.update(runner.accept_to)
         else:
-            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            try:
+                raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            except FileNotFoundError as exc:
+                raise ValueError(f"worker config does not exist: {path}") from exc
             if not isinstance(raw, dict) or not isinstance(raw.get("subscribe"), list):
                 raise ValueError(f"invalid worker config: {path}")
             for subscription in raw["subscribe"]:
                 if not isinstance(subscription, dict) or not isinstance(subscription.get("to", []), list):
                     raise ValueError(f"invalid worker subscription: {path}")
-                legacy.update(subscription.get("to", []))
-    if not legacy:
+                if subscription.get("topic", "") not in ("", "okf/handoff"):
+                    continue
+                recipients = subscription.get("to", [])
+                if not recipients:
+                    wildcard = True
+                else:
+                    legacy.update(value.strip().lower() for value in recipients if isinstance(value, str) and value.strip().lower() not in {"", "*", "all"})
+    if not legacy and not wildcard:
         return
     db = workspace / ".agentbus" / "events.db"
     if db.exists():
@@ -167,7 +177,8 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
                 inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_capture_routes"))
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'").fetchone():
                 inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_outbox"))
-    conflict = inbox & legacy
+    normalized_legacy = {recipient.strip().lower() for recipient in legacy}
+    conflict = {recipient for recipient in inbox if wildcard or recipient.strip().lower() in normalized_legacy}
     if conflict:
         raise ValueError("inbox and legacy services overlap for recipient(s): " + ", ".join(sorted(conflict)))
 

@@ -261,3 +261,15 @@ def test_inbox_readiness_rejects_missing_columns(tmp_path: Path) -> None:
     result = check_task_inbox(workspace)
     assert result.status == 'FAIL'
     assert 'required columns' in result.message
+
+
+def test_inbox_readiness_rejects_nested_workspace(tmp_path: Path) -> None:
+    workspace = initialized_workspace(tmp_path)
+    (workspace / "nested" / ".agentbus").mkdir(parents=True)
+    (workspace / ".agentbus" / "runner.nested.yaml").write_text(
+        "runner_id: r\nproducer_id: codex\naccept_to: [codex]\n"
+        "intake: {mode: task_inbox, inbox_path: nested/.agentbus/inbox.db}\n"
+    )
+    result = check_task_inbox(workspace)
+    assert result.status == "FAIL"
+    assert "workspace" in result.message

@@ -67,7 +67,7 @@ def test_cli_route_requires_installed_capture(tmp_path):
         result = _runner().invoke(main, ["task", "--workspace", str(tmp_path),
                                          "--inbox", str(path), "route", "--once"])
     assert result.exit_code != 0
-    assert "inbox capture is not installed" in result.output
+    assert "inbox capture is not installed" in result.stderr
 
 
 def test_cli_capture_install_and_status(tmp_path):
