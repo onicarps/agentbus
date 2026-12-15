@@ -1322,9 +1322,12 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
             if event_id not in ledger:
                 raise ValueError(f"undrained wake event {event_id}")
 
-        wake_sources = [(wake, done)]
-        wake_sources.extend((_wake_file_path(workspace, cfg), read_done(_done_path(workspace, cfg)))
-                            for cfg in wake_runners)
+        wake_sources = [(_wake_file_path(workspace, cfg), read_done(_done_path(workspace, cfg)))
+                        for cfg in wake_runners]
+        if wake_file is not None or done_file is not None or not any(
+            candidate.resolve() == wake.resolve() for candidate, _ in wake_sources
+        ):
+            wake_sources.append((wake, done))
         for wake_path, ledger in wake_sources:
             for lane in (wake_path, Path(str(wake_path) + ".legacy")):
                 if lane.exists() or lane.is_symlink():

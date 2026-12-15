@@ -160,6 +160,27 @@ def check_sqlite_runtime(workspace: Path | None = None) -> DiagnosticCheck:
                             "events_journal": journal, "requested_journal": mode})
 
 
+def _broker_only_source(workspace: Path) -> bool:
+    """Return true only when all configured task inbox runners use a broker."""
+    from agentbus.runner.config import load_runner_config
+
+    found = False
+    try:
+        for path in (workspace / ".agentbus").glob("runner.*.yaml"):
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("intake"), dict):
+                continue
+            if str(raw["intake"].get("mode", "")).strip() != "task_inbox":
+                continue
+            cfg = load_runner_config(path)
+            if not cfg.intake.broker_socket:
+                return False
+            found = True
+    except (OSError, ValueError, TypeError, yaml.YAMLError):
+        return False
+    return found
+
+
 def check_database(workspace: Path) -> DiagnosticCheck:
     db = workspace / ".agentbus" / "events.db"
     if not db.is_file():
@@ -183,6 +204,9 @@ def check_database(workspace: Path) -> DiagnosticCheck:
             configured_busy = 0
         busy = configured_busy if configured_busy > 0 else (10000 if os.name == "nt" else 5000)
     except (OSError, sqlite3.Error) as exc:
+        if (isinstance(exc, (OSError, sqlite3.OperationalError))
+                and not os.access(db, os.R_OK) and _broker_only_source(workspace)):
+            return DiagnosticCheck("database", "WARN", "broker source is unreadable; health was not verified")
         return DiagnosticCheck("database", "FAIL", f"database inspection failed: {exc}")
     required_columns = {
         "event_id", "topic", "producer_id", "timestamp", "schema_version", "payload",
@@ -710,6 +734,9 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                         }
                         if not required <= objects:
                             raise ValueError("capture schema or triggers are incomplete")
+                        columns = {row[1] for row in conn.execute("PRAGMA table_info(inbox_outbox)")}
+                        if not {"event_id", "recipient", "envelope_json", "envelope_digest", "state"} <= columns:
+                            raise ValueError("capture outbox schema is incomplete")
                         versions = conn.execute("SELECT singleton,version FROM inbox_capture_meta").fetchall()
                         if versions != [(1, 2)]:
                             raise ValueError("capture metadata is missing or unsupported")

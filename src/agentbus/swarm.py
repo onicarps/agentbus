@@ -395,7 +395,7 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
             index = 1
             while index < len(argv):
                 flag = argv[index]
-                if re.fullmatch(r"-[iuBbEOsSIqvPR]+", flag):
+                if re.fullmatch(r"-[diuBbEOsSIqvPR]+", flag):
                     index += 1
                 elif flag in {"-W", "-X"} and index + 1 < len(argv):
                     index += 2

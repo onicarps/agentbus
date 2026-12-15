@@ -389,3 +389,19 @@ def test_cutover_dry_run_checks_wal_runtime_without_mutation(tmp_path, monkeypat
     assert source.read_bytes() == before
     with closing(sqlite3.connect(source)) as db:
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_cutover_default_wake_uses_owning_runner_ledger(tmp_path):
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    state = tmp_path / ".agentbus"
+    wake = state / "WAKE.codex.json"
+    wake.write_text(json.dumps({"event_id": 42, "to": "codex"}))
+    (state / "runner.other.yaml").write_text(
+        "runner_id: other\nproducer_id: codex\naccept_to: [codex]\n"
+        "intake:\n  mode: wake_file\n  wake_file: .agentbus/WAKE.codex.json\n  done_path: .agentbus/other.done\n"
+    )
+    (state / "other.done").write_text("42\n")
+    args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--dry-run"]
+    assert _runner().invoke(main, args).exit_code == 0
+    assert _runner().invoke(main, [*args, "--wake-file", str(wake)]).exit_code != 0

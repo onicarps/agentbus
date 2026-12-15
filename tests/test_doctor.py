@@ -512,3 +512,35 @@ def test_task_inbox_unreadable_source(tmp_path, monkeypatch, broker, readable, e
     assert result.status == expected
     if expected == "WARN":
         assert "health was not verified" in result.message
+
+
+@pytest.mark.parametrize("broker,readable,expected", [(True, False, "WARN"), (True, True, "FAIL"), (False, False, "FAIL")])
+def test_database_unreadable_broker_policy(tmp_path, monkeypatch, broker, readable, expected):
+    import agentbus.doctor as doctor
+
+    workspace = initialized_workspace(tmp_path)
+    if broker:
+        (workspace / ".agentbus" / "runner.broker.yaml").write_text(
+            "runner_id: r\nproducer_id: codex\naccept_to: [codex]\n"
+            "intake:\n  mode: task_inbox\n  broker_socket: .agentbus/broker.sock\n"
+        )
+    def denied(path):
+        raise PermissionError("denied")
+    monkeypatch.setattr(doctor, "_read_database_header", denied)
+    monkeypatch.setattr(doctor.os, "access", lambda path, mode: readable)
+    assert doctor.check_database(workspace).status == expected
+
+
+def test_capture_missing_outbox_state(tmp_path):
+    import sqlite3
+    from agentbus.task_outbox import install_capture
+
+    workspace = initialized_workspace(tmp_path)
+    with EventStore(workspace, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")], workspace=workspace)
+    with sqlite3.connect(workspace / ".agentbus" / "events.db") as conn:
+        conn.execute("ALTER TABLE inbox_outbox RENAME TO old_outbox")
+        conn.execute("CREATE TABLE inbox_outbox (event_id INTEGER, recipient TEXT, envelope_json TEXT, envelope_digest TEXT)")
+    result = check_task_inbox(workspace)
+    assert result.status == "FAIL"
+    assert "outbox schema" in result.message

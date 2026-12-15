@@ -219,7 +219,8 @@ def test_inbox_excludes_legacy_runner_and_worker(tmp_path: Path):
             "intake": {"mode": mode},
         }))
     (ab / "worker.yaml").write_text(yaml.safe_dump({"subscribe": [{"to": ["codex"]}]}))
-    for command in ("agentbus run --config .agentbus/old.yaml",
+    for command in ("python -d /venv/bin/agentbus run --config .agentbus/old.yaml",
+                    "agentbus run --config .agentbus/old.yaml",
                     "agentbus worker up --config .agentbus/worker.yaml",
                     "agentbus worker up"):
         _write_swarm(tmp_path, {"new": "agentbus run --config .agentbus/new.yaml", "old": command})
@@ -421,6 +422,8 @@ def test_command_matches_only_executable_and_supported_wrappers():
     assert _command_matches(['/venv/bin/python', '/venv/bin/agentbus', *expected[1:]], expected)
     assert _command_matches(['python', '-u', '-B', '-W', 'ignore', '-X', 'dev', '/venv/bin/agentbus', *expected[1:]], expected)
     assert _command_matches(['python', '-uB', '/venv/bin/agentbus', *expected[1:]], expected)
+    assert _command_matches(['python', '-d', '/venv/bin/agentbus', *expected[1:]], expected)
+    assert _command_matches(['python', '-d', '/venv/bin/agentbus', *expected[1:]], expected, strict=True)
     for flag in ('-b', '-bb'):
         assert _command_matches(['python', flag, '/venv/bin/agentbus', *expected[1:]], expected)
         assert _command_matches(['python', flag, '-m', 'agentbus', *expected[1:]], expected)
@@ -520,3 +523,18 @@ def test_legacy_python_recipient_matching_is_exact(tmp_path, recipient, overlap)
             load_swarm_config(tmp_path)
     else:
         load_swarm_config(tmp_path)
+
+
+def test_discovery_python_debug_flag_without_service_marker(tmp_path, monkeypatch):
+    import os
+    import agentbus.swarm as swarm
+
+    if swarm._IS_WINDOWS or not Path("/proc").is_dir():
+        pytest.skip("process discovery requires procfs")
+    (tmp_path / "runner.yaml").write_text("runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: wake_file\n")
+    _write_swarm(tmp_path, {"runner": "agentbus run --config runner.yaml"})
+    config = load_swarm_config(tmp_path)
+    pid = os.getpid()
+    monkeypatch.setattr(swarm, "_proc_environment", lambda candidate: {"AGENTBUS_WORKSPACE": str(tmp_path.resolve())} if candidate == pid else {})
+    monkeypatch.setattr(swarm, "_proc_command", lambda candidate: ["python", "-d", "/venv/bin/agentbus", "run", "--config", "runner.yaml"])
+    assert swarm.discover_processes(tmp_path, config)["runner"]["pid"] == pid
