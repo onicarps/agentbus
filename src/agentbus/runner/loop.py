@@ -481,7 +481,7 @@ class _LegacyLiveReadError(RuntimeError):
     """A legacy candidate could not be rechecked before execution."""
 
 
-def _sla_expiry_result(store: Any, wake: WakeEnvelope) -> dict[str, Any]:
+def _sla_expiry_result(store: Any, wake: WakeEnvelope) -> dict[str, Any] | None:
     """Report ``sla_expired`` only once the source timeout is durable.
 
     ``expire_sla_breaches`` swallows notice-publication failures and leaves
@@ -497,6 +497,8 @@ def _sla_expiry_result(store: Any, wake: WakeEnvelope) -> dict[str, Any]:
         missing = event is None
     if missing or (event is not None and event.status == "TIMEOUT_FAILED"):
         return {"event_id": wake.event_id, "status": "sla_expired"}
+    if event is not None and event.status == "PUBLISHED" and event.sla_cleared:
+        return None
     return {"event_id": wake.event_id, "status": "sla_pending"}
 
 
@@ -585,7 +587,9 @@ def process_envelope(
         deadline = _parse_iso_utc(str(event.get("sla_deadline") or ""))
         if (deadline is not None and not event.get("sla_cleared")
                 and deadline < datetime.now(timezone.utc)):
-            return _sla_expiry_result(store, wake)
+            sla_result = _sla_expiry_result(store, wake)
+            if sla_result is not None:
+                return sla_result
     skip = should_skip(wake, cfg)
     if skip and completed is None:
         _mark_done(cfg, done_path, wake.event_id)
@@ -623,7 +627,9 @@ def process_envelope(
         deadline = _parse_iso_utc(str(event.get("sla_deadline") or ""))
         if (deadline is not None and not event.get("sla_cleared")
                 and deadline < datetime.now(timezone.utc)):
-            return _sla_expiry_result(store, wake)
+            sla_result = _sla_expiry_result(store, wake)
+            if sla_result is not None:
+                return sla_result
         if lease_lost is not None and lease_lost.is_set():
             raise _LeaseLostError("inbox lease lost before adapter execution")
         turn_started = time.perf_counter()
@@ -674,12 +680,16 @@ def process_envelope(
                 live_deadline = _parse_iso_utc(str(live_event.sla_deadline or ""))
                 if (live_deadline is not None and not live_event.sla_cleared
                         and live_deadline < datetime.now(timezone.utc)):
-                    return _sla_expiry_result(store, wake)
+                    sla_result = _sla_expiry_result(store, wake)
+                    if sla_result is not None:
+                        return sla_result
             else:
                 recheck = _parse_iso_utc(str(_event_headers(wake).get("sla_deadline") or ""))
                 if (recheck is not None and not _event_headers(wake).get("sla_cleared")
                         and recheck < datetime.now(timezone.utc)):
-                    return _sla_expiry_result(store, wake)
+                    sla_result = _sla_expiry_result(store, wake)
+                    if sla_result is not None:
+                        return sla_result
             # The live read can stall past the lease; ownership must hold at
             # the last point before the adapter can produce effects.
             if lease_check is not None:
@@ -687,7 +697,9 @@ def process_envelope(
             deadline = live_deadline if live_event is not None else recheck
             cleared = live_event.sla_cleared if live_event is not None else _event_headers(wake).get("sla_cleared")
             if deadline is not None and not cleared and deadline < datetime.now(timezone.utc):
-                return _sla_expiry_result(store, wake)
+                sla_result = _sla_expiry_result(store, wake)
+                if sla_result is not None:
+                    return sla_result
             if lease_lost is not None and lease_lost.is_set():
                 raise _LeaseLostError("inbox lease lost before adapter execution")
             phase["adapter_started"] = True

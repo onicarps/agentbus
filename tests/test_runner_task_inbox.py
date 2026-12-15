@@ -1605,3 +1605,31 @@ def test_sla_expires_during_final_lease_renewal(tmp_path, monkeypatch):
         assert store.get_event(event_id).status == 'TIMEOUT_FAILED'
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'DONE'
+
+
+def test_sla_cleared_after_live_read_continues_task(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    original = EventStore.get_verified_event
+    reads = 0
+
+    def read_then_clear(self, event_id_arg, *args, **kwargs):
+        nonlocal reads
+        result = original(self, event_id_arg, *args, **kwargs)
+        if event_id_arg == event_id:
+            reads += 1
+            if reads == 2:
+                event, _ = result
+                event.sla_deadline = '2000-01-01T00:00:00Z'
+                event.sla_cleared = False
+                with EventStore(tmp_path, auto_prune=False) as other:
+                    other._conn.execute('UPDATE events SET sla_cleared=1 WHERE event_id=?', (event_id,))
+                    other._conn.commit()
+        return result
+
+    monkeypatch.setattr(EventStore, 'get_verified_event', read_then_clear)
+    result = run_once(tmp_path, config(tmp_path))
+    assert result[0]['status'] == 'processed'
+    assert started == [event_id]
+    assert reads >= 3
