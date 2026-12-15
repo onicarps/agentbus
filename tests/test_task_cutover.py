@@ -58,6 +58,8 @@ def test_cutover_accepts_valid_explicit_inbox(tmp_path, dry_run):
     with TaskInbox(inbox, workspace=tmp_path):
         pass
     before = inbox.read_bytes()
+    with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as db:
+        schema_before = db.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").fetchall()
     args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--inbox", str(inbox)]
     result = _runner().invoke(main, args + (["--dry-run"] if dry_run else []))
     assert result.exit_code == 0, result.output
@@ -66,6 +68,7 @@ def test_cutover_accepts_valid_explicit_inbox(tmp_path, dry_run):
     if dry_run:
         assert inbox.read_bytes() == before
         with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as db:
+            assert db.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").fetchall() == schema_before
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             for table in ("inbox_capture_routes", "inbox_cutover_pending"):
                 if table in tables:

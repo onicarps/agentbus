@@ -2646,13 +2646,17 @@ def test_resume_committed_receipt_recovers_without_wait_file(tmp_path):
         event, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
                                  payload=_resume_payload("w_receipt"), skip_rbac=True, skip_intercept=True)
         assert route_pending(store._conn, path, workspace=tmp_path) == 1
+        original_digest = store._conn.execute("SELECT envelope_digest FROM inbox_outbox WHERE event_id=?",
+                                              (event.event_id,)).fetchone()[0]
+        assert original_digest
         store._conn.execute("UPDATE inbox_outbox SET state='PENDING',envelope_digest=NULL WHERE event_id=?",
                             (event.event_id,))
         store._conn.commit()
         WaitStore(tmp_path).path_for("w_receipt").unlink()
         assert route_pending(store._conn, path, workspace=tmp_path) == 1
-        assert store._conn.execute("SELECT state FROM inbox_outbox WHERE event_id=?",
-                                   (event.event_id,)).fetchone()[0] == "DELIVERED"
+        row = store._conn.execute("SELECT state,envelope_digest FROM inbox_outbox WHERE event_id=?",
+                                  (event.event_id,)).fetchone()
+        assert tuple(row) == ("DELIVERED", original_digest)
         with TaskInbox(path, workspace=tmp_path) as inbox:
             assert len(inbox.list_tasks()) == 1
 

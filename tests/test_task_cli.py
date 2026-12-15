@@ -32,6 +32,8 @@ def test_capture_install_rejects_selected_shadow_inbox(tmp_path):
     result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(shadow), "capture-install", "--route", "codex:agy"])
     assert result.exit_code != 0
     assert "shadow" in result.stderr.lower()
+    with sqlite3.connect(tmp_path / ".agentbus" / "events.db") as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_capture_meta'").fetchone()
     with sqlite3.connect(shadow) as db:
         db.execute("DROP TABLE task_shadow_mode")
     control = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(shadow), "capture-install", "--route", "codex:agy"])
@@ -717,7 +719,8 @@ def test_route_rejects_nonfinite_interval_before_start(tmp_path, monkeypatch, va
     assert "interval" in result.stderr
 
 
-def test_capture_status_ignores_quarantined_pin(tmp_path):
+def test_capture_status_ignores_quarantined_pin(tmp_path, monkeypatch):
+    from agentbus import source_connection
     from agentbus.store import EventStore
     from agentbus.task_outbox import install_capture
 
@@ -729,14 +732,27 @@ def test_capture_status_ignores_quarantined_pin(tmp_path):
                               payload={'body': 'pending'}, skip_rbac=True)
         assert 0 < older.event_id < newer.event_id
         event_id = newer.event_id
+        store._conn.execute("UPDATE events SET timestamp=? WHERE event_id=?", ("2026-01-01T00:00:00Z", older.event_id))
+        store._conn.execute("UPDATE events SET timestamp=? WHERE event_id=?", ("2026-01-01T00:01:00Z", event_id))
         store._conn.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (?, 'codex', '{}', 'QUARANTINE')", (older.event_id,))
         store._conn.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (?, 'codex', '{}', 'PENDING')", (event_id,))
         store._conn.commit()
+    original = source_connection.open_source_connection
+
+    def fixed_clock(*args, **kwargs):
+        connection = original(*args, **kwargs)
+        def julian(value):
+            with sqlite3.connect(":memory:") as clock:
+                return clock.execute("SELECT julianday(?)", ("2026-01-01T00:03:00Z" if value == "now" else value,)).fetchone()[0]
+        connection.create_function("julianday", 1, julian)
+        return connection
+
+    monkeypatch.setattr(source_connection, "open_source_connection", fixed_clock)
     result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'capture-status'])
     assert result.exit_code == 0, result.output
     status = json.loads(result.output)
     assert status['pinned_event_id'] == event_id
-    assert status['pin_age_seconds'] is not None
+    assert status['pin_age_seconds'] == pytest.approx(120, abs=0.001)
 
 
 def test_capture_status_reads_one_snapshot(tmp_path, monkeypatch):
