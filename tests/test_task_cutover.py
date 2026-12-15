@@ -311,3 +311,19 @@ def test_cutover_rejects_corrupt_queue(tmp_path, body):
     result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--dry-run"])
     assert result.exit_code != 0
     assert "queue.jsonl line 1" in result.stderr
+
+
+@pytest.mark.parametrize('name,content,ok', [
+    ('.wake-staging.tmp', 'incomplete', True),
+    ('committed.json', '{"event_id": 1, "value": NaN}', False),
+    ('committed.json', '{"event_id": 42}', False),
+])
+def test_cutover_wake_staging_and_strict_json(tmp_path, name, content, ok):
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    directory = tmp_path / '.agentbus' / 'WAKE.codex.json.d'
+    directory.mkdir()
+    (directory / name).write_text(content)
+    result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover',
+                                    '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
+    assert (result.exit_code == 0) == ok, result.output

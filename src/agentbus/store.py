@@ -1864,40 +1864,41 @@ class EventStore:
         )):
             raise ValueError(f"event_not_pending: {event_id} status={event.status}")
 
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            self._require_durable_capture()
-            now = datetime.now(timezone.utc)
-            sla_deadline = None
-            if event.sla_timeout_minutes and not event.sla_deadline:
-                sla_deadline = (now + timedelta(minutes=event.sla_timeout_minutes)).strftime(
-                    "%Y-%m-%dT%H:%M:%SZ"
+        with self._source_lifetime.mutex:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._require_durable_capture()
+                now = datetime.now(timezone.utc)
+                sla_deadline = None
+                if event.sla_timeout_minutes and not event.sla_deadline:
+                    sla_deadline = (now + timedelta(minutes=event.sla_timeout_minutes)).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    )
+                cur = self._conn.execute(
+                    """
+                    UPDATE events
+                    SET status = ?, pending_until = NULL, rejection_reason = NULL,
+                        sla_deadline = COALESCE(?, sla_deadline)
+                    WHERE event_id = ? AND status = ?
+                      AND (pending_until IS NULL OR pending_until >= ?)
+                    """,
+                    (
+                        STATUS_PUBLISHED,
+                        sla_deadline,
+                        event_id,
+                        STATUS_PENDING,
+                        now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    ),
                 )
-            cur = self._conn.execute(
-                """
-                UPDATE events
-                SET status = ?, pending_until = NULL, rejection_reason = NULL,
-                    sla_deadline = COALESCE(?, sla_deadline)
-                WHERE event_id = ? AND status = ?
-                  AND (pending_until IS NULL OR pending_until >= ?)
-                """,
-                (
-                    STATUS_PUBLISHED,
-                    sla_deadline,
-                    event_id,
-                    STATUS_PENDING,
-                    now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                ),
-            )
-            if cur.rowcount != 1:
-                raise ValueError(f"event_not_pending: {event_id}")
-            self._counter("pending_approval", -1)
-            if sla_deadline is not None:
-                self._counter("sla_active", 1)
-            self._conn.commit()
-        except BaseException:
-            self._conn.rollback()
-            raise
+                if cur.rowcount != 1:
+                    raise ValueError(f"event_not_pending: {event_id}")
+                self._counter("pending_approval", -1)
+                if sla_deadline is not None:
+                    self._counter("sla_active", 1)
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
         updated = self.get_event(event_id)
         assert updated is not None
         return {

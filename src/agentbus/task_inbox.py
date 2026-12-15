@@ -1046,6 +1046,23 @@ class TaskInbox(_TaskInspection):
         self._write(retire_undelivered)
         return None
 
+    def retract_undelivered_grant(self, claim: Claim) -> bool:
+        """Retire a claim whose broker response could not be sent."""
+        def retract() -> bool:
+            current = self._check_clock(int(time.time() * 1000))
+            changed = self._conn.execute(
+                "UPDATE task_inbox SET status='READY',owner=NULL,lease_until_ms=NULL,"
+                "delivered=0,available_ms=?,fence=fence+1 WHERE task_id=? "
+                "AND status='CLAIMED' AND owner=? AND fence=?",
+                (current, claim.task_id, claim.owner, claim.fence),
+            ).rowcount
+            if changed:
+                self._audit(claim.task_id, current, claim.owner, "claim_undelivered",
+                            {"fence": claim.fence, "reason": "broker response send failed"})
+            return bool(changed)
+
+        return self._write(retract)
+
     def _source_expiry(self, event_id: int, recipient: str) -> tuple[bool, float | None]:
         """Return the bound source's terminal flag and uncleared Julian deadline.
 

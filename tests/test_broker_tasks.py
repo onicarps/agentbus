@@ -483,3 +483,53 @@ def test_single_connection_broker_serves_store_request(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+@pytest.mark.parametrize('operation', ['task_claim', 'status'])
+def test_socket_response_keeps_store_slot_and_retracts_failed_claim(tmp_path, monkeypatch, operation):
+    import socket
+    from agentbus.broker.protocol import PROTOCOL_VERSION, send_frame
+
+    workspace, _, _ = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    task_id = app.inbox.enqueue(1, 'codex', {'message': 'one'})
+    socket_dir = tmp_path / 'socket'
+    socket_dir.mkdir(mode=0o700)
+    server = BrokerServer(socket_dir / 's', app, max_connections=2)
+    entered, release = threading.Event(), threading.Event()
+    original = socket.socket.sendall
+
+    def intercept(sock, data, *args):
+        if b'"request_id":"held"' in data and b'"ok":' in data:
+            entered.set()
+            assert release.wait(3)
+            raise BrokenPipeError('injected send failure')
+        return original(sock, data, *args)
+
+    monkeypatch.setattr(socket.socket, 'sendall', intercept)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(str(server.socket_path))
+            body = {'recipient': 'codex', 'worker_id': 'worker'} if operation == 'task_claim' else {}
+            send_frame(client, {'protocol_version': PROTOCOL_VERSION, 'request_id': 'held',
+                                'operation': operation, 'body': body})
+            assert entered.wait(3)
+            assert server._store_slots._value == (1 if operation == 'task_claim' else 0)
+            release.set()
+            assert client.recv(1) == b''
+        deadline = time.monotonic() + 3
+        while server._connection_slots._value < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert server._store_slots._value == 1
+        if operation == 'task_claim':
+            row = app.inbox.task_details(task_id)
+            assert row['status'] == 'READY' and row['owner'] is None and row['fence'] == 2
+            assert app.inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='claim_undelivered'").fetchone()[0] == 1
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join()

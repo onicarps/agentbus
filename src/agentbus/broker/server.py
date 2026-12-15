@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import socket
 import socketserver
@@ -390,6 +391,9 @@ class _BrokerHandler(socketserver.BaseRequestHandler):
 
     def handle(self) -> None:
         request_id = "unknown"
+        operation = ""
+        result = None
+        store_slot = False
         try:
             self.request.settimeout(self.server.read_timeout_seconds)
             peer = peer_credentials(self.request)
@@ -400,10 +404,8 @@ class _BrokerHandler(socketserver.BaseRequestHandler):
             else:
                 if not self.server._store_slots.acquire(blocking=False):
                     raise BrokerProtocolError("broker_store_busy")
-                try:
-                    result = self.server.application.handle(peer, operation, body)
-                finally:
-                    self.server._store_slots.release()
+                store_slot = True
+                result = self.server.application.handle(peer, operation, body)
             response = {
                 "protocol_version": PROTOCOL_VERSION,
                 "request_id": request_id,
@@ -433,7 +435,14 @@ class _BrokerHandler(socketserver.BaseRequestHandler):
             else:
                 send_frame(self.request, response)
         except OSError:
-            return
+            if operation == "task_claim" and response["ok"] and result is not None:
+                try:
+                    self.server.application.inbox.retract_undelivered_grant(Claim(**result["claim"]))
+                except Exception:
+                    logging.getLogger(__name__).exception("failed to retract undelivered task claim")
+        finally:
+            if store_slot:
+                self.server._store_slots.release()
 
 
 class BrokerServer(socketserver.ThreadingUnixStreamServer):

@@ -343,3 +343,23 @@ def test_prune_holds_source_mutex_during_precheck(store, monkeypatch):
     finally:
         store._conn.set_trace_callback(None)
     assert observed == [True]
+
+
+
+def test_approve_serializes_transaction_with_verified_read(store):
+    from agentbus.store import STATUS_PENDING, STATUS_PUBLISHED
+
+    event, _ = store.publish(topic='example', producer_id='agy', schema_version='1.0',
+                             payload={}, status=STATUS_PENDING, skip_rbac=True)
+    original_counter = store._counter
+    ownership = []
+
+    def counter(*args):
+        ownership.append(store._source_lifetime.mutex._is_owned())
+        return original_counter(*args)
+
+    store._counter = counter
+    store.approve_event(event.event_id, reviewer_id='human')
+    assert ownership and all(ownership)
+    assert store.get_event(event.event_id).status == STATUS_PUBLISHED
+    store.get_verified_event(event.event_id)

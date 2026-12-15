@@ -1317,7 +1317,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
         def check_wake(entry):
             if entry.is_symlink() or not entry.is_file():
                 raise ValueError(f"invalid wake entry: {entry}")
-            record = json.loads(entry.read_text())
+            record = json.loads(entry.read_text(), parse_constant=reject_json_constant)
             event_id = record.get("event_id") if isinstance(record, dict) else None
             if type(event_id) is not int or not 0 < event_id <= 2**63 - 1:
                 raise ValueError(f"invalid wake event: {entry}")
@@ -1332,7 +1332,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                 if directory.is_symlink() or not directory.is_dir():
                     raise ValueError("invalid wake directory")
                 for entry in directory.iterdir():
-                    if entry.name != ".workspace":
+                    if entry.name != ".workspace" and not (entry.name.startswith(".wake-") and entry.name.endswith(".tmp")):
                         check_wake(entry)
         db = workspace / ".agentbus" / "events.db"
         if db.is_symlink():
