@@ -470,7 +470,8 @@ def test_approve_serializes_transaction_with_verified_read(store):
             finally:
                 release.set()
             approval.result(timeout=2)
-            verified.result(timeout=2)
+            loaded, _ = verified.result(timeout=2)
+            assert loaded.event_id == event.event_id and loaded.status == STATUS_PUBLISHED
     finally:
         release.set()
         store._source_lifetime.mutex = original_mutex

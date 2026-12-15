@@ -95,12 +95,13 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
                 "task_legacy_resume_audit_no_delete"} <= objects
         for operation in ("legacy_resume_target", "control"):
             inbox._conn.execute(
-                "INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(?,0,'test',?,?)",
+                "INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(?,42,'test',?,?)",
                 (first, operation, '{"runner_id":"runner-a"}'),
             )
         for statement in ("UPDATE task_audit SET operation='control'",
                           f"UPDATE task_audit SET task_id={second}",
                           "UPDATE task_audit SET actor='changed'",
+                          "UPDATE task_audit SET at_ms=0",
                           "UPDATE task_audit SET detail_json='{\"runner_id\":\"runner-b\"}'",
                           "DELETE FROM task_audit"):
             before_row = tuple(inbox._conn.execute(

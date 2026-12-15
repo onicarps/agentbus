@@ -772,47 +772,35 @@ def test_capture_status_reads_one_snapshot(tmp_path, monkeypatch):
     with sqlite3.connect(db_path) as writer:
         writer.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (1, 'codex', '{}', 'PENDING')")
     original = source_connection.open_source_connection
-    traces = []
     mutated = []
 
     def traced(*args, **kwargs):
         conn = original(*args, **kwargs)
-        statements = []
-        traces.append(statements)
+        def commit_during_read():
+            conn.set_progress_handler(None, 0)
+            with sqlite3.connect(db_path, timeout=1) as writer:
+                writer.execute("UPDATE inbox_outbox SET state='QUARANTINE' WHERE event_id=1")
+                writer.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (2, 'agy', '{}', 'PENDING')")
+            mutated.append(True)
+            return 0
+
         def trace(sql):
-            statements.append(sql)
-            if "GROUP BY recipient" in sql and not mutated:
-                with sqlite3.connect(db_path, timeout=1) as writer:
-                    writer.execute("UPDATE inbox_outbox SET state='QUARANTINE' WHERE event_id=1")
-                    writer.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (2, 'agy', '{}', 'PENDING')")
-                mutated.append(True)
+            if "SELECT" in sql.upper() and "inbox_outbox" in sql.lower() and not mutated:
+                conn.set_progress_handler(commit_during_read, 1)
         conn.set_trace_callback(trace)
         return conn
 
     monkeypatch.setattr(source_connection, "open_source_connection", traced)
     result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "capture-status"])
     assert result.exit_code == 0, result.output
-    def has_snapshot(statements):
-        for begin, sql in enumerate(statements):
-            if sql != "BEGIN DEFERRED":
-                continue
-            for end in range(begin + 1, len(statements)):
-                if statements[end] in {"COMMIT", "ROLLBACK"}:
-                    snapshot = statements[begin + 1:end]
-                    if any("min(event_id)" in s for s in snapshot) and any(
-                        "GROUP BY recipient" in s for s in snapshot
-                    ):
-                        return True
-                    break
-        return False
-
     assert mutated == [True]
     status = json.loads(result.output)
-    assert status["pinned_event_id"] == 1
-    assert status["backlog_by_recipient"] == {"codex": 1}
+    assert (status["pinned_event_id"], status["backlog_by_recipient"]) in (
+        (1, {"codex": 1}),
+        (2, {"agy": 1}),
+    )
     with sqlite3.connect(db_path) as writer:
         assert writer.execute("SELECT event_id, recipient FROM inbox_outbox WHERE state='PENDING'").fetchall() == [(2, "agy")]
-    assert any(has_snapshot(statements) for statements in traces), traces
 
 
 def test_route_rejects_excessive_interval(tmp_path):

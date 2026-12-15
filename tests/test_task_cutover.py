@@ -259,8 +259,12 @@ def test_cutover_retry_after_watermark_insert(tmp_path):
     with closing(sqlite3.connect(state / 'events.db')) as db:
         db.execute('INSERT INTO inbox_cutover_pending VALUES (?,?,?,?)', ('codex', 'agy', str((state / 'task_inbox.db').resolve()), 1))
         db.commit()
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        event, _ = store.publish(topic='test', producer_id='agy', schema_version='1.0', payload={'sequence': 2}, skip_rbac=True)
+        assert event.event_id == 2
     second = runner.invoke(main, args)
     assert second.exit_code == 0, second.output
+    assert json.loads(second.output)['source_event_id'] == 1
     with closing(sqlite3.connect(state / 'events.db')) as db:
         assert db.execute('SELECT * FROM inbox_cutover_pending').fetchall() == []
     with closing(sqlite3.connect(state / 'task_inbox.db')) as db:
