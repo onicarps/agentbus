@@ -546,6 +546,16 @@ def process_envelope(
     else:
         if not isinstance(completed, dict):
             raise ValueError("malformed runner completion checkpoint")
+    if (completed is None and not resume_only and wake.source.endswith(":store")
+            and _event_headers(wake).get("status") == "TIMEOUT_FAILED"):
+        # A timeout may commit after the claim but before rehydration. Confirm
+        # it from the store rather than from caller-influenced wake headers.
+        if hasattr(store, "get_verified_event"):
+            source, _ = store.get_verified_event(wake.event_id)
+        else:
+            source = store.get_event(wake.event_id)
+        if source is not None and source.status == "TIMEOUT_FAILED":
+            return {"event_id": wake.event_id, "status": "sla_expired"}
     if (resume_only or _event_headers(wake).get("status", "PUBLISHED") != "PUBLISHED") and completed is None:
         return {"event_id": wake.event_id, "status": "pending_checkpoint"}
     if completed is not None:
@@ -644,6 +654,11 @@ def process_envelope(
                 # reach the adapter, whatever the protected read returned.
                 if not live_verification.verified and (wake.identity_verified or protected_trust(workspace)):
                     raise ValueError(f"live source event unauthorized: {live_verification.reason}")
+                # The row exists but the authoritative read withheld it. Its
+                # paired diagnostic verdict may predate a revocation, so it
+                # cannot vouch for the stale rehydrated wake.
+                if live_event is None and live_verification.reason != "event_not_found":
+                    raise ValueError("live source event unauthorized: withheld by trust policy")
             if live_event is not None:
                 if live_event.status == "TIMEOUT_FAILED":
                     return {"event_id": wake.event_id, "status": "sla_expired"}

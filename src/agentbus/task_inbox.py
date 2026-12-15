@@ -836,10 +836,20 @@ class TaskInbox(_TaskInspection):
                     # deadline; only a fresh observation may cancel here.
                     expired, source_deadline = self._source_expiry(
                         candidate["event_id"], recipient)
-                expired = expired or (
+                deadline_elapsed = (
                     source_deadline is not None
                     and source_deadline <= now / 86_400_000 + 2_440_587.5
                 )
+                if deadline_elapsed and not expired and self._conn.execute(
+                    "SELECT 1 FROM task_audit WHERE task_id=? AND operation='retry_deferred' LIMIT 1",
+                    (candidate["task_id"],),
+                ).fetchone():
+                    # A runner released this task to retry and rechecks the
+                    # SLA itself, committing the source timeout before it
+                    # completes. Until that commits or a reply clears the SLA,
+                    # an elapsed deadline alone must not cancel the task.
+                    deadline_elapsed = False
+                expired = expired or deadline_elapsed
                 if not expired:
                     break
                 self._conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE task_id=?",

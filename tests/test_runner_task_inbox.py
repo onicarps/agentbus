@@ -816,6 +816,131 @@ def test_sla_expiry_completes_only_after_timeout_commits(tmp_path, monkeypatch, 
         assert task == 'DONE'
 
 
+def _captured_handoff(ws, cfg):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_outbox import install_capture, route_pending
+
+    bootstrap_workspace_identity(ws)
+    enroll_identity(ws, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    path = ws / '.agentbus/task_inbox.db'
+    with EventStore(ws, auto_prune=False) as store:
+        install_capture(store._conn, [(cfg.producer_id, 'agy')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': cfg.producer_id, 'summary': 'work'})
+        assert route_pending(store._conn, path, workspace=ws) == 1
+    return event.event_id
+
+
+@pytest.mark.parametrize('then', ['timeout_commits', 'sla_clears'])
+def test_sla_deferral_stays_claimable_until_timeout_commits(tmp_path, monkeypatch, then):
+    import sqlite3
+
+    cfg = config(tmp_path)
+    event_id = _captured_handoff(tmp_path, cfg)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    notice_fails = [True]
+    orig_publish = EventStore.publish
+
+    def publish(self, *args, **kwargs):
+        if notice_fails[0] and kwargs.get('topic') == 'okf/dead-letter':
+            raise sqlite3.DatabaseError('notice journal unavailable')
+        return orig_publish(self, *args, **kwargs)
+
+    monkeypatch.setattr(EventStore, 'publish', publish)
+
+    def expire_deadline(call, renew):
+        res = renew()
+        if call == 1:
+            with EventStore(tmp_path, auto_prune=False) as store:
+                store._conn.execute("UPDATE events SET sla_cleared=0, sla_deadline='2000-01-01T00:00:00Z' "
+                                    "WHERE event_id=?", (event_id,))
+                store._conn.commit()
+        return res
+
+    patch_main_thread_renew(monkeypatch, expire_deadline)
+
+    def state():
+        with EventStore(tmp_path, auto_prune=False) as store:
+            source = store.get_event(event_id).status
+        with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+            return source, inbox.list_tasks()[0]['status']
+
+    # Two drains while the timeout notice cannot commit: the elapsed deadline
+    # alone must not cancel a task the runner explicitly deferred.
+    for drain in (1, 2):
+        res = run_once(tmp_path, cfg)
+        assert [r['status'] for r in res] == ['retry_deferred'], (drain, state())
+        assert state() == ('PUBLISHED', 'READY')
+        _make_task_available(tmp_path)
+    assert started == []
+
+    if then == 'timeout_commits':
+        notice_fails[0] = False
+        assert run_once(tmp_path, cfg)[0]['status'] == 'sla_expired'
+        assert started == []
+        assert state() == ('TIMEOUT_FAILED', 'DONE')
+    else:
+        with EventStore(tmp_path, auto_prune=False) as store:
+            store._conn.execute('UPDATE events SET sla_cleared=1 WHERE event_id=?', (event_id,))
+            store._conn.commit()
+        res = run_once(tmp_path, cfg)
+        assert res[0]['status'] == 'processed' and res[0]['ok']
+        assert started == [event_id]
+        assert state() == ('PUBLISHED', 'DONE')
+
+
+def test_unclaimed_captured_task_past_deadline_is_still_cancelled(tmp_path):
+    cfg = config(tmp_path)
+    event_id = _captured_handoff(tmp_path, cfg)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        store._conn.execute("UPDATE events SET sla_cleared=0, sla_deadline='2000-01-01T00:00:00Z' "
+                            "WHERE event_id=?", (event_id,))
+        store._conn.commit()
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.claim(cfg.producer_id, 'worker') is None
+        assert inbox.list_tasks()[0]['status'] == 'CANCELLED'
+
+
+@pytest.mark.parametrize('checkpoint', [None, 'malformed'])
+def test_timeout_committed_before_rehydration_completes_held_claim(tmp_path, monkeypatch, checkpoint):
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    if checkpoint == 'malformed':
+        turn = loop.runner_artifact_dir(
+            tmp_path, {'runs_dir': cfg.runs_dir, '_runner_id': cfg.runner_id},
+            event_id, fallback_runner_id=cfg.runner_id,
+        ) / 'turn.json'
+        turn.parent.mkdir(parents=True, exist_ok=True)
+        turn.write_text('[]', encoding='utf-8')
+    orig_claim = TaskInbox.claim
+
+    def timeout_after_claim(self, *args, **kwargs):
+        claim = orig_claim(self, *args, **kwargs)
+        if claim is not None:
+            # A concurrent expiry sweep commits after the claim's source check.
+            with EventStore(tmp_path, auto_prune=False) as store:
+                store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event_id,))
+                store._conn.commit()
+        return claim
+
+    monkeypatch.setattr(TaskInbox, 'claim', timeout_after_claim)
+    res = run_once(tmp_path, cfg)
+    assert started == []
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        task = inbox.list_tasks()[0]['status']
+    if checkpoint is None:
+        assert res[0]['status'] == 'sla_expired'
+        assert task == 'DONE'
+    else:
+        # An existing checkpoint is still validated, not bypassed.
+        assert res[0]['status'] == 'quarantined'
+        assert 'malformed runner completion checkpoint' in res[0]['reason']
+        assert task == 'QUARANTINE'
+
+
 @pytest.mark.parametrize(('mode', 'damage'), [
     ('protected', 'revoked'),
     ('protected', 'tampered'),
@@ -846,6 +971,52 @@ def test_unverified_live_event_never_starts_adapter(tmp_path, monkeypatch, mode,
     assert res[0]['status'] == 'quarantined'
     assert 'unauthorized' in res[0]['reason']
     assert started == []
+    assert not list(tmp_path.rglob('turn.json'))
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
+
+
+def test_live_event_withheld_after_stale_verification_never_starts_adapter(tmp_path, monkeypatch):
+    from agentbus.identity import revoke_identity_key
+
+    event = setup_signed_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    orig_read = EventStore.get_verified_event
+    orig_verify = EventStore._verify_loaded_event
+    main = threading.get_ident()
+    reads = 0
+    revoke_next = []
+    live = []
+
+    def verify_then_revoke(self, loaded):
+        result = orig_verify(self, loaded)
+        if revoke_next and threading.get_ident() == main:
+            revoke_next.clear()
+            # The revocation commits between the diagnostic verification and
+            # the authoritative visibility check of the same live read.
+            revoke_identity_key(tmp_path, event.identity_envelope['signed']['key_id'])
+        return result
+
+    def live_read(self, eid):
+        nonlocal reads
+        if threading.get_ident() == main:
+            reads += 1
+            if reads == 2:  # the live read inside process_envelope
+                revoke_next.append(True)
+                res = orig_read(self, eid)
+                live.append(res)
+                return res
+        return orig_read(self, eid)
+
+    monkeypatch.setattr(EventStore, '_verify_loaded_event', verify_then_revoke)
+    monkeypatch.setattr(EventStore, 'get_verified_event', live_read)
+    res = run_once(tmp_path, config(tmp_path))
+    assert started == []
+    assert res[0]['status'] == 'quarantined'
+    assert len(live) == 1
+    live_event, live_verification = live[0]
+    assert live_event is None and not live_verification.verified
     assert not list(tmp_path.rglob('turn.json'))
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'

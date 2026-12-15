@@ -1757,6 +1757,13 @@ class EventStore:
             result = self._verify_loaded_event(raw_event)
             event = self._authoritative_event_from_row(row)
             if event is None:
+                # The authoritative check reloads trust independently of the
+                # diagnostic one; a withheld event is never reported verified.
+                if result.verified:
+                    result = VerificationResult(
+                        False, result.producer_id, result.key_id,
+                        result.policy_version, "withheld_by_trust_policy",
+                    )
                 return None, result
             event.verification_status = "verified" if result.verified else "unverified"
             event.verification_reason = result.reason
