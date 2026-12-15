@@ -342,7 +342,7 @@ class TaskInbox(_TaskInspection):
                                     raise ValueError("incompatible inbox schema")
                                 return
                             self._conn.execute("ALTER TABLE task_inbox ADD COLUMN pending_sla_reconcile INTEGER NOT NULL DEFAULT 0")
-                            self._conn.execute("UPDATE task_inbox SET pending_sla_reconcile=1 WHERE status IN ('READY','CLAIMED') AND EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id AND a.operation='retry_deferred' AND COALESCE(json_extract(a.detail_json,'$.checkpointed'),0)=0 AND a.audit_id=(SELECT MAX(b.audit_id) FROM task_audit b WHERE b.task_id=a.task_id AND b.operation IN ('retry_deferred','requeue_expired','complete','quarantine')))")
+                            self._conn.execute("UPDATE task_inbox SET pending_sla_reconcile=1 WHERE status IN ('READY','CLAIMED') AND EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id AND a.operation='retry_deferred' AND COALESCE(json_extract(a.detail_json,'$.checkpointed'),0)=0 AND a.audit_id=(SELECT MAX(b.audit_id) FROM task_audit b WHERE b.task_id=a.task_id AND (b.operation IN ('retry_deferred','complete','quarantine') OR (b.operation='requeue_expired' AND COALESCE(json_extract(b.detail_json,'$.outcome'),'')!='undelivered'))))")
                             self._conn.execute("PRAGMA user_version = 7")
                             return
                         if version == 4 and "delivered" not in columns:
@@ -948,7 +948,20 @@ class TaskInbox(_TaskInspection):
                             if scanned >= 64:
                                 return (batch_limit, local_cursor)
                             continue
-                    break
+                    if now_ms is None:
+                        now = self._check_clock(int(time.time() * 1000))
+                        expired = any(
+                            isinstance(envelope.get(key), (int, float))
+                            and not isinstance(envelope[key], bool) and envelope[key] <= now
+                            for key in ("sla_deadline_ms", "expires_at_ms")
+                        )
+                        source_expired, source_deadline = self._source_expiry(candidate["event_id"], recipient)
+                        deadline_elapsed = source_deadline is not None and source_deadline <= now / 86_400_000 + 2_440_587.5
+                        if deadline_elapsed and reconcile_sla and runner_id and candidate["pending_sla_reconcile"]:
+                            deadline_elapsed = False
+                        expired = (expired or source_expired or deadline_elapsed) and not checkpointed_retry
+                    if not expired:
+                        break
                 self._conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE task_id=?",
                                    (candidate["task_id"],))
                 self._audit(candidate["task_id"], now, owner, "claim_timeout_cancelled", {})

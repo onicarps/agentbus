@@ -554,12 +554,20 @@ def _final_start_gate(
             lease_check()
     if lease_lost is not None and lease_lost.is_set():
         raise _LeaseLostError("inbox lease lost before adapter execution")
-    _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
+    event = _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
+    if lease_lost is not None and lease_lost.is_set():
+        raise _LeaseLostError("inbox lease lost before adapter execution")
+    if event is not None:
+        final_deadline = _parse_iso_utc(str(event.sla_deadline or ""))
+        if event.status == "TIMEOUT_FAILED" or (final_deadline is not None and not event.sla_cleared
+                                                and final_deadline < datetime.now(timezone.utc)):
+            return _sla_expiry_result(store, wake, inbox=inbox)
     return None
 
 
 def _verify_final_trust(store: Any, wake: WakeEnvelope, wake_digest: str, *, retained: bool,
-                        inbox: bool, retained_wake_check: Callable[[], WakeEnvelope] | None) -> None:
+                        inbox: bool, retained_wake_check: Callable[[], WakeEnvelope] | None) -> Any:
+    event = None
     if not retained and wake.source.endswith(":store") and hasattr(store, "get_verified_event"):
         try:
             event, verification = (store.get_verified_event(wake.event_id, enforce_replay_window=False)
@@ -583,6 +591,7 @@ def _verify_final_trust(store: Any, wake: WakeEnvelope, wake_digest: str, *, ret
             raise ValueError("inbox retained event mismatch")
         if was_verified and not refreshed.identity_verified:
             raise ValueError("inbox retained event unauthorized")
+    return event
 
 
 def _sla_expiry_result(store: Any, wake: WakeEnvelope, *, inbox: bool = False) -> dict[str, Any] | None:

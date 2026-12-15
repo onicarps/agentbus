@@ -2682,3 +2682,34 @@ def test_resume_retirement_shortcut_requires_local_workspace(tmp_path, retiremen
     deliver_resume_intake(tmp_path, wait, resume_event_id=123,
                           payload={'from': 'agentbus', 'to': cfg.producer_id, 'summary': 'resume'}, causation_id=1)
     assert (tmp_path / '.agentbus/custom.db').exists() == delivered
+
+
+def test_final_gate_checks_live_status_and_lease_after_last_read(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    lost = threading.Event()
+    reads = []
+    event = SimpleNamespace(status='TIMEOUT_FAILED', sla_deadline=None, sla_cleared=False)
+    class Store:
+        workspace = None
+        def get_verified_event(self, *args, **kwargs):
+            reads.append(1)
+            return event, SimpleNamespace(verified=True)
+    wake = SimpleNamespace(source='wake:store', event_id=1, identity_verified=True)
+    monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: {'status': 'sla_expired'})
+    assert loop._final_start_gate(Store(), wake, '', deadline=None, cleared=False,
+        retained=False, inbox=True, retained_wake_check=None, lease_check=None, lease_lost=lost) == {'status': 'sla_expired'}
+    reads.clear()
+    def check():
+        lost.set()
+    original = Store.get_verified_event
+    def final_read(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        if len(reads) == 2:
+            check()
+        return result
+    monkeypatch.setattr(Store, 'get_verified_event', final_read)
+    with pytest.raises(loop._LeaseLostError):
+        loop._final_start_gate(Store(), wake, '', deadline=None, cleared=False,
+            retained=False, inbox=True, retained_wake_check=None, lease_check=None, lease_lost=lost)

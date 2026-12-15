@@ -1474,8 +1474,29 @@ def test_v6_migration_preserves_pending_sla_through_undelivered_grant(tmp_path, 
         assert inbox.defer_retry(claim, now_ms=101, delay_ms=0)
         grant = inbox.claim('codex', 'worker', now_ms=102, lease_ms=10, runner_id='runner', _deliver=False)
         assert inbox.requeue_expired(grant, now_ms=112, actor='reaper')
+        inbox._conn.execute("UPDATE task_audit SET operation='requeue_expired', detail_json=? WHERE operation='claim_undelivered'", ('{\"outcome\":\"undelivered\"}',))
         inbox._conn.execute('ALTER TABLE task_inbox DROP COLUMN pending_sla_reconcile')
         inbox._conn.execute('PRAGMA user_version=6')
     with TaskInbox(path) as inbox:
         monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (False, 2_440_587.5))
         assert inbox.claim('codex', 'worker', now_ms=113, runner_id='runner', reconcile_sla=True).task_id == task
+
+
+def test_legacy_resume_rechecks_expiry_after_wait_load(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_store import WaitStore
+    import agentbus.task_inbox as inbox_module
+
+    current = [time.time()]
+    wait = SimpleNamespace(producer_id='codex', runner_id='runner', intake_hint=None)
+    def load(*args):
+        current[0] += 2
+        return wait
+    monkeypatch.setattr(WaitStore, 'load', load)
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        task = inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'w'}},
+                                          'expires_at_ms': int((current[0] + 1) * 1000)})
+        monkeypatch.setattr(inbox, '_check_clock', lambda now: now)
+        monkeypatch.setattr(inbox_module.time, 'time', lambda: current[0])
+        assert inbox.claim('codex', 'worker', runner_id='runner') is None
+        assert inbox.task_details(task)['status'] == 'CANCELLED'
