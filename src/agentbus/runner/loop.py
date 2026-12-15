@@ -803,21 +803,31 @@ def process_envelope(
             if lease_lost is not None and lease_lost.is_set():
                 raise _LeaseLostError("inbox lease lost before adapter execution")
             intent_body = {"event_id": wake.event_id, "recipient": cfg.producer_id, **(execution_intent_owner or {})}
-            if execution_intent is not None:
-                write_synced_json(execution_intent, intent_body)
             # The live read and the intent sync can outlast the lease, the SLA
             # deadline or the retained wake's trust, so ownership is renewed only
             # here, at the last point before the adapter can produce effects. A
             # turn halted here never started; its intent must go, or recovery
             # would mistake a safe retry for an unknown outcome.
+            reserved = False
             try:
+                if execution_intent is not None:
+                    ensure_directory(execution_intent.parent)
+                    fd = os.open(execution_intent, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    reserved = True
+                    with os.fdopen(fd, "w", encoding="utf-8") as reservation:
+                        json.dump(intent_body, reservation)
+                    if lease_check is not None:
+                        lease_check()
+                    if lease_lost is not None and lease_lost.is_set():
+                        raise _LeaseLostError("inbox lease lost before intent sync")
+                    write_synced_json(execution_intent, intent_body)
                 halted = _final_start_gate(
                     store, wake, wake_digest, deadline=deadline, cleared=cleared,
                     retained=recheck_retained, inbox=cfg.intake.mode == "task_inbox", retained_wake_check=retained_wake_check,
                     lease_check=lease_check, lease_lost=lease_lost,
                 )
             except BaseException:
-                if execution_intent is not None:
+                if execution_intent is not None and reserved:
                     try:
                         _clear_execution_intent(execution_intent, expected=intent_body)
                     except OSError:

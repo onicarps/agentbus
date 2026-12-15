@@ -276,3 +276,28 @@ def test_failed_publish_does_not_rollback_concurrent_verification(store, monkeyp
         assert read.result(timeout=5).reason == "legacy_unverified"
         with pytest.raises(sqlite3.OperationalError, match="transaction"):
             write.result(timeout=5)
+
+
+def test_concurrent_publish_and_verified_read_same_store(store):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    event, _ = store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                             payload={'from': 'codex', 'to': 'agy', 'summary': 'seed'}, skip_rbac=True)
+    barrier = threading.Barrier(2)
+
+    def publish():
+        barrier.wait()
+        for i in range(30):
+            store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                          payload={'from': 'codex', 'to': 'agy', 'summary': str(i)}, skip_rbac=True)
+
+    def read():
+        barrier.wait()
+        for _ in range(30):
+            assert store.get_verified_event(event.event_id)[0].event_id == event.event_id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(publish), pool.submit(read)]
+        for future in futures:
+            future.result(timeout=10)

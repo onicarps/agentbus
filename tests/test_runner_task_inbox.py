@@ -2422,3 +2422,63 @@ def test_intent_directory_sync_failure_clears_own_intent_and_retries_once(tmp_pa
     assert _intent_files(tmp_path) == []
     with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'DONE'
+
+
+def test_intent_sync_failure_with_lease_loss_cleans_reservation(tmp_path, monkeypatch):
+    import agentbus.wake_mailbox as mailbox
+
+    setup_task(tmp_path)
+    lost = []
+    original_process = loop.process_envelope
+    original_sync = mailbox.sync_directory
+    started = []
+
+    def process(*args, **kwargs):
+        lost.append(kwargs['lease_lost'])
+        return original_process(*args, **kwargs)
+
+    def sync(path):
+        if Path(path).name == 'execution-intents' and _intent_files(tmp_path):
+            lost[0].set()
+            raise OSError('intent sync failed')
+        return original_sync(path)
+
+    monkeypatch.setattr(loop, 'process_envelope', process)
+    monkeypatch.setattr(mailbox, 'sync_directory', sync)
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
+    with pytest.raises(RuntimeError, match='lease renewal lost'):
+        run_once(tmp_path, config(tmp_path))
+    assert not started
+    assert not _intent_files(tmp_path)
+
+
+def test_intent_existing_successor_is_not_overwritten(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    successor = {'event_id': event_id, 'recipient': cfg.producer_id, 'owner': 'successor', 'fence': 99}
+    original_open = loop.os.open
+    started = []
+
+    def race(path, flags, *args, **kwargs):
+        if Path(path).parent.name == 'execution-intents' and flags & loop.os.O_EXCL:
+            Path(path).write_text(json.dumps(successor))
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(loop.os, 'open', race)
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
+    run_once(tmp_path, cfg)
+    assert not started
+    assert [json.loads(p.read_text()) for p in _intent_files(tmp_path)] == [successor]
+
+
+def test_store_wake_revoked_after_live_read_fails_final_start(tmp_path, monkeypatch):
+    from agentbus.identity import revoke_identity_key
+
+    event = setup_signed_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
+    _hook_intent_sync(monkeypatch, lambda: revoke_identity_key(tmp_path, event.identity_envelope['signed']['key_id']))
+    result = run_once(tmp_path, config(tmp_path))
+    assert not started
+    assert result[0]['status'] == 'quarantined'
+    assert not _intent_files(tmp_path)
