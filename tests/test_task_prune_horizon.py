@@ -261,10 +261,13 @@ def test_prune_recovery_syncs_journal_before_finishing(tmp_path, monkeypatch):
     inbox = tmp_path / "inbox.db"
     (state / "restore_journal.json").write_text(json.dumps({"operation": "prune", "inbox_path": str(inbox)}))
     calls = []
-    monkeypatch.setattr(backup, "_fsync_directory", lambda path: calls.append("sync"))
-    monkeypatch.setattr(backup, "_finish_prune", lambda *args: calls.append("finish"))
+    monkeypatch.setattr(backup, "_fsync_directory", lambda path: calls.append(("sync", path)))
+    monkeypatch.setattr(backup, "_finish_prune", lambda *args: calls.append(("finish", (state / "restore_journal.json").parent)))
     assert backup.recover_interrupted_restore(tmp_path, inbox)
-    assert calls == ["sync", "finish"]
+    assert calls == [
+        ("sync", (state / "restore_journal.json").parent),
+        ("finish", (state / "restore_journal.json").parent),
+    ]
 
 
 def test_prune_rejects_incomplete_capture_even_without_tasks(tmp_path):
@@ -354,3 +357,93 @@ def test_retirement_reconciliation_uses_exact_identity(tmp_path, retired, status
                             ('codex' if retired else 'other', 'wait1'))
         _reconcile_restored_waits(tmp_path, store._conn, journal={})
     assert waits.load('wait1').status == expected
+
+
+@pytest.mark.parametrize("crash_recover", [False, True])
+def test_retention_prune_backup_and_restore_preserves_retired_resume(tmp_path, monkeypatch, crash_recover):
+    import os
+    from datetime import datetime, timedelta, timezone
+    from agentbus import store as store_module, task_backup
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
+    from agentbus.store import EventStore
+    from agentbus.task_inbox import TaskInbox
+    from agentbus.task_outbox import install_capture, route_pending
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    if os.name == "nt":
+        pytest.skip("Windows restore remains disabled")
+
+    class OldDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(timezone.utc) - timedelta(days=10)
+
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, "agentbus", capabilities=("message",), topics=("okf/handoff",))
+    ensure_workspace_id(tmp_path)
+    inbox = tmp_path / ".agentbus" / "task_inbox.db"
+    waits = WaitStore(tmp_path)
+    with closing(EventStore(tmp_path, auto_prune=False, retention_days=7)) as store, TaskInbox(inbox, workspace=tmp_path) as ti:
+        install_capture(store._conn, [("codex", "agentbus")])
+        with monkeypatch.context() as patch:
+            patch.setattr(store_module, "datetime", OldDatetime)
+            res_ev, _ = store.publish(
+                topic="okf/handoff", producer_id="agentbus", schema_version="1.0",
+                payload={
+                    "from": "agentbus", "to": "codex", "summary": "RESUME: wait_id=wait-retired status=ok",
+                    "resume": {"wait_id": "wait-retired", "chain_key": "chain-1", "origin_event_id": 1, "fulfilled_by": 2, "status": "ok"},
+                },
+                skip_rbac=True, skip_intercept=True,
+            )
+        waits.save(WaitRegistration(
+            wait_id="wait-retired", runner_id="runner-1", producer_id="codex", chain_key="chain-1",
+            origin_event_id=1, suspended_at="", timeout_at="", reason="", predicate=WaitPredicate(),
+            status="fulfilled", resume_event_id=res_ev.event_id, resume_published=True, intake_delivered=True,
+        ))
+        waits.save(WaitRegistration(
+            wait_id="wait-lost", runner_id="runner-1", producer_id="codex", chain_key="chain-2",
+            origin_event_id=1, suspended_at="", timeout_at="", reason="", predicate=WaitPredicate(),
+            status="fulfilled", resume_event_id=res_ev.event_id + 99, resume_published=True, intake_delivered=True,
+        ))
+        assert route_pending(store._conn, inbox, workspace=tmp_path) == 1
+        claim = ti.claim("codex", "runner-1", runner_id="runner-1")
+        assert claim is not None and ti.complete(claim)
+        ti._conn.execute("UPDATE task_audit SET at_ms=10 WHERE task_id=?", (claim.task_id,))
+        ti._conn.commit()
+        assert store.prune_expired() == 1
+        assert store._conn.execute(
+            "SELECT envelope_json FROM inbox_outbox WHERE event_id=? AND recipient='codex'", (res_ev.event_id,),
+        ).fetchone()[0] is None
+
+    if crash_recover:
+        orig_connect = task_backup._connect
+
+        class _CrashAfterInbox(BaseException):
+            pass
+
+        def fail_on_events(db_path, *, readonly=False):
+            if not readonly and str(db_path).endswith("events.db") and (tmp_path / ".agentbus/restore_journal.json").exists():
+                with closing(orig_connect(inbox, readonly=True)) as check:
+                    if check.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0:
+                        raise _CrashAfterInbox("simulated crash before events retirement")
+            return orig_connect(db_path, readonly=readonly)
+
+        monkeypatch.setattr(task_backup, "_connect", fail_on_events)
+        with pytest.raises(_CrashAfterInbox):
+            task_backup.prune_terminal_tasks(tmp_path, inbox, 20)
+        monkeypatch.setattr(task_backup, "_connect", orig_connect)
+        assert (tmp_path / ".agentbus/restore_journal.json").exists()
+        assert task_backup.recover_interrupted_restore(tmp_path, inbox)
+        with closing(EventStore(tmp_path, auto_prune=False)), TaskInbox(inbox, workspace=tmp_path):
+            pass
+    else:
+        assert task_backup.prune_terminal_tasks(tmp_path, inbox, 20) == {"tasks": 1, "outbox": 1}
+
+    snapshot = task_backup.backup_paired_databases(tmp_path / ".agentbus/events.db", inbox, tmp_path / "backup")
+    task_backup.restore_paired_databases(tmp_path, inbox, snapshot, actor="op", reason="post-prune restore")
+    assert waits.load("wait-retired").status == "fulfilled"
+    assert waits.load("wait-retired").resume_event_id == res_ev.event_id
+    assert waits.load("wait-lost").status == "pending"
+    assert waits.load("wait-lost").resume_event_id is None
