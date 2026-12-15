@@ -1,9 +1,11 @@
 import inspect
 import json
 import sys
+import tempfile
 import threading
 import time
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -21,7 +23,7 @@ pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='broker peer cre
 
 
 @pytest.mark.parametrize('broker', [False, True], ids=['direct', 'broker'])
-def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
+def test_inbox_end_to_end(tmp_path, monkeypatch, broker, request):
     workspace, key, _ = _workspace(tmp_path)
     options = {"mix_stderr": False} if "mix_stderr" in inspect.signature(CliRunner).parameters else {}
     cli = CliRunner(**options)
@@ -56,6 +58,9 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
     default_key.chmod(0o600)
     if broker:
         app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus/task_inbox.db')
+        request.addfinalizer(app.close)
+        socket_dir = tempfile.TemporaryDirectory(prefix='ab-')
+        request.addfinalizer(socket_dir.cleanup)
         handle = app.handle
 
         def record_handle(peer, operation, body):
@@ -67,9 +72,7 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
             return result
 
         monkeypatch.setattr(app, 'handle', record_handle)
-        socket_dir = tmp_path / 'socket'
-        socket_dir.mkdir(mode=0o700)
-        server = BrokerServer(socket_dir / 's', app)
+        server = BrokerServer(Path(socket_dir.name) / 's', app)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         intake['broker_socket'] = str(server.socket_path)

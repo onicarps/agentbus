@@ -773,20 +773,20 @@ def test_capture_status_reads_one_snapshot(tmp_path, monkeypatch):
         writer.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (1, 'codex', '{}', 'PENDING')")
     original = source_connection.open_source_connection
     mutated = []
+    reads = []
 
     def traced(*args, **kwargs):
         conn = original(*args, **kwargs)
-        def commit_during_read():
-            conn.set_progress_handler(None, 0)
-            with sqlite3.connect(db_path, timeout=1) as writer:
-                writer.execute("UPDATE inbox_outbox SET state='QUARANTINE' WHERE event_id=1")
-                writer.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (2, 'agy', '{}', 'PENDING')")
-            mutated.append(True)
-            return 0
-
         def trace(sql):
-            if "FROM events WHERE event_id=1" in sql and not mutated:
-                conn.set_progress_handler(commit_during_read, 1)
+            if "SELECT min(event_id) FROM inbox_outbox" in sql:
+                reads.append("pin")
+            elif "SELECT recipient,count(*) FROM inbox_outbox" in sql:
+                reads.append("backlog")
+                assert reads == ["pin", "backlog"]
+                with sqlite3.connect(db_path, timeout=1) as writer:
+                    writer.execute("UPDATE inbox_outbox SET state='QUARANTINE' WHERE event_id=1")
+                    writer.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (2, 'agy', '{}', 'PENDING')")
+                mutated.append(True)
         conn.set_trace_callback(trace)
         return conn
 
@@ -794,6 +794,7 @@ def test_capture_status_reads_one_snapshot(tmp_path, monkeypatch):
     result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "capture-status"])
     assert result.exit_code == 0, result.output
     assert mutated == [True]
+    assert reads == ["pin", "backlog"]
     status = json.loads(result.output)
     assert (status["pinned_event_id"], status["backlog_by_recipient"]) == (1, {"codex": 1})
     with sqlite3.connect(db_path) as writer:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 
@@ -22,7 +23,12 @@ from test_runner import _write_runner_yaml
 
 @pytest.fixture
 def broker_start(request):
-    def start(server):
+    socket_dir = tempfile.TemporaryDirectory(prefix='ab-')
+    request.addfinalizer(socket_dir.cleanup)
+
+    def start(app):
+        request.addfinalizer(app.close)
+        server = BrokerServer(Path(socket_dir.name) / 's', app)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         def cleanup():
@@ -30,7 +36,7 @@ def broker_start(request):
             server.server_close()
             thread.join()
         request.addfinalizer(cleanup)
-        return thread
+        return server, thread
     return start
 
 
@@ -231,10 +237,7 @@ def test_broker_mode(tmp_path, monkeypatch, broker_start):
     ws, _, _ = _workspace(tmp_path)
     setup_task(ws, 'codex')
     app = BrokerApplication(ws, inbox_path=ws / '.agentbus/task_inbox.db')
-    sockdir = tmp_path / 'socket'
-    sockdir.mkdir(mode=0o700)
-    server = BrokerServer(sockdir / 's', app)
-    broker_start(server)
+    server, _ = broker_start(app)
     cfg = config(ws, broker_socket=str(server.socket_path))
     cfg.producer_id = 'codex'
     cfg.accept_to = ['codex']
@@ -265,10 +268,7 @@ def test_broker_pruned_delivered_receipt(tmp_path, monkeypatch, broker_start):
     with EventStore(ws, auto_prune=False) as check_store:
         assert check_store.get_event(event.event_id) is None
     app = BrokerApplication(ws, inbox_path=ws / '.agentbus/task_inbox.db')
-    sockdir = tmp_path / 'socket'
-    sockdir.mkdir(mode=0o700)
-    server = BrokerServer(sockdir / 's', app)
-    broker_start(server)
+    server, _ = broker_start(app)
     cfg = config(ws, broker_socket=str(server.socket_path))
     cfg.producer_id = 'codex'
     cfg.accept_to = ['codex']
@@ -1408,10 +1408,7 @@ def _broker_signed_inbox(tmp_path, broker_start):
     with TaskInbox(ws / '.agentbus/task_inbox.db', workspace=ws) as inbox:
         inbox.enqueue(event.event_id, 'codex', event.to_dict())
     app = BrokerApplication(ws, inbox_path=ws / '.agentbus/task_inbox.db')
-    sockdir = tmp_path / 'socket'
-    sockdir.mkdir(mode=0o700)
-    server = BrokerServer(sockdir / 's', app)
-    thread = broker_start(server)
+    server, thread = broker_start(app)
     cfg = config(ws, broker_socket=str(server.socket_path))
     cfg.producer_id = 'codex'
     cfg.accept_to = ['codex']
@@ -2556,7 +2553,8 @@ def test_failed_unused_intent_cleanup_keeps_claim(tmp_path, monkeypatch):
 
 
 
-@pytest.mark.parametrize('via_broker', [False, True])
+@pytest.mark.parametrize('via_broker', [False, pytest.param(
+    True, marks=pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX'))])
 def test_prestart_intent_recovery_across_expiry(tmp_path, monkeypatch, broker_start, via_broker):
     import agentbus.wake_mailbox as mailbox
 
@@ -2884,10 +2882,7 @@ def test_broker_cleared_sla_survives_pruning(tmp_path, monkeypatch, broker_start
         store.retention_days = 7
         assert store.prune_expired() == 1
     app = BrokerApplication(ws, inbox_path=ws / '.agentbus/task_inbox.db')
-    sockdir = tmp_path / 'socket'
-    sockdir.mkdir(mode=0o700)
-    server = BrokerServer(sockdir / 's', app)
-    broker_start(server)
+    server, _ = broker_start(app)
     cfg = config(ws, broker_socket=str(server.socket_path))
     cfg.producer_id = 'codex'
     cfg.accept_to = ['codex']
@@ -2968,11 +2963,11 @@ def test_foreground_renewal_extends_heartbeat_deadline(tmp_path, monkeypatch):
             waits.append(True)
             assert heartbeat_allowed.wait(5)
             return stop.is_set()
+        heartbeat_observed.set()
         return stop.wait(5)
     def renew(self, *args, **kwargs):
         if threading.current_thread() is not threading.main_thread():
             heartbeat_errors.append(True)
-            heartbeat_observed.set()
             raise sqlite3.OperationalError('busy')
         return original_renew(self, *args, **kwargs)
     def process(*args, **kwargs):
