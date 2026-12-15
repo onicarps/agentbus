@@ -1464,7 +1464,7 @@ class EventStore:
                 "SELECT * FROM events WHERE event_id = ?",
                 (concurrent_duplicate_event_id,),
             ).fetchone()
-            event = self._authoritative_event_from_row(row)
+            event = self._authoritative_event_from_row(row, enforce_replay_window=False)
             if event is None:  # fail closed if storage changed after insertion
                 raise _identity_error()(
                     "403 Forbidden: inserted_event_failed_verification"

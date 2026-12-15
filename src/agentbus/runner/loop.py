@@ -513,14 +513,21 @@ def _reserve_execution_intent(intent: Path, body: dict[str, Any]) -> None:
     """Publish a complete intent without replacing an existing reservation."""
     fd, name = tempfile.mkstemp(prefix=".intent-", dir=intent.parent)
     stage = Path(name)
+    linked = False
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as reservation:
             json.dump(body, reservation)
             reservation.flush()
             os.fsync(reservation.fileno())
         os.link(stage, intent)
+        linked = True
     finally:
-        stage.unlink()
+        try:
+            stage.unlink()
+        except OSError:
+            if not linked:
+                raise
+            log.warning("could not remove staged execution intent: %s", stage, exc_info=True)
 
 
 def _final_start_gate(
@@ -572,6 +579,17 @@ def _final_start_gate(
         lease_check()
     if lease_lost is not None and lease_lost.is_set():
         raise _LeaseLostError("inbox lease lost before adapter execution")
+    event = _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
+    final_deadline = _parse_iso_utc(str(event.sla_deadline or "")) if event is not None else deadline
+    final_cleared = event.sla_cleared if event is not None else cleared
+    if (event is not None and event.status == "TIMEOUT_FAILED") or (final_deadline is not None and not final_cleared and final_deadline < datetime.now(timezone.utc)):
+        result = _sla_expiry_result(store, wake, inbox=inbox)
+        if result is not None:
+            return result
+        if lease_check is not None:
+            lease_check()
+        if lease_lost is not None and lease_lost.is_set():
+            raise _LeaseLostError("inbox lease lost before adapter execution")
     return None
 
 

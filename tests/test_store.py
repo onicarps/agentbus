@@ -484,3 +484,33 @@ def test_duplicate_stored_ack_ignores_expired_replay_window(store, monkeypatch, 
     duplicate, repeated = store.publish(**args)
     assert repeated and duplicate.event_id == event.event_id
     assert duplicate.verification_status == 'verified'
+
+
+def test_concurrent_duplicate_lookup_ignores_replay_window(store, monkeypatch):
+    args = dict(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                payload={'from': 'codex', 'to': 'agy', 'summary': 'work'},
+                idempotency_key='race-key', skip_rbac=True)
+    winner, _ = store.publish(**args)
+    conn = store._conn
+    class Empty:
+        def fetchone(self):
+            return None
+    class RaceConnection:
+        missed = False
+        def __getattr__(self, name):
+            return getattr(conn, name)
+        def execute(self, sql, *args):
+            if not self.missed and 'SELECT * FROM events' in sql and 'scoped_idempotency_key' in sql:
+                self.missed = True
+                return Empty()
+            return conn.execute(sql, *args)
+    monkeypatch.setattr(store, '_conn', RaceConnection())
+    original = store._authoritative_event_from_row
+    calls = []
+    def verify(row, **kwargs):
+        calls.append(kwargs)
+        return original(row, **kwargs) if kwargs.get('enforce_replay_window') is False else None
+    monkeypatch.setattr(store, '_authoritative_event_from_row', verify)
+    duplicate, repeated = store.publish(**args)
+    assert repeated and duplicate.event_id == winner.event_id
+    assert calls == [{'enforce_replay_window': False}]

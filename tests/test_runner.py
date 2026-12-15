@@ -555,8 +555,12 @@ def test_legacy_expire_oserror_isolates_candidate_and_ticks(tmp_path, monkeypatc
         return result
     monkeypatch.setattr(loop, 'collect_pending', set_deadline)
     expiry_calls = []
+    candidate_expiry = loop._sla_expiry_result
+    def record_candidate(store, wake, **kwargs):
+        expiry_calls.append(wake.event_id)
+        return candidate_expiry(store, wake, **kwargs)
+    monkeypatch.setattr(loop, "_sla_expiry_result", record_candidate)
     def expire(*args, **kwargs):
-        expiry_calls.append(True)
         raise OSError('notice unavailable')
     monkeypatch.setattr(EventStore, 'expire_sla_breaches', expire)
     ticks = []
@@ -564,7 +568,7 @@ def test_legacy_expire_oserror_isolates_candidate_and_ticks(tmp_path, monkeypatc
     result = run_once(tmp_path, cfg)
     assert [(item['event_id'], item['status']) for item in result] == [(events[1].event_id, 'processed')]
     assert ticks == [True]
-    assert expiry_calls
+    assert events[0].event_id in expiry_calls
     assert loop.load_done_ids(loop._done_path(tmp_path, cfg), strict=True) == {events[1].event_id}
 
 

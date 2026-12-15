@@ -2882,3 +2882,32 @@ def test_broker_busy_completion_defers_checkpoint_and_ticks(tmp_path, monkeypatc
     assert run_once(ws, cfg)[0]['status'] == 'processed'
     assert started == [event.event_id]
     assert app.inbox.list_tasks()[0]['status'] == 'DONE'
+
+
+def test_reservation_survives_stage_unlink_error(tmp_path, monkeypatch):
+    intent = tmp_path / 'intent'
+    unlink = Path.unlink
+    def refuse_stage(self, *args, **kwargs):
+        if self.name.startswith('.intent-'):
+            raise OSError('cleanup denied')
+        return unlink(self, *args, **kwargs)
+    monkeypatch.setattr(Path, 'unlink', refuse_stage)
+    loop._reserve_execution_intent(intent, {'event_id': 1})
+    assert json.loads(intent.read_text()) == {'event_id': 1}
+
+
+def test_final_gate_rechecks_sla_after_second_renewal(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=30)
+    renewals = []
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return deadline + timedelta(seconds=1) if len(renewals) >= 2 else deadline - timedelta(seconds=1)
+    monkeypatch.setattr(loop, 'datetime', Clock)
+    monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: {'status': 'sla_expired'})
+    result = loop._final_start_gate(None, SimpleNamespace(source='resume'), '', deadline=deadline,
+        cleared=False, retained=False, inbox=True, retained_wake_check=None,
+        lease_check=lambda: renewals.append(True), lease_lost=None)
+    assert result == {'status': 'sla_expired'}

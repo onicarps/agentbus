@@ -347,3 +347,22 @@ def test_cutover_wake_staging_and_strict_json(tmp_path, name, content, ok):
         control = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover',
                                          '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
         assert control.exit_code == 0, control.output
+
+
+def test_cutover_checks_shared_wake_against_each_runner_ledger(tmp_path):
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    state = tmp_path / '.agentbus'
+    wake = state / 'shared.json'
+    wake.write_text(json.dumps({'event_id': 42, 'to': 'codex'}))
+    for name in ('one', 'two'):
+        (state / f'runner.{name}.yaml').write_text(
+            f'runner_id: {name}\nproducer_id: codex\naccept_to: [codex]\n'
+            f'intake:\n  mode: wake_file\n  wake_file: .agentbus/shared.json\n  done_path: .agentbus/{name}.done\n')
+    (state / 'one.done').write_text('42\n')
+    args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy', '--dry-run']
+    result = _runner().invoke(main, args)
+    assert result.exit_code != 0 and 'undrained wake event 42' in result.output
+    (state / 'two.done').write_text('42\n')
+    result = _runner().invoke(main, args)
+    assert result.exit_code == 0, result.output

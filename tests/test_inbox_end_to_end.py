@@ -47,14 +47,14 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
     audit_before_turn = []
     handled = []
     intake = {'mode': 'task_inbox', 'inbox_path': '.agentbus/task_inbox.db', 'lease_ms': 60000, 'renew_interval_ms': 30}
-    if broker:
-        from agentbus.identity import _active_key, load_trust_state
+    from agentbus.identity import _active_key, load_trust_state
 
-        key_id = _active_key(load_trust_state(workspace), 'codex')['key_id']
-        default_key = workspace / '.agentbus' / 'identity' / 'private' / f'{key_id}.pem'
-        default_key.parent.mkdir(parents=True, exist_ok=True)
-        default_key.write_bytes(key.read_bytes())
-        default_key.chmod(0o600)
+    key_id = _active_key(load_trust_state(workspace), 'codex')['key_id']
+    default_key = workspace / '.agentbus' / 'identity' / 'private' / f'{key_id}.pem'
+    default_key.parent.mkdir(parents=True, exist_ok=True)
+    default_key.write_bytes(key.read_bytes())
+    default_key.chmod(0o600)
+    if broker:
         app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus/task_inbox.db')
         handle = app.handle
 

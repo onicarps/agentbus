@@ -1246,6 +1246,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
         from agentbus.runner.loop import _done_path, _queue_path, _wake_file_path
 
         queue_runners = []
+        wake_runners = []
 
         config_paths = sorted({p.resolve() for p in (workspace / ".agentbus").glob("runner.*.yaml")} |
                               {p.resolve() for p in runner_configs})
@@ -1261,10 +1262,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                 continue
             if cfg.intake.mode != "wake_file":
                 continue
-            if _wake_file_path(workspace, cfg).resolve() != wake.resolve():
-                raise ValueError("runner has a different wake path; specify --wake-file")
-            if _done_path(workspace, cfg).resolve() != done_path.resolve():
-                raise ValueError("runner has a different done path; specify --done-file")
+            wake_runners.append(cfg)
         state_path = workspace / ".agentbus" / "swarm.state.json"
         if state_path.exists():
             state = json.loads(state_path.read_text())
@@ -1314,26 +1312,30 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
             except OSError as exc:
                 raise ValueError(f"unreadable webhook queue {queue}: {exc}") from exc
 
-        def check_wake(entry):
+        def check_wake(entry, ledger):
             if entry.is_symlink() or not entry.is_file():
                 raise ValueError(f"invalid wake entry: {entry}")
             record = json.loads(entry.read_text(), parse_constant=reject_json_constant)
             event_id = record.get("event_id") if isinstance(record, dict) else None
             if type(event_id) is not int or not 0 < event_id <= 2**63 - 1:
                 raise ValueError(f"invalid wake event: {entry}")
-            if event_id not in done:
+            if event_id not in ledger:
                 raise ValueError(f"undrained wake event {event_id}")
 
-        for lane in (wake, Path(str(wake) + ".legacy")):
-            if lane.exists() or lane.is_symlink():
-                check_wake(lane)
-            directory = Path(str(lane) + ".d")
-            if directory.exists() or directory.is_symlink():
-                if directory.is_symlink() or not directory.is_dir():
-                    raise ValueError("invalid wake directory")
-                for entry in directory.iterdir():
-                    if entry.name != ".workspace" and not (entry.name.startswith(".wake-") and entry.name.endswith(".tmp")):
-                        check_wake(entry)
+        wake_sources = [(wake, done)]
+        wake_sources.extend((_wake_file_path(workspace, cfg), read_done(_done_path(workspace, cfg)))
+                            for cfg in wake_runners)
+        for wake_path, ledger in wake_sources:
+            for lane in (wake_path, Path(str(wake_path) + ".legacy")):
+                if lane.exists() or lane.is_symlink():
+                    check_wake(lane, ledger)
+                directory = Path(str(lane) + ".d")
+                if directory.exists() or directory.is_symlink():
+                    if directory.is_symlink() or not directory.is_dir():
+                        raise ValueError("invalid wake directory")
+                    for entry in directory.iterdir():
+                        if entry.name != ".workspace" and not (entry.name.startswith(".wake-") and entry.name.endswith(".tmp")):
+                            check_wake(entry, ledger)
         db = workspace / ".agentbus" / "events.db"
         if db.is_symlink():
             raise ValueError("events database must not be a symlink")
