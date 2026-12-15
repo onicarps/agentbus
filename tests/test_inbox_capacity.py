@@ -66,6 +66,9 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
         claim = inbox.claim("codex", "worker")
         inbox.enqueue(2, "codex", {})
         inbox._conn.execute("DROP INDEX IF EXISTS task_active")
+        inbox._conn.execute("DROP INDEX IF EXISTS idx_task_audit_task_id")
+        for operation in ("update", "delete"):
+            inbox._conn.execute(f"DROP TRIGGER task_legacy_resume_audit_no_{operation}")
         inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN delivered")
         inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN target_runner")
         before = [dict(row) for row in inbox._conn.execute("SELECT * FROM task_inbox")]
@@ -83,6 +86,11 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
             "SELECT sql FROM sqlite_master WHERE type='index' AND name='task_active'"
         ).fetchone()
         assert index is not None
+        objects = {row[0] for row in inbox._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('index', 'trigger')"
+        )}
+        assert {"idx_task_audit_task_id", "task_legacy_resume_audit_no_update",
+                "task_legacy_resume_audit_no_delete"} <= objects
         assert inbox.enqueue(3, "codex", {}, max_depth=2) is None
         assert inbox.complete(claim)
         assert inbox.enqueue(3, "codex", {}, max_depth=2) is not None

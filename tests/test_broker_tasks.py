@@ -301,9 +301,11 @@ def test_lifecycle_request_frames_fit_quarantine_preflight():
                   'claim_token': '\x00' * 500}
     frame = {'protocol_version': PROTOCOL_VERSION, 'request_id': 'x' * 128}
     quarantine = encode_frame({**frame, 'operation': 'task_quarantine',
-                               'body': {**capability, 'reason': '\x00' * 500}})
+                               'body': {**capability, 'reason': '\x00' * 500, 'unknown_outcome': True}})
     for operation, extra in [('task_renew', {'lease_ms': 2**53 - 1}),
-                             ('task_defer_retry', {}), ('task_complete', {})]:
+                             ('task_defer_retry', {'checkpoint_runner_id': '\x00' * 500}),
+                             ('task_record_checkpoint', {'checkpoint_runner_id': '\x00' * 500}),
+                             ('task_complete', {})]:
         assert len(encode_frame({**frame, 'operation': operation,
                                  'body': {**capability, **extra}})) <= len(quarantine)
 
@@ -421,13 +423,19 @@ def test_complete_eof_is_broker_unavailable(tmp_path, response):
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(path))
     listener.listen(1)
+    listener.settimeout(3)
+    errors = []
 
     def serve():
-        with listener:
-            conn, _ = listener.accept()
-            with conn:
-                recv_frame(conn)
-                conn.sendall(response)
+        try:
+            with listener:
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(3)
+                    recv_frame(conn)
+                    conn.sendall(response)
+        except Exception as exc:
+            errors.append(exc)
 
     thread = threading.Thread(target=serve)
     thread.start()
@@ -437,6 +445,7 @@ def test_complete_eof_is_broker_unavailable(tmp_path, response):
     finally:
         thread.join(timeout=5)
     assert not thread.is_alive()
+    assert not errors
 
 
 @pytest.mark.parametrize('issued', [None, 'runner-a'])

@@ -406,22 +406,32 @@ def test_unreadable_broker_does_not_hide_other_corrupt_inbox(tmp_path, monkeypat
     from agentbus.task_inbox import TaskInbox, TaskInboxReader
 
     workspace = initialized_workspace(tmp_path)
-    broker = workspace / '.agentbus' / 'broker.db'
+    bad = workspace / '.agentbus' / 'task_inbox.db'
+    # The implementation iterates a set; pick a name whose iteration is first.
+    broker = next(candidate for i in range(1000)
+                  if next(iter({candidate := workspace / '.agentbus' / f'broker{i}.db', bad})) == candidate)
     with TaskInbox(broker, workspace=workspace):
         pass
-    bad = workspace / '.agentbus' / 'task_inbox.db'
     bad.write_bytes(b'corrupt')
     bad.chmod(0o600)
     (workspace / '.agentbus' / 'runner.broker.yaml').write_text(
         'runner_id: r\nproducer_id: codex\naccept_to: [codex]\n'
-        'intake:\n  mode: task_inbox\n  inbox_path: .agentbus/broker.db\n'
+        f'intake:\n  mode: task_inbox\n  inbox_path: .agentbus/{broker.name}\n'
         '  broker_socket: .agentbus/broker.sock\n'
     )
     original = TaskInboxReader.__init__
+    inspected = []
     def denied(self, path, *args, **kwargs):
+        inspected.append(path)
         if path == broker:
             raise sqlite3.OperationalError('cannot open database')
         original(self, path, *args, **kwargs)
     monkeypatch.setattr(TaskInboxReader, '__init__', denied)
-    monkeypatch.setattr('agentbus.doctor.os.access', lambda path, mode: False)
+    access_checks = []
+    def unreadable(path, mode):
+        access_checks.append(path)
+        return False
+    monkeypatch.setattr('agentbus.doctor.os.access', unreadable)
     assert check_task_inbox(workspace).status == 'FAIL'
+    assert inspected == [broker, bad]
+    assert access_checks == [broker]

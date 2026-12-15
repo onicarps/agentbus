@@ -304,8 +304,12 @@ def test_concurrent_publish_and_verified_read_same_store(store):
         futures = [pool.submit(publish), pool.submit(read)]
         for future in futures:
             future.result(timeout=10)
-    persisted = {row[0] for row in store._conn.execute('SELECT event_id FROM events')}
-    assert set(futures[0].result()) <= persisted
+    ids = futures[0].result()
+    assert len(set(ids)) == 30 and event.event_id not in ids
+    persisted = {row[0]: row[1] for row in store._conn.execute(
+        "SELECT event_id, json_extract(payload, '$.summary') FROM events"
+    )}
+    assert [persisted[event_id] for event_id in ids] == [str(i) for i in range(30)]
 
 
 def test_prune_holds_source_mutex_during_precheck(store, monkeypatch):
