@@ -78,10 +78,11 @@ class BrokerApplication:
         self.task_broker = TaskBroker(self.inbox) if self.inbox is not None else None
         self._task_sessions: dict[str, str] = {}
         self._lock = threading.RLock()
+        self._store_lock = threading.RLock()
         self._closed = False
 
     def close(self) -> None:
-        with self._lock:
+        with self._store_lock, self._lock:
             if self._closed:
                 return
             self._closed = True
@@ -116,15 +117,27 @@ class BrokerApplication:
             raise BrokerProtocolError("invalid_broker_operation_fields")
 
     def handle(self, peer: PeerCredentials, operation: str, body: dict) -> Any:
+        if operation.startswith("task_"):
+            return self._handle_locked(peer, operation, body)
+        # Acquire this before the task lock: a blocked event-store operation must
+        # never prevent task renewals. It also pins the store through close().
+        with self._store_lock:
+            if operation == "tick_waits":
+                with self._lock:
+                    if self._closed:
+                        raise BrokerProtocolError("broker_shutdown")
+                    self._binding(peer)
+                    self._require_fields(body, set(), set())
+                from agentbus.runner.wait_tick import tick_waits
+
+                return tick_waits(self.workspace, self.store)
+            return self._handle_locked(peer, operation, body)
+
+    def _handle_locked(self, peer: PeerCredentials, operation: str, body: dict) -> Any:
         with self._lock:
             if self._closed:
                 raise BrokerProtocolError("broker_shutdown")
             producer, _binding = self._binding(peer)
-            if operation == "tick_waits":
-                self._require_fields(body, set(), set())
-                from agentbus.runner.wait_tick import tick_waits
-
-                return tick_waits(self.workspace, self.store)
             if operation.startswith("task_"):
                 return self._handle_task(producer, operation, body)
             if operation == "publish":

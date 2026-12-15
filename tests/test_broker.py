@@ -438,7 +438,7 @@ def test_close_waits_for_active_handle_and_rejects_later_requests(tmp_path, monk
 
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace)
-    entered, release = threading.Event(), threading.Event()
+    entered, release, close_attempted = threading.Event(), threading.Event(), threading.Event()
 
     def latest():
         entered.set()
@@ -450,10 +450,64 @@ def test_close_waits_for_active_handle_and_rejects_later_requests(tmp_path, monk
     with ThreadPoolExecutor(max_workers=2) as pool:
         active = pool.submit(app.handle, peer, "latest_event_id", {})
         assert entered.wait(5)
-        closing = pool.submit(app.close)
-        assert not closing.done()
-        release.set()
+        def close():
+            close_attempted.set()
+            app.close()
+
+        closing = pool.submit(close)
+        try:
+            assert close_attempted.wait(5)
+            assert not closing.done()
+        finally:
+            release.set()
         assert active.result(timeout=5) == 7
         closing.result(timeout=5)
     with pytest.raises(BrokerProtocolError, match="broker_shutdown"):
         app.handle(peer, "latest_event_id", {})
+
+
+def test_tick_publication_does_not_block_renew_and_close_waits(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agentbus.runner import wait_tick
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    peer = _peer(username)
+    app.inbox.enqueue(1, 'codex', {'message': 'work'})
+    claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'worker', 'lease_ms': 1000})
+    entered, release, close_attempted = threading.Event(), threading.Event(), threading.Event()
+    waits = WaitStore(workspace)
+    waits.create(runner_id='runner', producer_id='codex', chain_key='1', origin_event_id=1,
+                 predicate=WaitPredicate(from_any=['agy']), reason='test', timeout_hours=1)
+    monkeypatch.setattr(WaitStore, 'is_expired', lambda *args, **kwargs: True)
+    original_publish = wait_tick._publish_wait_timeout_dead_letter
+
+    def blocked_publish(store, wait):
+        entered.set()
+        assert release.wait(5)
+        assert store.latest_event_id() >= 0
+        return original_publish(store, wait)
+
+    monkeypatch.setattr(wait_tick, '_publish_wait_timeout_dead_letter', blocked_publish)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        tick = pool.submit(app.handle, peer, 'tick_waits', {})
+        try:
+            assert entered.wait(5)
+            renewal = pool.submit(app.handle, peer, 'task_renew', {**claim, 'lease_ms': 1000})
+            assert renewal.result(timeout=0.8) is True
+
+            def close():
+                close_attempted.set()
+                app.close()
+
+            closing = pool.submit(close)
+            assert close_attempted.wait(5)
+            assert not closing.done()
+        finally:
+            release.set()
+        tick.result(timeout=5)
+        closing.result(timeout=5)
+    with pytest.raises(BrokerProtocolError, match='broker_shutdown'):
+        app.handle(peer, 'tick_waits', {})

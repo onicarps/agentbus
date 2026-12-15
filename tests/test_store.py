@@ -146,22 +146,36 @@ def test_concurrent_verification_transactions_are_serialized(store, monkeypatch)
                              payload={"from": "codex", "to": "agy", "summary": "work"}, skip_rbac=True)
     entered = threading.Event()
     release = threading.Event()
+    second_attempted = threading.Event()
+    second_entered = threading.Event()
     original = store._verify_loaded_event
 
     def verify(event):
-        entered.set()
-        assert release.wait(5)
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        else:
+            second_entered.set()
         return original(event)
+
+    def second_read():
+        second_attempted.set()
+        return store.get_verified_event(event.event_id)
 
     monkeypatch.setattr(store, "_verify_loaded_event", verify)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(store.verify_event, event.event_id)
         assert entered.wait(5)
-        second = pool.submit(store.get_verified_event, event.event_id)
-        assert not second.done()
-        release.set()
+        second = pool.submit(second_read)
+        try:
+            assert second_attempted.wait(5)
+            assert not second_entered.wait(0.1)
+            assert not second.done()
+        finally:
+            release.set()
         assert first.result(timeout=5).reason == "legacy_unverified"
         assert second.result(timeout=5)[0].event_id == event.event_id
+        assert second_entered.is_set()
 
 
 def test_verified_event_uses_authoritative_verdict_after_revocation(store, monkeypatch):
