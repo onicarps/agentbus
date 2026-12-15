@@ -1121,6 +1121,42 @@ def _route_pending_locked(
                 "RESUME" if isinstance(resume, dict) else "DIRECT"
             )
             if routing_type == "RESUME":
+                # A committed inbox write can outlive its source ACK. Recover
+                # it before consulting a wait file that may since be gone.
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    bound = connection.execute(
+                        "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                        (event_id, recipient),
+                    ).fetchone()
+                    receipt = inbox._conn.execute(
+                        "SELECT envelope_json FROM task_inbox WHERE event_id=? AND recipient=?",
+                        (event_id, recipient),
+                    ).fetchone() if bound and bound[0] == str(destination) else None
+                    timed_out = _source_timed_out(connection, event_id, recipient) and not control
+                    expired_canonical = json.dumps(
+                        {**envelope, "status": "TIMEOUT_FAILED", "sla_status": "TIMEOUT_FAILED"},
+                        sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+                    ) if timed_out else None
+                    if receipt is not None and receipt[0] in (canonical, expired_canonical):
+                        if timed_out:
+                            inbox.cancel_source_timeout(event_id, recipient)
+                        receipt_digest = hashlib.sha256(receipt[0].encode("utf-8")).hexdigest()
+                        cursor = connection.execute(
+                            "UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? "
+                            "WHERE event_id=? AND recipient=? AND envelope_json=? AND state='PENDING'",
+                            (receipt[0], receipt_digest, event_id, recipient, envelope_json),
+                        )
+                        if cursor.rowcount:
+                            connection.execute("DELETE FROM inbox_outbox_backpressure WHERE event_id=? AND recipient=?",
+                                               (event_id, recipient))
+                        _commit(connection)
+                        delivered += cursor.rowcount
+                        continue
+                    _rollback(connection)
+                except BaseException:
+                    _rollback(connection)
+                    raise
                 from agentbus.runner.wait_store import WaitStore
 
                 wait_id = resume.get("wait_id") if isinstance(resume, dict) else None

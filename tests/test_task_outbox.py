@@ -2635,6 +2635,27 @@ def _resume_payload(wait_id):
     return {"from": "agy", "to": "codex", "summary": "resume", "resume": {"wait_id": wait_id}}
 
 
+def test_resume_committed_receipt_recovers_without_wait_file(tmp_path):
+    from agentbus.runner.wait_store import WaitStore
+
+    path = tmp_path / "resume.db"
+    _save_inbox_wait(tmp_path, "w_receipt", path)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                                 payload=_resume_payload("w_receipt"), skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+        store._conn.execute("UPDATE inbox_outbox SET state='PENDING',envelope_digest=NULL WHERE event_id=?",
+                            (event.event_id,))
+        store._conn.commit()
+        WaitStore(tmp_path).path_for("w_receipt").unlink()
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+        assert store._conn.execute("SELECT state FROM inbox_outbox WHERE event_id=?",
+                                   (event.event_id,)).fetchone()[0] == "DELIVERED"
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            assert len(inbox.list_tasks()) == 1
+
+
 def _destination_conflicts(store, event_id):
     return [tuple(row) for row in store._conn.execute(
         "SELECT actor,operation,reason FROM inbox_outbox_audit "
