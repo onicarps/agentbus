@@ -409,5 +409,11 @@ def test_cutover_default_wake_uses_owning_runner_ledger(tmp_path):
     )
     (state / "other.done").write_text("42\n")
     args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--dry-run"]
-    assert _runner().invoke(main, args).exit_code == 0
+    result = _runner().invoke(main, args)
+    assert result.exit_code == 0
+    assert json.loads(result.output)['done_max'] == 42
+    installed = _runner().invoke(main, args[:-1])
+    assert installed.exit_code == 0, installed.output
+    with TaskInbox(state / 'task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox._conn.execute('SELECT done_max FROM task_cutovers').fetchone()[0] == 42
     assert _runner().invoke(main, [*args, "--wake-file", str(wake)]).exit_code != 0

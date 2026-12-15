@@ -829,7 +829,8 @@ def test_unstick_reports_expired_source_sla(tmp_path, monkeypatch, reconciled):
         assert db.execute("SELECT status FROM task_inbox WHERE task_id = ?", (task_id,)).fetchone() == ("QUARANTINE",)
 
 
-def test_unstick_pins_preserved_checkpoint_across_runs_dirs(tmp_path):
+@pytest.mark.parametrize('selected', ['one', 'external'])
+def test_unstick_pins_preserved_checkpoint_across_runs_dirs(tmp_path, selected):
     from dataclasses import asdict
     from agentbus.runner.loop import _wake_digest
     from agentbus.runner.types import WakeEnvelope
@@ -851,19 +852,17 @@ def test_unstick_pins_preserved_checkpoint_across_runs_dirs(tmp_path):
         'result': {'status': 'ok', 'summary': 'done'}, 'scan_from_event_id': 0}))
     args = ['task', '--workspace', str(tmp_path), '--inbox', str(path), 'unstick', str(task_id),
             '--reason', 'reconciled', '--actor', 'op', '--reconciled-unknown-outcome']
-    wrong = _runner().invoke(main, args + ['--target-runner', 'two'])
-    assert wrong.exit_code != 0
     (ab / 'runner.two.yaml').write_text('runner_id: two\nproducer_id: worker\naccept_to: [worker]\nintake:\n  mode: task_inbox\nruns_dir: runs-two\n')
     second = tmp_path / 'runs-two' / 'two' / '1' / 'turn.json'
     second.parent.mkdir(parents=True)
     second.write_text(json.dumps({**json.loads(checkpoint.read_text()), 'runner_id': 'two'}))
     ambiguous = _runner().invoke(main, args)
     assert ambiguous.exit_code != 0
-    result = _runner().invoke(main, args + ['--target-runner', 'one'])
+    result = _runner().invoke(main, args + ['--target-runner', selected])
     assert result.exit_code == 0, result.output
     with TaskInbox(path, workspace=tmp_path) as inbox:
-        assert inbox.task_details(task_id)['target_runner'] == 'one'
+        assert inbox.task_details(task_id)['target_runner'] == selected
         assert inbox.claim('worker', 'other', runner_id='two') is None
-        assert inbox.claim('worker', 'holder', runner_id='one').task_id == task_id
+        assert inbox.claim('worker', 'holder', runner_id=selected).task_id == task_id
         audit = inbox._conn.execute("SELECT detail_json FROM task_audit WHERE operation='redrive'").fetchone()
-        assert json.loads(audit[0])['target_runner'] == 'one'
+        assert json.loads(audit[0])['target_runner'] == selected

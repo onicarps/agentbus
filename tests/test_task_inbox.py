@@ -1685,3 +1685,34 @@ def test_redrive_rejects_conflicting_runner(tmp_path):
             inbox.redrive_quarantined(task, now_ms=int(time.time() * 1000), actor='op', reason='reviewed',
                                       reconciled_unknown_outcome=True, target_runner='two')
         assert inbox.task_details(task)['status'] == 'QUARANTINE'
+
+
+def test_invalid_utf8_wait_is_ignored(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    store = WaitStore(tmp_path)
+    store.ensure_dir()
+    store.path_for("bad").write_bytes(b"\xff")
+    store.create(runner_id="r", producer_id="r", chain_key="r", origin_event_id=1,
+                 predicate=WaitPredicate(from_any=["sender"]), wait_id="good", timeout_hours=1)
+    assert store.load("bad") is None
+    assert [wait.wait_id for wait in store.list_waits()] == ["good"]
+
+
+def test_claim_rejects_oversized_runner(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        with pytest.raises(ValueError):
+            inbox.claim("worker", "owner", runner_id="x" * 501)
+
+
+def test_redrive_preserves_legacy_resume_binding(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        envelope = {"payload": {"resume": {"wait_id": "legacy"}}}
+        task = inbox.enqueue(1, "codex", envelope)
+        inbox.enqueue(1, "codex", envelope, target_runner="one")
+        inbox._conn.execute("UPDATE task_inbox SET status='QUARANTINE' WHERE task_id=?", (task,))
+        with pytest.raises(ValueError, match="conflicts"):
+            inbox.redrive_quarantined(task, now_ms=int(time.time() * 1000), actor="op", reason="checked",
+                                      reconciled_unknown_outcome=True, target_runner="two")
+        assert inbox.redrive_quarantined(task, now_ms=int(time.time() * 1000), actor="op", reason="checked",
+                                         reconciled_unknown_outcome=True, target_runner="one")

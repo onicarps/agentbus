@@ -889,7 +889,7 @@ class TaskInbox(_TaskInspection):
             or not recipient
             or not isinstance(owner, str)
             or not owner
-            or (runner_id is not None and (not isinstance(runner_id, str) or not runner_id))
+            or (runner_id is not None and (not isinstance(runner_id, str) or not runner_id or len(runner_id) > 500))
             or isinstance(lease_ms, bool)
             or not isinstance(lease_ms, int)
             or lease_ms <= 0
@@ -1502,6 +1502,13 @@ class TaskInbox(_TaskInspection):
             if row is None or row[3] not in ("QUARANTINE", "POISON_QUARANTINE"):
                 return False
             if target_runner is not None and row[5] is not None and row[5] != target_runner:
+                raise ValueError("target runner conflicts with existing task owner")
+            binding = self._conn.execute(
+                "SELECT json_extract(detail_json,'$.runner_id') FROM task_audit "
+                "WHERE task_id=? AND operation='legacy_resume_target' ORDER BY audit_id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if target_runner is not None and binding is not None and binding[0] != target_runner:
                 raise ValueError("target runner conflicts with existing task owner")
             checkpoint = self._checkpoint_retry(task_id, row[2])
             if not checkpoint:

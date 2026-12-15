@@ -1289,8 +1289,10 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
             return done
 
         done = read_done(done_path)
+        active_ledgers = []
         for cfg in queue_runners:
             queue_done = read_done(_done_path(workspace, cfg))
+            active_ledgers.append(queue_done)
             queue = _queue_path(workspace, cfg)
             try:
                 with queue.open("rb") as stream:
@@ -1328,6 +1330,8 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
             candidate.resolve() == wake.resolve() for candidate, _ in wake_sources
         ):
             wake_sources.append((wake, done))
+        active_ledgers.extend(ledger for _, ledger in wake_sources)
+        done_max = max((event_id for ledger in active_ledgers for event_id in ledger), default=0)
         for wake_path, ledger in wake_sources:
             for lane in (wake_path, Path(str(wake_path) + ".legacy")):
                 if lane.exists() or lane.is_symlink():
@@ -1379,12 +1383,12 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                     route_count = len(routes)
                 try:
                     inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_cutovers (recipient TEXT NOT NULL, sender TEXT NOT NULL, source_event_id INTEGER NOT NULL, done_max INTEGER NOT NULL, timestamp TEXT NOT NULL)")
-                    inbox._conn.execute("INSERT INTO task_cutovers SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM task_cutovers WHERE recipient=? AND sender=? AND source_event_id=?)", (recipient, sender, latest, max(done, default=0), timestamp, recipient, sender, latest))
+                    inbox._conn.execute("INSERT INTO task_cutovers SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM task_cutovers WHERE recipient=? AND sender=? AND source_event_id=?)", (recipient, sender, latest, done_max, timestamp, recipient, sender, latest))
                 except sqlite3.Error as exc:
                     raise RuntimeError("capture is active but cutover watermark write failed; inspect and recover before retrying") from exc
                 with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
                     source.execute("DELETE FROM inbox_cutover_pending WHERE recipient=? AND sender=? AND inbox=?", cutover_key)
-        click.echo(json.dumps({"recipient": recipient, "sender": sender, "source_event_id": latest, "done_max": max(done, default=0), "timestamp": timestamp, "routes": route_count, "dry_run": dry_run}))
+        click.echo(json.dumps({"recipient": recipient, "sender": sender, "source_event_id": latest, "done_max": done_max, "timestamp": timestamp, "routes": route_count, "dry_run": dry_run}))
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
 
@@ -1736,7 +1740,7 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
                         changed = False
                     else:
                         holders = _unstick_checkpoint_holders(workspace, row[0], row[1])
-                        if (len(holders) > 1 and target_runner is None) or (target_runner is not None and holders and target_runner not in holders):
+                        if len(holders) > 1 and target_runner is None:
                             raise ValueError("checkpoint holders conflict with target runner; resolve before unstick")
                         if target_runner is None and holders:
                             target_runner = next(iter(holders))

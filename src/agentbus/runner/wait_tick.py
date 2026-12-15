@@ -145,10 +145,12 @@ def deliver_resume_intake(
                                 raise ValueError("resume outbox delivery unavailable")
                     else:
                         pending_row = connection.execute(
-                            "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='PENDING'",
+                            "SELECT state FROM inbox_outbox WHERE event_id=? AND recipient=?",
                             (resume_event_id, producer),
                         ).fetchone()
                         if pending_row:
+                            if pending_row[0] != "PENDING":
+                                raise ValueError("resume outbox delivery unavailable")
                             bind_pending = True
         if bind_pending:
             from agentbus.source_connection import open_source_connection

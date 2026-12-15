@@ -37,3 +37,21 @@ def test_producer_tick_preserves_legacy_cursor_for_other_producer(tmp_path, monk
         assert waits.get_cursor() == 0
         result = wait_tick.tick_waits(tmp_path, store, waits=waits, producer_id='a')
         assert [(item['wait_id'], item['fulfilled_by']) for item in result] == [('a', event.event_id)]
+
+
+def test_delivered_unbound_outbox_does_not_duplicate_resume(tmp_path):
+    import sqlite3
+    import pytest
+
+    waits = WaitStore(tmp_path)
+    wait = waits.create(runner_id="r", producer_id="r", chain_key="r", origin_event_id=1,
+                        predicate=WaitPredicate(from_any=["sender"]), wait_id="w", timeout_hours=1,
+                        intake_hint={"mode": "task_inbox", "inbox_path": ".agentbus/inbox.db"})
+    with EventStore(tmp_path):
+        pass
+    with sqlite3.connect(tmp_path / ".agentbus" / "events.db") as db:
+        db.execute("CREATE TABLE inbox_outbox (event_id INTEGER, recipient TEXT, state TEXT)")
+        db.execute("INSERT INTO inbox_outbox VALUES (2, 'r', 'DELIVERED')")
+    with pytest.raises(ValueError, match="delivery unavailable"):
+        wait_tick.deliver_resume_intake(tmp_path, wait, resume_event_id=2, payload={}, causation_id=None)
+    assert not (tmp_path / ".agentbus" / "inbox.db").exists()
