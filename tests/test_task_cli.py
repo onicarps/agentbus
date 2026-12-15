@@ -70,14 +70,14 @@ def test_windows_pid_alive_uses_read_only_process_query(monkeypatch):
     calls = []
     kernel = SimpleNamespace(
         OpenProcess=Function(lambda access, inherit, pid: calls.append((access, inherit, pid)) or 123),
-        GetExitCodeProcess=Function(lambda handle, code: setattr(code._obj, "value", 259) or 1),
+        WaitForSingleObject=Function(lambda handle, timeout: calls.append((handle, timeout)) or 0x102),
         CloseHandle=Function(lambda handle: calls.append(handle) or 1),
     )
     monkeypatch.setattr(swarm, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: kernel, raising=False)
     monkeypatch.setattr(os, "kill", lambda *args: pytest.fail("os.kill called"))
     assert swarm._pid_alive(42)
-    assert calls == [(0x1000, False, 42), 123]
+    assert calls == [(0x00100000, False, 42), (123, 0), 123]
 
 
 @pytest.mark.parametrize("recover", [False, True])

@@ -980,26 +980,30 @@ def test_unverified_live_event_never_starts_adapter(tmp_path, monkeypatch, mode,
 
 
 def test_live_event_withheld_after_stale_verification_never_starts_adapter(tmp_path, monkeypatch):
+    from agentbus import store as store_module
     from agentbus.identity import revoke_identity_key
 
     event = setup_signed_task(tmp_path)
     started = []
     monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
     orig_read = EventStore.get_verified_event
-    orig_verify = EventStore._verify_loaded_event
+    orig_verify = store_module.verify_envelope
     main = threading.get_ident()
     reads = 0
     revoke_next = []
+    revoked = []
     live = []
 
-    def verify_then_revoke(self, loaded, **kwargs):
-        result = orig_verify(self, loaded, **kwargs)
+    def revoke_then_verify(*args, **kwargs):
         if revoke_next and threading.get_ident() == main:
             revoke_next.clear()
-            # The revocation commits between the diagnostic verification and
-            # the authoritative visibility check of the same live read.
+            # The live read verifies the event once, inside its read
+            # transaction, and its visibility check reuses that verdict. The
+            # revocation commits inside that verification, after the stale
+            # rehydrated wake was accepted but before the verdict is decided.
             revoke_identity_key(tmp_path, event.identity_envelope['signed']['key_id'])
-        return result
+            revoked.append(True)
+        return orig_verify(*args, **kwargs)
 
     def live_read(self, eid, **kwargs):
         nonlocal reads
@@ -1012,9 +1016,10 @@ def test_live_event_withheld_after_stale_verification_never_starts_adapter(tmp_p
                 return res
         return orig_read(self, eid, **kwargs)
 
-    monkeypatch.setattr(EventStore, '_verify_loaded_event', verify_then_revoke)
+    monkeypatch.setattr(store_module, 'verify_envelope', revoke_then_verify)
     monkeypatch.setattr(EventStore, 'get_verified_event', live_read)
     res = run_once(tmp_path, config(tmp_path))
+    assert revoked == [True]
     assert started == []
     assert res[0]['status'] == 'quarantined'
     assert len(live) == 1
@@ -1050,9 +1055,9 @@ def test_lease_lost_after_live_read_prevents_adapter(tmp_path, monkeypatch):
     main = threading.get_ident()
     reads = 0
 
-    def steal_on_live_read(self, eid):
+    def steal_on_live_read(self, eid, **kwargs):
         nonlocal reads
-        res = orig_read(self, eid)
+        res = orig_read(self, eid, **kwargs)
         if threading.get_ident() == main:
             reads += 1
             if reads == 2:  # the live read inside process_envelope
@@ -1097,13 +1102,13 @@ def test_transient_sqlite_lock_on_live_read_defers_retry(tmp_path, monkeypatch):
     main = threading.get_ident()
     reads = 0
 
-    def locked_live_read(self, eid):
+    def locked_live_read(self, eid, **kwargs):
         nonlocal reads
         if threading.get_ident() == main:
             reads += 1
             if reads == 2:  # the live read inside process_envelope
                 raise sqlite3.OperationalError('database is locked')
-        return orig_read(self, eid)
+        return orig_read(self, eid, **kwargs)
 
     monkeypatch.setattr(EventStore, 'get_verified_event', locked_live_read)
     assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'retry_deferred'
