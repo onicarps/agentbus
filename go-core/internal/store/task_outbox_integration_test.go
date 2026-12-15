@@ -592,7 +592,7 @@ from pathlib import Path
 from agentbus.store import EventStore
 from agentbus.task_outbox import install_capture
 s=EventStore(Path(sys.argv[1]), auto_prune=False)
-install_capture(s._conn, [("codex", "agy")], max_pending=1, max_pending_bytes=1)
+install_capture(s._conn, [("codex", "agy")], max_pending=1, max_pending_bytes=4096)
 s.close()`, workspace)
 	cmd.Env = append(os.Environ(), "PYTHONPATH="+source)
 	if output, err := cmd.CombinedOutput(); err != nil {
@@ -619,5 +619,16 @@ s.close()`, workspace)
 	}
 	if events != 1 || captured != 0 {
 		t.Fatalf("unexpected unsigned publish: events=%d captured=%d", events, captured)
+	}
+	insert := `INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,verification_status)
+SELECT topic,producer_id,timestamp,schema_version,payload,'verified' FROM events WHERE verification_status='legacy_unverified' LIMIT 1`
+	if _, err := s.db.Exec(insert); err != nil {
+		t.Fatalf("first eligible event rejected: %v", err)
+	}
+	if _, err := s.db.Exec(insert); err == nil {
+		t.Fatal("second eligible event exceeded pending limit")
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM inbox_outbox").Scan(&captured); err != nil || captured != 1 {
+		t.Fatalf("eligible capture count=%d err=%v", captured, err)
 	}
 }

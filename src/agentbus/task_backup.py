@@ -622,16 +622,10 @@ def _check_standalone_database(path: Path) -> None:
             raise ValueError(f"database integrity check failed: {path}")
 
 
-def _checkpoint_live_database(path: Path) -> None:
-    """Recover SQLite-owned crash sidecars, never deleting them ourselves.
-
-    The caller holds the exclusive workspace restore lock. Non-cooperating
-    SQLite users still cause checkpoint or journal-mode conversion to refuse.
-    No restore journal or replacement is permitted until both stores are clean.
-    """
-    candidates = (path, *(Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")))
+def _validate_live_database_paths(path: Path) -> bool:
+    """Reject aliases and unsafe SQLite sidecars before opening a live store."""
     sidecars = False
-    for candidate in candidates:
+    for candidate in (path, *(Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal"))):
         try:
             info = candidate.lstat()
         except FileNotFoundError:
@@ -641,6 +635,17 @@ def _checkpoint_live_database(path: Path) -> None:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError(f"unsafe live database or sidecar: {candidate}")
         sidecars |= candidate != path
+    return sidecars
+
+
+def _checkpoint_live_database(path: Path) -> None:
+    """Recover SQLite-owned crash sidecars, never deleting them ourselves.
+
+    The caller holds the exclusive workspace restore lock. Non-cooperating
+    SQLite users still cause checkpoint or journal-mode conversion to refuse.
+    No restore journal or replacement is permitted until both stores are clean.
+    """
+    sidecars = _validate_live_database_paths(path)
     if not sidecars:
         # A clean WAL header can remain after SQLite removes its sidecars.
         # Probe real locks without converting that header to DELETE: preflight
@@ -1626,8 +1631,10 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
     workspace = Path(workspace).resolve(strict=True)
     _require_unambiguous_restore_domain(workspace)
     require_state_directory(workspace)
-    events = (workspace / ".agentbus" / "events.db").resolve(strict=True)
-    inbox = Path(inbox_path).resolve(strict=True)
+    raw_events = workspace / ".agentbus" / "events.db"
+    raw_inbox = Path(os.path.abspath(inbox_path))
+    events = raw_events.resolve(strict=True)
+    inbox = raw_inbox.resolve(strict=True)
     require_inbox_workspace(events, workspace)
     require_inbox_workspace(inbox, workspace)
     _reject_restore_lock_target(workspace, events, inbox)
@@ -1638,6 +1645,8 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
         state = workspace / ".agentbus"
         if (state / "restore_journal.json").exists() or (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists():
             raise ValueError("unresolved restore state requires recovery")
+        for live in (raw_events, raw_inbox, events, inbox):
+            _validate_live_database_paths(live)
         with closing(_connect(events, readonly=True)) as conn:
             capture = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
                                    "(name GLOB 'inbox_outbox*' OR name GLOB 'inbox_capture*') LIMIT 1").fetchone()
@@ -1759,6 +1768,8 @@ def recover_interrupted_restore(
         if events == inbox:
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events and inbox paths coincide"])
         if journal.get("operation") == "prune":
+            for live in (canonical_events, Path(journal["inbox_path"]), events, inbox):
+                _validate_live_database_paths(live)
             _fsync_directory(state)
             for live in (events, inbox):
                 if any(Path(f"{live}{ext}").exists() for ext in ("-wal", "-journal")):

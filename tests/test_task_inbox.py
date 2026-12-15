@@ -1109,3 +1109,12 @@ def test_generic_claim_cancels_elapsed_deferred_sla(tmp_path, monkeypatch):
         monkeypatch.setattr(inbox, '_source_expiry', lambda *args: (False, 1.0))
         assert inbox.claim('codex', 'generic', runner_id='codex') is None
         assert inbox.list_tasks()[0]['status'] == 'CANCELLED'
+
+
+def test_audit_index_created_and_repaired_for_current_schema(tmp_path):
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert inbox._conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_task_audit_task_id'").fetchone()
+        inbox._conn.execute("DROP INDEX idx_task_audit_task_id")
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert [row["name"] for row in inbox._conn.execute("PRAGMA index_info(idx_task_audit_task_id)")] == ["task_id"]

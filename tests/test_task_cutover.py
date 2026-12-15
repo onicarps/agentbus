@@ -33,6 +33,8 @@ def test_cutover_rejects_ineligible_existing_inbox(tmp_path, monkeypatch, dry_ru
         if kind == "corrupt":
             inbox.write_bytes(b"not a database")
         elif kind == "permissions":
+            if os.name == "nt":
+                pytest.skip("POSIX permissions are unavailable on Windows")
             inbox.chmod(0o644)
         elif kind == "hardlink":
             os.link(inbox, inbox.with_suffix(".link"))

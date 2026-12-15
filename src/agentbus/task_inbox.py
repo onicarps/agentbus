@@ -428,6 +428,7 @@ class TaskInbox(_TaskInspection):
                 at_ms INTEGER NOT NULL, actor TEXT NOT NULL,
                 operation TEXT NOT NULL, detail_json TEXT NOT NULL
             )""")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_task_audit_task_id ON task_audit(task_id)")
             if version in (2, 3):
                 self._conn.execute(
                     "INSERT INTO task_audit SELECT * FROM inbox_saved_audit"
@@ -445,6 +446,12 @@ class TaskInbox(_TaskInspection):
             initialize()
         else:
             self._write(initialize)
+        if not self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_task_audit_task_id'"
+        ).fetchone():
+            self._write(lambda: self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_task_audit_task_id ON task_audit(task_id)"
+            ))
         if not self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='index' AND name='task_active'"
         ).fetchone():

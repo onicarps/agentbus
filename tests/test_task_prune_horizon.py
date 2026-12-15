@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 from contextlib import closing
 
@@ -86,6 +87,7 @@ def test_snapshot_with_same_watermark_but_older_generation_rejected(tmp_path):
 
 
 @pytest.mark.parametrize("timeout", [False, True])
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
     import agentbus.task_backup as backup
 
@@ -175,6 +177,7 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
         assert conn.execute("SELECT * FROM task_resume_retirement").fetchall() == [(1, "a", "wait-1", 1)]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_cli_prune_dry_run_and_live(tmp_path):
     import json
 
@@ -242,6 +245,7 @@ def test_cli_prune_errors(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_prune_without_capture_is_empty(tmp_path, dry_run):
     from agentbus.task_backup import prune_terminal_tasks
     from agentbus.task_inbox import TaskInbox
@@ -253,6 +257,7 @@ def test_prune_without_capture_is_empty(tmp_path, dry_run):
     assert prune_terminal_tasks(tmp_path, inbox, 10, dry_run=dry_run) == {"tasks": 0, "outbox": 0}
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_prune_recovery_syncs_journal_before_finishing(tmp_path, monkeypatch):
     import json
     import agentbus.task_backup as backup
@@ -260,6 +265,8 @@ def test_prune_recovery_syncs_journal_before_finishing(tmp_path, monkeypatch):
     state.mkdir()
     inbox = tmp_path / "inbox.db"
     (state / "restore_journal.json").write_text(json.dumps({"operation": "prune", "inbox_path": str(inbox)}))
+    _database(state / "events.db")
+    _database(inbox)
     calls = []
     monkeypatch.setattr(backup, "_fsync_directory", lambda path: calls.append(("sync", path)))
     monkeypatch.setattr(backup, "_finish_prune", lambda *args: calls.append(("finish", (state / "restore_journal.json").parent)))
@@ -270,6 +277,7 @@ def test_prune_recovery_syncs_journal_before_finishing(tmp_path, monkeypatch):
     ]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_prune_rejects_incomplete_capture_even_without_tasks(tmp_path):
     from agentbus.task_backup import prune_terminal_tasks
     from agentbus.task_inbox import TaskInbox
@@ -303,6 +311,7 @@ def test_prune_horizon_validation_rejects_corrupt_or_negative_inputs(tmp_path):
         _advance_prune_horizon(ev, ib, 1, 1, True)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_prune_removes_destination_bindings_and_keeps_busy_wal_retryable(tmp_path, monkeypatch):
     import json
     from pathlib import Path
@@ -340,9 +349,10 @@ def test_prune_removes_destination_bindings_and_keeps_busy_wal_retryable(tmp_pat
     assert not (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists()
 
 
-@pytest.mark.parametrize('retired,status,expected', [(True, 'fulfilling', 'fulfilled'),
-                                                    (False, 'fulfilled', 'pending')])
-def test_retirement_reconciliation_uses_exact_identity(tmp_path, retired, status, expected):
+@pytest.mark.parametrize('event_id,recipient,wait_id,expected', [(42, 'codex', 'wait1', 'fulfilled'),
+    (42, 'other', 'wait1', 'pending'), (43, 'codex', 'wait1', 'pending'),
+    (42, 'codex', 'other', 'pending')])
+def test_retirement_reconciliation_uses_exact_identity(tmp_path, event_id, recipient, wait_id, expected):
     from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
     from agentbus.store import EventStore
     from agentbus.task_backup import _reconcile_restored_waits
@@ -350,16 +360,17 @@ def test_retirement_reconciliation_uses_exact_identity(tmp_path, retired, status
     waits = WaitStore(tmp_path)
     waits.save(WaitRegistration(wait_id='wait1', runner_id='runner', producer_id='codex',
                                 chain_key='chain', origin_event_id=1, suspended_at='', timeout_at='',
-                                reason='', predicate=WaitPredicate(), status=status, resume_event_id=42))
+                                reason='', predicate=WaitPredicate(), status='fulfilled', resume_event_id=42))
     with EventStore(tmp_path, auto_prune=False) as store:
         store._conn.execute('CREATE TABLE task_resume_retirement (event_id INTEGER, recipient TEXT, wait_id TEXT, prune_generation INTEGER)')
-        store._conn.execute('INSERT INTO task_resume_retirement VALUES (42, ?, ?, 9)',
-                            ('codex' if retired else 'other', 'wait1'))
+        store._conn.execute('INSERT INTO task_resume_retirement VALUES (?, ?, ?, 9)',
+                            (event_id, recipient, wait_id))
         _reconcile_restored_waits(tmp_path, store._conn, journal={})
     assert waits.load('wait1').status == expected
 
 
 @pytest.mark.parametrize("crash_recover", [False, True])
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_retention_prune_backup_and_restore_preserves_retired_resume(tmp_path, monkeypatch, crash_recover):
     import os
     from datetime import datetime, timedelta, timezone
@@ -447,3 +458,39 @@ def test_retention_prune_backup_and_restore_preserves_retired_resume(tmp_path, m
     assert waits.load("wait-retired").resume_event_id == res_ev.event_id
     assert waits.load("wait-lost").status == "pending"
     assert waits.load("wait-lost").resume_event_id is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
+@pytest.mark.parametrize("operation", ["prune", "recover"])
+@pytest.mark.parametrize("target", ["events", "inbox"])
+@pytest.mark.parametrize("alias", ["hardlink", "symlink", "wal", "shm", "journal"])
+def test_prune_rejects_unsafe_live_paths(tmp_path, operation, target, alias):
+    from agentbus import task_backup as backup
+    from agentbus.store import EventStore
+    from agentbus.task_inbox import TaskInbox
+
+    inbox = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False), TaskInbox(inbox, workspace=tmp_path):
+        pass
+    state = tmp_path / ".agentbus"
+    events = state / "events.db"
+    path = events if target == "events" else inbox
+    if alias == "hardlink":
+        os.link(path, tmp_path / "alias")
+    elif alias == "symlink":
+        other = tmp_path / "original"
+        path.rename(other)
+        path.symlink_to(other)
+    else:
+        sidecar = path.with_name(path.name + "-" + alias)
+        sidecar.symlink_to(path)
+    journal = state / "restore_journal.json"
+    if operation == "recover":
+        journal.write_text(json.dumps({"operation": "prune", "inbox_path": str(inbox)}))
+    with pytest.raises(ValueError, match="unsafe live database or sidecar"):
+        if operation == "prune":
+            backup.prune_terminal_tasks(tmp_path, inbox, 1, dry_run=True)
+        else:
+            backup.recover_interrupted_restore(tmp_path, inbox)
+    if operation == "recover":
+        assert journal.exists()
