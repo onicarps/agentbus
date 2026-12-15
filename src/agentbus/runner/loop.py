@@ -477,6 +477,10 @@ class _LeaseLostError(RuntimeError):
     """A claimed inbox task is no longer owned by this runner."""
 
 
+class _LegacyLiveReadError(RuntimeError):
+    """A legacy candidate could not be rechecked before execution."""
+
+
 def _sla_expiry_result(store: Any, wake: WakeEnvelope) -> dict[str, Any]:
     """Report ``sla_expired`` only once the source timeout is durable.
 
@@ -649,7 +653,12 @@ def process_envelope(
                 lease_check()
             live_event = None
             if wake.source.endswith(":store") and hasattr(store, "get_verified_event"):
-                live_event, live_verification = store.get_verified_event(wake.event_id)
+                try:
+                    live_event, live_verification = store.get_verified_event(wake.event_id)
+                except OSError as exc:
+                    if cfg.intake.mode == "task_inbox":
+                        raise
+                    raise _LegacyLiveReadError from exc
                 # A key revoked or a row altered after rehydration must not
                 # reach the adapter, whatever the protected read returned.
                 if not live_verification.verified and (wake.identity_verified or protected_trust(workspace)):
@@ -1097,7 +1106,7 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
                     marker = replay_markers[candidate.event_id]
                     marker.unlink()
                     sync_directory(marker.parent)
-            except (OSError, ValueError, TypeError, KeyError, WaitRegistrationError):
+            except (_LegacyLiveReadError, ValueError, TypeError, KeyError, WaitRegistrationError):
                 log.exception("invalid or unavailable runner candidate event_id=%s", candidate.event_id)
         # Wait plane: resolve timeouts + fulfillments (lost-wakeup safe)
         wait_results = tick_waits(workspace, store)
