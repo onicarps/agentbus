@@ -364,3 +364,26 @@ def test_approve_serializes_transaction_with_verified_read(store):
     assert ownership and all(ownership)
     assert store.get_event(event.event_id).status == STATUS_PUBLISHED
     store.get_verified_event(event.event_id)
+
+
+def test_mark_projected_waits_for_source_transaction_mutex(store):
+    import threading
+
+    event, _ = store.publish(
+        topic='okf/handoff', producer_id='grok', schema_version='1.0',
+        payload={'from': 'grok', 'to': 'agy', 'summary': 'projection'},
+    )
+    entered = threading.Event()
+    finished = threading.Event()
+    def project():
+        entered.set()
+        store.mark_projected([event.event_id])
+        finished.set()
+    with store._source_lifetime.mutex:
+        worker = threading.Thread(target=project)
+        worker.start()
+        assert entered.wait(2)
+        assert not finished.wait(0.1)
+    worker.join(2)
+    assert finished.is_set()
+    assert store._conn.execute('SELECT projected_to_log FROM events WHERE event_id=?', (event.event_id,)).fetchone()[0] == 1

@@ -18,6 +18,7 @@ from collections import deque
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, closing
 from heapq import merge
+from itertools import islice
 from pathlib import Path
 
 from agentbus.canonical import canonical_json
@@ -1074,7 +1075,12 @@ def _route_pending_locked(
         row = connection.execute("SELECT recipient FROM inbox_outbox_router_cursor WHERE singleton=1").fetchone()
         last_recipient = row[0] if row else ""
         if event_id is None:
-            rows = _pending_page(connection, last_recipient, limit, str(inbox_path.parent.resolve() / inbox_path.name))
+            destination = str(inbox_path.parent.resolve() / inbox_path.name)
+            if recipient is None:
+                rows = _pending_page(connection, last_recipient, limit, destination)
+            else:
+                with closing(_recipient_candidates(connection, recipient, limit, destination)) as candidates:
+                    rows = list(islice(candidates, limit))
         else:
             rows = connection.execute(
                 "SELECT o.event_id,o.recipient,o.envelope_json,e.status,"

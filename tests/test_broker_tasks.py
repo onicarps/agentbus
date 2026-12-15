@@ -392,6 +392,7 @@ def test_broker_expire_sla_breaches_restricts_inbox_event_id(tmp_path, monkeypat
         calls = []
         original = app.store.expire_sla_breaches
         def track_expiry(**kwargs):
+            assert app._lock._is_owned()
             calls.append(kwargs)
             return original(**kwargs)
         monkeypatch.setattr(app.store, 'expire_sla_breaches', track_expiry)
@@ -543,3 +544,17 @@ def test_socket_response_keeps_store_slot_and_retracts_failed_claim(tmp_path, mo
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_retract_undelivered_grant_holds_lock_and_respects_close(tmp_path, monkeypatch):
+    workspace, _, _ = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    claim = object()
+    def retract(value):
+        assert value is claim
+        assert app._lock._is_owned()
+        return True
+    monkeypatch.setattr(app.inbox, 'retract_undelivered_grant', retract)
+    assert app.retract_undelivered_grant(claim) is True
+    app.close()
+    assert app.retract_undelivered_grant(claim) is False

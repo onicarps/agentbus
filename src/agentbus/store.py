@@ -1977,11 +1977,12 @@ class EventStore:
         if not event_ids:
             return
         placeholders = ",".join("?" for _ in event_ids)
-        self._conn.execute(
-            f"UPDATE events SET projected_to_log = 1 WHERE event_id IN ({placeholders})",
-            event_ids,
-        )
-        self._conn.commit()
+        with self._source_lifetime.mutex:
+            self._conn.execute(
+                f"UPDATE events SET projected_to_log = 1 WHERE event_id IN ({placeholders})",
+                event_ids,
+            )
+            self._conn.commit()
 
     def list_active_slas(self) -> dict:
         self.expire_sla_breaches()

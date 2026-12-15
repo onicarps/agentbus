@@ -93,6 +93,12 @@ class BrokerApplication:
             finally:
                 self.store.close()
 
+    def retract_undelivered_grant(self, claim: Claim) -> bool:
+        with self._lock:
+            if self._closed or self.inbox is None:
+                return False
+            return self.inbox.retract_undelivered_grant(claim)
+
     def _binding(self, peer: PeerCredentials) -> tuple[str, dict]:
         if not identity_configured(self.workspace):
             raise IdentityError("identity_not_configured")
@@ -239,7 +245,7 @@ class BrokerApplication:
                 ).fetchone()
                 if claimed is None:
                     raise IdentityError("task_recipient_not_authorized")
-            return self.store.expire_sla_breaches(_defer_notice_errors=defer, inbox_event_id=event_id)
+                return self.store.expire_sla_breaches(_defer_notice_errors=defer, inbox_event_id=event_id)
         if operation == "status":
             self._require_fields(body, set(), set())
             return self.store.status(producer_id=producer)
@@ -437,7 +443,7 @@ class _BrokerHandler(socketserver.BaseRequestHandler):
         except OSError:
             if operation == "task_claim" and response["ok"] and result is not None:
                 try:
-                    self.server.application.inbox.retract_undelivered_grant(Claim(**result["claim"]))
+                    self.server.application.retract_undelivered_grant(Claim(**result["claim"]))
                 except Exception:
                     logging.getLogger(__name__).exception("failed to retract undelivered task claim")
         finally:
@@ -473,7 +479,7 @@ class BrokerServer(socketserver.ThreadingUnixStreamServer):
         self.read_timeout_seconds = float(read_timeout_seconds)
         self.max_connections = int(max_connections)
         self._connection_slots = threading.BoundedSemaphore(self.max_connections)
-        # Reserve a handler for leases when more than one connection is available.
+        # Bound concurrently dispatched store requests, leaving capacity for task requests.
         self._store_slots = threading.BoundedSemaphore(max(1, self.max_connections - 1))
 
         # Unix sockets are created from mode 0777. Apply 0117 at bind time so the

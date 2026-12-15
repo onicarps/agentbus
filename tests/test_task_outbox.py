@@ -3017,3 +3017,16 @@ def test_missing_pending_destination_table_is_rebuilt(tmp_path, table):
         store._conn.execute(f'DROP TABLE inbox_outbox_{table}_pending')
         _ensure_pending_destinations(store._conn)
         assert [tuple(row) for row in store._conn.execute(f'SELECT event_id,recipient FROM inbox_outbox_{table}_pending')] == [(1, 'codex')]
+
+
+def test_route_pending_recipient_only_filters_before_limit(tmp_path):
+    path = tmp_path / 'inbox.db'
+    with TaskInbox(path, workspace=tmp_path), EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'agy'), ('factory', 'agy')])
+        publish(store, 'other', recipient='codex')
+        target = publish(store, 'target', recipient='factory')
+        assert route_pending(store._conn, path, workspace=tmp_path, limit=1, recipient='factory') == 1
+        rows = store._conn.execute('SELECT recipient,state FROM inbox_outbox ORDER BY event_id').fetchall()
+        assert [tuple(row) for row in rows] == [('codex', 'PENDING'), ('factory', 'DELIVERED')]
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            assert [task['event_id'] for task in inbox.list_tasks()] == [target.event_id]
