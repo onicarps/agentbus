@@ -124,6 +124,7 @@ def test_capture_allows_unrouted_broadcast(tmp_path):
         store.publish(topic="okf/handoff", producer_id="other", schema_version="1.0",
                       payload={"from": "other", "to": "all", "summary": "notice"},
                       skip_rbac=True, skip_intercept=True)
+        assert store._conn.execute("SELECT count(*) FROM events WHERE producer_id='other'").fetchone()[0] == 1
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
 
 
@@ -2793,7 +2794,13 @@ def test_resume_intake_route_failure_after_enqueue_keeps_binding(tmp_path):
         with pytest.raises(sqlite3.IntegrityError, match="ack interrupted"):
             deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id,
                                   payload=payload, causation_id=1)
-        # The inbox may hold a committed receipt, so the reservation must stay.
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            receipt = inbox._conn.execute("SELECT task_id FROM task_inbox WHERE event_id=?",
+                                          (event.event_id,)).fetchone()
+            assert receipt is not None
+            task_id = receipt[0]
+        assert store._conn.execute("SELECT state FROM inbox_outbox WHERE event_id=?",
+                                   (event.event_id,)).fetchone()[0] == "PENDING"
         assert _bindings(store, event.event_id) == [str(path.parent.resolve() / path.name)]
         store._conn.execute("DROP TRIGGER interrupt_ack")
         store._conn.commit()
@@ -2801,7 +2808,7 @@ def test_resume_intake_route_failure_after_enqueue_keeps_binding(tmp_path):
                               payload=payload, causation_id=1)
         assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "DELIVERED"
     with TaskInbox(path, workspace=tmp_path) as inbox:
-        assert [row[0] for row in inbox._conn.execute("SELECT event_id FROM task_inbox")] == [event.event_id]
+        assert [tuple(row) for row in inbox._conn.execute("SELECT event_id,task_id FROM task_inbox")] == [(event.event_id, task_id)]
 
 def test_destination_conflict_audit_window_is_bounded_and_wraps(tmp_path):
     path = tmp_path / "inbox.db"
@@ -2856,9 +2863,15 @@ def test_destination_conflict_audit_window_is_bounded_and_wraps(tmp_path):
         assert calls > 1
         assert routed[0] == 1 and sum(routed) == 1
         assert max(per_call) < 100_000
+        # Make a previously scanned lower key eligible only after the cursor passed it.
+        store._conn.execute("UPDATE inbox_outbox SET state='PENDING', envelope_digest=NULL WHERE event_id=1")
+        store._conn.commit()
         for _ in range(calls + 1):
             assert route_pending(store._conn, path, workspace=tmp_path, limit=1) == 0
         assert audits() == 1
+        assert store._conn.execute(
+            "SELECT count(*) FROM inbox_outbox_audit WHERE event_id=1 AND operation='destination_conflict'"
+        ).fetchone()[0] == 1
         assert tuple(store._conn.execute(
             "SELECT o.state,d.inbox_path FROM inbox_outbox o JOIN inbox_outbox_destinations d "
             "USING(event_id,recipient) WHERE o.event_id=?", (conflicted,),
