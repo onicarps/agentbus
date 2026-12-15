@@ -127,7 +127,8 @@ def test_broker_evicts_superseded_claim_generations_but_keeps_renewed(tmp_path, 
             assert inbox.requeue_expired(cap.claim, now_ms=int(wall[0] * 1000), actor="op")
             if inbox.task_details(cap.claim.task_id)["status"] == "POISON_QUARANTINE":
                 assert inbox.redrive_quarantined(cap.claim.task_id, now_ms=int(wall[0] * 1000),
-                                                actor="op", reason="investigated")
+                                                actor="op", reason="investigated",
+                                                reconciled_unknown_outcome=True)
             old = cap
         assert broker.complete(first_session, renewed)
 

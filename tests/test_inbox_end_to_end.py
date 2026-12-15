@@ -2,6 +2,7 @@ import inspect
 import json
 import sys
 import threading
+import time
 from contextlib import closing
 
 import pytest
@@ -95,8 +96,13 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
                 task_id, deadline = row['task_id'], row['lease_until_ms']
                 audit_before_turn.append(inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='renew'").fetchone()[0])
                 turn_started.set()
-                assert renewed.wait(5), 'successful renewal did not occur during adapter turn'
-                assert inbox.task_details(task_id)['lease_until_ms'] > deadline
+                timeout = time.monotonic() + 5
+                while time.monotonic() < timeout:
+                    if renewed.is_set() and inbox.task_details(task_id)['lease_until_ms'] > deadline:
+                        break
+                    time.sleep(0.01)
+                else:
+                    pytest.fail('lease deadline did not advance during adapter turn')
             return original(*args, **kwargs)
 
         monkeypatch.setattr(EchoAdapter, 'start_turn', slow)

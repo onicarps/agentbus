@@ -333,15 +333,16 @@ def test_prune_holds_source_mutex_during_precheck(store, monkeypatch):
     store.retention_days = 1
     observed = []
 
-    def trace(sql):
-        if sql.startswith("SELECT 1 FROM events WHERE timestamp <"):
-            observed.append(mutex.locked())
+    connection = store._conn
+    original_execute = type(connection).execute
 
-    store._conn.set_trace_callback(trace)
-    try:
-        store.prune_expired()
-    finally:
-        store._conn.set_trace_callback(None)
+    def execute(conn, sql, *args, **kwargs):
+        if conn is connection and sql.startswith("SELECT 1 FROM events WHERE timestamp <"):
+            observed.append(mutex.locked())
+        return original_execute(conn, sql, *args, **kwargs)
+
+    monkeypatch.setattr(type(connection), "execute", execute)
+    store.prune_expired()
     assert observed == [True]
 
 

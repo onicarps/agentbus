@@ -30,6 +30,10 @@ def test_socket_store_saturation_reserves_lease_capacity(tmp_path):
     sockets = []
     try:
         cap = client.task_claim('codex', 'worker')
+        deadline = time.monotonic() + 2
+        while server._connection_slots._value < server.max_connections and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert server._connection_slots._value == server.max_connections
         with app._store_lock:
             for i in range(2):
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -200,10 +204,16 @@ def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
             extra['lease_ms'] = 30000
         if operation == 'task_record_checkpoint':
             extra['checkpoint_runner_id'] = 'runner-a'
-        before = app.inbox.list_tasks()
+        before = app.inbox.task_details(cap['claim']['task_id'])
+        audit_before = app.inbox._conn.execute(
+            "SELECT count(*) FROM task_audit WHERE operation='checkpoint_owner'"
+        ).fetchone()[0]
         with pytest.raises(Exception, match='invalid_task_capability'):
             app.handle(peer, operation, {**cap, **extra})
-        assert app.inbox.list_tasks() == before
+        assert app.inbox.task_details(cap['claim']['task_id']) == before
+        assert app.inbox._conn.execute(
+            "SELECT count(*) FROM task_audit WHERE operation='checkpoint_owner'"
+        ).fetchone()[0] == audit_before
     finally:
         app.close()
 

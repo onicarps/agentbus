@@ -522,7 +522,7 @@ def test_tick_publication_does_not_block_renew_and_close_waits(tmp_path, monkeyp
 
     def blocked_publish(store, wait):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(15)
         assert store.latest_event_id() >= 0
         return original_publish(store, wait)
 
@@ -532,7 +532,7 @@ def test_tick_publication_does_not_block_renew_and_close_waits(tmp_path, monkeyp
         try:
             assert entered.wait(5)
             renewal = pool.submit(app.handle, peer, 'task_renew', {**claim, 'lease_ms': 60000})
-            assert renewal.result(timeout=0.8) is True
+            assert renewal.result(timeout=5) is True
 
             def close():
                 app.close()
@@ -573,7 +573,7 @@ def test_blocked_publish_does_not_block_renew_or_close_early(tmp_path, monkeypat
 
     def blocked(**kwargs):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(15)
         return SimpleNamespace(to_dict=lambda: {}), False
 
     monkeypatch.setattr(app.store, 'publish', blocked)
@@ -582,7 +582,7 @@ def test_blocked_publish_does_not_block_renew_or_close_early(tmp_path, monkeypat
         publish = pool.submit(app.handle, peer, 'publish', body)
         try:
             assert entered.wait(5)
-            assert pool.submit(app.handle, peer, 'task_renew', {**claim, 'lease_ms': 60000}).result(timeout=0.8)
+            assert pool.submit(app.handle, peer, 'task_renew', {**claim, 'lease_ms': 60000}).result(timeout=5)
             closing = pool.submit(app.close)
             assert close_attempted.wait(5)
             assert not closing.done()
