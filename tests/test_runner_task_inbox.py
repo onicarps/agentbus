@@ -2073,7 +2073,7 @@ def test_sla_deadline_during_intent_sync_never_starts_adapter(tmp_path, monkeypa
         assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 
-def _retained_signed_task(ws, mode):
+def _retained_signed_task(ws, mode, idempotency_key=None):
     from agentbus.identity import bootstrap_workspace_identity, enroll_identity, set_policy_mode
     from agentbus.task_outbox import install_capture, route_pending
 
@@ -2085,7 +2085,24 @@ def _retained_signed_task(ws, mode):
     with EventStore(ws, auto_prune=False) as store:
         install_capture(store._conn, [('hermes', 'agy')])
         event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
-                                 payload={'from': 'agy', 'to': 'hermes', 'summary': 'work'})
+                                 payload={'from': 'agy', 'to': 'hermes', 'summary': 'work'}, idempotency_key=idempotency_key)
+        if idempotency_key:
+            # Model an older row with distinct signed and scoped keys; the
+            # capture trigger must preserve both values in the retained wake.
+            columns = [row[1] for row in store._conn.execute('PRAGMA table_info(events)')
+                       if row[1] not in ('event_id', 'idempotency_key', 'scoped_idempotency_key')]
+            names = ','.join(columns)
+            values = ','.join('NULL' if name == 'hash' else name for name in columns)
+            cursor = store._conn.execute(
+                f'INSERT INTO events ({names},idempotency_key,scoped_idempotency_key) '
+                f'SELECT {values},?,? FROM events WHERE event_id=?',
+                (idempotency_key, 'different-scoped-key', event.event_id),
+            )
+            store._conn.execute('DELETE FROM inbox_outbox WHERE event_id=?', (event.event_id,))
+            store._conn.execute('DELETE FROM events WHERE event_id=?', (event.event_id,))
+            from types import SimpleNamespace
+            event = SimpleNamespace(event_id=cursor.lastrowid)
+            store._conn.commit()
         assert route_pending(store._conn, ws / '.agentbus/task_inbox.db', workspace=ws) == 1
         # Pruned before the claim, so the wake is retained from the receipt.
         store._conn.execute('DELETE FROM events WHERE event_id=?', (event.event_id,))
@@ -2166,7 +2183,7 @@ def test_retained_wake_policy_tightened_during_intent_sync_fails_closed(tmp_path
 
 
 def test_retained_wake_still_trusted_runs_after_final_recheck(tmp_path, monkeypatch):
-    event = _retained_signed_task(tmp_path, 'protected')
+    event = _retained_signed_task(tmp_path, 'protected', idempotency_key='caller-key')
     started = []
     monkeypatch.setattr(EchoAdapter, 'start_turn',
                         lambda self, wake, **k: started.append((wake.event_id, wake.source, wake.identity_verified))
@@ -2645,3 +2662,23 @@ def test_retained_wake_trust_unavailable_at_final_check(tmp_path, monkeypatch):
     result = run_once(tmp_path, config(tmp_path))
     assert result[0]['status'] == 'quarantined'
     assert started == []
+
+
+@pytest.mark.parametrize('retirement_scope,delivered', [('local', False), ('foreign', True), (None, True)])
+def test_resume_retirement_shortcut_requires_local_workspace(tmp_path, retirement_scope, delivered):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_tick import deliver_resume_intake
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    cfg = config(tmp_path, inbox_path='.agentbus/custom.db')
+    wait = SimpleNamespace(intake_hint=loop._intake_hint(cfg), producer_id=cfg.producer_id,
+                           runner_id='runner-a', wait_id='wait-one')
+    with EventStore(tmp_path, auto_prune=False) as store:
+        local_id = ensure_workspace_id(tmp_path)
+        store._conn.execute('CREATE TABLE task_resume_retirement (event_id INTEGER, recipient TEXT, wait_id TEXT, workspace_id TEXT)')
+        store._conn.execute('INSERT INTO task_resume_retirement VALUES (?, ?, ?, ?)',
+                            (123, cfg.producer_id, wait.wait_id, local_id if retirement_scope == 'local' else retirement_scope))
+        store._conn.commit()
+    deliver_resume_intake(tmp_path, wait, resume_event_id=123,
+                          payload={'from': 'agentbus', 'to': cfg.producer_id, 'summary': 'resume'}, causation_id=1)
+    assert (tmp_path / '.agentbus/custom.db').exists() == delivered

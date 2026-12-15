@@ -1485,7 +1485,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                         expected_producer=record.get("producer_id"),
                         expected_schema_version=record.get("schema_version"),
                         expected_causation_id=record.get("causation_id"),
-                        expected_idempotency_key=record.get("idempotency_key"),
+                        expected_idempotency_key=record.get("signed_idempotency_key", record.get("idempotency_key")),
                         expected_trace_id=record.get("trace_id"),
                         enforce_replay_window=False,
                     )

@@ -182,7 +182,7 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
         assert conn.execute("SELECT at_ms FROM task_audit WHERE task_id=5").fetchall() == [(20,)]
     with closing(sqlite3.connect(events)) as conn, conn:
         assert conn.execute("SELECT event_id FROM inbox_outbox ORDER BY event_id").fetchall() == [(2,), (3,), (4,), (5,)]
-        assert conn.execute("SELECT * FROM task_resume_retirement").fetchall() == [(1, "a", "wait-1", 1)]
+        assert conn.execute("SELECT event_id, recipient, wait_id, prune_generation, workspace_id FROM task_resume_retirement").fetchall() == [(1, "a", "wait-1", 1, (state / "workspace_id").read_text().strip())]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
@@ -377,10 +377,11 @@ def test_prune_removes_destination_bindings_and_keeps_busy_wal_retryable(tmp_pat
     assert not (state / "restore_journal.json").exists()
 
 
-@pytest.mark.parametrize('event_id,recipient,wait_id,expected', [(42, 'codex', 'wait1', 'fulfilled'),
-    (42, 'other', 'wait1', 'pending'), (43, 'codex', 'wait1', 'pending'),
-    (42, 'codex', 'other', 'pending')])
-def test_retirement_reconciliation_uses_exact_identity(tmp_path, event_id, recipient, wait_id, expected):
+@pytest.mark.parametrize('event_id,recipient,wait_id,workspace,expected', [(42, 'codex', 'wait1', 'local', 'fulfilled'),
+    (42, 'codex', 'wait1', 'foreign', 'pending'), (42, 'codex', 'wait1', None, 'pending'),
+    (42, 'other', 'wait1', 'local', 'pending'), (43, 'codex', 'wait1', 'local', 'pending'),
+    (42, 'codex', 'other', 'local', 'pending')])
+def test_retirement_reconciliation_uses_exact_identity(tmp_path, event_id, recipient, wait_id, workspace, expected):
     from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
     from agentbus.store import EventStore
     from agentbus.task_backup import _reconcile_restored_waits
@@ -390,9 +391,11 @@ def test_retirement_reconciliation_uses_exact_identity(tmp_path, event_id, recip
                                 chain_key='chain', origin_event_id=1, suspended_at='', timeout_at='',
                                 reason='', predicate=WaitPredicate(), status='fulfilled', resume_event_id=42))
     with EventStore(tmp_path, auto_prune=False) as store:
-        store._conn.execute('CREATE TABLE task_resume_retirement (event_id INTEGER, recipient TEXT, wait_id TEXT, prune_generation INTEGER)')
-        store._conn.execute('INSERT INTO task_resume_retirement VALUES (?, ?, ?, 9)',
-                            (event_id, recipient, wait_id))
+        from agentbus.workspace_identity import ensure_workspace_id
+        local_id = ensure_workspace_id(tmp_path)
+        store._conn.execute('CREATE TABLE task_resume_retirement (event_id INTEGER, recipient TEXT, wait_id TEXT, prune_generation INTEGER, workspace_id TEXT)')
+        store._conn.execute('INSERT INTO task_resume_retirement VALUES (?, ?, ?, 9, ?)',
+                            (event_id, recipient, wait_id, local_id if workspace == 'local' else workspace))
         _reconcile_restored_waits(tmp_path, store._conn, journal={})
     assert waits.load('wait1').status == expected
 

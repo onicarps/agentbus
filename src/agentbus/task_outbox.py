@@ -567,11 +567,16 @@ def _install_capture_locked(
             "COALESCE(NEW.scoped_idempotency_key,NEW.idempotency_key)"
             if "scoped_idempotency_key" in event_cols else "NEW.idempotency_key"
         )
+        signed_key_expr = (
+            "COALESCE(NEW.idempotency_key,NEW.scoped_idempotency_key)"
+            if "scoped_idempotency_key" in event_cols else "NEW.idempotency_key"
+        )
         select = f"""INSERT INTO inbox_outbox(event_id,recipient,envelope_json)
             SELECT NEW.event_id, r.recipient,
                 json_object('event_id',NEW.event_id,'topic',NEW.topic,
                             'producer_id',NEW.producer_id,'timestamp',NEW.timestamp,
-                            'schema_version',NEW.schema_version,'idempotency_key',{idempotency_expr},'causation_id',NEW.causation_id,
+                            'schema_version',NEW.schema_version,'idempotency_key',{idempotency_expr},
+                            'signed_idempotency_key',{signed_key_expr},'causation_id',NEW.causation_id,
                             'trace_id',NEW.trace_id,'span_id',NEW.span_id,
                             'parent_span_id',NEW.parent_span_id,
                             'identity_envelope',CASE WHEN json_valid(NEW.identity_envelope) THEN json(NEW.identity_envelope) ELSE NULL END,
@@ -832,6 +837,9 @@ def _resume_wait_inbox(wait, workspace: Path) -> Path | None:
     configured = joined.parent.resolve() / joined.name
     if joined.is_symlink() or not configured.is_relative_to(workspace.resolve()):
         raise ValueError("invalid resume inbox")
+    from agentbus.restore_lock import require_inbox_workspace
+
+    require_inbox_workspace(configured, workspace)
     return configured
 
 

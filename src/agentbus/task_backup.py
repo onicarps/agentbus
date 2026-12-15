@@ -1289,6 +1289,11 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
         return
     latest = connection.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0]
     has_retirements = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_resume_retirement'").fetchone() is not None
+    retirement_columns = {row[1] for row in connection.execute("PRAGMA table_info(task_resume_retirement)")} if has_retirements else set()
+    try:
+        retirement_workspace_id = (workspace / ".agentbus" / "workspace_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        retirement_workspace_id = ""
     for wait in waits.list_waits(status=None):
         try:
             path = waits.path_for(wait.wait_id)
@@ -1318,9 +1323,9 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
                                        or resume.get("fulfilled_by") == current.fulfilled_by))
                     except (TypeError, ValueError):
                         pass
-                retired = has_retirements and connection.execute(
-                    "SELECT 1 FROM task_resume_retirement WHERE event_id=? AND recipient=? AND wait_id=?",
-                    (current.resume_event_id, current.producer_id, current.wait_id),
+                retired = bool(retirement_workspace_id) and "workspace_id" in retirement_columns and connection.execute(
+                    "SELECT 1 FROM task_resume_retirement WHERE event_id=? AND recipient=? AND wait_id=? AND workspace_id=?",
+                    (current.resume_event_id, current.producer_id, current.wait_id, retirement_workspace_id),
                 ).fetchone() is not None
                 completed = not exists and (retired or _completed_resume(workspace, current, journal))
                 if completed and current.status == "fulfilling":
@@ -1613,6 +1618,12 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
                 raise ValueError("prune journal task changed")
             if conn.execute("SELECT 1 FROM task_audit WHERE task_id=? AND (operation IN ('clock_recover','restore','redrive','legacy_resume_target') OR operation LIKE 'restore_%')", (task_id,)).fetchone():
                 raise ValueError("prune journal task has protected audit")
+    if retired:
+        from agentbus.workspace_identity import ensure_workspace_id
+
+        retirement_workspace_id = ensure_workspace_id(state.parent)
+    else:
+        retirement_workspace_id = None
     _advance_prune_horizon(events, inbox, *horizon)
     with closing(_connect(inbox)) as conn:
         conn.execute("PRAGMA synchronous=FULL")
@@ -1632,9 +1643,11 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
         conn.execute("PRAGMA synchronous=EXTRA")
         with conn:
             conn.execute("CREATE TABLE IF NOT EXISTS task_resume_retirement (event_id INTEGER NOT NULL, recipient TEXT NOT NULL, wait_id TEXT NOT NULL, prune_generation INTEGER NOT NULL, PRIMARY KEY (event_id, recipient))")
+            if "workspace_id" not in {row[1] for row in conn.execute("PRAGMA table_info(task_resume_retirement)")}:
+                conn.execute("ALTER TABLE task_resume_retirement ADD COLUMN workspace_id TEXT")
             for item in retired:
-                conn.execute("INSERT OR REPLACE INTO task_resume_retirement VALUES (?, ?, ?, ?)",
-                             (item["event_id"], item["recipient"], item["wait_id"], horizon[2]))
+                conn.execute("INSERT OR REPLACE INTO task_resume_retirement (event_id, recipient, wait_id, prune_generation, workspace_id) VALUES (?, ?, ?, ?, ?)",
+                             (item["event_id"], item["recipient"], item["wait_id"], horizon[2], retirement_workspace_id))
             for event_id, recipient in keys:
                 cur = conn.execute("DELETE FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='DELIVERED' AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption WHERE event_id=? AND recipient=?)", (event_id, recipient, event_id, recipient))
                 if cur.rowcount:

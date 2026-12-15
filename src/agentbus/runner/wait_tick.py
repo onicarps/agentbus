@@ -218,9 +218,14 @@ def deliver_resume_intake(
                 has_retirements = connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_resume_retirement'"
                 ).fetchone()
-                if has_retirements and connection.execute(
-                    "SELECT 1 FROM task_resume_retirement WHERE event_id=? AND recipient=? AND wait_id=?",
-                    (resume_event_id, producer, getattr(wait, "wait_id", None)),
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(task_resume_retirement)")} if has_retirements else set()
+                try:
+                    workspace_id = (workspace / ".agentbus" / "workspace_id").read_text(encoding="utf-8").strip()
+                except OSError:
+                    workspace_id = ""
+                if workspace_id and "workspace_id" in columns and connection.execute(
+                    "SELECT 1 FROM task_resume_retirement WHERE event_id=? AND recipient=? AND wait_id=? AND workspace_id=?",
+                    (resume_event_id, producer, getattr(wait, "wait_id", None), workspace_id),
                 ).fetchone():
                     return
         envelope = {

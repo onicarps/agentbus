@@ -3030,3 +3030,16 @@ def test_route_pending_recipient_only_filters_before_limit(tmp_path):
         assert [tuple(row) for row in rows] == [('codex', 'PENDING'), ('factory', 'DELIVERED')]
         with TaskInbox(path, workspace=tmp_path) as inbox:
             assert [task['event_id'] for task in inbox.list_tasks()] == [target.event_id]
+
+
+def test_resume_inbox_rejects_nested_workspace_and_accepts_new_local_path(tmp_path):
+    from types import SimpleNamespace
+    from agentbus.task_outbox import _resume_wait_inbox
+
+    local = SimpleNamespace(intake_hint={"mode": "task_inbox", "inbox_path": ".agentbus/new.db"})
+    assert _resume_wait_inbox(local, tmp_path) == tmp_path / ".agentbus/new.db"
+    nested = tmp_path / "nested" / ".agentbus"
+    nested.mkdir(parents=True)
+    local.intake_hint["inbox_path"] = "nested/.agentbus/inbox.db"
+    with pytest.raises(ValueError):
+        _resume_wait_inbox(local, tmp_path)
