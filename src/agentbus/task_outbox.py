@@ -941,7 +941,7 @@ def _audit_destination_conflicts(
         if routing_type == "RESUME":
             wait_id = resume.get("wait_id") if isinstance(resume, dict) else None
             try:
-                wait = wait_store.load(wait_id) if isinstance(wait_id, str) else None
+                wait = wait_store.load_checked(wait_id) if isinstance(wait_id, str) else None
                 required = _resume_wait_inbox(wait, workspace) if wait is not None else None
             except (OSError, ValueError, OverflowError, UnicodeDecodeError):
                 continue
@@ -1245,7 +1245,7 @@ def _route_pending_locked(
                                          canonical, digest, "invalid_resume_wait_id")
                     continue
                 try:
-                    wait = wait_store.load(wait_id)
+                    wait = wait_store.load_checked(wait_id)
                 except (OSError, ValueError, OverflowError, UnicodeDecodeError):
                     wait = None
                 if wait is None:

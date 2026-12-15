@@ -1468,7 +1468,7 @@ def test_claim_scan_retry_does_not_skip_rolled_back_cancellation(tmp_path, monke
 def test_legacy_resume_rejects_other_inbox(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from agentbus.runner.wait_store import WaitStore
-    wait = SimpleNamespace(producer_id='codex', runner_id='runner',
+    wait = SimpleNamespace(wait_id='w', producer_id='codex', runner_id='runner',
                            intake_hint={'mode': 'task_inbox', 'inbox_path': 'other.db'})
     monkeypatch.setattr(WaitStore, 'load', lambda *_: wait)
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
@@ -1533,7 +1533,7 @@ def test_legacy_resume_rechecks_expiry_after_wait_load(tmp_path, monkeypatch):
     import agentbus.task_inbox as inbox_module
 
     current = [time.time()]
-    wait = SimpleNamespace(producer_id='codex', runner_id='runner', intake_hint=None)
+    wait = SimpleNamespace(wait_id='w', producer_id='codex', runner_id='runner', intake_hint=None)
     def load(*args):
         current[0] += 2
         return wait
@@ -1610,7 +1610,7 @@ def test_legacy_resume_source_deadline_crosses_during_read(tmp_path, monkeypatch
     current = [time.time()]
     deadline = (current[0] + 1) / 86400 + 2440587.5
     monkeypatch.setattr(WaitStore, 'load', lambda *_: SimpleNamespace(
-        producer_id='codex', runner_id='runner', intake_hint=None))
+        wait_id='w', producer_id='codex', runner_id='runner', intake_hint=None))
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
         task = inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'w'}}})
         monkeypatch.setattr(inbox, '_check_clock', lambda now: now)
@@ -1667,7 +1667,7 @@ def test_legacy_resume_rereads_cleared_source_after_wait(tmp_path, monkeypatch):
 
     current = [time.time()]
     deadline = (current[0] + 1) / 86400 + 2440587.5
-    monkeypatch.setattr(WaitStore, 'load', lambda *_: SimpleNamespace(producer_id='codex', runner_id='runner', intake_hint=None))
+    monkeypatch.setattr(WaitStore, 'load', lambda *_: SimpleNamespace(wait_id='w', producer_id='codex', runner_id='runner', intake_hint=None))
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
         inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'w'}}})
         monkeypatch.setattr(inbox, '_check_clock', lambda now: now)
@@ -1819,13 +1819,22 @@ def test_v7_migration_preserves_untargeted_delivery(tmp_path, operation):
         assert inbox._conn.execute('SELECT delivery_target_runner FROM task_inbox WHERE task_id=?', (task,)).fetchone()[0] is None
 
 
-@pytest.mark.parametrize('case', ['missing', 'invalid', 'transient', 'other'])
+@pytest.mark.parametrize('case', ['missing', 'invalid', 'transient', 'other', 'deep', 'mismatch'])
 def test_legacy_wait_disposition_and_capacity(tmp_path, monkeypatch, case):
     from agentbus.runner.wait_store import WaitPredicate, WaitStore
 
     if case == 'other':
         WaitStore(tmp_path).create(runner_id='other', producer_id='codex', chain_key='1',
                                    origin_event_id=1, predicate=WaitPredicate(), wait_id='legacy', timeout_hours=1)
+    if case == 'deep':
+        store = WaitStore(tmp_path)
+        store.ensure_dir()
+        store.path_for('legacy').write_text('[' * 10000 + ']' * 10000)
+    if case == 'mismatch':
+        store = WaitStore(tmp_path)
+        store.create(runner_id='runner', producer_id='codex', chain_key='1', origin_event_id=1,
+                     predicate=WaitPredicate(), wait_id='different', timeout_hours=1)
+        store.path_for('legacy').write_bytes(store.path_for('different').read_bytes())
     if case == 'transient':
         def unavailable(*args):
             raise OSError('temporarily unavailable')
@@ -1833,12 +1842,15 @@ def test_legacy_wait_disposition_and_capacity(tmp_path, monkeypatch, case):
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
         wait_id = '../invalid' if case == 'invalid' else 'legacy'
         task = inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': wait_id}}})
-        assert inbox.claim('codex', 'worker', runner_id='runner') is None
-        if case in ('missing', 'invalid'):
+        ordinary = inbox.enqueue(2, 'codex', {}) if case == 'deep' else None
+        claimed = inbox.claim('codex', 'worker', runner_id='runner')
+        assert (claimed.task_id if claimed else None) == ordinary
+        if case in ('missing', 'invalid', 'deep', 'mismatch'):
             assert inbox.task_details(task)['status'] == 'QUARANTINE'
             audit = inbox._conn.execute("SELECT detail_json FROM task_audit WHERE task_id=? AND operation='quarantine'", (task,)).fetchone()
             assert json.loads(audit[0]) == {'reason': 'missing_wait', 'adapter_outcome': 'safe'}
-            assert inbox.enqueue(2, 'codex', {}, max_depth=1) is not None
+            if case != 'deep':
+                assert inbox.enqueue(2, 'codex', {}, max_depth=1) is not None
         else:
             assert inbox.task_details(task)['status'] == 'READY'
             assert inbox.enqueue(2, 'codex', {}, max_depth=1) is None

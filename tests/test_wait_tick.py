@@ -1,3 +1,6 @@
+import hashlib
+import json
+
 import pytest
 
 from agentbus.runner import wait_tick
@@ -42,32 +45,46 @@ def test_producer_tick_preserves_legacy_cursor_for_other_producer(tmp_path, monk
 
 
 def test_delivered_unbound_outbox_does_not_duplicate_resume(tmp_path):
-    import sqlite3
-    import pytest
+    from agentbus.task_outbox import install_capture
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
 
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, "sender", capabilities=("message",), topics=("okf/handoff",))
     waits = WaitStore(tmp_path)
     wait = waits.create(runner_id="r", producer_id="r", chain_key="r", origin_event_id=1,
                         predicate=WaitPredicate(from_any=["sender"]), wait_id="w", timeout_hours=1,
                         intake_hint={"mode": "task_inbox", "inbox_path": ".agentbus/inbox.db"})
-    with EventStore(tmp_path):
-        pass
-    with sqlite3.connect(tmp_path / ".agentbus" / "events.db") as db:
-        db.execute("CREATE TABLE inbox_outbox (event_id INTEGER, recipient TEXT, state TEXT)")
-        db.execute("INSERT INTO inbox_outbox VALUES (2, 'r', 'DELIVERED')")
-    with pytest.raises(ValueError, match="delivery unavailable"):
-        wait_tick.deliver_resume_intake(tmp_path, wait, resume_event_id=2, payload={}, causation_id=None)
+    with EventStore(tmp_path) as store:
+        install_capture(store._conn, [("r", "sender")])
+        event, _ = store.publish(topic="okf/handoff", producer_id="sender", schema_version="1.0",
+                                 payload={"from": "sender", "to": "r", "summary": "reply"},
+                                 skip_rbac=True, skip_intercept=True)
+        envelope = store._conn.execute("SELECT envelope_json FROM inbox_outbox WHERE event_id=?", (event.event_id,)).fetchone()[0]
+        digest = hashlib.sha256(envelope.encode("utf-8")).hexdigest()
+        assert store._conn.execute("UPDATE inbox_outbox SET state='DELIVERED', envelope_digest=? WHERE event_id=?",
+                                   (digest, event.event_id)).rowcount == 1
+        store._conn.commit()
+        with pytest.raises(ValueError, match="delivery unavailable"):
+            wait_tick.deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id, payload={}, causation_id=None)
+        assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 1
+    assert waits.load("w").status == "pending"
     assert not (tmp_path / ".agentbus" / "inbox.db").exists()
 
 
-@pytest.mark.parametrize("data", [b"\xff", b"{", b"[]", b'{"wait_id":"w"}', b"[" * 2000])
-def test_corrupt_wait_is_not_overwritten(tmp_path, data):
+@pytest.mark.parametrize("data,expected", [(b"\xff", UnicodeDecodeError), (b"{", json.JSONDecodeError),
+                                         (b"[]", ValueError), (b'{"wait_id":"w"}', ValueError),
+                                         (b"[" * 10000, ValueError)])
+def test_corrupt_wait_is_not_overwritten(tmp_path, data, expected):
     waits = WaitStore(tmp_path)
     wait = waits.create(runner_id="r", producer_id="r", chain_key="c", origin_event_id=1,
                         predicate=WaitPredicate(), wait_id="w")
     path = waits.path_for("w")
     path.write_bytes(data)
-    if data != b'{"wait_id":"w"}':
-        assert waits.load("w") is None
+    loaded = waits.load("w")
+    if data == b'{"wait_id":"w"}':
+        assert loaded is not None and loaded.wait_id == "w"
+    else:
+        assert loaded is None
     for action in (
         lambda: waits.create(runner_id="r", producer_id="r", chain_key="c", origin_event_id=1,
                              predicate=WaitPredicate(), wait_id="w"),
@@ -75,9 +92,13 @@ def test_corrupt_wait_is_not_overwritten(tmp_path, data):
         lambda: waits.confirm_registration("w"),
         lambda: waits.save(wait),
     ):
-        with pytest.raises((ValueError, RecursionError)):
+        with pytest.raises(expected) as error:
             action()
+        assert type(error.value) is expected
         assert path.read_bytes() == data
+    with EventStore(tmp_path) as event_store:
+        assert wait_tick.tick_waits(tmp_path, event_store, waits=waits) == []
+    assert path.read_bytes() == data
 
 
 def test_tick_skips_wait_with_non_string_status(tmp_path):
@@ -94,3 +115,39 @@ def test_tick_skips_wait_with_non_string_status(tmp_path):
     with pytest.raises(ValueError, match='invalid wait status'):
         waits._load_strict('w')
     assert json.loads(path.read_text())['status'] == []
+
+
+def test_tick_threads_high_water_mark_to_fulfillment(tmp_path, monkeypatch):
+    waits = WaitStore(tmp_path)
+    waits.create(runner_id='r', producer_id='r', chain_key='c', origin_event_id=0,
+                 predicate=WaitPredicate(from_any=['sender']), wait_id='w', timeout_hours=1)
+    seen = []
+    def fulfill(workspace, store, waits, wait, **kwargs):
+        seen.append(kwargs['high_water_mark'])
+        return None
+    monkeypatch.setattr(wait_tick, 'fulfill_wait', fulfill)
+    with EventStore(tmp_path) as store:
+        store.publish(topic='okf/handoff', producer_id='sender', schema_version='1.0',
+                      payload={'from': 'sender', 'to': 'r', 'summary': 'reply'},
+                      skip_rbac=True, skip_intercept=True)
+        wait_tick.tick_waits(tmp_path, store, waits=waits, high_water_mark=7)
+    assert seen == [7]
+
+
+def test_tick_skips_wait_corrupted_during_scan(tmp_path, monkeypatch):
+    waits = WaitStore(tmp_path)
+    waits.create(runner_id='r', producer_id='r', chain_key='c', origin_event_id=0,
+                 predicate=WaitPredicate(from_any=['other']), wait_id='w', timeout_hours=1)
+    path = waits.path_for('w')
+    corrupted = '[' * 10000 + ']' * 10000
+    original = waits.advance_scan_cursor
+    def corrupt_before_advance(wait_id, cursor):
+        path.write_text(corrupted)
+        original(wait_id, cursor)
+    monkeypatch.setattr(waits, 'advance_scan_cursor', corrupt_before_advance)
+    with EventStore(tmp_path) as store:
+        store.publish(topic='okf/handoff', producer_id='sender', schema_version='1.0',
+                      payload={'from': 'sender', 'to': 'r', 'summary': 'reply'},
+                      skip_rbac=True, skip_intercept=True)
+        assert wait_tick.tick_waits(tmp_path, store, waits=waits) == []
+    assert path.read_text() == corrupted

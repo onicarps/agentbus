@@ -76,6 +76,7 @@ def deliver_resume_intake(
     resume_event_id: int,
     payload: dict[str, Any],
     causation_id: int | None,
+    high_water_mark: int = 100,
 ) -> None:
     """Write wake file and/or queue so the waiting runner can pick up the resume."""
     hint = wait.intake_hint or {}
@@ -181,7 +182,7 @@ def deliver_resume_intake(
                         from agentbus.task_outbox import route_pending
 
                         try:
-                            route_pending(source_conn, path, workspace=workspace, event_id=resume_event_id, recipient=producer)
+                            route_pending(source_conn, path, workspace=workspace, event_id=resume_event_id, recipient=producer, high_water_mark=high_water_mark)
                         except BaseException:
                             if created:
                                 # A binding left in place is the fail-closed outcome;
@@ -439,6 +440,7 @@ def fulfill_wait(
     fulfilled_by: int,
     status: str,
     reason: str,
+    high_water_mark: int = 100,
 ) -> dict[str, Any] | None:
     """Claim wait, publish resume (idempotent), deliver intake, mark terminal.
 
@@ -517,6 +519,7 @@ def fulfill_wait(
                 reason=claim_reason,
             ),
             causation_id=chain_causation,
+            high_water_mark=high_water_mark,
         )
         current.intake_delivered = True
         current = waits.save_progress(current)
@@ -546,6 +549,7 @@ def tick_waits(
     now: datetime | None = None,
     topics: list[str] | None = None,
     producer_id: str | None = None,
+    high_water_mark: int = 100,
 ) -> list[dict[str, Any]]:
     """Scan pending waits: timeouts + new events from durable cursor.
 
@@ -569,6 +573,7 @@ def tick_waits(
                 fulfilled_by=int(wait.fulfilled_by or wait.origin_event_id or 0),
                 status=wait.claim_resume_status or "ok",
                 reason=wait.claim_reason or "resume incomplete claim",
+                high_water_mark=high_water_mark,
             )
         except Exception as exc:  # noqa: BLE001
             # Isolate the failure: the claim stays retryable while healthy
@@ -603,6 +608,7 @@ def tick_waits(
                 fulfilled_by=fulfilled_by or wait.origin_event_id,
                 status="timeout",
                 reason=f"wait timeout at {wait.timeout_at}",
+                high_water_mark=high_water_mark,
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("timeout fulfillment failed wait=%s: %s", wait.wait_id, exc)
@@ -673,6 +679,7 @@ def tick_waits(
             try:
                 outcome = fulfill_wait(
                     workspace, store, wait_store, wait, fulfilled_by=eid, status="ok",
+                    high_water_mark=high_water_mark,
                     reason=f"predicate matched event_id={eid} from={(ev.get('payload') or {}).get('from')}",
                 )
             except Exception as exc:  # noqa: BLE001

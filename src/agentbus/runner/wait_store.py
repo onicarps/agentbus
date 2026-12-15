@@ -474,6 +474,8 @@ class WaitStore:
             data = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
+        except RecursionError as exc:
+            raise ValueError(f"invalid wait file: {path}") from exc
         if not isinstance(data, dict):
             raise ValueError(f"invalid wait file: {path}")
         required = ("wait_id", "runner_id", "producer_id", "chain_key", "origin_event_id",
@@ -512,6 +514,13 @@ class WaitStore:
         except (TypeError, ValueError, KeyError) as exc:
             log.warning("invalid wait file %s: %s", path, exc)
             return None
+
+    def load_checked(self, wait_id: str) -> WaitRegistration | None:
+        """Load a registration only when its identity matches its lookup key."""
+        wait = self.load(wait_id)
+        if wait is not None and wait.wait_id != wait_id:
+            raise ValueError(f"wait ID mismatch: {wait_id}")
+        return wait
 
     def list_waits(self, *, status: str | None = "pending") -> list[WaitRegistration]:
         self.ensure_dir()

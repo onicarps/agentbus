@@ -3226,3 +3226,37 @@ def test_oversized_resume_runner_quarantines_and_advances(tmp_path):
         rows = dict(store._conn.execute('SELECT event_id,state FROM inbox_outbox').fetchall())
         assert rows[bad.event_id] == 'QUARANTINED_DETACHED'
         assert rows[good.event_id] == 'DELIVERED'
+
+
+def test_resume_wait_id_mismatch_is_not_delivered(tmp_path):
+    from agentbus.runner.wait_store import WaitStore
+
+    path = tmp_path / 'resume.db'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'agy')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload=_resume_payload('requested'), skip_rbac=True, skip_intercept=True)
+        _save_inbox_wait(tmp_path, 'different', path)
+        waits = WaitStore(tmp_path)
+        waits.path_for('requested').write_bytes(waits.path_for('different').read_bytes())
+        for _ in range(3):
+            assert route_pending(store._conn, path, workspace=tmp_path) == 0
+        assert store._conn.execute('SELECT state FROM inbox_outbox WHERE event_id=?', (event.event_id,)).fetchone()[0] == 'QUARANTINED_DETACHED'
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks() == []
+
+
+def test_resume_intake_threads_high_water_mark(tmp_path, monkeypatch):
+    from agentbus.runner.wait_tick import deliver_resume_intake
+
+    with EventStore(tmp_path, auto_prune=False) as store:
+        wait, payload, event = _pending_resume_for_intake(store, tmp_path, 'w_cap')
+        original = task_outbox.route_pending
+        observed = []
+        def route(*args, **kwargs):
+            observed.append(kwargs['high_water_mark'])
+            return original(*args, **kwargs)
+        monkeypatch.setattr(task_outbox, 'route_pending', route)
+        deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id,
+                              payload=payload, causation_id=1, high_water_mark=7)
+        assert observed == [7]
