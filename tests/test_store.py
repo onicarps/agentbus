@@ -158,15 +158,26 @@ def test_concurrent_verification_transactions_are_serialized(store, monkeypatch)
             second_entered.set()
         return original(event)
 
-    def second_read():
-        second_attempted.set()
-        return store.get_verified_event(event.event_id)
+    class ContentionLock:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def __enter__(self):
+            if not self.lock.acquire(blocking=False):
+                second_attempted.set()
+                self.lock.acquire()
+            return self
+
+        def __exit__(self, *args):
+            self.lock.release()
+
+    monkeypatch.setattr(store._source_lifetime, "mutex", ContentionLock(store._source_lifetime.mutex))
 
     monkeypatch.setattr(store, "_verify_loaded_event", verify)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(store.verify_event, event.event_id)
         assert entered.wait(5)
-        second = pool.submit(second_read)
+        second = pool.submit(store.get_verified_event, event.event_id)
         try:
             assert second_attempted.wait(5)
             assert not second_entered.wait(0.1)

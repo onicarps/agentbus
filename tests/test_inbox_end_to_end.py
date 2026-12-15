@@ -67,27 +67,27 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         intake['broker_socket'] = str(server.socket_path)
-    cfg = load_runner_config(_write_runner_yaml(workspace / 'runner.yaml', intake=intake,
-                                                producer_id='codex', accept_to=['codex']))
-    original = loop.process_envelope
-
-    if not broker:
-        renew = TaskInbox.renew
-
-        def record_renew(*args, **kwargs):
-            result = renew(*args, **kwargs)
-            if result:
-                renewed.set()
-            return result
-
-        monkeypatch.setattr(TaskInbox, 'renew', record_renew)
-
-    def slow(*args, **kwargs):
-        assert renewed.wait(5), 'successful renewal did not occur before deadline'
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(loop, 'process_envelope', slow)
     try:
+        cfg = load_runner_config(_write_runner_yaml(workspace / 'runner.yaml', intake=intake,
+                                                    producer_id='codex', accept_to=['codex']))
+        original = loop.process_envelope
+
+        if not broker:
+            renew = TaskInbox.renew
+
+            def record_renew(*args, **kwargs):
+                result = renew(*args, **kwargs)
+                if result:
+                    renewed.set()
+                return result
+
+            monkeypatch.setattr(TaskInbox, 'renew', record_renew)
+
+        def slow(*args, **kwargs):
+            assert renewed.wait(5), 'successful renewal did not occur before deadline'
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(loop, 'process_envelope', slow)
         result = run_once(workspace, cfg)
         assert result[0]['status'] == 'processed' and result[0]['ok']
         if broker:

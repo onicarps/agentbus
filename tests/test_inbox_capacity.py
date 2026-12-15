@@ -67,13 +67,16 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
         inbox.enqueue(2, "codex", {})
         inbox._conn.execute("DROP INDEX IF EXISTS task_active")
         inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN delivered")
-        before = [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_inbox")]
+        inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN target_runner")
+        before = [dict(row) for row in inbox._conn.execute("SELECT * FROM task_inbox")]
         audit = [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_audit")]
         inbox._conn.execute("PRAGMA user_version=4")
         assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 4
     with TaskInbox(path) as inbox:
         assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 6
-        assert [tuple(row)[:-1] for row in inbox._conn.execute("SELECT * FROM task_inbox")] == before
+        after = [dict(row) for row in inbox._conn.execute("SELECT * FROM task_inbox")]
+        assert [{key: row[key] for key in old} for row, old in zip(after, before, strict=True)] == before
+        assert all(row["target_runner"] is None for row in after)
         assert inbox._conn.execute("SELECT delivered FROM task_inbox WHERE task_id=?", (first,)).fetchone()[0] == 1
         assert [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_audit")] == audit
         index = inbox._conn.execute(

@@ -398,7 +398,13 @@ def test_run_loop_contains_unexpected_iteration_error(
 
 @pytest.mark.parametrize("mode", ["direct", "broker"])
 def test_lease_upper_bound(tmp_path, mode):
-    path = _write_runner_yaml(tmp_path / "runner.yaml", intake={"mode": "task_inbox", "transport": mode, "lease_ms": 10**12 + 1})
+    intake = {"mode": "task_inbox", "transport": mode, "lease_ms": 10**12}
+    if mode == "broker":
+        intake["broker_socket"] = str(tmp_path / "broker.sock")
+    path = _write_runner_yaml(tmp_path / "runner.yaml", intake=intake)
+    assert load_runner_config(path).intake.lease_ms == 10**12
+    intake["lease_ms"] += 1
+    path = _write_runner_yaml(path, intake=intake)
     with pytest.raises(ValueError, match="lease"):
         load_runner_config(path)
 

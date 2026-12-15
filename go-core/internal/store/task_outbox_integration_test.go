@@ -625,8 +625,39 @@ SELECT topic,producer_id,timestamp,schema_version,payload,'verified' FROM events
 	if _, err := s.db.Exec(insert); err != nil {
 		t.Fatalf("first eligible event rejected: %v", err)
 	}
-	if _, err := s.db.Exec(insert); err == nil {
-		t.Fatal("second eligible event exceeded pending limit")
+	// The synthetic verified insert bypasses the normal writer, so seal its
+	// chain link before exercising a second real Go publish.
+	var id int64
+	var prev, topic, producer, timestamp, version, payload string
+	if err := s.db.QueryRow(`SELECT event_id, (SELECT hash FROM events WHERE event_id < e.event_id ORDER BY event_id DESC LIMIT 1), topic, producer_id, timestamp, schema_version, payload FROM events e ORDER BY event_id DESC LIMIT 1`).Scan(&id, &prev, &topic, &producer, &timestamp, &version, &payload); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := chainDigest(prev, hashBody(id, prev, topic, producer, timestamp, version, payload, nil, nil, nil, nil, nil, nil, nil, nil, "verified", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("UPDATE events SET prev_hash=?, hash=? WHERE event_id=?", prev, digest, id); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = s.Publish(context.Background(), PublishRequest{
+		Topic: "okf/handoff", ProducerID: "agy", SchemaVersion: "1.0",
+		Payload: map[string]any{"from": "agy", "to": "codex", "summary": "second unsigned"},
+	})
+	if err != nil {
+		t.Fatalf("unsigned publish at capacity: %v", err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM inbox_outbox").Scan(&captured); err != nil || captured != 1 {
+		t.Fatalf("unsigned publish changed capture count=%d err=%v", captured, err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM events").Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(insert); err == nil || !strings.Contains(err.Error(), "inbox outbox pending limit exceeded") {
+		t.Fatalf("expected pending admission error, got %v", err)
+	}
+	var after int
+	if err := s.db.QueryRow("SELECT count(*) FROM events").Scan(&after); err != nil || after != events {
+		t.Fatalf("rejected event persisted: before=%d after=%d err=%v", events, after, err)
 	}
 	if err := s.db.QueryRow("SELECT count(*) FROM inbox_outbox").Scan(&captured); err != nil || captured != 1 {
 		t.Fatalf("eligible capture count=%d err=%v", captured, err)

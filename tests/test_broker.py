@@ -433,12 +433,36 @@ def test_broker_bounds_idle_connections_and_times_them_out(tmp_path: Path) -> No
         thread.join(timeout=2)
 
 
+class _ContentionLock:
+    def __init__(self, lock, contended):
+        self.lock = lock
+        self.contended = contended
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.contended.set()
+            self.lock.acquire()
+        return self
+
+    def __exit__(self, *args):
+        self.lock.release()
+
+
 def test_close_waits_for_active_handle_and_rejects_later_requests(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace)
     entered, release, close_attempted = threading.Event(), threading.Event(), threading.Event()
+    app._store_lock = _ContentionLock(app._store_lock, close_attempted)
+    cleaned = threading.Event()
+    original_close = app.store.close
+
+    def close_store():
+        cleaned.set()
+        original_close()
+
+    monkeypatch.setattr(app.store, "close", close_store)
 
     def latest():
         entered.set()
@@ -451,17 +475,18 @@ def test_close_waits_for_active_handle_and_rejects_later_requests(tmp_path, monk
         active = pool.submit(app.handle, peer, "latest_event_id", {})
         assert entered.wait(5)
         def close():
-            close_attempted.set()
             app.close()
 
         closing = pool.submit(close)
         try:
             assert close_attempted.wait(5)
             assert not closing.done()
+            assert not cleaned.is_set()
         finally:
             release.set()
         assert active.result(timeout=5) == 7
         closing.result(timeout=5)
+        assert cleaned.is_set()
     with pytest.raises(BrokerProtocolError, match="broker_shutdown"):
         app.handle(peer, "latest_event_id", {})
 
@@ -478,6 +503,15 @@ def test_tick_publication_does_not_block_renew_and_close_waits(tmp_path, monkeyp
     app.inbox.enqueue(1, 'codex', {'message': 'work'})
     claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'worker', 'lease_ms': 1000})
     entered, release, close_attempted = threading.Event(), threading.Event(), threading.Event()
+    app._store_lock = _ContentionLock(app._store_lock, close_attempted)
+    cleaned = threading.Event()
+    original_close = app.store.close
+
+    def close_store():
+        cleaned.set()
+        original_close()
+
+    monkeypatch.setattr(app.store, "close", close_store)
     waits = WaitStore(workspace)
     waits.create(runner_id='runner', producer_id='codex', chain_key='1', origin_event_id=1,
                  predicate=WaitPredicate(from_any=['agy']), reason='test', timeout_hours=1)
@@ -499,16 +533,17 @@ def test_tick_publication_does_not_block_renew_and_close_waits(tmp_path, monkeyp
             assert renewal.result(timeout=0.8) is True
 
             def close():
-                close_attempted.set()
                 app.close()
 
             closing = pool.submit(close)
             assert close_attempted.wait(5)
             assert not closing.done()
+            assert not cleaned.is_set()
         finally:
             release.set()
         tick.result(timeout=5)
         closing.result(timeout=5)
+        assert cleaned.is_set()
     with pytest.raises(BrokerProtocolError, match='broker_shutdown'):
         app.handle(peer, 'tick_waits', {})
 

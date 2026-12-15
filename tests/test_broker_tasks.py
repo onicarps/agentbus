@@ -233,6 +233,7 @@ def test_lifecycle_request_frames_fit_quarantine_preflight():
                                  'body': {**capability, **extra}})) <= len(quarantine)
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="broker peer credentials require POSIX")
 def test_generic_broker_claim_cancels_elapsed_deferred_sla(tmp_path, monkeypatch):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
