@@ -1573,7 +1573,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     pass
                 else:
                     write_synced_json(checkpoint, {**saved, "runner_id": cfg.runner_id})
-            if not checkpoint.is_file() and (intent.exists() or _unknown_outcome_markers(checkpoint)):
+            if _unknown_outcome_markers(checkpoint) or (not checkpoint.is_file() and intent.exists()):
                 raise ValueError(_UNKNOWN_OUTCOME_REASON)
 
             def record_checkpoint_owner() -> None:

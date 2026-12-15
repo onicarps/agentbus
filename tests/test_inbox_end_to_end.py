@@ -10,7 +10,7 @@ from click.testing import CliRunner
 from agentbus.broker.server import BrokerApplication, BrokerServer
 from agentbus.cli import main
 from agentbus.runner import load_runner_config, run_once
-from agentbus.runner import loop
+from agentbus.runner.adapters.echo import EchoAdapter
 from agentbus.store import EventStore
 from agentbus.task_inbox import TaskInbox
 from test_broker import _workspace
@@ -75,7 +75,7 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
     try:
         cfg = load_runner_config(_write_runner_yaml(workspace / '.agentbus/runner.e2e.yaml', intake=intake,
                                                     producer_id='codex', accept_to=['codex']))
-        original = loop.process_envelope
+        original = EchoAdapter.start_turn
 
         if not broker:
             renew = TaskInbox.renew
@@ -91,12 +91,15 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker):
 
         def slow(*args, **kwargs):
             with closing(TaskInbox(workspace / '.agentbus/task_inbox.db', workspace=workspace)) as inbox:
+                row = inbox.list_tasks()[0]
+                task_id, deadline = row['task_id'], row['lease_until_ms']
                 audit_before_turn.append(inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='renew'").fetchone()[0])
-            turn_started.set()
-            assert renewed.wait(5), 'successful renewal did not occur before deadline'
+                turn_started.set()
+                assert renewed.wait(5), 'successful renewal did not occur during adapter turn'
+                assert inbox.task_details(task_id)['lease_until_ms'] > deadline
             return original(*args, **kwargs)
 
-        monkeypatch.setattr(loop, 'process_envelope', slow)
+        monkeypatch.setattr(EchoAdapter, 'start_turn', slow)
         result = run_once(workspace, cfg)
         assert result[0]['status'] == 'processed' and result[0]['ok']
         if broker:

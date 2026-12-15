@@ -1395,16 +1395,17 @@ def test_claim_scan_retry_does_not_skip_rolled_back_cancellation(tmp_path, monke
         cancelled = inbox.enqueue(2, 'codex', {'expires_at_ms': 10})
         eligible = inbox.enqueue(3, 'codex', {})
         original = inbox._source_expiry
-        calls = [0]
+        calls = []
         def flaky(event, recipient):
-            calls[0] += 1
-            if calls[0] == 2:
+            calls.append(event)
+            if event == 3 and calls.count(3) == 1:
                 error = sqlite3.OperationalError('busy')
                 error.sqlite_errorcode = sqlite3.SQLITE_BUSY
                 raise error
             return original(event, recipient)
         monkeypatch.setattr(inbox, '_source_expiry', flaky)
         assert inbox.claim('codex', 'worker', now_ms=11, runner_id='codex').task_id == eligible
+        assert calls.count(3) == 2 and calls.count(1) == 2
         assert inbox.task_details(cancelled)['status'] == 'CANCELLED'
 
 
@@ -1418,6 +1419,8 @@ def test_legacy_resume_rejects_other_inbox(tmp_path, monkeypatch):
         task = inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'w'}}})
         assert inbox.claim('codex', 'worker', runner_id='runner') is None
         assert inbox.task_details(task)['status'] == 'READY'
+        wait.intake_hint['inbox_path'] = str(tmp_path / 'inbox.db')
+        assert inbox.claim('codex', 'worker', runner_id='runner').task_id == task
 
 
 def test_clock_recovery_undelivered_replaces_old_unknown_audit(tmp_path):

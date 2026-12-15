@@ -2767,11 +2767,12 @@ def _bindings(store, event_id):
 
 def test_failed_resume_intake_to_unusable_inbox_leaves_no_binding(tmp_path):
     from agentbus.runner.wait_tick import deliver_resume_intake
+    from test_runner_task_inbox import _symlink_or_skip
 
     path = tmp_path / ".agentbus" / "task_inbox.db"
     with EventStore(tmp_path, auto_prune=False) as store:
         wait, payload, event = _pending_resume_for_intake(store, tmp_path, "w_unusable")
-        path.symlink_to(tmp_path / "elsewhere.db")
+        _symlink_or_skip(path, str(tmp_path / "elsewhere.db"))
         with pytest.raises(ValueError, match="regular file"):
             deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id,
                                   payload=payload, causation_id=1)

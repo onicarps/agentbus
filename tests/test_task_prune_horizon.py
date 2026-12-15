@@ -477,6 +477,9 @@ def test_retention_prune_backup_and_restore_preserves_retired_resume(tmp_path, m
             task_backup.prune_terminal_tasks(tmp_path, inbox, 20)
         monkeypatch.setattr(task_backup, "_connect", orig_connect)
         assert (tmp_path / ".agentbus/restore_journal.json").exists()
+        with pytest.raises(RuntimeError, match="Unresolved restore state"):
+            task_backup.backup_paired_databases(events_path, inbox, tmp_path / "premature-backup")
+        assert not (tmp_path / "premature-backup").exists()
         assert task_backup.recover_interrupted_restore(tmp_path, inbox)
         for db in (tmp_path / ".agentbus/events.db", inbox):
             with closing(sqlite3.connect(db)) as conn:
