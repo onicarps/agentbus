@@ -2829,6 +2829,63 @@ def test_final_gate_rechecks_lease_after_final_sla_clear(monkeypatch):
     assert reconciled == [True]
 
 
+def test_final_sla_renewal_rechecks_trust(monkeypatch):
+    from types import SimpleNamespace
+    event = SimpleNamespace(status='TIMEOUT_FAILED', sla_deadline=None, sla_cleared=False)
+    renewals = []
+    def verify(*args, **kwargs):
+        if len(renewals) == 3:
+            raise ValueError('revoked during SLA renewal')
+        return event
+    monkeypatch.setattr(loop, '_verify_final_trust', verify)
+    monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: None)
+    with pytest.raises(ValueError, match='revoked during SLA renewal'):
+        loop._final_start_gate(None, SimpleNamespace(source='task_inbox'), '', deadline=None,
+            cleared=False, retained=False, inbox=True, retained_wake_check=None,
+            lease_check=lambda: renewals.append(True), lease_lost=None)
+
+
+def test_restore_ack_recipient_mismatch_preserves_marker(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
+    artifact = loop.runner_artifact_dir(tmp_path, {'runs_dir': cfg.runs_dir, '_runner_id': cfg.runner_id},
+                                       event_id, fallback_runner_id=cfg.runner_id)
+    marker = artifact / 'restore-ack.json'
+    marker.write_text(json.dumps({'event_id': event_id}))
+    cfg.producer_id = 'codex'
+    published = []
+    monkeypatch.setattr(loop, 'publish_companion_ack', lambda *a, **k: published.append(True))
+    with EventStore(tmp_path) as store:
+        assert loop._reconcile_restore_acks(tmp_path, cfg, store) == []
+    assert marker.exists()
+    assert not published
+
+
+def test_foreground_renewal_extends_heartbeat_deadline(tmp_path, monkeypatch):
+    import sqlite3
+    setup_task(tmp_path)
+    cfg = config(tmp_path, lease_ms=400, renew_interval_ms=40)
+    original_renew = TaskInbox.renew
+    original_process = loop.process_envelope
+    heartbeat_errors = []
+    def renew(self, *args, **kwargs):
+        if threading.current_thread() is not threading.main_thread():
+            heartbeat_errors.append(True)
+            raise sqlite3.OperationalError('busy')
+        return original_renew(self, *args, **kwargs)
+    def process(*args, **kwargs):
+        time.sleep(.25)
+        kwargs['lease_check']()
+        time.sleep(.25)
+        assert not kwargs['lease_lost'].is_set()
+        return original_process(*args, **kwargs)
+    monkeypatch.setattr(TaskInbox, 'renew', renew)
+    monkeypatch.setattr(loop, 'process_envelope', process)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
+    assert heartbeat_errors
+
+
 def test_restore_ack_skips_non_dict_wake_raw(tmp_path, monkeypatch):
     event_id = setup_task(tmp_path)
     cfg = config(tmp_path)

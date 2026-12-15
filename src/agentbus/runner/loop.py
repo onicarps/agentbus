@@ -576,6 +576,9 @@ def _final_start_gate(
             lease_check()
         if lease_lost is not None and lease_lost.is_set():
             raise _LeaseLostError("inbox lease lost before adapter execution")
+        _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
+        if lease_lost is not None and lease_lost.is_set():
+            raise _LeaseLostError("inbox lease lost before adapter execution")
     return None
 
 
@@ -1365,6 +1368,8 @@ def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> list[d
             current = rehydrate_wake(workspace, store, wake, allow_ineligible=True, observation=observation)
             if current is None or _wake_digest(current) != saved["wake_digest"]:
                 raise ValueError("restored source event does not match checkpoint")
+            if cfg.intake.mode == "task_inbox" and current.to != cfg.producer_id:
+                continue
             if not result.get("suppress_ack"):
                 reply_to = current.from_agent or "agy"
                 if reply_to == cfg.producer_id:
@@ -1466,17 +1471,28 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         details = claim["claim"] if broker else vars(claim)
         stop = threading.Event()
         lost = threading.Event()
+        deadline_lock = threading.Lock()
+        confirmed_deadline = time.monotonic() + max(0, details["lease_until_ms"] / 1000 - time.time())
+
+        def extend_deadline(started):
+            nonlocal confirmed_deadline
+            with deadline_lock:
+                confirmed_deadline = max(confirmed_deadline, started + lease / 1000)
 
         def heartbeat() -> None:
-            confirmed_deadline = time.monotonic() + max(0, details["lease_until_ms"] / 1000 - time.time())
             other = None
             try:
                 if not broker:
                     other = TaskInbox(path, workspace=root)
-                while not _wait_for_heartbeat(stop, min(interval / 1000, max(0, confirmed_deadline - time.monotonic()))):
-                    if time.monotonic() >= confirmed_deadline:
-                        lost.set()
+                while True:
+                    with deadline_lock:
+                        remaining = max(0, confirmed_deadline - time.monotonic())
+                    if _wait_for_heartbeat(stop, min(interval / 1000, remaining)):
                         return
+                    with deadline_lock:
+                        if time.monotonic() >= confirmed_deadline:
+                            lost.set()
+                            return
                     try:
                         renewal_started = time.monotonic()
                         ok = (broker.task_renew(claim, lease_ms=lease) if broker
@@ -1487,7 +1503,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     if not ok:
                         lost.set()
                         return
-                    confirmed_deadline = renewal_started + lease / 1000
+                    extend_deadline(renewal_started)
             except Exception:
                 log.exception("inbox lease renewal failed")
                 lost.set()
@@ -1604,6 +1620,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 if lost.is_set():
                     raise _LeaseLostError("inbox lease lost")
                 try:
+                    renewal_started = time.monotonic()
                     valid = (broker.task_renew(claim, lease_ms=lease) if broker
                              else inbox.renew(claim, lease_ms=lease))
                 except PermissionError as exc:
@@ -1617,6 +1634,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 if not valid:
                     lost.set()
                     raise _LeaseLostError("inbox lease lost")
+                extend_deadline(renewal_started)
 
             intent_key = hashlib.sha256(
                 f"{path.resolve()}\0{cfg.producer_id}\0{details['event_id']}".encode()
