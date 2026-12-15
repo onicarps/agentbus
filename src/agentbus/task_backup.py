@@ -688,6 +688,10 @@ def _checkpoint_live_database(path: Path) -> None:
     _fsync_directory(path.parent)
 
 
+class _BusyCheckpointError(ValueError):
+    """WAL checkpoint could not acquire its locks."""
+
+
 def _checkpoint_prune_database(path: Path) -> None:
     """Checkpoint and validate a live store without changing its journal mode."""
     _validate_live_database_paths(path)
@@ -697,7 +701,7 @@ def _checkpoint_prune_database(path: Path) -> None:
         if mode == "wal":
             result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if result[0] != 0:
-                raise ValueError(f"live database checkpoint is busy: {path}")
+                raise _BusyCheckpointError(f"live database checkpoint is busy: {path}")
         if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError(f"database integrity check failed: {path}")
 
@@ -1331,13 +1335,37 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
                     "SELECT 1 FROM task_resume_retirement WHERE event_id=? AND recipient=? AND wait_id=? AND workspace_id=?",
                     (current.resume_event_id, current.producer_id, current.wait_id, retirement_workspace_id),
                 ).fetchone() is not None
+                queued = False
+                if not exists and not retired and journal.get("inbox_path"):
+                    try:
+                        source = connection.execute(
+                            "SELECT o.envelope_digest,o.envelope_json FROM inbox_outbox o "
+                            "JOIN inbox_outbox_destinations d USING(event_id,recipient) "
+                            "WHERE o.event_id=? AND o.recipient=? AND o.state='DELIVERED' AND d.inbox_path=?",
+                            (current.resume_event_id, current.producer_id, journal["inbox_path"]),
+                        ).fetchone()
+                        with closing(_connect(Path(journal["inbox_path"]), readonly=True)) as inbox:
+                            receipt = inbox.execute(
+                                "SELECT envelope_json FROM task_inbox WHERE event_id=? AND recipient=? AND status='READY'",
+                                (current.resume_event_id, current.producer_id),
+                            ).fetchone()
+                        if source and receipt and source[0] == hashlib.sha256(receipt[0].encode("utf-8")).hexdigest() and (source[1] is None or source[1] == receipt[0]):
+                            envelope = json.loads(receipt[0])
+                            payload = envelope.get("payload", {})
+                            resume = payload.get("resume", {})
+                            queued = (envelope.get("producer_id") == "agentbus" and payload.get("to") == current.producer_id
+                                      and resume.get("wait_id") == current.wait_id and resume.get("chain_key") == current.chain_key
+                                      and resume.get("origin_event_id") == current.origin_event_id
+                                      and (current.fulfilled_by is None or resume.get("fulfilled_by") == current.fulfilled_by))
+                    except (sqlite3.Error, TypeError, ValueError, AttributeError):
+                        queued = False
                 completed = not exists and (retired or _completed_resume(workspace, current, journal))
                 if completed and current.status == "fulfilling":
                     current.status = "timeout" if current.claim_resume_status == "timeout" else "fulfilled"
                     current.resume_published = True
                     current.intake_delivered = True
                     changed = True
-                elif not exists and not completed:
+                elif not exists and not completed and not queued:
                     current.status = "pending"
                     current.fulfilled_by = None
                     current.claim_resume_status = ""
@@ -1727,12 +1755,8 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
         with closing(_connect(events, readonly=True)) as conn:
             selected = [r for r in rows if conn.execute("SELECT 1 FROM inbox_outbox o JOIN inbox_outbox_destinations d USING(event_id,recipient) WHERE o.event_id=? AND o.recipient=? AND o.state='DELIVERED' AND d.inbox_path=? AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption a WHERE a.event_id=o.event_id AND a.recipient=o.recipient) AND NOT EXISTS (SELECT 1 FROM inbox_outbox_timeout_delivered q WHERE q.event_id=o.event_id AND q.recipient=o.recipient)", (r[1], r[2], str(inbox))).fetchone()]
         result = {"tasks": len(selected), "outbox": len(selected)}
-        if dry_run or not selected:
+        if not selected:
             return result
-        with closing(_connect(inbox)) as conn, conn:
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_task_audit_task_id ON task_audit(task_id)")
-        live = [_prune_horizon(events), _prune_horizon(inbox)]
-        horizon = [max(max(r[1] for r in selected), *(v[0] for v in live)), max(cutoff_ms, *(v[1] for v in live)), max(v[2] for v in live) + 1]
         retired = []
         receipt_digests = []
         with closing(_connect(inbox, readonly=True)) as ic, closing(_connect(events, readonly=True)) as ec:
@@ -1772,6 +1796,12 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
                             break
                     except (TypeError, ValueError, AttributeError):
                         continue
+        if dry_run:
+            return result
+        with closing(_connect(inbox)) as conn, conn:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_task_audit_task_id ON task_audit(task_id)")
+        live = [_prune_horizon(events), _prune_horizon(inbox)]
+        horizon = [max(max(r[1] for r in selected), *(v[0] for v in live)), max(cutoff_ms, *(v[1] for v in live)), max(v[2] for v in live) + 1]
         journal = {"retired_resumes": retired, "operation": "prune", "inbox_path": str(inbox), "target_horizon": horizon, "task_ids": [r[0] for r in selected], "outbox_keys": [[r[1], r[2]] for r in selected]}
         if has_receipt_digest:
             journal["receipt_digests"] = receipt_digests
@@ -1849,8 +1879,11 @@ def recover_interrupted_restore(
                 try:
                     _checkpoint_prune_database(live)
                 except (ValueError, sqlite3.Error) as exc:
-                    msg = str(exc).lower()
-                    if "busy" in msg or "locked" in msg or "checkpoint" in msg:
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    name = getattr(exc, "sqlite_errorname", "") or ""
+                    if (isinstance(exc, _BusyCheckpointError)
+                            or (isinstance(code, int) and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+                            or name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED"))):
                         raise
                     _mark_restore_corrupt(state, "invalid prune journal", journal, [str(exc)])
             try:

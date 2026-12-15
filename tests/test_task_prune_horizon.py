@@ -422,6 +422,8 @@ def test_retention_prune_backup_and_restore_preserves_retired_resume(tmp_path, m
 
     from agentbus.identity import bootstrap_workspace_identity, enroll_identity
 
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
+    monkeypatch.setenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", "1")
     bootstrap_workspace_identity(tmp_path)
     enroll_identity(tmp_path, "agentbus", capabilities=("message",), topics=("okf/handoff",))
     ensure_workspace_id(tmp_path)
@@ -607,7 +609,9 @@ def test_prune_checks_both_sqlite_modes_before_selection(tmp_path, monkeypatch, 
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
-def test_replacement_inbox_backup_respects_creation_horizon(tmp_path):
+def test_replacement_inbox_backup_respects_creation_horizon(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
+    monkeypatch.setenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", "1")
     from agentbus import task_backup as backup
     from agentbus.identity import bootstrap_workspace_identity, enroll_identity
     from agentbus.store import EventStore
@@ -661,3 +665,26 @@ def test_prune_changed_task_cannot_advance_horizon(tmp_path, event_id, recipient
     with pytest.raises(ValueError, match='task changed'):
         _finish_prune(tmp_path, events, inbox, journal)
     assert _prune_horizon(events) == _prune_horizon(inbox) == (0, 0, 0)
+
+
+def test_prune_recovery_marks_corrupt_in_checkpoint_named_directory(tmp_path, monkeypatch):
+    from agentbus import task_backup as backup
+    from agentbus.restore_lock import DatabaseInconsistentError
+    from agentbus.store import EventStore
+    from agentbus.task_inbox import TaskInbox
+
+    workspace = tmp_path / "checkpoint-tests"
+    workspace.mkdir()
+    inbox = workspace / ".agentbus" / "inbox.db"
+    with EventStore(workspace, auto_prune=False), TaskInbox(inbox, workspace=workspace):
+        pass
+    state = workspace / ".agentbus"
+    (state / "restore_journal.json").write_text(json.dumps({"operation": "prune", "inbox_path": str(inbox), "target_horizon": [1, 20, 0], "task_ids": [], "outbox_keys": []}))
+
+    def corrupt(path):
+        raise ValueError(f"database integrity check failed: {path}")
+
+    monkeypatch.setattr(backup, "_checkpoint_prune_database", corrupt)
+    with pytest.raises(DatabaseInconsistentError, match="database corruption"):
+        backup.recover_interrupted_restore(workspace, inbox)
+    assert (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists()
