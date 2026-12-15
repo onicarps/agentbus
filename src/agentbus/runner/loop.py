@@ -554,32 +554,21 @@ def _final_start_gate(
     if lease_lost is not None and lease_lost.is_set():
         raise _LeaseLostError("inbox lease lost before adapter execution")
     if deadline is not None and not cleared and deadline < datetime.now(timezone.utc):
-        sla_result = _sla_expiry_result(store, wake, inbox=inbox)
-        if sla_result is not None:
-            return sla_result
+        result = _sla_expiry_result(store, wake, inbox=inbox)
+        if result is not None:
+            return result
         if lease_check is not None:
             lease_check()
-    if lease_lost is not None and lease_lost.is_set():
-        raise _LeaseLostError("inbox lease lost before adapter execution")
+        if lease_lost is not None and lease_lost.is_set():
+            raise _LeaseLostError("inbox lease lost before adapter execution")
     event = _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
     if lease_lost is not None and lease_lost.is_set():
         raise _LeaseLostError("inbox lease lost before adapter execution")
-    if event is not None:
-        final_deadline = _parse_iso_utc(str(event.sla_deadline or ""))
-        if event.status == "TIMEOUT_FAILED" or (final_deadline is not None and not event.sla_cleared
-                                                and final_deadline < datetime.now(timezone.utc)):
-            result = _sla_expiry_result(store, wake, inbox=inbox)
-            if result is not None:
-                return result
-            if lease_check is not None:
-                lease_check()
-            if lease_lost is not None and lease_lost.is_set():
-                raise _LeaseLostError("inbox lease lost before adapter execution")
+    # The trust read can outlast the lease; renew again without rereading trust.
     if lease_check is not None:
         lease_check()
     if lease_lost is not None and lease_lost.is_set():
         raise _LeaseLostError("inbox lease lost before adapter execution")
-    event = _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
     final_deadline = _parse_iso_utc(str(event.sla_deadline or "")) if event is not None else deadline
     final_cleared = event.sla_cleared if event is not None else cleared
     if (event is not None and event.status == "TIMEOUT_FAILED") or (final_deadline is not None and not final_cleared and final_deadline < datetime.now(timezone.utc)):
@@ -1376,9 +1365,14 @@ def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> list[d
                     # registered. Keep the marker: checkpoint recovery registers
                     # the wait from it without restarting the adapter.
                     continue
+                summary = result["summary"]
+                if suspended and not summary.startswith("RUNNER_SUSPEND:"):
+                    await_data = (result.get("detail") or {}).get("await") or {}
+                    wait_id = await_data.get("wait_id")
+                    summary = f"RUNNER_SUSPEND: event_id={wake.event_id}" + (f" wait_id={wait_id}" if wait_id else "")
                 pub = publish_companion_ack(
                     store, workspace=workspace, cfg=cfg, wake=current,
-                    reply_to=reply_to, summary=result["summary"],
+                    reply_to=reply_to, summary=summary,
                     idempotency_key=(suspend_ack_idempotency_key(cfg.runner_id, wake.event_id)
                                      if suspended else None),
                     spill_context={"kind": "runner_suspend_ack" if suspended else "runner_ack",
@@ -1390,7 +1384,7 @@ def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> list[d
                     published.append({
                         "event_id": wake.event_id, "status": "restored_ack",
                         "turn_status": result["status"], "ack_event_id": pub["event"].event_id,
-                        "summary": result["summary"],
+                        "summary": summary,
                     })
             marker.unlink()
             sync_directory(marker.parent)
@@ -1400,7 +1394,7 @@ def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> list[d
 
 
 def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
-    from agentbus.client import BrokerTransport
+    from agentbus.client import BrokerTransport, BrokerTransportError
     root = workspace.resolve()
     path = root / cfg.intake.inbox_path
     if not path.resolve().is_relative_to(root):
@@ -1418,10 +1412,24 @@ def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
         # Inbox runs report claim outcomes only; restored ACKs are a side effect.
         _reconcile_restore_acks(root, cfg, store)
         results = _process_inbox_claim(root, cfg, path, lease, interval, broker, store)
-        results.extend({"status": "wait_tick", **wr} for wr in (broker.tick_waits() if broker else tick_waits(root, store)))
+        try:
+            results.extend({"status": "wait_tick", **wr} for wr in (broker.tick_waits() if broker else tick_waits(root, store)))
+        except (BrokerTransportError, OSError):
+            log.exception("inbox wait tick transport failure")
         return results
     finally:
         store.close()
+
+
+def _wait_for_heartbeat(stop: threading.Event, interval: float) -> bool:
+    """Wait interruptibly for the full interval without exceeding platform limits."""
+    deadline = time.monotonic() + interval
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return stop.is_set()
+        if stop.wait(min(remaining, threading.TIMEOUT_MAX)):
+            return True
 
 
 def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
@@ -1444,7 +1452,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             try:
                 if not broker:
                     other = TaskInbox(path, workspace=root)
-                while not stop.wait(interval / 1000):
+                while not _wait_for_heartbeat(stop, interval / 1000):
                     ok = (broker.task_renew(claim, lease_ms=lease) if broker
                           else other.renew(claim, lease_ms=lease))
                     if not ok:

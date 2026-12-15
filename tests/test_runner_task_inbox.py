@@ -2911,3 +2911,67 @@ def test_final_gate_rechecks_sla_after_second_renewal(monkeypatch):
         cleared=False, retained=False, inbox=True, retained_wake_check=None,
         lease_check=lambda: renewals.append(True), lease_lost=None)
     assert result == {'status': 'sla_expired'}
+
+
+def test_final_gate_lost_during_final_trust_without_deadline(monkeypatch):
+    from types import SimpleNamespace
+    lost = threading.Event()
+    reads = []
+    def verify(*args, **kwargs):
+        reads.append(True)
+        if len(reads) == 2:
+            lost.set()
+    monkeypatch.setattr(loop, '_verify_final_trust', verify)
+    with pytest.raises(loop._LeaseLostError):
+        loop._final_start_gate(None, SimpleNamespace(source='resume'), '', deadline=None,
+            cleared=False, retained=False, inbox=True, retained_wake_check=None,
+            lease_check=lambda: None, lease_lost=lost)
+    assert len(reads) == 2
+
+
+def test_heartbeat_wait_chunks_and_stops(monkeypatch):
+    monkeypatch.setattr(loop.threading, 'TIMEOUT_MAX', 0.01)
+    stop = threading.Event()
+    waits = []
+    original = stop.wait
+    def wait(timeout):
+        waits.append(timeout)
+        if len(waits) == 2:
+            stop.set()
+        return original(timeout)
+    monkeypatch.setattr(stop, 'wait', wait)
+    assert loop._wait_for_heartbeat(stop, 1)
+    assert len(waits) == 2 and max(waits) <= 0.01
+
+
+def test_wait_tick_transport_error_keeps_claim_result(tmp_path, monkeypatch, caplog):
+    from agentbus.client import BrokerTransportError
+    setup_task(tmp_path)
+    cfg = config(tmp_path)
+    def broken(*args):
+        raise BrokerTransportError('broker_unavailable')
+    monkeypatch.setattr(loop, 'tick_waits', broken)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
+    assert 'inbox wait tick transport failure' in caplog.text
+
+
+def test_restored_suspended_ack_finalizes_summary(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
+    artifact = loop.runner_artifact_dir(tmp_path, {'runs_dir': cfg.runs_dir, '_runner_id': cfg.runner_id},
+                                       event_id, fallback_runner_id=cfg.runner_id)
+    checkpoint = artifact / 'turn.json'
+    saved = json.loads(checkpoint.read_text())
+    saved['result'].update(status='suspended', summary='waiting', detail={'await': {'wait_id': 'wait-1'}})
+    checkpoint.write_text(json.dumps(saved))
+    (artifact / 'restore-ack.json').write_text(json.dumps({'event_id': event_id}))
+    monkeypatch.setattr(loop, '_restored_wait_registered', lambda *args: True)
+    published = []
+    def publish(*args, **kwargs):
+        published.append(kwargs)
+        return {'ok': True, 'duplicate': True}
+    monkeypatch.setattr(loop, 'publish_companion_ack', publish)
+    with EventStore(tmp_path) as store:
+        loop._reconcile_restore_acks(tmp_path, cfg, store)
+    assert published[0]['summary'] == f'RUNNER_SUSPEND: event_id={event_id} wait_id=wait-1'
