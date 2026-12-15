@@ -431,3 +431,29 @@ def test_broker_bounds_idle_connections_and_times_them_out(tmp_path: Path) -> No
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_close_waits_for_active_handle_and_rejects_later_requests(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace)
+    entered, release = threading.Event(), threading.Event()
+
+    def latest():
+        entered.set()
+        assert release.wait(5)
+        return 7
+
+    monkeypatch.setattr(app.store, "latest_event_id", latest)
+    peer = _peer(username)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        active = pool.submit(app.handle, peer, "latest_event_id", {})
+        assert entered.wait(5)
+        closing = pool.submit(app.close)
+        assert not closing.done()
+        release.set()
+        assert active.result(timeout=5) == 7
+        closing.result(timeout=5)
+    with pytest.raises(BrokerProtocolError, match="broker_shutdown"):
+        app.handle(peer, "latest_event_id", {})

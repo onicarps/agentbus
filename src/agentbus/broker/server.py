@@ -78,13 +78,18 @@ class BrokerApplication:
         self.task_broker = TaskBroker(self.inbox) if self.inbox is not None else None
         self._task_sessions: dict[str, str] = {}
         self._lock = threading.RLock()
+        self._closed = False
 
     def close(self) -> None:
-        try:
-            if self.inbox is not None:
-                self.inbox.close()
-        finally:
-            self.store.close()
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                if self.inbox is not None:
+                    self.inbox.close()
+            finally:
+                self.store.close()
 
     def _binding(self, peer: PeerCredentials) -> tuple[str, dict]:
         if not identity_configured(self.workspace):
@@ -111,8 +116,10 @@ class BrokerApplication:
             raise BrokerProtocolError("invalid_broker_operation_fields")
 
     def handle(self, peer: PeerCredentials, operation: str, body: dict) -> Any:
-        producer, _binding = self._binding(peer)
         with self._lock:
+            if self._closed:
+                raise BrokerProtocolError("broker_shutdown")
+            producer, _binding = self._binding(peer)
             if operation == "tick_waits":
                 self._require_fields(body, set(), set())
                 from agentbus.runner.wait_tick import tick_waits
@@ -263,6 +270,12 @@ class BrokerApplication:
                     "request_id": "x" * 128,
                     "ok": True,
                     "result": payload,
+                })
+                encode_frame({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "request_id": "x" * 128,
+                    "operation": "task_quarantine",
+                    "body": {**payload, "reason": "\x00" * 500},
                 })
             except BrokerProtocolError as exc:
                 if str(exc) == "invalid_broker_frame_size":

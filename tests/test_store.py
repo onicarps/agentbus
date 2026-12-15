@@ -136,3 +136,29 @@ def test_existing_wal_remains_usable_when_switch_is_locked(tmp_path, monkeypatch
             second.close()
     finally:
         first.close()
+
+
+def test_concurrent_verification_transactions_are_serialized(store, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    event, _ = store.publish(topic="okf/handoff", producer_id="codex", schema_version="1.0",
+                             payload={"from": "codex", "to": "agy", "summary": "work"}, skip_rbac=True)
+    entered = threading.Event()
+    release = threading.Event()
+    original = store._verify_loaded_event
+
+    def verify(event):
+        entered.set()
+        assert release.wait(5)
+        return original(event)
+
+    monkeypatch.setattr(store, "_verify_loaded_event", verify)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(store.verify_event, event.event_id)
+        assert entered.wait(5)
+        second = pool.submit(store.get_verified_event, event.event_id)
+        assert not second.done()
+        release.set()
+        assert first.result(timeout=5).reason == "legacy_unverified"
+        assert second.result(timeout=5)[0].event_id == event.event_id

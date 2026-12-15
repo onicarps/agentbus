@@ -56,7 +56,7 @@ def test_socket_task_lifecycle_and_isolation(tmp_path):
         for reason in (' ', 'x' * 501):
             with pytest.raises(BrokerTransportError, match='bounded reason'):
                 client.task_quarantine(other, reason=reason)
-        assert client.task_quarantine(other, reason='worker crashed')
+        assert client.task_quarantine(other, reason='\x00' * 500)
         assert client.task_show(other['claim']['task_id'])['status'] == 'QUARANTINE'
         with pytest.raises(BrokerTransportError, match='invalid_task_capability'):
             client.task_renew(other, lease_ms=1000)
@@ -189,5 +189,31 @@ def test_verify_receipt_recipient_and_oversized_claim_guard(tmp_path, monkeypatc
             app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w'})
         tasks = app.inbox.list_tasks()
         assert tasks[0]['status'] == 'QUARANTINE'
+    finally:
+        app.close()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_claim_reserves_quarantine_frame_headroom(tmp_path, monkeypatch):
+    from agentbus.broker import server as broker_server
+    from agentbus.broker.protocol import encode_frame
+
+    ws, _, username = _workspace(tmp_path)
+    app = BrokerApplication(ws, inbox_path=ws / '.agentbus' / 'tasks.db')
+    peer = _peer(username)
+    frames = []
+
+    def limited(frame):
+        frames.append(frame)
+        return encode_frame(frame, max_bytes=5000)
+
+    monkeypatch.setattr(broker_server, 'encode_frame', limited)
+    try:
+        app.inbox.enqueue(1, 'codex', {'blob': 'x' * 2500})
+        with pytest.raises(broker_server.BrokerProtocolError, match='task_claim_frame_too_large'):
+            app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w'})
+        assert frames[0]['ok'] is True
+        assert frames[1]['body']['reason'] == '\x00' * 500
+        assert app.inbox.list_tasks()[0]['status'] == 'QUARANTINE'
     finally:
         app.close()

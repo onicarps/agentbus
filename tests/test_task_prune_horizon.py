@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -6,7 +7,7 @@ from agentbus.task_backup import _advance_prune_horizon, _prune_horizon, _valida
 
 
 def _database(path, horizon=None):
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         if horizon is not None:
             conn.execute("CREATE TABLE task_prune_horizon (singleton INTEGER PRIMARY KEY, "
                          "max_event_id INTEGER NOT NULL, cutoff_ms INTEGER NOT NULL)")
@@ -23,7 +24,7 @@ def test_snapshot_must_cover_both_live_watermarks(tmp_path):
     _database(snapshot / "inbox.db.bak", (10, 199))
     with pytest.raises(ValueError, match="predates task prune horizon"):
         _validate_prune_horizon(events, inbox, snapshot)
-    with sqlite3.connect(snapshot / "inbox.db.bak") as conn:
+    with closing(sqlite3.connect(snapshot / "inbox.db.bak")) as conn, conn:
         conn.execute("UPDATE task_prune_horizon SET cutoff_ms=200")
     _validate_prune_horizon(events, inbox, snapshot)
 
@@ -35,7 +36,7 @@ def test_legacy_snapshots_rejected_only_after_pruning(tmp_path):
     for path in (events, inbox, snapshot / "events.db.bak", snapshot / "inbox.db.bak"):
         _database(path)
     _validate_prune_horizon(events, inbox, snapshot)
-    with sqlite3.connect(events) as conn:
+    with closing(sqlite3.connect(events)) as conn, conn:
         conn.execute("CREATE TABLE task_prune_horizon (singleton INTEGER PRIMARY KEY, "
                      "max_event_id INTEGER NOT NULL, cutoff_ms INTEGER NOT NULL)")
         conn.execute("INSERT INTO task_prune_horizon VALUES (1, 1, 1)")
@@ -56,7 +57,7 @@ def test_snapshot_with_stale_max_event_id_rejected(tmp_path):
     with pytest.raises(ValueError, match="predates task prune horizon"):
         _validate_prune_horizon(events, inbox, snapshot)
     for path in (snapshot / "events.db.bak", snapshot / "inbox.db.bak"):
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn, conn:
             conn.execute("UPDATE task_prune_horizon SET max_event_id=20")
         assert _prune_horizon(path) == (20, 200, 0)
     _validate_prune_horizon(events, inbox, snapshot)
@@ -90,7 +91,7 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
     state = tmp_path / ".agentbus"
     state.mkdir()
     events, inbox = state / "events.db", state / "inbox.db"
-    with sqlite3.connect(events) as conn:
+    with closing(sqlite3.connect(events)) as conn, conn:
         conn.executescript("""
             CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT);
             CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);
@@ -102,7 +103,7 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
         """)
         conn.executemany("INSERT INTO inbox_outbox_destinations VALUES(?,'a',?)",
                          [(i, str(inbox)) for i in range(1, 5)])
-    with sqlite3.connect(inbox) as conn:
+    with closing(sqlite3.connect(inbox)) as conn, conn:
         conn.executescript("""
             CREATE TABLE task_inbox(task_id INTEGER PRIMARY KEY,event_id INTEGER,recipient TEXT,status TEXT);
             CREATE TABLE task_audit(task_id INTEGER REFERENCES task_inbox(task_id),at_ms INTEGER,operation TEXT);
@@ -112,7 +113,7 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
                 (2,11,'redrive'),(3,10,'complete'),(4,10,'complete');
         """)
     if timeout:
-        with sqlite3.connect(inbox) as conn:
+        with closing(sqlite3.connect(inbox)) as conn, conn:
             conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE task_id=1")
             conn.execute("UPDATE task_audit SET operation='timeout_expired' WHERE task_id=1")
     assert backup.prune_terminal_tasks(tmp_path, inbox, 20, dry_run=True)["tasks"] == 1
@@ -139,17 +140,31 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
     monkeypatch.setattr(backup, "_connect", crash_after_inbox)
     with pytest.raises(RuntimeError, match="after inbox commit"):
         backup.recover_interrupted_restore(tmp_path, inbox)
-    with sqlite3.connect(inbox) as conn:
+    with closing(sqlite3.connect(inbox)) as conn, conn:
         assert conn.execute("SELECT count(*) FROM task_inbox WHERE task_id=1").fetchone()[0] == 0
     assert (state / "restore_journal.json").exists()
     monkeypatch.setattr(backup, "_connect", connect)
+    synced = []
+    sync = backup._fsync_directory
+    finish = backup._finish_prune
+
+    def record_sync(path):
+        synced.append(path)
+        return sync(path)
+
+    def finish_after_sync(*args):
+        assert synced and synced[0] == (state / "restore_journal.json").parent
+        return finish(*args)
+
+    monkeypatch.setattr(backup, "_fsync_directory", record_sync)
+    monkeypatch.setattr(backup, "_finish_prune", finish_after_sync)
     assert backup.recover_interrupted_restore(tmp_path, inbox)
     assert not backup.recover_interrupted_restore(tmp_path, inbox)
     assert backup._prune_horizon(events) == backup._prune_horizon(inbox) == (1, 20, 1)
-    with sqlite3.connect(inbox) as conn:
+    with closing(sqlite3.connect(inbox)) as conn, conn:
         assert conn.execute("SELECT task_id FROM task_inbox ORDER BY task_id").fetchall() == [(2,), (3,), (4,)]
         assert conn.execute("SELECT count(*) FROM task_audit WHERE task_id=2").fetchone()[0] == 2
-    with sqlite3.connect(events) as conn:
+    with closing(sqlite3.connect(events)) as conn, conn:
         assert conn.execute("SELECT event_id FROM inbox_outbox ORDER BY event_id").fetchall() == [(2,), (3,), (4,)]
 
 
@@ -163,7 +178,7 @@ def test_cli_prune_dry_run_and_live(tmp_path):
     state = tmp_path / ".agentbus"
     state.mkdir()
     events, inbox = state / "events.db", state / "inbox.db"
-    with sqlite3.connect(events) as conn:
+    with closing(sqlite3.connect(events)) as conn, conn:
         conn.executescript("""
             CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT);
             CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);
@@ -172,7 +187,7 @@ def test_cli_prune_dry_run_and_live(tmp_path):
             INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED');
         """)
         conn.execute("INSERT INTO inbox_outbox_destinations VALUES(1,'a',?)", (str(inbox),))
-    with sqlite3.connect(inbox) as conn:
+    with closing(sqlite3.connect(inbox)) as conn, conn:
         conn.executescript("""
             CREATE TABLE task_inbox(task_id INTEGER PRIMARY KEY,event_id INTEGER,recipient TEXT,status TEXT);
             CREATE TABLE task_audit(task_id INTEGER REFERENCES task_inbox(task_id),at_ms INTEGER,operation TEXT);
@@ -184,15 +199,15 @@ def test_cli_prune_dry_run_and_live(tmp_path):
     dry = runner.invoke(main, args + ["--dry-run"])
     assert dry.exit_code == 0, dry.output
     assert json.loads(dry.output) == {"tasks": 1, "outbox": 1}
-    with sqlite3.connect(inbox) as conn:
+    with closing(sqlite3.connect(inbox)) as conn, conn:
         assert conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 1
     assert _prune_horizon(events) == (0, 0, 0)
     live = runner.invoke(main, args)
     assert live.exit_code == 0, live.output
     assert json.loads(live.output) == {"tasks": 1, "outbox": 1}
-    with sqlite3.connect(inbox) as conn:
+    with closing(sqlite3.connect(inbox)) as conn, conn:
         assert conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
-    with sqlite3.connect(events) as conn:
+    with closing(sqlite3.connect(events)) as conn, conn:
         assert conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
 
 
@@ -262,7 +277,7 @@ def test_prune_horizon_validation_rejects_corrupt_or_negative_inputs(tmp_path):
     empty_table = tmp_path / "empty.db"
     neg_table = tmp_path / "neg.db"
     bad_type = tmp_path / "type.db"
-    with sqlite3.connect(empty_table) as conn:
+    with closing(sqlite3.connect(empty_table)) as conn, conn:
         conn.execute("CREATE TABLE task_prune_horizon (singleton INTEGER, max_event_id INTEGER, cutoff_ms INTEGER)")
     _database(neg_table, (-1, 0))
     _database(bad_type, ("bad", 0))
@@ -288,7 +303,7 @@ def test_prune_removes_destination_bindings_and_keeps_busy_wal_retryable(tmp_pat
     state.mkdir()
     inbox = state / "inbox.db"
     events = state / "events.db"
-    with sqlite3.connect(events) as conn:
+    with closing(sqlite3.connect(events)) as conn, conn:
         conn.execute("CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT)")
         conn.execute("CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT)")
         conn.execute("CREATE TABLE inbox_outbox_adoption(event_id INTEGER, recipient TEXT)")
@@ -302,7 +317,7 @@ def test_prune_removes_destination_bindings_and_keeps_busy_wal_retryable(tmp_pat
         ti._conn.execute("UPDATE task_audit SET at_ms=10 WHERE task_id=?", (tid,))
         ti._conn.commit()
     assert backup.prune_terminal_tasks(tmp_path, inbox, 20) == {"tasks": 1, "outbox": 1}
-    with sqlite3.connect(events) as conn:
+    with closing(sqlite3.connect(events)) as conn, conn:
         assert conn.execute("SELECT count(*) FROM inbox_outbox_destinations").fetchone()[0] == 0
 
     # Busy WAL during prune journal recovery preserves journal instead of marking corrupt

@@ -1707,20 +1707,21 @@ class EventStore:
         return self._authoritative_event_from_row(row)
 
     def verify_event(self, event_id: int) -> VerificationResult:
-        started = not self._conn.in_transaction
-        if started:
-            self._conn.execute("BEGIN DEFERRED")
-        try:
-            row = self._conn.execute(
-                "SELECT * FROM events WHERE event_id = ?", (event_id,)
-            ).fetchone()
-            if row is None:
-                return VerificationResult(False, None, None, None, "event_not_found")
-            event = self._row_to_event(row)
-            return self._verify_loaded_event(event)
-        finally:
-            if started and self._conn.in_transaction:
-                self._conn.rollback()
+        with self._source_lifetime.mutex:
+            started = not self._conn.in_transaction
+            if started:
+                self._conn.execute("BEGIN DEFERRED")
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM events WHERE event_id = ?", (event_id,)
+                ).fetchone()
+                if row is None:
+                    return VerificationResult(False, None, None, None, "event_not_found")
+                event = self._row_to_event(row)
+                return self._verify_loaded_event(event)
+            finally:
+                if started and self._conn.in_transaction:
+                    self._conn.rollback()
 
     def _verify_loaded_event(self, event: Event) -> VerificationResult:
         # Verification is itself a diagnostic read and must report invalid
@@ -1744,33 +1745,34 @@ class EventStore:
     def get_verified_event(
         self, event_id: int
     ) -> tuple[Event | None, VerificationResult]:
-        started = not self._conn.in_transaction
-        if started:
-            self._conn.execute("BEGIN DEFERRED")
-        try:
-            row = self._conn.execute(
-                "SELECT * FROM events WHERE event_id = ?", (event_id,)
-            ).fetchone()
-            if row is None:
-                return None, VerificationResult(False, None, None, None, "event_not_found")
-            raw_event = self._row_to_event(row)
-            result = self._verify_loaded_event(raw_event)
-            event = self._authoritative_event_from_row(row)
-            if event is None:
-                # The authoritative check reloads trust independently of the
-                # diagnostic one; a withheld event is never reported verified.
-                if result.verified:
-                    result = VerificationResult(
-                        False, result.producer_id, result.key_id,
-                        result.policy_version, "withheld_by_trust_policy",
-                    )
-                return None, result
-            event.verification_status = "verified" if result.verified else "unverified"
-            event.verification_reason = result.reason
-            return event, result
-        finally:
-            if started and self._conn.in_transaction:
-                self._conn.rollback()
+        with self._source_lifetime.mutex:
+            started = not self._conn.in_transaction
+            if started:
+                self._conn.execute("BEGIN DEFERRED")
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM events WHERE event_id = ?", (event_id,)
+                ).fetchone()
+                if row is None:
+                    return None, VerificationResult(False, None, None, None, "event_not_found")
+                raw_event = self._row_to_event(row)
+                result = self._verify_loaded_event(raw_event)
+                event = self._authoritative_event_from_row(row)
+                if event is None:
+                    # The authoritative check reloads trust independently of the
+                    # diagnostic one; a withheld event is never reported verified.
+                    if result.verified:
+                        result = VerificationResult(
+                            False, result.producer_id, result.key_id,
+                            result.policy_version, "withheld_by_trust_policy",
+                        )
+                    return None, result
+                event.verification_status = "verified" if result.verified else "unverified"
+                event.verification_reason = result.reason
+                return event, result
+            finally:
+                if started and self._conn.in_transaction:
+                    self._conn.rollback()
 
     def verify_inbox_receipt(self, event_id: int, recipient: str, envelope_json: str) -> bool:
         """Check a retained delivery against the source database after pruning."""
