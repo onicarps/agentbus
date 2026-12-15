@@ -145,14 +145,11 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
     assert json.loads((state / "restore_journal.json").read_text())["retired_resumes"] == [{"event_id": 1, "recipient": "a", "wait_id": "wait-1"}]
     monkeypatch.setattr(backup, "_finish_prune", original)
     connect = backup._connect
-    writes = 0
-
     def crash_after_inbox(path, *, readonly=False):
-        nonlocal writes
         if path == events and not readonly:
-            writes += 1
-            if writes == 2:
-                raise RuntimeError("interrupted after inbox commit")
+            with closing(connect(inbox, readonly=True)) as check:
+                if check.execute("SELECT count(*) FROM task_inbox WHERE task_id=1").fetchone()[0] == 0:
+                    raise RuntimeError("interrupted after inbox commit")
         return connect(path, readonly=readonly)
 
     monkeypatch.setattr(backup, "_connect", crash_after_inbox)
@@ -460,6 +457,9 @@ def test_retention_prune_backup_and_restore_preserves_retired_resume(tmp_path, m
         ).fetchone()[0] is None
 
     if crash_recover:
+        events_path = tmp_path / ".agentbus/events.db"
+        with closing(sqlite3.connect(events_path)) as conn:
+            events_mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
         orig_connect = task_backup._connect
 
         class _CrashAfterInbox(BaseException):
@@ -480,7 +480,8 @@ def test_retention_prune_backup_and_restore_preserves_retired_resume(tmp_path, m
         assert task_backup.recover_interrupted_restore(tmp_path, inbox)
         for db in (tmp_path / ".agentbus/events.db", inbox):
             with closing(sqlite3.connect(db)) as conn:
-                assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+                expected = events_mode if db == events_path else "wal"
+                assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == expected
     else:
         assert task_backup.prune_terminal_tasks(tmp_path, inbox, 20) == {"tasks": 1, "outbox": 1}
 

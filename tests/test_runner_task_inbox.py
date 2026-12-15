@@ -1186,6 +1186,38 @@ def test_checkpoint_failure_after_adapter_quarantines(tmp_path, monkeypatch, fai
     assert started == [event_id]
 
 
+def test_checkpoint_directory_sync_failure_quarantines_after_rename(tmp_path, monkeypatch):
+    import agentbus.wake_mailbox as wake_mailbox
+
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    started = []
+    acks = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    original_ack = loop.publish_companion_ack
+    monkeypatch.setattr(loop, 'publish_companion_ack', lambda *a, **k: acks.append(True) or original_ack(*a, **k))
+    original_sync = wake_mailbox.sync_directory
+    failed = []
+
+    def fail_after_rename(path):
+        if not failed and list(tmp_path.rglob('turn.json')):
+            failed.append(True)
+            raise OSError('checkpoint directory fsync failed')
+        return original_sync(path)
+
+    monkeypatch.setattr(wake_mailbox, 'sync_directory', fail_after_rename)
+    result = run_once(tmp_path, cfg)
+    assert failed == [True]
+    assert result[0]['status'] == 'quarantined'
+    assert len(list(tmp_path.rglob('turn.json'))) == 1
+    assert len(list(tmp_path.rglob('outcome-unknown.json'))) == 1
+    _make_task_available(tmp_path)
+    assert run_once(tmp_path, cfg) == []
+    assert started == [event_id]
+    assert acks == []
+    assert len(list(tmp_path.rglob('outcome-unknown.json'))) == 1
+
+
 @pytest.mark.parametrize('failure', ['oserror', 'broker_unavailable'])
 def test_failure_after_durable_checkpoint_retries_and_completes_once(tmp_path, monkeypatch, failure):
     from agentbus.client import BrokerTransportError
@@ -1794,6 +1826,7 @@ def test_execution_intent_survives_crash_after_adapter_across_runs_dirs(tmp_path
         now_ms = task['lease_until_ms'] + 1
         expired = inbox.list_expired(now_ms=now_ms)
         assert inbox.requeue_expired(expired[0], now_ms=now_ms, actor='reaper')
+    _make_task_available(tmp_path)
     cfg.runs_dir = '.agentbus/other-runs'
     result = run_once(tmp_path, cfg)
     assert result[0]['status'] == 'quarantined'

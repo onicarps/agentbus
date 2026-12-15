@@ -1147,7 +1147,7 @@ def test_checkpoint_survives_reclaim_and_source_timeout(tmp_path, monkeypatch):
         assert inbox.requeue_expired(retry, now_ms=112, actor='operator')
         inbox.cancel_source_timeout(1, 'codex')
         monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (True, None))
-        inbox.enqueue(1, 'codex', {})
+        inbox.enqueue(1, 'codex', {}, expired=True)
         assert inbox.claim('codex', 'runner:3', now_ms=113, runner_id='runner').task_id == task
 
 

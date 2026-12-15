@@ -2046,7 +2046,7 @@ def test_early_recovery_materializes_events_alias(tmp_path):
         events = reopened.poll("test")["events"]
         assert [ev["event_id"] for ev in events] == [sent.event_id]
         assert events[0]["payload"]["summary"] == "sentinel"
-def test_prune_horizon_snapshot_immutable_live_reads_wal(tmp_path):
+def test_prune_horizon_snapshot_immutable_live_reads_wal(tmp_path, monkeypatch):
     import sqlite3
 
     from agentbus.task_backup import _prune_horizon
@@ -2066,5 +2066,19 @@ def test_prune_horizon_snapshot_immutable_live_reads_wal(tmp_path):
         conn.commit()
         assert _prune_horizon(live) == (5, 4, 0)
         assert _prune_horizon(live, immutable=True) == (3, 4, 0)
+        original_connect = sqlite3.connect
+        checked = []
+
+        class SnapshotConnection(sqlite3.Connection):
+            def close(self):
+                assert not (tmp_path / "snapshot.db-shm").exists()
+                assert not (tmp_path / "snapshot.db-wal").exists()
+                checked.append(True)
+                super().close()
+
+        def connect_checked(*args, **kwargs):
+            return original_connect(*args, **kwargs, factory=SnapshotConnection)
+
+        monkeypatch.setattr(sqlite3, "connect", connect_checked)
         assert _prune_horizon(snapshot, immutable=True) == (3, 4, 0)
-        assert not (tmp_path / "snapshot.db-shm").exists()
+        assert checked == [True]

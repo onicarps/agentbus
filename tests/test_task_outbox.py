@@ -983,14 +983,21 @@ def test_capture_admission_bounds_requeue_and_preserves_quarantine(tmp_path: Pat
         first = publish(store, "first")
         store._conn.execute("UPDATE inbox_outbox SET state='QUARANTINE' WHERE event_id=?", (first.event_id,))
         store._conn.commit()
-        publish(store, "second")
-        pending_bytes = store._conn.execute(
-            "SELECT sum(length(CAST(envelope_json AS BLOB))) FROM inbox_outbox WHERE state='PENDING'"
+        first_bytes = store._conn.execute(
+            "SELECT length(CAST(envelope_json AS BLOB)) FROM inbox_outbox WHERE event_id=?", (first.event_id,)
         ).fetchone()[0]
         if limit_kind == "count":
             store._conn.execute("UPDATE inbox_capture_limits SET max_pending=1")
         else:
-            store._conn.execute("UPDATE inbox_capture_limits SET max_pending_bytes=?", (pending_bytes,))
+            store._conn.execute("UPDATE inbox_capture_limits SET max_pending_bytes=?", (first_bytes + 100,))
+        store._conn.commit()
+        second = publish(store, "second")
+        pending_bytes = store._conn.execute(
+            "SELECT length(CAST(envelope_json AS BLOB)) FROM inbox_outbox WHERE event_id=? AND state='PENDING'", (second.event_id,)
+        ).fetchone()[0]
+        if limit_kind == "bytes":
+            limit = store._conn.execute("SELECT max_pending_bytes FROM inbox_capture_limits").fetchone()[0]
+            assert pending_bytes <= limit < first_bytes + pending_bytes
         with pytest.raises(sqlite3.IntegrityError, match="inbox outbox"):
             store._conn.execute("UPDATE inbox_outbox SET state='PENDING' WHERE event_id=?", (first.event_id,))
         assert store._conn.execute("SELECT state FROM inbox_outbox WHERE event_id=?", (first.event_id,)).fetchone()[0] == "QUARANTINE"
