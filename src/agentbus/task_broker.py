@@ -47,7 +47,7 @@ class TaskBroker:
 
     def claim(
         self, session: str, recipient: str, worker_id: str, *,
-        lease_ms: int = 60_000, runner_id: str | None = None,
+        lease_ms: int = 60_000, runner_id: str | None = None, reconcile_sla: bool = False,
     ) -> BrokerClaim | None:
         principal = self._sessions.get(session)
         if principal is None or principal != recipient:
@@ -57,7 +57,7 @@ class TaskBroker:
         # A distinct owner prevents workers using the same label from sharing a lease.
         owner = f"{worker_id}:{secrets.token_urlsafe(16)}"
         self._evict_inactive_claims()
-        claim = self._inbox.claim(recipient, owner, lease_ms=lease_ms, runner_id=runner_id, reconcile_sla=runner_id is not None, _deliver=False)
+        claim = self._inbox.claim(recipient, owner, lease_ms=lease_ms, runner_id=runner_id, reconcile_sla=reconcile_sla, _deliver=False)
         if claim is None:
             return None
         token = secrets.token_urlsafe(32)

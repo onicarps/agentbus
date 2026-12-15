@@ -263,5 +263,5 @@ def test_broker_reconciles_deferred_sla_for_another_runner(tmp_path, monkeypatch
         assert json.loads(audit)['runner_id'] == 'runner-a'
         inbox._conn.execute('UPDATE task_inbox SET available_ms=0 WHERE task_id=?', (task,))
         monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (False, 2_440_587.5))
-        retry = broker.claim(session, 'codex', 'runner-b:uuid', runner_id='runner-b')
+        retry = broker.claim(session, 'codex', 'runner-b:uuid', runner_id='runner-b', reconcile_sla=True)
         assert retry.claim.task_id == task

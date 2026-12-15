@@ -260,7 +260,10 @@ class BrokerApplication:
                 raise IdentityError("task_recipient_not_authorized")
             return task
         if operation == "task_claim":
-            self._require_fields(body, {"recipient", "worker_id", "lease_ms", "expected_inbox", "runner_id"}, {"recipient", "worker_id"})
+            self._require_fields(body, {"recipient", "worker_id", "lease_ms", "expected_inbox", "runner_id", "reconcile_sla"}, {"recipient", "worker_id"})
+            reconcile_sla = body.get("reconcile_sla", False)
+            if type(reconcile_sla) is not bool:
+                raise BrokerProtocolError("invalid_broker_operation_fields")
             expected = body.get("expected_inbox")
             if expected is not None:
                 if not isinstance(expected, str) or not expected:
@@ -276,7 +279,11 @@ class BrokerApplication:
             if session is None:
                 session = broker.open_session(principal)
                 self._task_sessions[principal] = session
-            result = broker.claim(session, principal, body["worker_id"], lease_ms=body.get("lease_ms", 60_000), runner_id=body.get("runner_id"))
+            result = broker.claim(
+                session, principal, body["worker_id"], lease_ms=body.get("lease_ms", 60_000),
+                runner_id=body.get("runner_id"),
+                reconcile_sla=bool(reconcile_sla and expected is not None and body.get("runner_id")),
+            )
             if result is None:
                 return None
             payload = asdict(result)
