@@ -179,7 +179,7 @@ def deliver_resume_intake(
                         from agentbus.task_outbox import route_pending
 
                         try:
-                            route_pending(source_conn, path, workspace=workspace)
+                            route_pending(source_conn, path, workspace=workspace, event_id=resume_event_id, recipient=producer)
                         except BaseException:
                             if created:
                                 # A binding left in place is the fail-closed outcome;

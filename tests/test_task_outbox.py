@@ -2906,3 +2906,21 @@ def test_conflict_cursor_tracks_each_inbox_independently(tmp_path):
             "SELECT inbox_path,event_id FROM inbox_outbox_conflict_cursor_by_inbox"
         ))
         assert rows == {str(first): 128, str(second): 64}
+
+
+def test_targeted_route_leaves_other_pending_events_unbound(tmp_path):
+    path = tmp_path / "target.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        other = publish(store, "other")
+        target = publish(store, "target")
+        assert route_pending(store._conn, path, workspace=tmp_path,
+                             event_id=target.event_id, recipient="codex") == 1
+        assert store._conn.execute(
+            "SELECT state FROM inbox_outbox WHERE event_id=?", (other.event_id,)
+        ).fetchone()[0] == "PENDING"
+        assert store._conn.execute(
+            "SELECT 1 FROM inbox_outbox_destinations WHERE event_id=?", (other.event_id,)
+        ).fetchone() is None
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert [task["event_id"] for task in inbox.list_tasks()] == [target.event_id]

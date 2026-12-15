@@ -656,6 +656,7 @@ def _quarantine_delivery(
 def route_pending(
     connection: sqlite3.Connection, inbox_path: Path, *, limit: int = 100,
     high_water_mark: int = 100, workspace: Path, reclaim_expired: bool = False,
+    event_id: int | None = None, recipient: str | None = None,
 ) -> int:
     """Route one page while serializing routers for the workspace.
 
@@ -663,10 +664,10 @@ def route_pending(
     """
     with source_operation(connection, workspace, nonblocking=True):
         return _route_owned_source(connection, inbox_path, limit=limit,
-                                   high_water_mark=high_water_mark, workspace=workspace, reclaim_expired=reclaim_expired)
+                                   high_water_mark=high_water_mark, workspace=workspace, reclaim_expired=reclaim_expired, event_id=event_id, recipient=recipient)
 
 
-def _route_owned_source(connection, inbox_path, *, limit, high_water_mark, workspace, reclaim_expired):
+def _route_owned_source(connection, inbox_path, *, limit, high_water_mark, workspace, reclaim_expired, event_id, recipient):
     from agentbus.restore_lock import _lock
 
     workspace = _validate_source_workspace(connection, workspace)
@@ -679,7 +680,7 @@ def _route_owned_source(connection, inbox_path, *, limit, high_water_mark, works
             raise ValueError("unsafe outbox router lock")
         _lock(fd, exclusive=True)
         return _route_pending_locked(connection, inbox_path, limit=limit,
-                                     high_water_mark=high_water_mark, workspace=workspace, reclaim_expired=reclaim_expired)
+                                     high_water_mark=high_water_mark, workspace=workspace, reclaim_expired=reclaim_expired, event_id=event_id, recipient=recipient)
     finally:
         os.close(fd)
 
@@ -987,7 +988,7 @@ def _pending_page(
 
 def _route_pending_locked(
     connection: sqlite3.Connection, inbox_path: Path, *, limit: int,
-    high_water_mark: int, workspace: Path, reclaim_expired: bool,
+    high_water_mark: int, workspace: Path, reclaim_expired: bool, event_id: int | None, recipient: str | None,
 ) -> int:
     """Copy a bounded page; acknowledge the source after inbox commit."""
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
@@ -1016,7 +1017,19 @@ def _route_pending_locked(
     try:
         row = connection.execute("SELECT recipient FROM inbox_outbox_router_cursor WHERE singleton=1").fetchone()
         last_recipient = row[0] if row else ""
-        rows = _pending_page(connection, last_recipient, limit, str(inbox_path.parent.resolve() / inbox_path.name))
+        if event_id is None:
+            rows = _pending_page(connection, last_recipient, limit, str(inbox_path.parent.resolve() / inbox_path.name))
+        else:
+            rows = connection.execute(
+                "SELECT o.event_id,o.recipient,o.envelope_json,e.status,"
+                "EXISTS(SELECT 1 FROM inbox_outbox_timeout_pending t "
+                "WHERE t.event_id=o.event_id AND t.recipient=o.recipient),0 "
+                "FROM inbox_outbox o LEFT JOIN events e ON e.event_id=o.event_id "
+                "WHERE o.event_id=? AND (? IS NULL OR o.recipient=?) AND o.state='PENDING' AND NOT EXISTS "
+                "(SELECT 1 FROM inbox_outbox_destinations d WHERE d.event_id=o.event_id "
+                "AND d.recipient=o.recipient AND d.inbox_path!=?) LIMIT ?",
+                (event_id, recipient, recipient, str(inbox_path.parent.resolve() / inbox_path.name), limit),
+            ).fetchall()
         prepared = []
         for event_id, recipient, envelope_json, event_status, retained_timeout, paused in rows:
             envelope = json.loads(envelope_json)

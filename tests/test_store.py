@@ -306,3 +306,26 @@ def test_concurrent_publish_and_verified_read_same_store(store):
             future.result(timeout=10)
     persisted = {row[0] for row in store._conn.execute('SELECT event_id FROM events')}
     assert set(futures[0].result()) <= persisted
+
+
+def test_prune_holds_source_mutex_during_precheck(store, monkeypatch):
+    mutex = store._source_lifetime.mutex
+    held = []
+    original = store._prune_expired_locked
+
+    class ObservedMutex:
+        def __enter__(self):
+            held.append(True)
+            return mutex.__enter__()
+
+        def __exit__(self, *args):
+            held.pop()
+            return mutex.__exit__(*args)
+
+    def check():
+        assert held
+        return original()
+
+    monkeypatch.setattr(store._source_lifetime, "mutex", ObservedMutex())
+    monkeypatch.setattr(store, "_prune_expired_locked", check)
+    store.prune_expired()

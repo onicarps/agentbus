@@ -611,6 +611,10 @@ class EventStore:
 
     def prune_expired(self) -> int:
         """Delete a contiguous expired chain prefix, preserving pinned inbox work."""
+        with self._source_lifetime.mutex:
+            return self._prune_expired_locked()
+
+    def _prune_expired_locked(self) -> int:
         if self.retention_days <= 0:
             return 0
         cutoff = datetime.now(timezone.utc) - timedelta(days=self.retention_days)
