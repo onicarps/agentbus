@@ -832,6 +832,10 @@ class EventStore:
 
     def _defer_expired_rejection(self, event_id: int, now: str) -> bool:
         """Commit authorized expiry and its notice intent in one transaction."""
+        with self._source_lifetime.mutex:
+            return self._defer_expired_rejection_locked(event_id, now)
+
+    def _defer_expired_rejection_locked(self, event_id: int, now: str) -> bool:
         check_approve_rbac(self.workspace, reviewer_id="hitl")
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -973,7 +977,8 @@ class EventStore:
                 raise
 
     def expire_sla_breaches(self, *, _defer_notice_errors: bool = False, inbox_event_id: int | None = None,
-                            _inbox_eligible: Callable[[int], bool] | None = None) -> list[int]:
+                            _inbox_eligible: Callable[[int], bool] | None = None,
+                            _deferred_out: set[int] | None = None) -> list[int]:
         """Mark SLA-expired events TIMEOUT_FAILED and publish okf/dead-letter escalations."""
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         query = """SELECT * FROM events
@@ -987,6 +992,8 @@ class EventStore:
         timed_out: list[int] = []
         for row in rows:
             if _inbox_eligible is not None and not _inbox_eligible(row["event_id"]):
+                if _deferred_out is not None:
+                    _deferred_out.add(row["event_id"])
                 continue
             events = self._authoritative_events_from_rows(
                 [row], enforce_replay_window=row["event_id"] != inbox_event_id
@@ -1646,7 +1653,9 @@ class EventStore:
 
     def poll(self, topic: str, since_id: int = 0, limit: int = 50, *, _inbox_eligible=None) -> dict:
         self.expire_pending()
-        self.expire_sla_breaches(_defer_notice_errors=True, _inbox_eligible=_inbox_eligible)
+        deferred: set[int] = set()
+        self.expire_sla_breaches(_defer_notice_errors=True, _inbox_eligible=_inbox_eligible,
+                                 _deferred_out=deferred)
         ids = [row[0] for row in self._conn.execute(
             "SELECT event_id FROM events WHERE topic = ? AND event_id > ? AND status = ? "
             "ORDER BY event_id ASC LIMIT ?", (topic, since_id, STATUS_PUBLISHED, limit + 1),
@@ -1675,7 +1684,7 @@ class EventStore:
         # advertise a drainable next page at the barrier; retry on the next poll.
         visibility_barrier = None
         for index, row in enumerate(rows):
-            if row["sla_expired"] and row["event_id"] in visible_ids:
+            if row["sla_expired"] and row["event_id"] in visible_ids and row["event_id"] not in deferred:
                 visibility_barrier = row["event_id"]
                 rows = rows[:index]
                 has_more = False

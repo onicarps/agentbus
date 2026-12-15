@@ -142,7 +142,7 @@ class BrokerApplication:
             return self._handle_locked(peer, operation, body)
 
     def _handle_locked(self, peer: PeerCredentials, operation: str, body: dict) -> Any:
-        if operation == "task_complete":
+        if operation in {"task_complete", "task_defer_retry", "task_quarantine"}:
             if not self._sla_completion_lock.acquire(blocking=False):
                 raise BrokerProtocolError("broker_store_busy")
             try:

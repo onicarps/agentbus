@@ -639,6 +639,7 @@ def test_concurrent_duplicate_lookup_ignores_replay_window(store, monkeypatch, a
     assert calls == [{'enforce_replay_window': not ack}]
 
 
+@process_timeout
 def test_verify_chain_serializes_shared_connection(store, monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -710,7 +711,8 @@ def test_expiry_retry_waits_for_verified_event_transaction(store, monkeypatch):
 
     monkeypatch.setattr(store._source_lifetime, 'mutex', ObservedMutex())
     monkeypatch.setattr(store, '_verify_loaded_event', verify)
-    monkeypatch.setattr(store, 'publish', lambda **kwargs: (SimpleNamespace(event_id=event.event_id), True))
+    published = []
+    monkeypatch.setattr(store, 'publish', lambda **kwargs: (published.append(kwargs) or SimpleNamespace(event_id=event.event_id), True))
     with ThreadPoolExecutor(max_workers=1) as reads, ThreadPoolExecutor(max_workers=1, thread_name_prefix='retry') as retries:
         read = reads.submit(store.get_verified_event, event.event_id)
         try:
@@ -722,4 +724,35 @@ def test_expiry_retry_waits_for_verified_event_transaction(store, monkeypatch):
             release.set()
         assert read.result(timeout=5)[0].event_id == event.event_id
         retry.result(timeout=5)
+    assert published[0]['causation_id'] == event.event_id
     assert store._conn.execute('SELECT count(*) FROM hitl_expiry_notices').fetchone()[0] == 1
+
+
+@process_timeout
+def test_deferred_rejection_hides_uncommitted_state(store, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    event, _ = store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                             payload={'from': 'codex', 'to': 'agy', 'summary': 'pending'}, skip_rbac=True)
+    store._conn.execute("UPDATE events SET status='PENDING_APPROVAL', pending_until='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
+    store._conn.commit()
+    entered, release = threading.Event(), threading.Event()
+    original = store._counter
+    def pause(name, amount):
+        if name == 'pending_approval':
+            entered.set()
+            assert release.wait(5)
+        return original(name, amount)
+    monkeypatch.setattr(store, '_counter', pause)
+    monkeypatch.setattr('agentbus.store.check_approve_rbac', lambda *args, **kwargs: None)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        expiry = pool.submit(store._defer_expired_rejection, event.event_id, '2026-01-01T00:00:00Z')
+        try:
+            assert entered.wait(5)
+            reader = pool.submit(store.get_verified_event, event.event_id)
+            assert not reader.done()
+        finally:
+            release.set()
+        assert expiry.result(timeout=5)
+        assert reader.result(timeout=5)[0].status == 'REJECTED'

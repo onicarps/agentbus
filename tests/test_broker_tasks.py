@@ -800,10 +800,10 @@ def test_renew_retry_deadline_and_socket_budget(tmp_path, monkeypatch, unknown_i
     if expire:
         with pytest.raises(BrokerTransportError, match='broker_busy'):
             client.task_renew({}, lease_ms=1000)
-        assert timeouts == [0.5]
+        assert timeouts == [0.5, 0.5]
     else:
         assert client.task_renew({}, lease_ms=1000)
-        assert timeouts == pytest.approx([0.5, 0.48])
+        assert timeouts == pytest.approx([0.5, 0.5, 0.48, 0.48])
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
@@ -948,7 +948,7 @@ def test_renew_initial_timeout_leaves_retry_budget(tmp_path, monkeypatch):
     client = BrokerTransport(tmp_path, tmp_path / 's', timeout_seconds=4)
     assert client.task_renew({}, lease_ms=1000)
     assert len(requests) == 2
-    assert timeouts == pytest.approx([0.5, 0.48])
+    assert timeouts == pytest.approx([0.5, 0.5, 0.48, 0.48])
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
@@ -979,6 +979,7 @@ def test_unscoped_expiry_preserves_finished_inbox_task(tmp_path):
         app.close()
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_sla_excludes_pruned_restore_completions(tmp_path):
     workspace, _, _ = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
@@ -990,3 +991,87 @@ def test_sla_excludes_pruned_restore_completions(tmp_path):
         assert app._inbox_sla_eligible(18)
     finally:
         app.close()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_scoped_expiry_serializes_defer_retry(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from agentbus.broker.protocol import BrokerProtocolError
+
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    peer = _peer(username)
+    entered, release = threading.Event(), threading.Event()
+    try:
+        event, _ = app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                     payload={'from': 'codex', 'to': 'codex', 'summary': 'race'},
+                                     skip_rbac=True, skip_intercept=True)
+        app.inbox.enqueue(event.event_id, 'codex', {})
+        claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w', 'runner_id': 'r'})
+        app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
+        app.store._conn.commit()
+        original = app.store.expire_sla_breaches
+        def delayed(**kwargs):
+            entered.set()
+            assert release.wait(5)
+            return original(**kwargs)
+        monkeypatch.setattr(app.store, 'expire_sla_breaches', delayed)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(app.handle, peer, 'expire_sla_breaches', {'inbox_event_id': event.event_id})
+            try:
+                assert entered.wait(5)
+                with pytest.raises(BrokerProtocolError, match='broker_store_busy'):
+                    app.handle(peer, 'task_defer_retry', claim)
+                assert app.handle(peer, 'task_renew', {**claim, 'lease_ms': 30000})
+            finally:
+                release.set()
+            assert future.result(timeout=5) == [event.event_id]
+    finally:
+        release.set()
+        app.close()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_poll_skips_ineligible_overdue_inbox_barrier(tmp_path):
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    try:
+        def publish(summary):
+            return app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                     payload={'from': 'codex', 'to': 'codex', 'summary': summary},
+                                     skip_rbac=True, skip_intercept=True)[0]
+        first, later = publish('overdue'), publish('later')
+        app.inbox.enqueue(first.event_id, 'codex', {})
+        app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (first.event_id,))
+        app.store._conn.commit()
+        result = app.handle(_peer(username), 'poll', {'topic': 'okf/handoff'})
+        assert result['visibility_barrier'] is None
+        assert later.event_id in [event['event_id'] for event in result['events']]
+    finally:
+        app.close()
+
+
+def test_renew_rejects_frame_finishing_after_deadline(tmp_path, monkeypatch):
+    from agentbus import client as client_module
+    from agentbus.broker.protocol import PROTOCOL_VERSION, encode_frame
+
+    now = [0.0]
+    class Socket:
+        def __enter__(self): return self
+        def __exit__(self, *args): return None
+        def settimeout(self, timeout): self.timeout = timeout
+        def connect(self, path): pass
+        def sendall(self, data):
+            import json
+            request = json.loads(data[4:])
+            self.data = encode_frame({'protocol_version': PROTOCOL_VERSION, 'request_id': request['request_id'],
+                                      'ok': True, 'result': True})
+        def recv(self, size):
+            now[0] += 0.6
+            data, self.data = self.data[:size], self.data[size:]
+            return data
+    monkeypatch.setattr(client_module.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(client_module.socket, 'socket', lambda *args: Socket())
+    with pytest.raises(BrokerTransportError, match='broker_unavailable'):
+        BrokerTransport(tmp_path, tmp_path / 's', timeout_seconds=4).task_renew({}, lease_ms=1000)

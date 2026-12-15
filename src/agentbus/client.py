@@ -117,9 +117,24 @@ class BrokerTransport:
             try:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                     conn.settimeout(timeout)
+                    def remaining_timeout():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("renewal deadline elapsed")
+                        conn.settimeout(min(timeout, remaining))
+
+                    class DeadlineReader:
+                        def recv(self, size):
+                            remaining_timeout()
+                            return conn.recv(size)
+
                     conn.connect(os.fspath(self.socket_path))
+                    if operation == "task_renew":
+                        remaining_timeout()
                     send_frame(conn, request)
-                    response = recv_frame(conn)
+                    response = recv_frame(DeadlineReader() if operation == "task_renew" else conn)
+                    if operation == "task_renew" and time.monotonic() >= deadline:
+                        raise TimeoutError("renewal deadline elapsed")
             except (OSError, TimeoutError, BrokerFrameEOF) as exc:
                 remaining = deadline - time.monotonic()
                 if (operation == "task_renew" and remaining > 0
