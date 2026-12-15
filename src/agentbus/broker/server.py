@@ -134,17 +134,21 @@ class BrokerApplication:
                 with self._lock:
                     if self._closed:
                         raise BrokerProtocolError("broker_shutdown")
-                    self._binding(peer)
+                    producer, _ = self._binding(peer)
                     self._require_fields(body, set(), set())
                 from agentbus.runner.wait_tick import tick_waits
 
-                return tick_waits(self.workspace, self.store)
+                return tick_waits(self.workspace, self.store, producer_id=producer)
             return self._handle_locked(peer, operation, body)
 
     def _handle_locked(self, peer: PeerCredentials, operation: str, body: dict) -> Any:
         if operation == "task_complete":
-            with self._sla_completion_lock:
+            if not self._sla_completion_lock.acquire(blocking=False):
+                raise BrokerProtocolError("broker_store_busy")
+            try:
                 return self._handle_locked_inner(peer, operation, body)
+            finally:
+                self._sla_completion_lock.release()
         return self._handle_locked_inner(peer, operation, body)
 
     def _handle_locked_inner(self, peer: PeerCredentials, operation: str, body: dict) -> Any:
@@ -306,7 +310,7 @@ class BrokerApplication:
                 raise ValueError("invalid_task_id")
             task = self.inbox.task_details(body["task_id"])
             if task is not None and task["recipient"] != principal:
-                raise IdentityError("task_recipient_not_authorized")
+                return None
             return task
         if operation == "task_claim":
             self._require_fields(body, {"recipient", "worker_id", "lease_ms", "expected_inbox", "runner_id", "reconcile_sla"}, {"recipient", "worker_id"})
@@ -491,6 +495,8 @@ class BrokerServer(socketserver.ThreadingUnixStreamServer):
             raise ValueError("broker_read_timeout_must_be_positive")
         if max_connections <= 0:
             raise ValueError("broker_max_connections_must_be_positive")
+        if application.inbox is not None and max_connections < 2:
+            raise ValueError("broker_inbox_requires_two_connections")
         # Resolve the containing directory separately. Resolving the complete path
         # would follow an attacker-planted symlink in the socket leaf.
         raw_path = Path(os.path.abspath(os.fspath(socket_path)))

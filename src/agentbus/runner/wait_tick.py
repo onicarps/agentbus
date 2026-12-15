@@ -543,6 +543,7 @@ def tick_waits(
     waits: WaitStore | None = None,
     now: datetime | None = None,
     topics: list[str] | None = None,
+    producer_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Scan pending waits: timeouts + new events from durable cursor.
 
@@ -555,6 +556,8 @@ def tick_waits(
 
     # 0) Crash recovery: finish in-flight claims (publish/intake/terminal).
     for wait in wait_store.list_waits(status="fulfilling"):
+        if producer_id is not None and wait.producer_id != producer_id:
+            continue
         try:
             outcome = fulfill_wait(
                 workspace,
@@ -573,7 +576,8 @@ def tick_waits(
         if outcome:
             results.append(outcome)
 
-    pending = wait_store.list_waits(status="pending")
+    pending = [w for w in wait_store.list_waits(status="pending")
+               if producer_id is None or w.producer_id == producer_id]
     if not pending:
         # Still advance cursor if events exist so we don't re-scan forever later
         return results
@@ -605,7 +609,8 @@ def tick_waits(
             results.append(outcome)
 
     # Refresh pending after timeouts
-    pending = wait_store.list_waits(status="pending")
+    pending = [w for w in wait_store.list_waits(status="pending")
+               if producer_id is None or w.producer_id == producer_id]
     if not pending:
         return results
 

@@ -110,8 +110,8 @@ def test_socket_task_lifecycle_and_isolation(tmp_path):
         assert len(client.task_list()) == 2
         with pytest.raises(BrokerTransportError, match='task_recipient_not_authorized'):
             client.task_list(recipient='agy')
-        with pytest.raises(BrokerTransportError, match='task_recipient_not_authorized'):
-            client.task_show(foreign_id)
+        assert client.task_show(foreign_id) is None
+        assert client.task_show(999999) is None
         with pytest.raises(BrokerTransportError, match='task_recipient_not_authorized'):
             client.task_claim('agy', 'worker')
         with pytest.raises(BrokerTransportError, match="inbox_identity_mismatch"):
@@ -486,7 +486,7 @@ def test_broker_checkpoint_requires_issued_runner(tmp_path, issued):
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_single_connection_broker_serves_store_request(tmp_path):
     workspace, _, _ = _workspace(tmp_path)
-    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    app = BrokerApplication(workspace)
     socket_dir = tmp_path / 'socket'
     socket_dir.mkdir(mode=0o700)
     server = BrokerServer(socket_dir / 's', app, max_connections=1)
@@ -595,10 +595,96 @@ def test_sla_store_allows_renew_but_fences_completion(tmp_path, monkeypatch, ope
                 completion = pool.submit(app.handle, peer, 'task_complete', cap)
                 renewal = pool.submit(app.handle, peer, 'task_renew', {**cap, 'lease_ms': 30000})
                 assert renewal.result(timeout=2)
-                assert not completion.done()
+                from agentbus.broker.protocol import BrokerProtocolError
+                with pytest.raises(BrokerProtocolError, match="broker_store_busy"):
+                    completion.result(timeout=2)
             finally:
                 release.set()
             sla.result(timeout=3)
-            assert completion.result(timeout=3)
+            assert app.handle(peer, "task_complete", cap)
     finally:
         app.close()
+
+
+def test_single_connection_rejects_inbox(tmp_path):
+    workspace, _, _ = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    try:
+        with pytest.raises(ValueError, match='broker_inbox_requires_two_connections'):
+            BrokerServer(tmp_path / 'socket' / 's', app, max_connections=1)
+    finally:
+        app.close()
+
+
+def test_broker_tick_waits_scopes_pending_and_recovery(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from agentbus.runner import wait_tick
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace)
+    waits = WaitStore(workspace)
+    for producer in ('codex', 'agy'):
+        for state in ('pending', 'fulfilling'):
+            wait = waits.create(
+                runner_id=producer, producer_id=producer, chain_key=state,
+                origin_event_id=1, predicate=WaitPredicate(), wait_id=f'{producer}-{state}',
+                timeout_hours=1, now=datetime(2000, 1, 1, tzinfo=timezone.utc),
+            )
+            if state == 'fulfilling':
+                wait.status = state
+                waits.save(wait)
+    seen = []
+    def fulfill(_workspace, _store, _waits, wait, **kwargs):
+        seen.append(wait.wait_id)
+        return {'wait_id': wait.wait_id, 'status': kwargs['status'], 'resume_event_id': 12}
+    monkeypatch.setattr(wait_tick, 'fulfill_wait', fulfill)
+    monkeypatch.setattr(wait_tick, '_publish_wait_timeout_dead_letter', lambda *args: SimpleNamespace(event_id=1))
+    try:
+        result = app.handle(_peer(username), 'tick_waits', {})
+        assert set(seen) == {'codex-pending', 'codex-fulfilling'}
+        assert {row['wait_id'] for row in result} == set(seen)
+        assert waits.load('agy-pending').status == 'pending'
+        assert waits.load('agy-fulfilling').status == 'fulfilling'
+    finally:
+        app.close()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix broker requires POSIX')
+def test_socket_completion_busy_leaves_capacity_for_renewal(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    workspace, _, _ = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    app.inbox.enqueue(1, 'codex', {})
+    socket_dir = tmp_path / 'socket'
+    socket_dir.mkdir(mode=0o700)
+    server = BrokerServer(socket_dir / 's', app, max_connections=2)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = BrokerTransport(workspace, server.socket_path)
+    entered, release = threading.Event(), threading.Event()
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(4)
+        return False
+    monkeypatch.setattr(app.store, 'inbox_sla_cleared', blocked)
+    try:
+        cap = client.task_claim('codex', 'worker')
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            sla = pool.submit(client.request, 'inbox_sla_cleared', {'event_id': 1})
+            try:
+                assert entered.wait(2)
+                with pytest.raises(BrokerTransportError, match='broker_store_busy'):
+                    client.task_complete(cap)
+                assert client.task_renew(cap, lease_ms=30000)
+            finally:
+                release.set()
+            assert sla.result(timeout=3) is False
+        assert client.task_complete(cap)
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join()
