@@ -1338,19 +1338,20 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
                 queued = False
                 if not exists and not retired and journal.get("inbox_path"):
                     try:
+                        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('inbox_outbox', 'inbox_outbox_destinations')")}
                         source = connection.execute(
                             "SELECT o.envelope_digest,o.envelope_json FROM inbox_outbox o "
                             "JOIN inbox_outbox_destinations d USING(event_id,recipient) "
                             "WHERE o.event_id=? AND o.recipient=? AND o.state='DELIVERED' AND d.inbox_path=?",
                             (current.resume_event_id, current.producer_id, journal["inbox_path"]),
-                        ).fetchone()
-                        delivered = source or connection.execute(
+                        ).fetchone() if {'inbox_outbox', 'inbox_outbox_destinations'} <= tables else None
+                        delivered = source or (connection.execute(
                             "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='DELIVERED'",
                             (current.resume_event_id, current.producer_id),
-                        ).fetchone()
+                        ).fetchone() if 'inbox_outbox' in tables else None)
                         with closing(_connect(Path(journal["inbox_path"]), readonly=True)) as inbox:
                             receipt = inbox.execute(
-                                "SELECT envelope_json,target_runner FROM task_inbox WHERE event_id=? AND recipient=? AND status IN ('READY','QUARANTINE')",
+                                "SELECT envelope_json,target_runner FROM task_inbox WHERE event_id=? AND recipient=? AND status IN ('READY','QUARANTINE','DONE')",
                                 (current.resume_event_id, current.producer_id),
                             ).fetchone()
                         if receipt and ((not delivered) or (source and source[0] == hashlib.sha256(receipt[0].encode("utf-8")).hexdigest() and (source[1] is None or source[1] == receipt[0]))):
@@ -1887,8 +1888,8 @@ def recover_interrupted_restore(
                     code = getattr(exc, "sqlite_errorcode", None)
                     name = getattr(exc, "sqlite_errorname", "") or ""
                     if (isinstance(exc, _BusyCheckpointError)
-                            or (isinstance(code, int) and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
-                            or name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED"))):
+                            or (isinstance(code, int) and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR))
+                            or name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_IOERR"))):
                         raise
                     _mark_restore_corrupt(state, "invalid prune journal", journal, [str(exc)])
             try:

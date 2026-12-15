@@ -519,7 +519,9 @@ def test_prune_rejects_unsafe_live_paths(tmp_path, operation, target, alias):
     events = state / "events.db"
     path = events if target == "events" else inbox
     if alias == "hardlink":
-        os.link(path, tmp_path / "alias")
+        other = tmp_path / "alias"
+        os.link(path, other)
+        original_inode = path.stat().st_ino
     elif alias == "symlink":
         other = tmp_path / "original"
         path.rename(other)
@@ -537,6 +539,39 @@ def test_prune_rejects_unsafe_live_paths(tmp_path, operation, target, alias):
             backup.recover_interrupted_restore(tmp_path, inbox)
     if operation == "recover":
         assert journal.exists()
+    if alias == "hardlink":
+        assert path.stat().st_ino == other.stat().st_ino == original_inode
+    elif alias == "symlink":
+        assert path.is_symlink() and os.readlink(path) == str(other)
+    else:
+        assert sidecar.is_symlink() and os.readlink(sidecar) == str(path)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_IOERR, sqlite3.SQLITE_IOERR | (2 << 8)])
+def test_prune_recovery_io_error_preserves_journal(tmp_path, monkeypatch, code):
+    from agentbus import task_backup as backup
+    from agentbus.store import EventStore
+    from agentbus.task_inbox import TaskInbox
+
+    inbox = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False), TaskInbox(inbox, workspace=tmp_path):
+        pass
+    state = tmp_path / ".agentbus"
+    journal = state / "restore_journal.json"
+    journal.write_text(json.dumps({"operation": "prune", "inbox_path": str(inbox), "target_horizon": [1, 20, 0], "task_ids": [], "outbox_keys": []}))
+    original = journal.read_bytes()
+
+    def io_error(path):
+        error = sqlite3.OperationalError("disk I/O error")
+        error.sqlite_errorcode = code
+        raise error
+
+    monkeypatch.setattr(backup, "_checkpoint_prune_database", io_error)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        backup.recover_interrupted_restore(tmp_path, inbox)
+    assert journal.read_bytes() == original
+    assert not (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")

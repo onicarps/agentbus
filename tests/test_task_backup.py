@@ -2108,7 +2108,7 @@ def test_cross_workspace_restore_refuses_live_resume_retirement(tmp_path, monkey
 
 @pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
 @pytest.mark.parametrize('other_recipient', [False, True])
-@pytest.mark.parametrize('mismatch', [False, True])
+@pytest.mark.parametrize('mismatch', [None, 'digest', 'body'])
 def test_prune_sla_marker_only_after_last_delivery(tmp_path, other_recipient, mismatch):
     from agentbus.task_backup import prune_terminal_tasks
 
@@ -2141,7 +2141,10 @@ def test_prune_sla_marker_only_after_last_delivery(tmp_path, other_recipient, mi
         conn.execute("UPDATE inbox_outbox SET envelope_digest=?, envelope_json=? WHERE recipient='a'", (hashlib.sha256(envelope.encode()).hexdigest(), envelope))
     if mismatch:
         with sqlite3.connect(events) as conn:
-            conn.execute("UPDATE inbox_outbox SET envelope_digest=? WHERE recipient='a'", ('0' * 64,))
+            if mismatch == 'digest':
+                conn.execute("UPDATE inbox_outbox SET envelope_digest=? WHERE recipient='a'", ('0' * 64,))
+            else:
+                conn.execute("UPDATE inbox_outbox SET envelope_json=? WHERE recipient='a'", ('{}',))
             before_rows = conn.execute('SELECT * FROM inbox_outbox ORDER BY recipient').fetchall()
             before_sla = conn.execute('SELECT * FROM inbox_outbox_sla_cleared').fetchall()
         with sqlite3.connect(inbox) as conn:
@@ -2172,7 +2175,7 @@ def test_prune_sla_marker_only_after_last_delivery(tmp_path, other_recipient, mi
         assert conn.execute('SELECT count(*) FROM inbox_outbox_sla_cleared').fetchone()[0] == int(other_recipient)
 
 
-@pytest.mark.parametrize("status", ["READY", "QUARANTINE"])
+@pytest.mark.parametrize("status", ["READY", "QUARANTINE", "DONE"])
 def test_reconcile_keeps_queued_resume_after_event_pruned(tmp_path, status):
     from agentbus import task_backup
     from agentbus.runner.wait_store import WaitPredicate, WaitStore
@@ -2201,9 +2204,10 @@ def test_reconcile_keeps_queued_resume_after_event_pruned(tmp_path, status):
         assert waits.load("queued").status == "pending"
 
 
-@pytest.mark.parametrize("status", ["READY", "QUARANTINE"])
+@pytest.mark.parametrize("status", ["READY", "QUARANTINE", "DONE"])
+@pytest.mark.parametrize("outbox_tables", [False, True])
 @pytest.mark.parametrize("alter", [None, "source", "topic", "producer_id", "to", "wait_id", "chain_key", "origin_event_id", "fulfilled_by", "target_runner"])
-def test_reconcile_direct_resume_receipt(tmp_path, status, alter):
+def test_reconcile_direct_resume_receipt(tmp_path, status, alter, outbox_tables):
     from agentbus import task_backup
     from agentbus.runner.wait_store import WaitPredicate, WaitStore
 
@@ -2225,6 +2229,7 @@ def test_reconcile_direct_resume_receipt(tmp_path, status, alter):
             envelope["payload"]["resume"][alter] = "wrong"
         inbox.enqueue(50, "bob", envelope, target_runner="wrong" if alter == "target_runner" else "runner")
         inbox._conn.execute("UPDATE task_inbox SET status=?", (status,))
-        store._conn.executescript("CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT, envelope_digest TEXT, envelope_json TEXT); CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);")
+        if outbox_tables:
+            store._conn.executescript("CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT, envelope_digest TEXT, envelope_json TEXT); CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);")
         task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"inbox_path": str(inbox_path)})
         assert waits.load("direct").status == ("fulfilled" if alter is None else "pending")
