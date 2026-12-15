@@ -1750,12 +1750,13 @@ class EventStore:
         return [event.to_dict() for event in self._authoritative_events_from_rows(rows)]
 
     def get_event(self, event_id: int) -> Event | None:
-        row = self._conn.execute(
-            "SELECT * FROM events WHERE event_id = ?", (event_id,)
-        ).fetchone()
-        if not row:
-            return None
-        return self._authoritative_event_from_row(row)
+        with self._source_lifetime.mutex:
+            row = self._conn.execute(
+                "SELECT * FROM events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            if not row:
+                return None
+            return self._authoritative_event_from_row(row)
 
     def verify_event(self, event_id: int) -> VerificationResult:
         with self._source_lifetime.mutex:
@@ -1885,12 +1886,13 @@ class EventStore:
             auth_token=auth_token,
         )
         self.expire_pending()
-        row = self._conn.execute(
-            "SELECT * FROM events WHERE event_id = ?", (event_id,)
-        ).fetchone()
-        if not row:
-            raise ValueError(f"event_not_found: {event_id}")
-        event = self._authoritative_event_from_row(row)
+        with self._source_lifetime.mutex:
+            row = self._conn.execute(
+                "SELECT * FROM events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError(f"event_not_found: {event_id}")
+            event = self._authoritative_event_from_row(row)
         if event is None:
             raise _identity_error()("403 Forbidden: unverified_event")
         if (event.status != STATUS_PENDING or (
@@ -1956,12 +1958,13 @@ class EventStore:
             reviewer_id=reviewer_id,
             auth_token=auth_token,
         )
-        row = self._conn.execute(
-            "SELECT * FROM events WHERE event_id = ?", (event_id,)
-        ).fetchone()
-        if not row:
-            raise ValueError(f"event_not_found: {event_id}")
-        event = self._authoritative_event_from_row(row)
+        with self._source_lifetime.mutex:
+            row = self._conn.execute(
+                "SELECT * FROM events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError(f"event_not_found: {event_id}")
+            event = self._authoritative_event_from_row(row)
         if event is None:
             raise _identity_error()("403 Forbidden: unverified_event")
         if event.status not in (STATUS_PENDING,):
@@ -2057,11 +2060,12 @@ class EventStore:
         after it must be fully chained. Numeric ID gaps are diagnostic only:
         SQLite reservations and restore high-water marks can legitimately skip IDs.
         """
-        self._conn.execute("SAVEPOINT verify_chain_snapshot")
-        try:
-            return self._verify_chain_snapshot(since_checkpoint=since_checkpoint)
-        finally:
-            self._conn.execute("RELEASE SAVEPOINT verify_chain_snapshot")
+        with self._source_lifetime.mutex:
+            self._conn.execute("SAVEPOINT verify_chain_snapshot")
+            try:
+                return self._verify_chain_snapshot(since_checkpoint=since_checkpoint)
+            finally:
+                self._conn.execute("RELEASE SAVEPOINT verify_chain_snapshot")
 
     def _verify_chain_snapshot(self, *, since_checkpoint: bool) -> dict:
         checkpoint_id = int(self._meta("checkpoint_event_id") or 0)

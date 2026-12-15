@@ -565,12 +565,15 @@ def test_duplicate_stored_ack_ignores_expired_replay_window(store, monkeypatch, 
     assert replay_checks[-1] is True
 
 
-def test_concurrent_duplicate_lookup_ignores_replay_window(store, monkeypatch):
+@pytest.mark.parametrize('ack', [True, False])
+def test_concurrent_duplicate_lookup_ignores_replay_window(store, monkeypatch, ack):
     from agentbus.runner.loop import companion_ack_payload
     from agentbus.runner.types import WakeEnvelope
 
     wake = WakeEnvelope(1, 'okf/handoff', 'agy', 'codex', 'work', {}, 'wake_file')
     payload = companion_ack_payload(producer_id='codex', reply_to='agy', summary='RUNNER_ACK: done', wake=wake)
+    if not ack:
+        payload = {'from': 'codex', 'to': 'agy', 'summary': 'ordinary'}
     args = dict(topic='okf/handoff', producer_id='codex', schema_version='1.0',
                 payload=payload,
                 idempotency_key='race-key', skip_rbac=True)
@@ -604,7 +607,39 @@ def test_concurrent_duplicate_lookup_ignores_replay_window(store, monkeypatch):
         calls.append(kwargs)
         return original(row, **kwargs) if kwargs.get('enforce_replay_window') is False else None
     monkeypatch.setattr(store, '_authoritative_event_from_row', verify)
-    duplicate, repeated = store.publish(**args)
-    assert repeated and duplicate.event_id == winner.event_id
+    if ack:
+        duplicate, repeated = store.publish(**args)
+        assert repeated and duplicate.event_id == winner.event_id
+    else:
+        from agentbus.identity import IdentityError
+        with pytest.raises(IdentityError):
+            store.publish(**args)
     assert race.missed and race.conflict and race.winner_lookup
-    assert calls == [{'enforce_replay_window': False}]
+    assert calls == [{'enforce_replay_window': not ack}]
+
+
+def test_verify_chain_serializes_shared_connection(store, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered, release, attempted = threading.Event(), threading.Event(), threading.Event()
+    original = store._verify_chain_snapshot
+    def snapshot(**kwargs):
+        entered.set()
+        assert release.wait(3)
+        return original(**kwargs)
+    monkeypatch.setattr(store, '_verify_chain_snapshot', snapshot)
+    def read():
+        attempted.set()
+        return store.verify_event(1)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        chain = pool.submit(store.verify_chain)
+        try:
+            assert entered.wait(2)
+            reader = pool.submit(read)
+            assert attempted.wait(2)
+            assert not reader.done()
+        finally:
+            release.set()
+        chain.result(timeout=3)
+        reader.result(timeout=3)

@@ -532,7 +532,9 @@ class BrokerServer(socketserver.ThreadingUnixStreamServer):
         self.max_connections = int(max_connections)
         self._connection_slots = threading.BoundedSemaphore(self.max_connections)
         # Bound concurrently dispatched store requests, leaving capacity for task requests.
-        self._store_slots = threading.BoundedSemaphore(max(1, self.max_connections - 1))
+        self._store_slots = threading.BoundedSemaphore(
+            self.max_connections if application.inbox is None else max(1, self.max_connections - 1)
+        )
         self._task_slots = threading.BoundedSemaphore(self.max_connections) if application.inbox is not None else None
 
         # Unix sockets are created from mode 0777. Apply 0117 at bind time so the

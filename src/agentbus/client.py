@@ -102,11 +102,14 @@ class BrokerTransport:
             "operation": operation,
             "body": body,
         }
-        deadline = time.monotonic() + min(self.timeout_seconds * 0.25, 1.0)
+        budget = min(self.timeout_seconds * 0.25, 1.0)
+        deadline = time.monotonic() + budget
         retry = False
         retry_error = "broker_busy"
         while True:
             timeout = self.timeout_seconds
+            if operation == "task_renew" and not retry:
+                timeout = min(timeout, max(0.05, budget * 0.5))
             if retry:
                 timeout = deadline - time.monotonic()
                 if timeout <= 0:
