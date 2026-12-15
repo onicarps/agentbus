@@ -322,3 +322,34 @@ def test_task_inbox_nonfinite_runner_config(tmp_path):
         'intake: {mode: task_inbox}\nbudget: {max_turns_per_chain: .inf}\n'
     )
     assert check_task_inbox(workspace).status == 'FAIL'
+
+
+def test_inbox_readiness_rejects_symlinked_events(tmp_path):
+    workspace = initialized_workspace(tmp_path)
+    source = workspace / '.agentbus' / 'events.db'
+    target = source.with_name('other.db')
+    source.rename(target)
+    source.symlink_to(target)
+    result = check_task_inbox(workspace)
+    assert result.status == 'FAIL'
+    assert 'symlink' in result.message
+
+
+def test_inbox_readiness_warns_when_broker_inbox_unreadable(tmp_path, monkeypatch):
+    from agentbus.task_inbox import TaskInbox, TaskInboxReader
+
+    workspace = initialized_workspace(tmp_path)
+    inbox = workspace / '.agentbus' / 'task_inbox.db'
+    with TaskInbox(inbox, workspace=workspace):
+        pass
+    (workspace / '.agentbus' / 'runner.broker.yaml').write_text(
+        'runner_id: r\nproducer_id: codex\naccept_to: [codex]\n'
+        'intake:\n  mode: task_inbox\n  broker_socket: .agentbus/broker.sock\n'
+    )
+    def denied(*args, **kwargs):
+        raise PermissionError('denied')
+
+    monkeypatch.setattr(TaskInboxReader, '__init__', denied)
+    result = check_task_inbox(workspace)
+    assert result.status == 'WARN'
+    assert 'not verified' in result.message

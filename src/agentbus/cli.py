@@ -1317,6 +1317,8 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                     if entry.name != ".workspace":
                         check_wake(entry)
         db = workspace / ".agentbus" / "events.db"
+        if db.is_symlink():
+            raise ValueError("events database must not be a symlink")
         if not db.is_file():
             raise ValueError("source events database does not exist")
         if path.exists() or path.is_symlink():

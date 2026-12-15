@@ -269,3 +269,16 @@ def test_cutover_standalone_runner_configs(tmp_path):
     (state / "queue.done").write_text("42\n")
     result = _runner().invoke(main, args)
     assert result.exit_code == 0, result.output
+
+
+def test_cutover_dry_run_rejects_symlinked_events(tmp_path):
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    source = tmp_path / '.agentbus' / 'events.db'
+    target = source.with_name('other.db')
+    source.rename(target)
+    source.symlink_to(target)
+    result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover',
+                                    '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
+    assert result.exit_code != 0
+    assert 'symlink' in result.stderr

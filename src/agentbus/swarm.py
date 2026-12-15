@@ -350,7 +350,7 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
     """Match executable and arguments after supported launcher prefixes."""
     def executable(token: str) -> str:
         name = ntpath.basename(token)
-        return name[:-4] if name.lower().endswith(".exe") else name
+        return (name[:-4] if name.lower().endswith(".exe") else name).lower()
 
     def unwrap(argv: list[str]) -> list[str]:
         argv = list(argv)
@@ -359,10 +359,21 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
         while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
             argv.pop(0)
         if len(argv) >= 2 and re.fullmatch(r"python(?:[0-9.]+)?", executable(argv[0]), re.IGNORECASE):
-            if len(argv) >= 3 and argv[1] == "-m":
-                argv = argv[2:]
-            elif executable(argv[1]) == "agentbus":
-                argv = argv[1:]
+            index = 1
+            while index < len(argv):
+                flag = argv[index]
+                if flag in {"-u", "-B", "-E", "-O", "-OO", "-s", "-S", "-I", "-q", "-v"}:
+                    index += 1
+                elif flag in {"-W", "-X"} and index + 1 < len(argv):
+                    index += 2
+                elif (flag.startswith("-W") or flag.startswith("-X")) and len(flag) > 2:
+                    index += 1
+                else:
+                    break
+            if index + 1 < len(argv) and argv[index] == "-m":
+                argv = argv[index + 1:]
+            elif index < len(argv) and executable(argv[index]) == "agentbus":
+                argv = argv[index:]
         return argv
 
     actual, expected = unwrap(actual), unwrap(expected)

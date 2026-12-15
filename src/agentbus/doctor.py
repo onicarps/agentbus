@@ -652,6 +652,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
     source = workspace / ".agentbus" / "events.db"
     inbox = workspace / ".agentbus" / "task_inbox.db"
     inboxes: set[Path] = set()
+    broker_inboxes: set[Path] = set()
     runner_configured = False
     details: dict[str, Any] = {"capture": False, "inbox": inbox.exists()}
     try:
@@ -675,11 +676,15 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 from agentbus.restore_lock import require_inbox_workspace
                 require_inbox_workspace(configured, workspace)
             inboxes.add(configured)
+            if cfg.intake.broker_socket:
+                broker_inboxes.add(configured)
         if inbox.exists() or inbox.is_symlink():
             inboxes.add(inbox)
         details["inbox_paths"] = [str(path) for path in sorted(inboxes)]
+        if source.is_symlink():
+            raise ValueError("events database must not be a symlink")
         if source.exists():
-            with closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
+            with closing(sqlite3.connect(f"{source.absolute().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
                 objects = {(row[0], row[1]) for row in conn.execute(
                     "SELECT type,name FROM sqlite_master WHERE type IN ('table','trigger')"
                 )}
@@ -708,7 +713,13 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 raise ValueError("inbox is not a regular unlinked database")
             if os.name == "posix" and inbox.stat().st_mode & 0o7777 != 0o600:
                 raise ValueError("inbox permissions must be 0600")
-            with TaskInboxReader(inbox, workspace=workspace) as reader:
+            try:
+                reader_context = TaskInboxReader(inbox, workspace=workspace)
+            except PermissionError:
+                if inbox not in broker_inboxes:
+                    raise
+                return DiagnosticCheck("task_inbox", "WARN", "broker-configured inbox is unreadable; health was not verified", details)
+            with reader_context as reader:
                 conn = reader._conn
                 integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
