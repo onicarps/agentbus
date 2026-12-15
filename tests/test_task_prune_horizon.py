@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import closing
 
@@ -112,6 +113,11 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
             INSERT INTO task_audit VALUES(1,10,'complete'),(2,10,'complete'),
                 (2,11,'redrive'),(3,10,'complete'),(4,10,'complete');
         """)
+    with closing(sqlite3.connect(inbox)) as conn, conn:
+        conn.execute("ALTER TABLE task_inbox ADD COLUMN envelope_json TEXT")
+        conn.execute("UPDATE task_inbox SET envelope_json=? WHERE task_id=1", (json.dumps({
+            "producer_id": "agentbus", "payload": {"to": "a", "resume": {"wait_id": "wait-1"}}
+        }),))
     if timeout:
         with closing(sqlite3.connect(inbox)) as conn, conn:
             conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE task_id=1")
@@ -124,7 +130,7 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
     monkeypatch.setattr(backup, "_finish_prune", crash)
     with pytest.raises(RuntimeError, match="simulated interruption"):
         backup.prune_terminal_tasks(tmp_path, inbox, 20)
-    assert (state / "restore_journal.json").exists()
+    assert json.loads((state / "restore_journal.json").read_text())["retired_resumes"] == [{"event_id": 1, "recipient": "a", "wait_id": "wait-1"}]
     monkeypatch.setattr(backup, "_finish_prune", original)
     connect = backup._connect
     writes = 0
@@ -166,6 +172,7 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
         assert conn.execute("SELECT count(*) FROM task_audit WHERE task_id=2").fetchone()[0] == 2
     with closing(sqlite3.connect(events)) as conn, conn:
         assert conn.execute("SELECT event_id FROM inbox_outbox ORDER BY event_id").fetchall() == [(2,), (3,), (4,)]
+        assert conn.execute("SELECT * FROM task_resume_retirement").fetchall() == [(1, "a", "wait-1", 1)]
 
 
 def test_cli_prune_dry_run_and_live(tmp_path):
@@ -328,3 +335,22 @@ def test_prune_removes_destination_bindings_and_keeps_busy_wal_retryable(tmp_pat
         backup.recover_interrupted_restore(tmp_path, inbox)
     assert (state / "restore_journal.json").exists()
     assert not (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists()
+
+
+@pytest.mark.parametrize('retired,status,expected', [(True, 'fulfilling', 'fulfilled'),
+                                                    (False, 'fulfilled', 'pending')])
+def test_retirement_reconciliation_uses_exact_identity(tmp_path, retired, status, expected):
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
+    from agentbus.store import EventStore
+    from agentbus.task_backup import _reconcile_restored_waits
+
+    waits = WaitStore(tmp_path)
+    waits.save(WaitRegistration(wait_id='wait1', runner_id='runner', producer_id='codex',
+                                chain_key='chain', origin_event_id=1, suspended_at='', timeout_at='',
+                                reason='', predicate=WaitPredicate(), status=status, resume_event_id=42))
+    with EventStore(tmp_path, auto_prune=False) as store:
+        store._conn.execute('CREATE TABLE task_resume_retirement (event_id INTEGER, recipient TEXT, wait_id TEXT, prune_generation INTEGER)')
+        store._conn.execute('INSERT INTO task_resume_retirement VALUES (42, ?, ?, 9)',
+                            ('codex' if retired else 'other', 'wait1'))
+        _reconcile_restored_waits(tmp_path, store._conn, journal={})
+    assert waits.load('wait1').status == expected

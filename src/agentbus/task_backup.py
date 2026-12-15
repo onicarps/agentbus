@@ -1269,6 +1269,7 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
     if not waits.waits_dir.is_dir():
         return
     latest = connection.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0]
+    has_retirements = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_resume_retirement'").fetchone() is not None
     for wait in waits.list_waits(status=None):
         try:
             path = waits.path_for(wait.wait_id)
@@ -1298,7 +1299,11 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
                                        or resume.get("fulfilled_by") == current.fulfilled_by))
                     except (TypeError, ValueError):
                         pass
-                completed = not exists and _completed_resume(workspace, current, journal)
+                retired = has_retirements and connection.execute(
+                    "SELECT 1 FROM task_resume_retirement WHERE event_id=? AND recipient=? AND wait_id=?",
+                    (current.resume_event_id, current.producer_id, current.wait_id),
+                ).fetchone() is not None
+                completed = not exists and (retired or _completed_resume(workspace, current, journal))
                 if completed and current.status == "fulfilling":
                     current.status = "timeout" if current.claim_resume_status == "timeout" else "fulfilled"
                     current.resume_published = True
@@ -1572,6 +1577,14 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
             or any(not isinstance(k, list) or len(k) != 2 or type(k[0]) is not int
                    or k[0] <= 0 or not isinstance(k[1], str) or not k[1] for k in keys)):
         raise ValueError("invalid prune journal")
+    retired = journal.get("retired_resumes", [])
+    if not isinstance(retired, list) or any(
+        not isinstance(item, dict) or set(item) != {"event_id", "recipient", "wait_id"}
+        or type(item["event_id"]) is not int or not isinstance(item["recipient"], str)
+        or not isinstance(item["wait_id"], str) or not item["wait_id"]
+        or [item["event_id"], item["recipient"]] not in keys for item in retired
+    ):
+        raise ValueError("invalid prune journal retired resumes")
     _advance_prune_horizon(events, inbox, *horizon)
     with closing(_connect(inbox)) as conn:
         conn.execute("PRAGMA synchronous=FULL")
@@ -1590,6 +1603,10 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
     with closing(_connect(events)) as conn:
         conn.execute("PRAGMA synchronous=EXTRA")
         with conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS task_resume_retirement (event_id INTEGER NOT NULL, recipient TEXT NOT NULL, wait_id TEXT NOT NULL, prune_generation INTEGER NOT NULL, PRIMARY KEY (event_id, recipient))")
+            for item in retired:
+                conn.execute("INSERT OR REPLACE INTO task_resume_retirement VALUES (?, ?, ?, ?)",
+                             (item["event_id"], item["recipient"], item["wait_id"], horizon[2]))
             for event_id, recipient in keys:
                 cur = conn.execute("DELETE FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='DELIVERED' AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption WHERE event_id=? AND recipient=?)", (event_id, recipient, event_id, recipient))
                 if cur.rowcount:
@@ -1645,7 +1662,36 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
             return result
         live = [_prune_horizon(events), _prune_horizon(inbox)]
         horizon = [max(max(r[1] for r in selected), *(v[0] for v in live)), max(cutoff_ms, *(v[1] for v in live)), max(v[2] for v in live) + 1]
-        journal = {"operation": "prune", "inbox_path": str(inbox), "target_horizon": horizon, "task_ids": [r[0] for r in selected], "outbox_keys": [[r[1], r[2]] for r in selected]}
+        retired = []
+        with closing(_connect(inbox, readonly=True)) as ic, closing(_connect(events, readonly=True)) as ec:
+            inbox_columns = {r[1] for r in ic.execute("PRAGMA table_info(task_inbox)")}
+            outbox_columns = {r[1] for r in ec.execute("PRAGMA table_info(inbox_outbox)")}
+            event_columns = {r[1] for r in ec.execute("PRAGMA table_info(events)")}
+            for task_id, event_id, recipient in selected:
+                candidates = []
+                if "envelope_json" in inbox_columns:
+                    candidates.append(ic.execute("SELECT envelope_json FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()[0])
+                if "envelope_json" in outbox_columns:
+                    candidates.append(ec.execute("SELECT envelope_json FROM inbox_outbox WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()[0])
+                if {"producer_id", "payload"} <= event_columns:
+                    event = ec.execute("SELECT producer_id,payload FROM events WHERE event_id=?", (event_id,)).fetchone()
+                    if event:
+                        try:
+                            candidates.append(json.dumps({"producer_id": event[0], "payload": json.loads(event[1])}))
+                        except (TypeError, ValueError):
+                            pass
+                for candidate in candidates:
+                    try:
+                        envelope = json.loads(candidate)
+                        payload = envelope.get("payload") if isinstance(envelope, dict) else None
+                        resume = payload.get("resume") if isinstance(payload, dict) else None
+                        wait_id = resume.get("wait_id") if isinstance(resume, dict) else None
+                        if envelope.get("producer_id") == "agentbus" and payload.get("to") == recipient and isinstance(wait_id, str) and wait_id:
+                            retired.append({"event_id": event_id, "recipient": recipient, "wait_id": wait_id})
+                            break
+                    except (TypeError, ValueError, AttributeError):
+                        continue
+        journal = {"retired_resumes": retired, "operation": "prune", "inbox_path": str(inbox), "target_horizon": horizon, "task_ids": [r[0] for r in selected], "outbox_keys": [[r[1], r[2]] for r in selected]}
         _write_restore_journal(state, journal)
         _finish_prune(state, events, inbox, journal)
         return result

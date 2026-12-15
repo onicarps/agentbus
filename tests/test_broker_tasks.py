@@ -217,3 +217,17 @@ def test_claim_reserves_quarantine_frame_headroom(tmp_path, monkeypatch):
         assert app.inbox.list_tasks()[0]['status'] == 'QUARANTINE'
     finally:
         app.close()
+
+
+def test_lifecycle_request_frames_fit_quarantine_preflight():
+    from agentbus.broker.protocol import PROTOCOL_VERSION, encode_frame
+
+    capability = {'claim': {'task_id': 2**53 - 1, 'recipient': '\x00' * 500},
+                  'claim_token': '\x00' * 500}
+    frame = {'protocol_version': PROTOCOL_VERSION, 'request_id': 'x' * 128}
+    quarantine = encode_frame({**frame, 'operation': 'task_quarantine',
+                               'body': {**capability, 'reason': '\x00' * 500}})
+    for operation, extra in [('task_renew', {'lease_ms': 2**53 - 1}),
+                             ('task_defer_retry', {}), ('task_complete', {})]:
+        assert len(encode_frame({**frame, 'operation': operation,
+                                 'body': {**capability, **extra}})) <= len(quarantine)
