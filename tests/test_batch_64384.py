@@ -90,8 +90,8 @@ def _restore_ack_marker(tmp_path, cfg, eid):
 def _companion_acks(tmp_path, eid):
     with EventStore(tmp_path) as store:
         rows = store._conn.execute(
-            "SELECT payload FROM events WHERE causation_id=? AND producer_id='hermes'", (eid,)).fetchall()
-    return [json.loads(row[0])['summary'] for row in rows]
+            "SELECT event_id, payload FROM events WHERE causation_id=? AND producer_id='hermes'", (eid,)).fetchall()
+    return [(row[0], json.loads(row[1])['summary']) for row in rows]
 
 
 def _restored_suspend(tmp_path, monkeypatch, register):
@@ -148,7 +148,7 @@ def test_restored_suspend_ack_waits_for_checkpoint_wait_registration(tmp_path, m
     waits = WaitStore(tmp_path).list_waits(status=None)
     assert [(w.wait_id, w.origin_event_id) for w in waits] == [(results[0]['wait_id'], eid)]
     acks = _companion_acks(tmp_path, eid)
-    assert len(acks) == 1 and acks[0].startswith('RUNNER_SUSPEND:')
+    assert len(acks) == 1 and acks[0][1].startswith('RUNNER_SUSPEND:')
     loop.run_once(tmp_path, cfg)
     assert not marker.exists()
     assert _companion_acks(tmp_path, eid) == acks
@@ -173,10 +173,10 @@ def test_restored_suspend_ack_requires_matching_wait_registration(tmp_path, monk
     results = [r for r in loop.run_once(tmp_path, cfg) if r['status'] != 'wait_tick']
     acks = _companion_acks(tmp_path, eid)
     if registration == 'matching':
-        assert len(acks) == 1 and acks[0].startswith('RUNNER_SUSPEND:')
+        assert len(acks) == 1 and acks[0][1].startswith('RUNNER_SUSPEND:')
         assert [(r['event_id'], r['status'], r['turn_status']) for r in results] == [
             (eid, 'restored_ack', 'suspended')]
-        assert results[0]['ack_event_id'] is not None
+        assert results[0]['ack_event_id'] == acks[0][0]
         assert not marker.exists()
     else:
         assert acks == []

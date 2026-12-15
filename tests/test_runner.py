@@ -448,6 +448,9 @@ def test_legacy_candidate_live_read_oserror_keeps_pending_and_ticks(tmp_path, mo
     assert ticks == [True]
     done = loop.load_done_ids(loop._done_path(tmp_path, cfg), strict=True)
     assert events[0].event_id not in done and events[1].event_id in done
+    monkeypatch.setattr(EventStore, 'get_verified_event', original_read)
+    result = run_once(tmp_path, cfg)
+    assert [(item['event_id'], item['status']) for item in result] == [(events[0].event_id, 'processed')]
 
 
 @pytest.mark.parametrize('field', ['max_turns_per_chain', 'max_event_age_hours'])

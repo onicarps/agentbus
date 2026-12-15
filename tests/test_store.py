@@ -176,7 +176,7 @@ def test_concurrent_verification_transactions_are_serialized(store, monkeypatch)
 
     monkeypatch.setattr(store, "_verify_loaded_event", verify)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(store.verify_event, event.event_id)
+        first = pool.submit(store.get_verified_event, event.event_id)
         assert entered.wait(5)
         second = pool.submit(store.get_verified_event, event.event_id)
         try:
@@ -185,7 +185,7 @@ def test_concurrent_verification_transactions_are_serialized(store, monkeypatch)
             assert not second.done()
         finally:
             release.set()
-        assert first.result(timeout=5).reason == "legacy_unverified"
+        assert first.result(timeout=5)[0].event_id == event.event_id
         assert second.result(timeout=5)[0].event_id == event.event_id
         assert second_entered.is_set()
 
@@ -288,9 +288,12 @@ def test_concurrent_publish_and_verified_read_same_store(store):
 
     def publish():
         barrier.wait()
+        ids = []
         for i in range(30):
-            store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
-                          payload={'from': 'codex', 'to': 'agy', 'summary': str(i)}, skip_rbac=True)
+            published, _ = store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                         payload={'from': 'codex', 'to': 'agy', 'summary': str(i)}, skip_rbac=True)
+            ids.append(published.event_id)
+        return ids
 
     def read():
         barrier.wait()
@@ -301,3 +304,5 @@ def test_concurrent_publish_and_verified_read_same_store(store):
         futures = [pool.submit(publish), pool.submit(read)]
         for future in futures:
             future.result(timeout=10)
+    persisted = {row[0] for row in store._conn.execute('SELECT event_id FROM events')}
+    assert set(futures[0].result()) <= persisted

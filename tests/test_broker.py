@@ -448,6 +448,7 @@ class _ContentionLock:
         self.lock.release()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="broker peer credentials require POSIX")
 def test_close_waits_for_active_handle_and_rejects_later_requests(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -491,6 +492,7 @@ def test_close_waits_for_active_handle_and_rejects_later_requests(tmp_path, monk
         app.handle(peer, "latest_event_id", {})
 
 
+@pytest.mark.skipif(os.name == "nt", reason="broker peer credentials require POSIX")
 def test_tick_publication_does_not_block_renew_and_close_waits(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -548,6 +550,7 @@ def test_tick_publication_does_not_block_renew_and_close_waits(tmp_path, monkeyp
         app.handle(peer, 'tick_waits', {})
 
 
+@pytest.mark.skipif(os.name == "nt", reason="broker peer credentials require POSIX")
 def test_blocked_publish_does_not_block_renew_or_close_early(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
