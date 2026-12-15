@@ -1703,3 +1703,29 @@ def test_execution_intent_quarantines_across_runs_dirs(tmp_path, monkeypatch):
     assert result[0]['reason'] == 'adapter outcome unknown: checkpoint not durable'
     assert not started
     assert not marker.exists()
+
+
+def test_execution_intent_survives_crash_after_adapter_across_runs_dirs(tmp_path, monkeypatch):
+    setup_task(tmp_path)
+    cfg = config(tmp_path, lease_ms=1000, renew_interval_ms=100)
+    effects = []
+
+    def crash(*args, **kwargs):
+        effects.append('effect')
+        raise SystemExit('simulated process death')
+
+    monkeypatch.setattr(EchoAdapter, 'start_turn', crash)
+    with pytest.raises(SystemExit, match='simulated process death'):
+        run_once(tmp_path, cfg)
+    assert not list(tmp_path.rglob('turn.json'))
+    assert not list(tmp_path.rglob('outcome-unknown.json'))
+    with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        task = inbox.list_tasks()[0]
+        now_ms = task['lease_until_ms'] + 1
+        expired = inbox.list_expired(now_ms=now_ms)
+        assert inbox.requeue_expired(expired[0], now_ms=now_ms, actor='reaper')
+    cfg.runs_dir = '.agentbus/other-runs'
+    result = run_once(tmp_path, cfg)
+    assert result[0]['status'] == 'quarantined'
+    assert result[0]['reason'] == 'adapter outcome unknown: checkpoint not durable'
+    assert effects == ['effect']
