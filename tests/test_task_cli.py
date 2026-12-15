@@ -700,6 +700,25 @@ def test_route_rejects_nonfinite_interval_before_start(tmp_path, monkeypatch, va
     assert "interval" in result.stderr
 
 
+def test_capture_status_ignores_quarantined_pin(tmp_path):
+    from agentbus.store import EventStore
+    from agentbus.task_outbox import install_capture
+
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [('codex', 'agy')])
+        store.publish(topic='test', producer_id='agy', schema_version='1.0',
+                      payload={'body': 'pending'}, skip_rbac=True)
+        event_id = store._conn.execute('SELECT max(event_id) FROM events').fetchone()[0]
+        store._conn.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (0, 'codex', '{}', 'QUARANTINE')")
+        store._conn.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (?, 'codex', '{}', 'PENDING')", (event_id,))
+        store._conn.commit()
+    result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'capture-status'])
+    assert result.exit_code == 0, result.output
+    status = json.loads(result.output)
+    assert status['pinned_event_id'] == event_id
+    assert status['pin_age_seconds'] is not None
+
+
 def test_capture_status_reads_one_snapshot(tmp_path, monkeypatch):
     from agentbus import source_connection
     from agentbus.store import EventStore

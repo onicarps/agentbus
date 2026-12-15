@@ -350,12 +350,13 @@ def _proc_started_at(pid: int) -> str | None:
 
 
 def _config_argument(argv: list[str]) -> str | None:
+    result = None
     for index, token in enumerate(argv):
         if token == "--config" and index + 1 < len(argv):
-            return argv[index + 1]
+            result = argv[index + 1]
         if token.startswith("--config="):
-            return token.split("=", 1)[1]
-    return None
+            result = token.split("=", 1)[1]
+    return result
 
 
 def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = False) -> bool:
@@ -370,6 +371,21 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
         argv = list(argv)
         if argv and Path(argv[0]).name == "env":
             argv.pop(0)
+            while argv:
+                option = argv[0]
+                if option == "--":
+                    argv.pop(0)
+                    break
+                if option in {"-i", "-0", "--ignore-environment", "--null"} or option.startswith("--unset="):
+                    argv.pop(0)
+                elif option in {"-u", "--unset"} and len(argv) > 1:
+                    del argv[:2]
+                elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", option):
+                    argv.pop(0)
+                elif option.startswith("-"):
+                    raise ValueError(f"unsupported env launcher option: {option}")
+                else:
+                    break
         while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
             argv.pop(0)
         if len(argv) >= 2 and re.fullmatch(r"python(?:[0-9.]+)?", executable(argv[0])):

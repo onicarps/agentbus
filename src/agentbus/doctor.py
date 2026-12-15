@@ -653,6 +653,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
     inbox = workspace / ".agentbus" / "task_inbox.db"
     inboxes: set[Path] = set()
     broker_inboxes: set[Path] = set()
+    direct_inboxes: set[Path] = set()
     runner_configured = False
     details: dict[str, Any] = {"capture": False, "inbox": inbox.exists()}
     try:
@@ -678,6 +679,8 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
             inboxes.add(configured)
             if cfg.intake.broker_socket:
                 broker_inboxes.add(configured)
+            else:
+                direct_inboxes.add(configured)
         if inbox.exists() or inbox.is_symlink():
             inboxes.add(inbox)
         details["inbox_paths"] = [str(path) for path in sorted(inboxes)]
@@ -688,7 +691,9 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 objects = {(row[0], row[1]) for row in conn.execute(
                     "SELECT type,name FROM sqlite_master WHERE type IN ('table','trigger')"
                 )}
-                capture_tables = {"inbox_capture_meta", "inbox_capture_routes", "inbox_outbox"}
+                capture_tables = {"inbox_capture_meta", "inbox_capture_routes", "inbox_outbox",
+                                  "inbox_outbox_destinations", "inbox_outbox_adoption",
+                                  "inbox_outbox_timeout_delivered"}
                 present = {name for kind, name in objects if kind == "table"} & capture_tables
                 if present:
                     details["capture"] = True
@@ -717,7 +722,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
             try:
                 reader_context = TaskInboxReader(inbox, workspace=workspace)
             except (PermissionError, sqlite3.OperationalError):
-                if inbox not in broker_inboxes or os.access(inbox, os.R_OK):
+                if inbox not in broker_inboxes or inbox in direct_inboxes or os.access(inbox, os.R_OK):
                     raise
                 unreadable.append(str(inbox))
                 continue

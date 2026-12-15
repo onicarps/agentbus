@@ -249,6 +249,29 @@ def test_inbox_exclusivity_skips_database_without_legacy(tmp_path: Path, monkeyp
     load_swarm_config(tmp_path)
 
 
+@pytest.mark.parametrize('prefix', ['env -u DEBUG', 'env -i -0 --unset=DEBUG X=1 --', 'env'])
+def test_inbox_exclusivity_env_and_last_config(tmp_path, prefix):
+    ab = tmp_path / '.agentbus'
+    ab.mkdir()
+    for name, mode in [('new', 'task_inbox'), ('old', 'wake_file')]:
+        (ab / f'{name}.yaml').write_text(yaml.safe_dump({
+            'runner_id': name, 'producer_id': 'codex', 'accept_to': ['codex'],
+            'intake': {'mode': mode},
+        }))
+    _write_swarm(tmp_path, {
+        'new': 'agentbus run --config .agentbus/new.yaml',
+        'old': f'{prefix} agentbus run --config .agentbus/new.yaml --config=.agentbus/old.yaml',
+    })
+    with pytest.raises(ValueError, match='overlap.*codex'):
+        load_swarm_config(tmp_path)
+
+
+def test_env_unclassifiable_option_rejected(tmp_path):
+    _write_swarm(tmp_path, {'x': 'env -C elsewhere agentbus run --config old.yaml'})
+    with pytest.raises(ValueError, match='unsupported env'):
+        load_swarm_config(tmp_path)
+
+
 @pytest.mark.parametrize("command", ["status", "sleep", "wake", "init"])
 def test_non_consuming_worker_commands_do_not_require_worker_config(tmp_path: Path, command: str):
     _write_swarm(tmp_path, {"worker": f"agentbus worker {command}"})

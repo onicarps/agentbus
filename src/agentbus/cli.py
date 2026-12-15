@@ -1448,7 +1448,7 @@ def task_capture_status(ctx: click.Context) -> None:
                     result["routes"] = [list(row) for row in connection.execute(
                         "SELECT recipient,sender FROM inbox_capture_routes ORDER BY recipient,sender")]
                     result["pinned_event_id"] = connection.execute(
-                        "SELECT min(event_id) FROM inbox_outbox WHERE state IN ('PENDING','QUARANTINE')"
+                        "SELECT min(event_id) FROM inbox_outbox WHERE state = 'PENDING'"
                     ).fetchone()[0]
                     result["pin_age_seconds"] = connection.execute(
                         "SELECT max(0, (julianday('now') - julianday(timestamp)) * 86400) "

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -359,6 +360,24 @@ def test_inbox_readiness_warns_when_broker_inbox_unreadable(tmp_path, monkeypatc
     result = check_task_inbox(workspace)
     assert result.status == 'WARN'
     assert 'not verified' in result.message
+    (workspace / '.agentbus' / 'runner.direct.yaml').write_text(
+        'runner_id: direct\nproducer_id: codex\naccept_to: [codex]\n'
+        'intake:\n  mode: task_inbox\n'
+    )
+    assert check_task_inbox(workspace).status == 'FAIL'
+
+
+@pytest.mark.parametrize('table', ['inbox_outbox_destinations', 'inbox_outbox_adoption', 'inbox_outbox_timeout_delivered'])
+def test_inbox_readiness_requires_maintenance_tables(tmp_path, table):
+    import sqlite3
+    from agentbus.task_outbox import install_capture
+
+    workspace = initialized_workspace(tmp_path)
+    with closing(EventStore(workspace)) as store:
+        install_capture(store._conn, [('codex', 'agy')], workspace=workspace)
+    with sqlite3.connect(workspace / '.agentbus' / 'events.db') as conn:
+        conn.execute(f'DROP TABLE {table}')
+    assert check_task_inbox(workspace).status == 'FAIL'
 
 
 @pytest.mark.parametrize("readable,broker,expected", [(False, True, "WARN"), (True, True, "FAIL"), (False, False, "FAIL")])
