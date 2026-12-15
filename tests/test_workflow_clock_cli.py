@@ -95,7 +95,7 @@ def test_clock_recovery_does_not_start_a_second_external_operation(tmp_path, mon
     with TaskInbox(path) as operator:
         assert operator.redrive_quarantined(
             task_id, now_ms=int(value[0] * 1000), actor="op",
-            reason="old worker stopped; external outcome reconciled with idempotency key",
+            reason="old worker stopped; external outcome reconciled with idempotency key", reconciled_unknown_outcome=True,
         )
         for sql in ("DELETE FROM task_audit WHERE operation='redrive'",
                     "UPDATE task_audit SET actor='other' WHERE operation='redrive'"):

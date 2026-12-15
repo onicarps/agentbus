@@ -762,10 +762,10 @@ class TaskInbox(_TaskInspection):
                 "fence=fence+1 WHERE status='CLAIMED' RETURNING task_id,event_id,recipient,fence,delivered"
             ).fetchall()
             for row in invalidated:
+                detail = {"fence": row["fence"] - 1, "reason": "clock recovery"}
                 if row["delivered"]:
-                    self._audit(row["task_id"], now_ms, actor, "quarantine",
-                                {"fence": row["fence"] - 1, "reason": "clock recovery",
-                                 "adapter_outcome": "unknown"})
+                    detail["adapter_outcome"] = "unknown"
+                self._audit(row["task_id"], now_ms, actor, "quarantine", detail)
             self._conn.execute(
                 "INSERT INTO task_clock_sample(id,wall,mono,boot_id,recovery_generation) VALUES(1,?,?,?,1) "
                 "ON CONFLICT(id) DO UPDATE SET wall=excluded.wall,mono=excluded.mono,"
@@ -782,7 +782,7 @@ class TaskInbox(_TaskInspection):
             self._audit(None, now_ms, actor, "clock_recover", {
                 "reason": reason, "old_high_water_ms": old_high_water_ms,
                 "new_high_water_ms": now_ms, "invalidated_claims": len(invalidated),
-                "quarantined_tasks": [dict(row) for row in invalidated],
+                "quarantined_tasks": [{key: row[key] for key in ("task_id", "event_id", "recipient", "fence")} for row in invalidated],
                 "recovery_generation": generation,
             })
             return wall, mono, generation
@@ -828,7 +828,7 @@ class TaskInbox(_TaskInspection):
         scan_cursor = None
 
         def operation() -> Claim | None | object:
-            nonlocal scan_cursor
+            local_cursor = scan_cursor
             cancelled = 0
             scanned = 0
             if self._conn.execute(
@@ -851,8 +851,8 @@ class TaskInbox(_TaskInspection):
                     "AND a.operation='legacy_resume_target' AND json_extract(a.detail_json,'$.runner_id') IS NOT ?) "
                     "AND (? IS NULL OR (available_ms,task_id) > (?,?)) "
                     "ORDER BY available_ms,task_id LIMIT 1", (recipient, now, runner_id, runner_id,
-                        scan_cursor[0] if scan_cursor else None,
-                        scan_cursor[0] if scan_cursor else None, scan_cursor[1] if scan_cursor else None),
+                        local_cursor[0] if local_cursor else None,
+                        local_cursor[0] if local_cursor else None, local_cursor[1] if local_cursor else None),
                 ).fetchone()
                 if candidate is None:
                     return None
@@ -909,11 +909,17 @@ class TaskInbox(_TaskInspection):
                             wait = WaitStore(self.workspace).load(resume.get("wait_id")) if self.workspace else None
                         except (OSError, ValueError, TypeError, OverflowError, UnicodeDecodeError):
                             wait = None
-                        if wait is None or wait.producer_id != recipient or (wait.runner_id or recipient) != runner_id:
-                            scan_cursor = (candidate["available_ms"], candidate["task_id"])
+                        try:
+                            from agentbus.task_outbox import _resume_wait_inbox
+                            configured = _resume_wait_inbox(wait, self.workspace) if wait else None
+                            permitted = configured is None or configured == self.path
+                        except (OSError, ValueError, TypeError, OverflowError, UnicodeDecodeError):
+                            permitted = False
+                        if wait is None or not permitted or wait.producer_id != recipient or (wait.runner_id or recipient) != runner_id:
+                            local_cursor = (candidate["available_ms"], candidate["task_id"])
                             scanned += 1
                             if scanned >= 64:
-                                return batch_limit
+                                return (batch_limit, local_cursor)
                             continue
                     break
                 self._conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE task_id=?",
@@ -921,7 +927,7 @@ class TaskInbox(_TaskInspection):
                 self._audit(candidate["task_id"], now, owner, "claim_timeout_cancelled", {})
                 cancelled += 1
                 if cancelled >= 64:
-                    return batch_limit
+                    return (batch_limit, local_cursor)
             row = self._conn.execute(
                 """
                 UPDATE task_inbox SET status='CLAIMED', owner=?, lease_until_ms=?,
@@ -939,8 +945,10 @@ class TaskInbox(_TaskInspection):
 
         while True:
             claim = self._write(operation)
-            if claim is not batch_limit:
-                break
+            if isinstance(claim, tuple) and claim[0] is batch_limit:
+                scan_cursor = claim[1]
+                continue
+            break
         return self._deliver_claim(claim, now_ms=now_ms) if _deliver else claim
 
     def _deliver_claim(self, claim: Claim | None, *, now_ms: int | None = None) -> Claim | None:
@@ -1222,11 +1230,8 @@ class TaskInbox(_TaskInspection):
 
         def operation() -> bool:
             now = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
-            row = self._conn.execute("SELECT delivered FROM task_inbox WHERE task_id=?", (claim.task_id,)).fetchone()
-            checkpoint = self._conn.execute(
-                "SELECT 1 FROM task_audit WHERE task_id=? AND operation='checkpoint_owner' "
-                "AND json_extract(detail_json,'$.fence')=? LIMIT 1", (claim.task_id, claim.fence),
-            ).fetchone() is not None
+            row = self._conn.execute("SELECT delivered,target_runner FROM task_inbox WHERE task_id=?", (claim.task_id,)).fetchone()
+            checkpoint = bool(row and row[1] is not None and self._checkpoint_retry(claim.task_id, claim.fence))
             if safe_reclaim and row and row[0] and not checkpoint:
                 return False
             changed = (
@@ -1289,12 +1294,9 @@ class TaskInbox(_TaskInspection):
         def operation() -> bool:
             now = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
             row = self._conn.execute(
-                "SELECT delivered FROM task_inbox WHERE task_id=?", (claim.task_id,)
+                "SELECT delivered,target_runner FROM task_inbox WHERE task_id=?", (claim.task_id,)
             ).fetchone()
-            if skip_checkpoint and self._conn.execute(
-                "SELECT 1 FROM task_audit WHERE task_id=? AND operation='checkpoint_owner' "
-                "AND json_extract(detail_json,'$.fence')=? LIMIT 1", (claim.task_id, claim.fence),
-            ).fetchone():
+            if skip_checkpoint and row and row[1] is not None and self._checkpoint_retry(claim.task_id, claim.fence):
                 return False
             changed = (
                 self._conn.execute(

@@ -1325,9 +1325,9 @@ def test_review_safe_reclaim_is_scoped_to_generation(tmp_path):
         assert inbox.record_checkpoint_owner(first, runner_id='a', now_ms=101)
         assert inbox.requeue_expired(first, now_ms=111, actor='router', safe_reclaim=True)
         second = inbox.claim('codex', 'two', now_ms=112, lease_ms=10, runner_id='a')
-        assert not inbox.requeue_expired(second, now_ms=123, actor='router', safe_reclaim=True)
-        assert inbox.quarantine_expired(second, now_ms=123, actor='router', reason='unknown', skip_checkpoint=True)
-        assert inbox.task_details(task)['status'] == 'QUARANTINE'
+        assert not inbox.quarantine_expired(second, now_ms=123, actor='router', reason='unknown', skip_checkpoint=True)
+        assert inbox.requeue_expired(second, now_ms=123, actor='router', safe_reclaim=True)
+        assert inbox.task_details(task)['status'] == 'READY'
 
 
 @pytest.mark.parametrize('quarantine', [False, True])
@@ -1348,3 +1348,46 @@ def test_review_reclaim_samples_clock_inside_write(tmp_path, monkeypatch, quaran
             assert inbox.quarantine_expired(claim, actor='router', reason='unknown')
         else:
             assert inbox.requeue_expired(claim, actor='router')
+
+
+def test_claim_scan_retry_does_not_skip_rolled_back_cancellation(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'missing'}}})
+        cancelled = inbox.enqueue(2, 'codex', {'expires_at_ms': 10})
+        eligible = inbox.enqueue(3, 'codex', {})
+        original = inbox._source_expiry
+        calls = [0]
+        def flaky(event, recipient):
+            calls[0] += 1
+            if calls[0] == 2:
+                error = sqlite3.OperationalError('busy')
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise error
+            return original(event, recipient)
+        monkeypatch.setattr(inbox, '_source_expiry', flaky)
+        assert inbox.claim('codex', 'worker', now_ms=11, runner_id='codex').task_id == eligible
+        assert inbox.task_details(cancelled)['status'] == 'CANCELLED'
+
+
+def test_legacy_resume_rejects_other_inbox(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_store import WaitStore
+    wait = SimpleNamespace(producer_id='codex', runner_id='runner',
+                           intake_hint={'mode': 'task_inbox', 'inbox_path': 'other.db'})
+    monkeypatch.setattr(WaitStore, 'load', lambda *_: wait)
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        task = inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'w'}}})
+        assert inbox.claim('codex', 'worker', runner_id='runner') is None
+        assert inbox.task_details(task)['status'] == 'READY'
+
+
+def test_clock_recovery_undelivered_replaces_old_unknown_audit(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        assert inbox.claim('codex', 'first')
+        inbox.recover_clock(actor='op', reason='first')
+        now = int(time.time() * 1000)
+        assert inbox.redrive_quarantined(task, now_ms=now, actor='op', reason='reconciled', reconciled_unknown_outcome=True)
+        assert inbox.claim('codex', 'second', _deliver=False)
+        inbox.recover_clock(actor='op', reason='second')
+        assert inbox.redrive_quarantined(task, now_ms=int(time.time() * 1000), actor='op', reason='retry')

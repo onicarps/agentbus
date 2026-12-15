@@ -46,7 +46,7 @@ def test_broker_evicts_inactive_distinct_tasks_on_next_claim(tmp_path, monkeypat
                 assert inbox.claim("alice", "external") is None
                 assert inbox.redrive_quarantined(
                     cap.claim.task_id, now_ms=int(wall[0] * 1000), actor="op",
-                    reason="old worker stopped; external outcome reconciled",
+                    reason="old worker stopped; external outcome reconciled", reconciled_unknown_outcome=True,
                 )
                 replacement = inbox.claim("alice", "external")
                 assert replacement is not None
@@ -437,7 +437,7 @@ def test_clock_recovery_fences_claims_and_rolls_back_on_audit_error(tmp_path, mo
         assert not inbox.complete(claim, now_ms=900_000)
         assert inbox.claim("alice", "next", now_ms=900_000) is None
         assert inbox.redrive_quarantined(
-            claim.task_id, now_ms=900_000, actor="op", reason="reconciled external outcome",
+            claim.task_id, now_ms=900_000, actor="op", reason="reconciled external outcome", reconciled_unknown_outcome=True,
         )
         assert inbox.claim("alice", "next", now_ms=900_000) is not None
 
