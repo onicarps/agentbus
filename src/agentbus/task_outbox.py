@@ -690,7 +690,7 @@ def _source_timed_out(connection: sqlite3.Connection, event_id: int, recipient: 
 
 def _quarantine_delivery(
     connection: sqlite3.Connection, event_id: int, recipient: str,
-    original: str, canonical: str, digest: str, reason: str,
+    original: str, canonical: str, digest: str, reason: str, *, clear_wait_retry: bool = False,
 ) -> bool:
     connection.execute("BEGIN IMMEDIATE")
     try:
@@ -711,6 +711,8 @@ def _quarantine_delivery(
                 "INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) "
                 "VALUES(?,?,'router','quarantine',?)", (event_id, recipient, reason),
             )
+        if clear_wait_retry:
+            connection.execute("DELETE FROM inbox_outbox_wait_retries WHERE event_id=? AND recipient=?", (event_id, recipient))
         _commit(connection)
         return cursor.rowcount == 1
     except BaseException:
@@ -929,13 +931,11 @@ def _inbox_may_hold_receipt(inbox_path: Path, event_id: int, recipient: str) -> 
         return False
     try:
         with closing(sqlite3.connect(f"{inbox_path.as_uri()}?mode=ro", uri=True, timeout=0)) as reader:
-            if not reader.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_inbox'"
-            ).fetchone():
-                return False
-            return reader.execute(
-                "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=?", (event_id, recipient),
-            ).fetchone() is not None
+            for table in ("task_inbox", "task_restore_completions"):
+                if reader.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    if reader.execute(f"SELECT 1 FROM {table} WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone():
+                        return True
+            return False
     except sqlite3.Error:
         return True
 
@@ -1273,18 +1273,8 @@ def _route_pending_locked(
                         _rollback(connection)
                         raise
                     if attempts >= MAX_RESUME_WAIT_LOOKUP_ATTEMPTS:
-                        connection.execute("BEGIN IMMEDIATE")
-                        try:
-                            connection.execute(
-                                "DELETE FROM inbox_outbox_wait_retries WHERE event_id=? AND recipient=?",
-                                (event_id, recipient),
-                            )
-                            _commit(connection)
-                        except BaseException:
-                            _rollback(connection)
-                            raise
                         _quarantine_delivery(connection, event_id, recipient, envelope_json,
-                                             canonical, digest, "missing_resume_wait")
+                                             canonical, digest, "missing_resume_wait", clear_wait_retry=True)
                     continue
                 if wait.producer_id != recipient:
                     _quarantine_delivery(connection, event_id, recipient, envelope_json,

@@ -1514,10 +1514,22 @@ def test_new_inbox_horizon_read_respects_restore_lock(tmp_path, monkeypatch, sou
     store = EventStore(tmp_path, auto_prune=False)
     if not source_open:
         store.close()
+    import agentbus.restore_lock as restore_lock
+
     original = backup._prune_horizon
+    downgrade = restore_lock.downgrade_exclusive_restore_lock
     reads = []
+    downgraded = []
+
+    def observe_downgrade(fd):
+        downgrade(fd)
+        downgraded.append(True)
+
+    monkeypatch.setattr(restore_lock, 'downgrade_exclusive_restore_lock', observe_downgrade)
 
     def observe(path, *, immutable=False):
+        if immutable:
+            assert downgraded
         reads.append(immutable)
         return original(path, immutable=immutable)
 
@@ -1604,3 +1616,15 @@ def test_legacy_delivered_quarantine_requires_reconciliation(tmp_path):
         inbox._conn.execute("UPDATE task_audit SET detail_json='{}' WHERE task_id=? AND operation='quarantine'", (task,))
         assert not inbox.redrive_quarantined(task, now_ms=112, actor='op', reason='retry')
         assert inbox.redrive_quarantined(task, now_ms=112, actor='op', reason='reviewed', reconciled_unknown_outcome=True)
+
+
+def test_retract_rejects_foreign_inbox_claim(tmp_path):
+    with TaskInbox(tmp_path / 'a.db') as first, TaskInbox(tmp_path / 'b.db') as second:
+        first.enqueue(1, 'codex', {})
+        second.enqueue(1, 'codex', {})
+        foreign = first.claim('codex', 'worker', _deliver=False)
+        local = second.claim('codex', 'worker', _deliver=False)
+        assert foreign and local
+        assert not second.retract_undelivered_grant(foreign)
+        assert second.retract_undelivered_grant(local)
+        assert second.task_details(local.task_id)['status'] == 'READY'

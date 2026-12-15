@@ -1467,6 +1467,11 @@ def restore_paired_databases(
         except OSError:
             live_workspace_id = None
         same_workspace = bool(live_workspace_id and manifest.get("workspace_id") == live_workspace_id)
+        if not same_workspace:
+            with closing(_connect(events)) as live_conn:
+                has_retirements = live_conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_resume_retirement'").fetchone()
+                if has_retirements and live_conn.execute("SELECT 1 FROM task_resume_retirement LIMIT 1").fetchone():
+                    raise ValueError("cross-workspace restore would discard local resume retirements")
         state = workspace / ".agentbus"
         # Install at the canonical name: replacing an accepted in-workspace
         # alias leaves a regular database that EventStore can open.
@@ -1656,6 +1661,8 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
                 cur = conn.execute("DELETE FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='DELIVERED' AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption WHERE event_id=? AND recipient=?)", (event_id, recipient, event_id, recipient))
                 if cur.rowcount:
                     conn.execute("DELETE FROM inbox_outbox_destinations WHERE event_id=? AND recipient=? AND inbox_path=?", (event_id, recipient, str(inbox)))
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_sla_cleared'").fetchone():
+                        conn.execute("DELETE FROM inbox_outbox_sla_cleared WHERE event_id=? AND NOT EXISTS (SELECT 1 FROM inbox_outbox WHERE event_id=?)", (event_id, event_id))
     (state / "restore_journal.json").unlink()
     _fsync_directory(state)
 

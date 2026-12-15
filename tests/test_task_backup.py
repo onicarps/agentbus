@@ -2083,3 +2083,56 @@ def test_prune_horizon_snapshot_immutable_live_reads_wal(tmp_path, monkeypatch):
         monkeypatch.setattr(sqlite3, "connect", connect_checked)
         assert _prune_horizon(snapshot, immutable=True) == (3, 4, 0)
         assert checked == [True]
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
+def test_cross_workspace_restore_refuses_live_resume_retirement(tmp_path):
+    from agentbus.task_backup import restore_paired_databases
+
+    inbox_path = tmp_path / 'inbox.db'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        with TaskInbox(inbox_path):
+            pass
+        snapshot = backup_paired_databases(store.db_path, inbox_path, tmp_path / 'backup')
+        store._conn.execute('CREATE TABLE task_resume_retirement(event_id INTEGER, recipient TEXT, wait_id TEXT, prune_generation INTEGER)')
+        store._conn.execute("INSERT INTO task_resume_retirement VALUES (1, 'codex', 'w', 1)")
+        store._conn.commit()
+    (tmp_path / '.agentbus/workspace_id').write_text('different-workspace', encoding='utf-8')
+    with pytest.raises(ValueError, match='discard local resume retirements'):
+        restore_paired_databases(tmp_path, inbox_path, snapshot, actor='op', reason='test', allow_cross_workspace_restore=True)
+    with sqlite3.connect(tmp_path / '.agentbus/events.db') as conn:
+        assert conn.execute('SELECT wait_id FROM task_resume_retirement').fetchone() == ('w',)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
+@pytest.mark.parametrize('other_recipient', [False, True])
+def test_prune_sla_marker_only_after_last_delivery(tmp_path, other_recipient):
+    from agentbus.task_backup import prune_terminal_tasks
+
+    state = tmp_path / '.agentbus'
+    state.mkdir()
+    inbox = state / 'inbox.db'
+    events = state / 'events.db'
+    with sqlite3.connect(events) as conn:
+        conn.executescript("""
+            CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT);
+            CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);
+            CREATE TABLE inbox_outbox_adoption(event_id INTEGER, recipient TEXT);
+            CREATE TABLE inbox_outbox_timeout_delivered(event_id INTEGER, recipient TEXT);
+            CREATE TABLE inbox_outbox_sla_cleared(event_id INTEGER);
+            INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED');
+            INSERT INTO inbox_outbox_sla_cleared VALUES(1);
+        """)
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(1,'a',?)", (str(inbox),))
+        if other_recipient:
+            conn.execute("INSERT INTO inbox_outbox VALUES(1,'b','PENDING')")
+    with TaskInbox(inbox, workspace=tmp_path) as ti:
+        tid = ti.enqueue(1, 'a', {'ok': True})
+        ti._conn.execute("UPDATE task_inbox SET status='DONE' WHERE task_id=?", (tid,))
+        ti._conn.execute("INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(?,10,'op','complete','{}')", (tid,))
+        ti._conn.execute('UPDATE task_audit SET at_ms=10 WHERE task_id=?', (tid,))
+        ti._conn.commit()
+    prune_terminal_tasks(tmp_path, inbox, 20)
+    with sqlite3.connect(events) as conn:
+        assert conn.execute("SELECT count(*) FROM inbox_outbox WHERE recipient='a'").fetchone()[0] == 0
+        assert conn.execute('SELECT count(*) FROM inbox_outbox_sla_cleared').fetchone()[0] == int(other_recipient)

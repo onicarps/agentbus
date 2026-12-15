@@ -246,12 +246,12 @@ class TaskInbox(_TaskInspection):
                         from agentbus.task_backup import _fsync_directory, _prune_horizon, _validate_live_database_paths
 
                         _fsync_directory(state)
+                        downgrade_exclusive_restore_lock(fd)
                         if fresh_inbox() and events.is_file() and not any(
                             Path(f"{events}{ext}").exists() for ext in ("-wal", "-shm", "-journal")
                         ):
                             _validate_live_database_paths(events)
                             self._initial_horizon = _prune_horizon(events, immutable=True)
-                        downgrade_exclusive_restore_lock(fd)
                 except BaseException:
                     if fd is not None:
                         release_restore_lock(fd)
@@ -1110,6 +1110,9 @@ class TaskInbox(_TaskInspection):
 
     def retract_undelivered_grant(self, claim: Claim) -> bool:
         """Retire a claim whose broker response could not be sent."""
+        if claim.inbox_path != str(self.path):
+            return False
+
         def retract() -> bool:
             current = self._check_clock(int(time.time() * 1000))
             changed = self._conn.execute(
@@ -1120,8 +1123,8 @@ class TaskInbox(_TaskInspection):
                 "AND b.operation IN ('retry_deferred','requeue_expired','complete','quarantine')) "
                 "AND a.operation='retry_deferred' AND COALESCE(json_extract(a.detail_json,'$.checkpointed'),0)=0"
                 ") THEN 1 ELSE pending_sla_reconcile END,available_ms=?,fence=fence+1 WHERE task_id=? "
-                "AND status='CLAIMED' AND owner=? AND fence=?",
-                (current, claim.task_id, claim.owner, claim.fence),
+                "AND status='CLAIMED' AND owner=? AND fence=? AND event_id=? AND recipient=?",
+                (current, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient),
             ).rowcount
             if changed:
                 self._audit(claim.task_id, current, claim.owner, "claim_undelivered",
@@ -1392,8 +1395,7 @@ class TaskInbox(_TaskInspection):
             ).rowcount == 1
             if changed:
                 detail = {"fence": claim.fence, "reason": reason, "outcome": "unknown"}
-                if unknown_outcome:
-                    detail["adapter_outcome"] = "unknown"
+                detail["adapter_outcome"] = "unknown" if unknown_outcome else "safe"
                 self._audit(claim.task_id, now, actor, "quarantine", detail)
             return changed
 

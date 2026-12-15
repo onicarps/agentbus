@@ -3063,3 +3063,34 @@ def test_resume_stale_receipt_free_binding_recovers_when_only_destination_runs(t
         route_pending(store._conn, a if start_at_bound else b, workspace=tmp_path)
         assert route_pending(store._conn, b, workspace=tmp_path) == 1
         assert _bindings(store, event.event_id) == [str(b)]
+
+
+def test_receipt_probe_finds_restore_completion_without_inbox_table(tmp_path):
+    path = tmp_path / 'completion.db'
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE task_restore_completions(event_id INTEGER, recipient TEXT)')
+        conn.execute("INSERT INTO task_restore_completions VALUES (7, 'codex')")
+    assert task_outbox._inbox_may_hold_receipt(path, 7, 'codex')
+    assert not task_outbox._inbox_may_hold_receipt(path, 7, 'agy')
+
+
+def test_quarantine_retry_cleanup_rolls_back_together(tmp_path):
+    conn = sqlite3.connect(tmp_path / 'source.db', isolation_level=None)
+    try:
+        conn.executescript("""
+            CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, envelope_json TEXT, state TEXT);
+            CREATE TABLE inbox_outbox_backpressure(event_id INTEGER, recipient TEXT);
+            CREATE TABLE inbox_outbox_wait_retries(event_id INTEGER, recipient TEXT, attempts INTEGER);
+            CREATE TABLE inbox_outbox_quarantine(event_id INTEGER, recipient TEXT, envelope_json TEXT, envelope_digest TEXT, resolution TEXT);
+            CREATE TABLE inbox_outbox_audit(event_id INTEGER, recipient TEXT, actor TEXT, operation TEXT, reason TEXT);
+            INSERT INTO inbox_outbox VALUES (1, 'codex', '{}', 'PENDING');
+            INSERT INTO inbox_outbox_wait_retries VALUES (1, 'codex', 3);
+            CREATE TRIGGER stop_retry_delete BEFORE DELETE ON inbox_outbox_wait_retries BEGIN SELECT RAISE(ABORT, 'stop'); END;
+        """)
+        with pytest.raises(sqlite3.IntegrityError):
+            task_outbox._quarantine_delivery(conn, 1, 'codex', '{}', '{}', 'digest', 'missing', clear_wait_retry=True)
+        assert conn.execute('SELECT state FROM inbox_outbox').fetchone()[0] == 'PENDING'
+        assert conn.execute('SELECT attempts FROM inbox_outbox_wait_retries').fetchone()[0] == 3
+        assert conn.execute('SELECT COUNT(*) FROM inbox_outbox_quarantine').fetchone()[0] == 0
+    finally:
+        conn.close()
