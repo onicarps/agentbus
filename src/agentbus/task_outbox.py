@@ -695,7 +695,7 @@ def _clear_wait_retry(connection: sqlite3.Connection, event_id: int, recipient: 
 
 def _quarantine_delivery(
     connection: sqlite3.Connection, event_id: int, recipient: str,
-    original: str, canonical: str, digest: str, reason: str, *, clear_wait_retry: bool = False,
+    original: str, canonical: str, digest: str, reason: str,
 ) -> bool:
     connection.execute("BEGIN IMMEDIATE")
     try:
@@ -704,7 +704,8 @@ def _quarantine_delivery(
             "WHERE event_id=? AND recipient=? AND envelope_json=? AND state='PENDING'",
             (event_id, recipient, original),
         )
-        if cursor.rowcount:
+        if cursor.rowcount == 1:
+            _clear_wait_retry(connection, event_id, recipient)
             connection.execute("DELETE FROM inbox_outbox_backpressure WHERE event_id=? AND recipient=?", (event_id, recipient))
             connection.execute(
                 "INSERT OR REPLACE INTO inbox_outbox_quarantine "
@@ -716,8 +717,6 @@ def _quarantine_delivery(
                 "INSERT INTO inbox_outbox_audit(event_id,recipient,actor,operation,reason) "
                 "VALUES(?,?,'router','quarantine',?)", (event_id, recipient, reason),
             )
-        if clear_wait_retry:
-            connection.execute("DELETE FROM inbox_outbox_wait_retries WHERE event_id=? AND recipient=?", (event_id, recipient))
         _commit(connection)
         return cursor.rowcount == 1
     except BaseException:
@@ -1280,7 +1279,7 @@ def _route_pending_locked(
                         raise
                     if attempts >= MAX_RESUME_WAIT_LOOKUP_ATTEMPTS:
                         _quarantine_delivery(connection, event_id, recipient, envelope_json,
-                                             canonical, digest, "missing_resume_wait", clear_wait_retry=True)
+                                             canonical, digest, "missing_resume_wait")
                     continue
                 if wait.producer_id != recipient:
                     _quarantine_delivery(connection, event_id, recipient, envelope_json,

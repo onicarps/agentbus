@@ -1625,13 +1625,15 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
         raise ValueError("invalid prune journal retired resumes")
     # Validate all journal targets before either durable horizon is advanced.
     with closing(_connect(inbox, readonly=True)) as conn:
-        for task_id, (event_id, recipient) in zip(ids, keys, strict=True):
+        for task_id, (event_id, recipient), digest in zip(
+            ids, keys, digests if digests is not None else [None] * len(ids), strict=True
+        ):
             row = conn.execute("SELECT event_id,recipient,status FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
             if row is not None and (row[:2] != (event_id, recipient) or row[2] not in ("DONE", "CANCELLED")):
                 raise ValueError("prune journal task changed")
             if row is not None and digests is not None:
                 envelope = conn.execute("SELECT envelope_json FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()[0]
-                if hashlib.sha256(envelope.encode("utf-8")).hexdigest() != digests[ids.index(task_id)]:
+                if hashlib.sha256(envelope.encode("utf-8")).hexdigest() != digest:
                     raise ValueError("prune journal receipt changed")
             if conn.execute("SELECT 1 FROM task_audit WHERE task_id=? AND (operation IN ('clock_recover','restore','redrive','legacy_resume_target') OR operation LIKE 'restore_%')", (task_id,)).fetchone():
                 raise ValueError("prune journal task has protected audit")

@@ -2140,9 +2140,14 @@ def test_prune_sla_marker_only_after_last_delivery(tmp_path, other_recipient, mi
     if mismatch:
         with sqlite3.connect(events) as conn:
             conn.execute("UPDATE inbox_outbox SET envelope_digest=? WHERE recipient='a'", ('0' * 64,))
+            before_rows = conn.execute('SELECT * FROM inbox_outbox ORDER BY recipient').fetchall()
+            before_sla = conn.execute('SELECT * FROM inbox_outbox_sla_cleared').fetchall()
         with pytest.raises(ValueError, match='receipt mismatch'):
             prune_terminal_tasks(tmp_path, inbox, 20)
         assert not (state / 'restore_journal.json').exists()
+        with sqlite3.connect(events) as conn:
+            assert conn.execute('SELECT * FROM inbox_outbox ORDER BY recipient').fetchall() == before_rows
+            assert conn.execute('SELECT * FROM inbox_outbox_sla_cleared').fetchall() == before_sla
         with sqlite3.connect(inbox) as conn:
             assert conn.execute('SELECT count(*) FROM task_inbox').fetchone()[0] == 1
         return

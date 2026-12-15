@@ -927,10 +927,12 @@ def test_explicit_route_replacement_preserves_pending_rows(tmp_path: Path) -> No
             "SELECT event_id,recipient,envelope_json,state FROM inbox_outbox"
         ).fetchone())
         install_capture(store._conn, [("factory", "agy")], replace_routes=True)
+        retired = publish(store, "retired", recipient="codex")
         publish(store, "new", recipient="factory")
         rows = [tuple(row) for row in store._conn.execute(
             "SELECT event_id,recipient,envelope_json,state FROM inbox_outbox ORDER BY event_id"
         )]
+        assert retired.event_id not in [row[0] for row in rows]
         assert rows[0] == before
         assert rows[0][0] == old.event_id
         assert rows[1][1] == "factory"
@@ -3060,8 +3062,9 @@ def test_resume_stale_receipt_free_binding_recovers_when_only_destination_runs(t
                                  payload=_resume_payload("recover"), skip_rbac=True, skip_intercept=True)
         store._conn.execute("INSERT INTO inbox_outbox_destinations VALUES(?,?,?)", (event.event_id, "codex", str(a)))
         store._conn.commit()
-        route_pending(store._conn, a if start_at_bound else b, workspace=tmp_path)
-        assert route_pending(store._conn, b, workspace=tmp_path) == 1
+        delivered = route_pending(store._conn, a if start_at_bound else b, workspace=tmp_path)
+        delivered += route_pending(store._conn, b, workspace=tmp_path)
+        assert delivered == 1
         assert _bindings(store, event.event_id) == [str(b)]
         for path, expected in ((a, 0), (b, 1)):
             with TaskInbox(path, workspace=tmp_path) as inbox:
@@ -3095,12 +3098,30 @@ def test_quarantine_retry_cleanup_rolls_back_together(tmp_path):
             CREATE TRIGGER stop_retry_delete BEFORE DELETE ON inbox_outbox_wait_retries BEGIN SELECT RAISE(ABORT, 'stop'); END;
         """)
         with pytest.raises(sqlite3.IntegrityError):
-            task_outbox._quarantine_delivery(conn, 1, 'codex', '{}', '{}', 'digest', 'missing', clear_wait_retry=True)
+            task_outbox._quarantine_delivery(conn, 1, 'codex', '{}', '{}', 'digest', 'missing')
         assert conn.execute('SELECT state FROM inbox_outbox').fetchone()[0] == 'PENDING'
         assert conn.execute('SELECT attempts FROM inbox_outbox_wait_retries').fetchone()[0] == 3
         assert conn.execute('SELECT COUNT(*) FROM inbox_outbox_quarantine').fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_resume_mismatch_quarantine_clears_wait_retry(tmp_path):
+    from agentbus.runner.wait_store import WaitStore
+
+    path = tmp_path / "resume.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                                 payload=_resume_payload("w_mismatch"), skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, path, workspace=tmp_path) == 0
+        wait = _save_inbox_wait(tmp_path, "w_mismatch", path)
+        wait.producer_id = "factory"
+        WaitStore(tmp_path).save(wait)
+        assert route_pending(store._conn, path, workspace=tmp_path) == 0
+        assert store._conn.execute("SELECT state FROM inbox_outbox WHERE event_id=?", (event.event_id,)).fetchone()[0] == "QUARANTINED_DETACHED"
+        assert store._conn.execute("SELECT 1 FROM inbox_outbox_wait_retries WHERE event_id=?", (event.event_id,)).fetchone() is None
+        assert store._conn.execute("SELECT reason FROM inbox_outbox_audit WHERE event_id=? AND operation='quarantine'", (event.event_id,)).fetchone()[0] == "resume_wait_recipient_mismatch"
 
 
 @pytest.mark.parametrize("recovery", [False, True])
