@@ -1674,3 +1674,14 @@ def test_deep_wait_json_is_ignored(tmp_path):
     store.path_for("deep").write_text("[" * 2000 + "]" * 2000)
     assert store.load("deep") is None
     assert store.list_waits() == []
+
+
+def test_redrive_rejects_conflicting_runner(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'worker', {}, target_runner='one')
+        claim = inbox.claim('worker', 'owner', runner_id='one')
+        assert inbox.quarantine_claim(claim, actor='owner', reason='unknown', unknown_outcome=True)
+        with pytest.raises(ValueError, match='conflicts'):
+            inbox.redrive_quarantined(task, now_ms=int(time.time() * 1000), actor='op', reason='reviewed',
+                                      reconciled_unknown_outcome=True, target_runner='two')
+        assert inbox.task_details(task)['status'] == 'QUARANTINE'

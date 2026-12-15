@@ -1654,17 +1654,61 @@ def task_show(ctx: click.Context, task_id: int, show_envelope: bool) -> None:
     click.echo(json.dumps(row))
 
 
+def _unstick_checkpoint_holders(workspace: Path, event_id: int, recipient: str) -> set[str]:
+    """Find preserved checkpoints; malformed discovery evidence stops recovery."""
+    import stat
+    import yaml
+    from agentbus.runner.artifacts import runner_artifact_dir
+    from agentbus.runner.config import load_runner_config
+    from agentbus.runner.types import WakeEnvelope
+    from agentbus.runner.loop import _wake_digest
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    holders = set()
+    for path in sorted((workspace / ".agentbus").glob("runner.*.yaml")):
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"runner config is not a regular file: {path}")
+        try:
+            cfg = load_runner_config(path)
+        except (TypeError, yaml.YAMLError) as exc:
+            raise ValueError(f"invalid runner config {path}: {exc}") from exc
+        if recipient not in cfg.accept_to:
+            continue
+        checkpoint = runner_artifact_dir(workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id}, event_id, fallback_runner_id=cfg.runner_id) / "turn.json"
+        try:
+            checkpoint_mode = checkpoint.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(checkpoint_mode):
+            raise ValueError(f"checkpoint is not a regular file: {checkpoint}")
+        try:
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            wake = WakeEnvelope(**saved["wake"])
+            result = saved["result"]
+            if (saved.get("runner_id") != cfg.runner_id or saved.get("workspace_id") != ensure_workspace_id(workspace)
+                    or wake.event_id != event_id or saved.get("wake_digest") != _wake_digest(wake)
+                    or not isinstance(result, dict) or not isinstance(result.get("summary"), str)
+                    or result.get("status") not in {"ok", "error", "suspended"}
+                    or type(saved.get("scan_from_event_id")) is not int):
+                raise ValueError("checkpoint identity or result mismatch")
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
+            raise ValueError(f"invalid checkpoint {checkpoint}: {exc}") from exc
+        holders.add(cfg.runner_id)
+    return holders
+
+
 @task_group.command("unstick")
 @click.argument("task_id", type=click.IntRange(1, _SQLITE_INTEGER_MAX))
 @click.option("--reason", required=True)
 @click.option("--actor", required=True)
+@click.option("--target-runner", default=None, help="Runner holding an externally configured checkpoint.")
 @click.option("--reconciled-unknown-outcome", is_flag=True,
               help="Confirm the effects of a turn whose outcome is unknown were reconciled. "
                    "Required to redrive such a task; the runner still holds it while its "
                    "execution-intent evidence remains.")
 @click.pass_context
 def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
-                 reconciled_unknown_outcome: bool) -> None:
+                 reconciled_unknown_outcome: bool, target_runner: str | None) -> None:
     """Redrive a quarantined task with an audited operator reason."""
     import time
 
@@ -1691,10 +1735,15 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
                     if row is None:
                         changed = False
                     else:
+                        holders = _unstick_checkpoint_holders(workspace, row[0], row[1])
+                        if (len(holders) > 1 and target_runner is None) or (target_runner is not None and holders and target_runner not in holders):
+                            raise ValueError("checkpoint holders conflict with target runner; resolve before unstick")
+                        if target_runner is None and holders:
+                            target_runner = next(iter(holders))
                         now_ms = int(time.time() * 1000)
                         changed = inbox.redrive_quarantined(
                             task_id, now_ms=now_ms, actor=actor, reason=reason,
-                            reconciled_unknown_outcome=reconciled_unknown_outcome,
+                            reconciled_unknown_outcome=reconciled_unknown_outcome, target_runner=target_runner,
                         )
                         if not changed and not inbox._checkpoint_retry(task_id, row[2]):
                             terminal, deadline = inbox._source_expiry(row[0], row[1])

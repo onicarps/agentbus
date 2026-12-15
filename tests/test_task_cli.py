@@ -839,3 +839,43 @@ def test_unstick_reports_expired_source_sla(tmp_path, monkeypatch, reconciled):
     assert "--reconciled-unknown-outcome" not in result.stderr
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT status FROM task_inbox WHERE task_id = ?", (task_id,)).fetchone() == ("QUARANTINE",)
+
+
+def test_unstick_pins_preserved_checkpoint_across_runs_dirs(tmp_path):
+    from dataclasses import asdict
+    from agentbus.runner.loop import _wake_digest
+    from agentbus.runner.types import WakeEnvelope
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    ab = tmp_path / '.agentbus'
+    ab.mkdir()
+    path = ab / 'task_inbox.db'
+    (ab / 'runner.one.yaml').write_text('runner_id: one\nproducer_id: worker\naccept_to: [worker]\nintake:\n  mode: task_inbox\nruns_dir: runs-one\n')
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        task_id = inbox.enqueue(1, 'worker', {})
+        claim = inbox.claim('worker', 'owner', lease_ms=60000, runner_id='one')
+        assert inbox.quarantine_claim(claim, actor='owner', reason='unknown', unknown_outcome=True)
+    wake = WakeEnvelope(1, 'topic', 'sender', 'worker', 'summary', {}, 'wake_file')
+    checkpoint = tmp_path / 'runs-one' / 'one' / '1' / 'turn.json'
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text(json.dumps({'runner_id': 'one', 'workspace_id': ensure_workspace_id(tmp_path),
+        'wake': asdict(wake), 'wake_digest': _wake_digest(wake),
+        'result': {'status': 'ok', 'summary': 'done'}, 'scan_from_event_id': 0}))
+    args = ['task', '--workspace', str(tmp_path), '--inbox', str(path), 'unstick', str(task_id),
+            '--reason', 'reconciled', '--actor', 'op', '--reconciled-unknown-outcome']
+    wrong = _runner().invoke(main, args + ['--target-runner', 'two'])
+    assert wrong.exit_code != 0
+    (ab / 'runner.two.yaml').write_text('runner_id: two\nproducer_id: worker\naccept_to: [worker]\nintake:\n  mode: task_inbox\nruns_dir: runs-two\n')
+    second = tmp_path / 'runs-two' / 'two' / '1' / 'turn.json'
+    second.parent.mkdir(parents=True)
+    second.write_text(json.dumps({**json.loads(checkpoint.read_text()), 'runner_id': 'two'}))
+    ambiguous = _runner().invoke(main, args)
+    assert ambiguous.exit_code != 0
+    result = _runner().invoke(main, args + ['--target-runner', 'one'])
+    assert result.exit_code == 0, result.output
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert inbox.task_details(task_id)['target_runner'] == 'one'
+        assert inbox.claim('worker', 'other', runner_id='two') is None
+        assert inbox.claim('worker', 'holder', runner_id='one').task_id == task_id
+        audit = inbox._conn.execute("SELECT detail_json FROM task_audit WHERE operation='redrive'").fetchone()
+        assert json.loads(audit[0])['target_runner'] == 'one'

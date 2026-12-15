@@ -863,8 +863,7 @@ class TaskInbox(_TaskInspection):
     def _checkpoint_retry(self, task_id: int, fence: int) -> bool:
         row = self._conn.execute(
             "SELECT COALESCE(json_extract(detail_json,'$.checkpointed'),0) FROM task_audit "
-            "WHERE task_id=? AND (operation IN ('retry_deferred','checkpoint_owner') "
-            "OR (operation='requeue_expired' AND COALESCE(json_extract(detail_json,'$.outcome'),'')!='undelivered')) "
+            "WHERE task_id=? AND operation IN ('retry_deferred','checkpoint_owner') "
             "ORDER BY audit_id DESC LIMIT 1", (task_id,),
         ).fetchone()
         return bool(row and row[0] == 1)
@@ -1446,7 +1445,7 @@ class TaskInbox(_TaskInspection):
 
     def redrive_quarantined(
         self, task_id: int, *, now_ms: int, actor: str, reason: str,
-        reconciled_unknown_outcome: bool = False,
+        reconciled_unknown_outcome: bool = False, target_runner: str | None = None,
     ) -> bool:
         """Explicitly return a quarantined task to READY with an audit record.
 
@@ -1456,11 +1455,16 @@ class TaskInbox(_TaskInspection):
         if not actor or not reason or len(reason) > 500:
             raise ValueError("actor and a bounded reason are required")
 
+        if target_runner is not None and (not isinstance(target_runner, str) or not target_runner.strip() or len(target_runner) > 500):
+            raise ValueError("target_runner must be a non-empty string")
+
         def operation() -> bool:
             now = self._check_clock(now_ms)
-            row = self._conn.execute("SELECT event_id,recipient,fence,status,delivered FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
+            row = self._conn.execute("SELECT event_id,recipient,fence,status,delivered,target_runner FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
             if row is None or row[3] not in ("QUARANTINE", "POISON_QUARANTINE"):
                 return False
+            if target_runner is not None and row[5] is not None and row[5] != target_runner:
+                raise ValueError("target runner conflicts with existing task owner")
             checkpoint = self._checkpoint_retry(task_id, row[2])
             if not checkpoint:
                 terminal, deadline = self._source_expiry(row[0], row[1])
@@ -1483,16 +1487,17 @@ class TaskInbox(_TaskInspection):
                 return False
             changed = (
                 self._conn.execute(
-                    "UPDATE task_inbox SET status='READY',available_ms=?,consecutive_crashes=0,consecutive_unknown=0 "
+                    "UPDATE task_inbox SET status='READY',available_ms=?,consecutive_crashes=0,consecutive_unknown=0,target_runner=COALESCE(target_runner,?) "
                     "WHERE task_id=? AND status IN ('QUARANTINE','POISON_QUARANTINE') "
                     "AND (? OR COALESCE(json_extract(envelope_json,'$.status'),'') <> 'TIMEOUT_FAILED')",
-                    (now, task_id, int(checkpoint)),
+                    (now, target_runner, task_id, int(checkpoint)),
                 ).rowcount
                 == 1
             )
             if changed:
                 self._audit(task_id, now, actor, "redrive", {
-                    "reason": reason, **({"reconciled_unknown_outcome": True} if reconciled_unknown_outcome else {}),
+                    "reason": reason, **({"target_runner": target_runner} if target_runner is not None else {}),
+                    **({"reconciled_unknown_outcome": True} if reconciled_unknown_outcome else {}),
                 })
             return changed
 

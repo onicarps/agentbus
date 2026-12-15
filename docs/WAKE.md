@@ -270,6 +270,15 @@ in an arbitrary `runs_dir`: it quarantines the claim with an unknown outcome.
 The operator must verify `turn.json` and the adapter's effects, preserve the
 checkpoint for replay or reconciliation, and reconcile using
 `task unstick --reconciled-unknown-outcome` and the evidence cleanup above.
+Before unstick, stop the runners and publishers while reconciling. The command inspects
+regular `.agentbus/runner.*.yaml` configs for matching `turn.json` checkpoints
+in each configured `runs_dir` and pins the task to the checkpoint holder. For
+external runner configs, supply `--target-runner` with the checkpoint holder's
+runner ID. If multiple runners hold checkpoints, select the reconciled holder with
+`--target-runner`. This affinity prevents
+a runner using a different `runs_dir` from executing the adapter again. If effects
+were manually aborted instead of preserving the checkpoint for replay, remove the
+stale unowned `turn.json` only after fully reconciling the outcome.
 The runner writes the outcome marker when it handles
 an adapter failure; if it stops first, `quarantine_expired` can leave only the
 execution intent, and generic `task unstick` still refuses the task.
