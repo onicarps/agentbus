@@ -1275,6 +1275,221 @@ def test_unknown_outcome_survives_unreachable_broker_quarantine(tmp_path, monkey
         server.server_close()
         thread.join()
 
+@pytest.mark.parametrize('failure', [
+    TimeoutError('inbox write contention deadline exceeded'),
+    OSError('disk flush failed'),
+    __import__('sqlite3').OperationalError('database is locked'),
+])
+def test_completion_failure_after_checkpoint_retries_and_completes_once(tmp_path, monkeypatch, failure):
+    event_id = setup_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    orig_complete = TaskInbox.complete
+    failed = []
+
+    def fail_complete_once(self, claim, **kwargs):
+        if not failed:
+            failed.append(True)
+            raise failure
+        return orig_complete(self, claim, **kwargs)
+
+    monkeypatch.setattr(TaskInbox, 'complete', fail_complete_once)
+    cfg = config(tmp_path)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'retry_deferred'
+    assert failed == [True]
+    assert started == [event_id]
+    assert list(tmp_path.rglob('turn.json'))
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'READY'
+    _make_task_available(tmp_path)
+    res = run_once(tmp_path, cfg)
+    assert res[0]['status'] == 'processed' and res[0]['ok']
+    assert started == [event_id]
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
+
+
+def _broker_signed_inbox(tmp_path):
+    from agentbus.identity import _active_key, load_trust_state
+
+    ws, key, _ = _workspace(tmp_path)
+    key_id = _active_key(load_trust_state(ws), 'codex')['key_id']
+    default_key = ws / '.agentbus' / 'identity' / 'private' / f'{key_id}.pem'
+    default_key.parent.mkdir(parents=True, exist_ok=True)
+    default_key.write_bytes(key.read_bytes())
+    default_key.chmod(0o600)
+    with EventStore(ws) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                 payload={'from': 'codex', 'to': 'codex', 'summary': 'signed work'},
+                                 skip_rbac=True, signing_key_path=key)
+    with TaskInbox(ws / '.agentbus/task_inbox.db', workspace=ws) as inbox:
+        inbox.enqueue(event.event_id, 'codex', event.to_dict())
+    app = BrokerApplication(ws, inbox_path=ws / '.agentbus/task_inbox.db')
+    sockdir = tmp_path / 'socket'
+    sockdir.mkdir(mode=0o700)
+    server = BrokerServer(sockdir / 's', app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cfg = config(ws, broker_socket=str(server.socket_path))
+    cfg.producer_id = 'codex'
+    cfg.accept_to = ['codex']
+    return ws, event, app, server, thread, cfg
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_broker_completion_unavailable_rechecks_and_defers(tmp_path, monkeypatch):
+    from agentbus.client import BrokerTransportError
+
+    ws, event, app, server, thread, cfg = _broker_signed_inbox(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    orig_complete = BrokerTransport.task_complete
+    failed = []
+
+    def unavailable_once(self, capability):
+        if not failed:
+            failed.append(True)
+            raise BrokerTransportError('broker_unavailable')
+        return orig_complete(self, capability)
+
+    monkeypatch.setattr(BrokerTransport, 'task_complete', unavailable_once)
+    try:
+        # The re-check observes the claim still held, so the completion was
+        # not applied and the durable checkpoint can replay.
+        assert run_once(ws, cfg)[0]['status'] == 'retry_deferred'
+        assert failed == [True]
+        assert started == [event.event_id]
+        assert list(ws.rglob('turn.json'))
+        assert app.inbox.list_tasks()[0]['status'] == 'READY'
+        app.inbox._conn.execute('UPDATE task_inbox SET available_ms=0')
+        app.inbox._conn.commit()
+        res = run_once(ws, cfg)
+        assert res[0]['status'] == 'processed' and res[0]['ok']
+        assert started == [event.event_id]
+        assert app.inbox.list_tasks()[0]['status'] == 'DONE'
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_broker_completion_unverifiable_holds_claim(tmp_path, monkeypatch):
+    from agentbus.client import BrokerTransportError
+
+    ws, event, app, server, thread, cfg = _broker_signed_inbox(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+
+    def unavailable(self, capability):
+        raise BrokerTransportError('broker_unavailable')
+
+    def unavailable_show(self, task_id):
+        raise BrokerTransportError('broker_unavailable')
+
+    monkeypatch.setattr(BrokerTransport, 'task_complete', unavailable)
+    monkeypatch.setattr(BrokerTransport, 'task_show', unavailable_show)
+    try:
+        # The remote completion is ambiguous and cannot be re-checked: the
+        # claim stays held instead of being retried or quarantined.
+        assert run_once(ws, cfg)[0]['status'] == 'retry_pending'
+        assert started == [event.event_id]
+        assert app.inbox.list_tasks()[0]['status'] == 'CLAIMED'
+
+        monkeypatch.undo()
+        monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+        now_ms = int(time.time() * 1000)
+        app.inbox._conn.execute('UPDATE task_inbox SET lease_until_ms=?', (now_ms - 1,))
+        app.inbox._conn.commit()
+        expired = app.inbox.list_expired(now_ms=now_ms)
+        assert app.inbox.requeue_expired(expired[0], now_ms=now_ms, actor='reaper')
+        app.inbox._conn.execute('UPDATE task_inbox SET available_ms=0')
+        app.inbox._conn.commit()
+        res = run_once(ws, cfg)
+        assert res[0]['status'] == 'processed' and res[0]['ok']
+        assert started == [event.event_id]
+        assert app.inbox.list_tasks()[0]['status'] == 'DONE'
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_ack_spillover_defers_for_checkpoint_replay(tmp_path, monkeypatch):
+    import sqlite3
+
+    event_id = setup_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    orig_publish = EventStore.publish
+    main = threading.get_ident()
+    failed = []
+
+    def locked_ack_publish(self, **kwargs):
+        if (threading.get_ident() == main and not failed
+                and (kwargs.get('idempotency_key') or '').startswith('runner-ack:')):
+            failed.append(True)
+            raise sqlite3.OperationalError('database is locked')
+        return orig_publish(self, **kwargs)
+
+    monkeypatch.setattr(EventStore, 'publish', locked_ack_publish)
+    cfg = config(tmp_path)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'retry_deferred'
+    assert failed == [True]
+    assert started == [event_id]
+    assert list(tmp_path.rglob('turn.json'))
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'READY'
+    _make_task_available(tmp_path)
+    res = run_once(tmp_path, cfg)
+    assert res[0]['status'] == 'processed' and res[0]['ok'] and res[0]['ack_event_id'] is not None
+    assert started == [event_id]
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
+
+
+def test_unknown_outcome_marker_quarantines_successor_runner(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    orig_write = loop.write_synced_json
+
+    def fail_checkpoint(path, data):
+        if Path(path).name == 'turn.json':
+            raise OSError('fsync failed')
+        return orig_write(path, data)
+
+    monkeypatch.setattr(loop, 'write_synced_json', fail_checkpoint)
+    monkeypatch.setattr(TaskInbox, 'quarantine_claim', lambda *a, **k: False)
+    cfg = config(tmp_path)
+    with pytest.raises(RuntimeError, match='quarantine fence'):
+        run_once(tmp_path, cfg)
+    assert started == [event_id]
+    markers = list(tmp_path.rglob('outcome-unknown.json'))
+    assert len(markers) == 1 and cfg.runner_id in str(markers[0])
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
+        now_ms = int(time.time() * 1000)
+        inbox._conn.execute('UPDATE task_inbox SET lease_until_ms=?', (now_ms - 1,))
+        inbox._conn.commit()
+        expired = inbox.list_expired(now_ms=now_ms)
+        assert inbox.requeue_expired(expired[0], now_ms=now_ms, actor='reaper')
+        inbox._conn.execute('UPDATE task_inbox SET available_ms=0')
+        inbox._conn.commit()
+        assert inbox.list_tasks()[0]['status'] == 'READY'
+
+    monkeypatch.undo()
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    successor = config(tmp_path)
+    successor.runner_id = 'test-runner-2'
+    res = run_once(tmp_path, successor)
+    assert res[0]['status'] == 'quarantined'
+    assert res[0]['reason'] == 'adapter outcome unknown: checkpoint not durable'
+    assert started == [event_id]
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
+    assert not list(tmp_path.rglob('outcome-unknown.json'))
+
 def test_deliver_resume_intake_binds_unbound_pending_row(tmp_path):
     from agentbus.identity import bootstrap_workspace_identity, enroll_identity
     from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore, build_resume_payload

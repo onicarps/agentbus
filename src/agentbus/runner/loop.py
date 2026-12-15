@@ -1273,7 +1273,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     lost.set()
                     raise _LeaseLostError("inbox lease lost")
 
-            if checkpoint.with_name(_UNKNOWN_OUTCOME).is_file() and not checkpoint.is_file():
+            if not checkpoint.is_file() and _unknown_outcome_markers(checkpoint):
                 raise ValueError(_UNKNOWN_OUTCOME_REASON)
             result = process_envelope(root, cfg, wake, store=store, budget=budget,
                                       done_path=Path(), done=set(), resume_only=checkpoint.is_file(),
@@ -1318,6 +1318,21 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 log.exception("could not record unknown adapter outcome")
         if worker.is_alive() or lost.is_set():
             raise RuntimeError("inbox lease renewal lost or did not stop; claim retained")
+        if (not retry and error is None
+                and result.get("status") in {"processed", "suspended", "skipped", "sla_expired"}
+                and result.get("ok", True)):
+            if result.get("ack_spillover"):
+                # The turn is durably checkpointed; only the companion ACK
+                # spilled. Replay the checkpoint instead of quarantining.
+                retry = True
+            else:
+                completion = _complete_fenced_claim(broker, inbox, claim)
+                if completion == "completed":
+                    _clear_unknown_outcome(checkpoint)
+                    return [result]
+                if completion == "held":
+                    return [{"event_id": details["event_id"], "status": "retry_pending"}]
+                retry = True
         if retry:
             try:
                 released = broker.task_defer_retry(claim) if broker else inbox.defer_retry(claim)
@@ -1330,12 +1345,6 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             if not released:
                 raise _LeaseLostError("inbox retry fence rejected")
             return [{"event_id": details["event_id"], "status": "retry_deferred"}]
-        if error is None and result.get("status") in {"processed", "suspended", "skipped", "sla_expired"} and result.get("ok", True) and not result.get("ack_spillover"):
-            ok = broker.task_complete(claim) if broker else inbox.complete(claim)
-            if not ok:
-                raise RuntimeError("inbox completion fence rejected")
-            _clear_unknown_outcome(checkpoint)
-            return [result]
         reason = (error or f"runner outcome: {result.get('status')}")[:500]
         ok = (broker.task_quarantine(claim, reason=reason) if broker
               else inbox.quarantine_claim(claim, actor=owner, reason=reason))
@@ -1348,10 +1357,73 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             inbox.close()
 
 
+def _unknown_outcome_markers(checkpoint: Path | None) -> list[Path]:
+    # Claims are not runner-affine: any eligible runner ID for the recipient
+    # can reclaim the task, so the fence must be visible across runner dirs.
+    if checkpoint is None:
+        return []
+    runs_dir = checkpoint.parent.parent.parent
+    return sorted(runs_dir.glob(f"*/{checkpoint.parent.name}/{_UNKNOWN_OUTCOME}"))
+
+
 def _clear_unknown_outcome(checkpoint: Path | None) -> None:
-    if checkpoint is not None:
+    for marker in _unknown_outcome_markers(checkpoint):
         with suppress(OSError):
-            checkpoint.with_name(_UNKNOWN_OUTCOME).unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
+
+
+def _complete_fenced_claim(broker, inbox, claim) -> str:
+    """Complete the held claim, classifying transient faults for replay.
+
+    Returns "completed", "retry" (the completion observably was not applied,
+    so deferring replays the durable checkpoint and completes once), or "held"
+    (the remote outcome is unknowable; the claim stays CLAIMED rather than
+    risking a second completion attempt).
+    """
+    from agentbus.client import BrokerTransportError
+    from agentbus.retry import is_transient_sqlite_error
+
+    try:
+        ok = broker.task_complete(claim) if broker else inbox.complete(claim)
+    except PermissionError:
+        raise  # stale fence: never a clean retry
+    except BrokerTransportError as exc:
+        if str(exc) != "broker_unavailable":
+            raise
+        return _recheck_remote_completion(broker, claim)
+    except sqlite3.Error as exc:
+        if broker is not None or not is_transient_sqlite_error(exc):
+            raise
+        return "retry"
+    except OSError:
+        if broker is not None:
+            raise
+        return "retry"  # TimeoutError/OSError roll the local write back
+    if not ok:
+        raise RuntimeError("inbox completion fence rejected")
+    return "completed"
+
+
+def _recheck_remote_completion(broker, claim) -> str:
+    # A failed broker completion may still have been applied remotely. Defer
+    # only when the task is observably still this claim; otherwise hold it.
+    details = claim.get("claim") if isinstance(claim, dict) else None
+    task_id = details.get("task_id") if isinstance(details, dict) else None
+    if type(task_id) is not int:
+        return "held"
+    try:
+        task = broker.task_show(task_id)
+    except Exception:  # noqa: BLE001 -- an unreachable broker means "held"
+        log.exception("inbox completion re-check failed")
+        return "held"
+    if not isinstance(task, dict):
+        return "held"
+    if task.get("status") == "DONE":
+        return "completed"
+    if (task.get("status") == "CLAIMED" and task.get("owner") == details.get("owner")
+            and task.get("fence") == details.get("fence")):
+        return "retry"
+    return "held"
 
 
 def run_loop(workspace: Path, cfg: RunnerConfig, *, once: bool = False) -> int:
