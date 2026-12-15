@@ -14,6 +14,50 @@ from test_broker import _peer, _workspace
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_socket_store_saturation_reserves_lease_capacity(tmp_path):
+    from agentbus.broker.protocol import PROTOCOL_VERSION, recv_frame, send_frame
+    import socket
+
+    workspace, _, _ = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    app.inbox.enqueue(1, 'codex', {'message': 'one'})
+    socket_dir = tmp_path / 'socket'
+    socket_dir.mkdir(mode=0o700)
+    server = BrokerServer(socket_dir / 's', app, max_connections=3)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = BrokerTransport(workspace, server.socket_path)
+    sockets = []
+    try:
+        cap = client.task_claim('codex', 'worker')
+        with app._store_lock:
+            for i in range(2):
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(2)
+                sock.connect(str(server.socket_path))
+                send_frame(sock, {'protocol_version': PROTOCOL_VERSION, 'request_id': str(i),
+                                  'operation': 'get_event', 'body': {'event_id': 1}})
+                sockets.append(sock)
+            deadline = time.monotonic() + 2
+            while server._store_slots._value and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert server._store_slots._value == 0
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as extra:
+                extra.settimeout(2)
+                extra.connect(str(server.socket_path))
+                send_frame(extra, {'protocol_version': PROTOCOL_VERSION, 'request_id': 'extra',
+                                   'operation': 'get_event', 'body': {'event_id': 1}})
+                assert recv_frame(extra)['error']['code'] == 'broker_store_busy'
+            assert client.task_renew(cap, lease_ms=30000)
+    finally:
+        for sock in sockets:
+            sock.close()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_show_oversized_quarantined_task_returns_framed_error(tmp_path):
     from agentbus.broker.protocol import MAX_FRAME_BYTES
 

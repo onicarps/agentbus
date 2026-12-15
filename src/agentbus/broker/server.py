@@ -395,7 +395,15 @@ class _BrokerHandler(socketserver.BaseRequestHandler):
             peer = peer_credentials(self.request)
             frame = recv_frame(self.request)
             request_id, operation, body = validate_request(frame)
-            result = self.server.application.handle(peer, operation, body)
+            if operation.startswith("task_"):
+                result = self.server.application.handle(peer, operation, body)
+            else:
+                if not self.server._store_slots.acquire(blocking=False):
+                    raise BrokerProtocolError("broker_store_busy")
+                try:
+                    result = self.server.application.handle(peer, operation, body)
+                finally:
+                    self.server._store_slots.release()
             response = {
                 "protocol_version": PROTOCOL_VERSION,
                 "request_id": request_id,
@@ -456,6 +464,8 @@ class BrokerServer(socketserver.ThreadingUnixStreamServer):
         self.read_timeout_seconds = float(read_timeout_seconds)
         self.max_connections = int(max_connections)
         self._connection_slots = threading.BoundedSemaphore(self.max_connections)
+        # Keep at least one handler available for task lease traffic.
+        self._store_slots = threading.BoundedSemaphore(max(0, self.max_connections - 1))
 
         # Unix sockets are created from mode 0777. Apply 0117 at bind time so the
         # path is 0660 from its first observable instant, with no bind/chmod gap.
