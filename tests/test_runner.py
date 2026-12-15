@@ -401,3 +401,35 @@ def test_lease_upper_bound(tmp_path, mode):
     path = _write_runner_yaml(tmp_path / "runner.yaml", intake={"mode": "task_inbox", "transport": mode, "lease_ms": 10**12 + 1})
     with pytest.raises(ValueError, match="lease"):
         load_runner_config(path)
+
+
+def test_legacy_candidate_live_read_oserror_keeps_pending_and_ticks(tmp_path, monkeypatch):
+    from agentbus.runner import loop
+
+    with EventStore(tmp_path) as store:
+        events = [store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                payload={'from': 'agy', 'to': 'hermes', 'summary': f'work {i}'},
+                                skip_rbac=True)[0] for i in range(2)]
+    for event in events:
+        _enqueue(tmp_path, event.event_id)
+    cfg = load_runner_config(_write_runner_yaml(tmp_path / 'runner.yaml'))
+    original_collect = loop.collect_pending
+    original_read = EventStore.get_verified_event
+    collected = []
+    def collect(*args):
+        result = original_collect(*args)
+        collected.append(True)
+        return result
+    def read(self, event_id):
+        if collected and event_id == events[0].event_id:
+            raise OSError('temporary source read failure')
+        return original_read(self, event_id)
+    ticks = []
+    monkeypatch.setattr(loop, 'collect_pending', collect)
+    monkeypatch.setattr(EventStore, 'get_verified_event', read)
+    monkeypatch.setattr(loop, 'tick_waits', lambda *args: ticks.append(True) or [])
+    result = run_once(tmp_path, cfg)
+    assert [item['event_id'] for item in result] == [events[1].event_id]
+    assert ticks == [True]
+    done = loop.load_done_ids(loop._done_path(tmp_path, cfg), strict=True)
+    assert events[0].event_id not in done and events[1].event_id in done
