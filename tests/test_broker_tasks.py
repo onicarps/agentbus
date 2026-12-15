@@ -247,3 +247,21 @@ def test_generic_broker_claim_cancels_elapsed_deferred_sla(tmp_path, monkeypatch
         assert app.inbox.list_tasks()[0]['status'] == 'CANCELLED'
     finally:
         app.close()
+
+
+def test_broker_reconciles_deferred_sla_for_another_runner(tmp_path, monkeypatch):
+    from agentbus.task_broker import TaskBroker
+
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        broker = TaskBroker(inbox)
+        session = broker.open_session('codex')
+        first = broker.claim(session, 'codex', 'runner-a:uuid', runner_id='runner-a')
+        assert broker.defer_retry(session, first)
+        audit = inbox._conn.execute("SELECT detail_json FROM task_audit WHERE operation='retry_deferred'").fetchone()[0]
+        import json
+        assert json.loads(audit)['runner_id'] == 'runner-a'
+        inbox._conn.execute('UPDATE task_inbox SET available_ms=0 WHERE task_id=?', (task,))
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (False, 2_440_587.5))
+        retry = broker.claim(session, 'codex', 'runner-b:uuid', runner_id='runner-b')
+        assert retry.claim.task_id == task

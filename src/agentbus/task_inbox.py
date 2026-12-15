@@ -464,9 +464,10 @@ class TaskInbox(_TaskInspection):
             "('task_clock_audit_no_update', 'task_clock_audit_no_delete', "
             "'task_restore_audit_no_update', 'task_restore_audit_no_delete', "
             "'task_restore_completion_audit_no_update', 'task_restore_completion_audit_no_delete', "
-            "'task_redrive_audit_no_update', 'task_redrive_audit_no_delete')"
+            "'task_redrive_audit_no_update', 'task_redrive_audit_no_delete', "
+            "'task_legacy_resume_audit_no_update', 'task_legacy_resume_audit_no_delete')"
         )}
-        if len(triggers) != 8:
+        if len(triggers) != 10:
             self._write(self._protect_audit)
         # Restore cannot add this table during this handle's lifetime: it
         # requires the exclusive counterpart of our shared restore lock.
@@ -786,9 +787,8 @@ class TaskInbox(_TaskInspection):
     def _checkpoint_retry(self, task_id: int, fence: int) -> bool:
         return bool(self._conn.execute(
             "SELECT 1 FROM task_audit WHERE task_id=? AND operation='retry_deferred' "
-            "AND json_extract(detail_json,'$.fence')=? "
             "AND json_extract(detail_json,'$.checkpointed')=1 LIMIT 1",
-            (task_id, fence - 1),
+            (task_id,),
         ).fetchone())
 
     def claim(
@@ -878,9 +878,8 @@ class TaskInbox(_TaskInspection):
                 if deadline_elapsed and not expired and reconcile_sla and runner_id and self._conn.execute(
                     "SELECT 1 FROM task_audit WHERE task_id=? AND operation='retry_deferred' "
                     "AND json_extract(detail_json,'$.fence')=? "
-                    "AND COALESCE(json_extract(detail_json,'$.checkpointed'),0)=0 "
-                    "AND json_extract(detail_json,'$.runner_id')=? LIMIT 1",
-                    (candidate["task_id"], candidate["fence"] - 1, runner_id),
+                    "AND COALESCE(json_extract(detail_json,'$.checkpointed'),0)=0 LIMIT 1",
+                    (candidate["task_id"], candidate["fence"] - 1),
                 ).fetchone():
                     # A runner released this task to retry and rechecks the
                     # SLA itself, committing the source timeout before it
@@ -1050,7 +1049,7 @@ class TaskInbox(_TaskInspection):
                 "UPDATE task_inbox SET status='CANCELLED' "
                 "WHERE event_id=? AND recipient=? AND status='READY' "
                 "AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id "
-                "AND a.operation='retry_deferred' AND json_extract(a.detail_json,'$.fence')=task_inbox.fence-1 "
+                "AND a.operation='retry_deferred' "
                 "AND json_extract(a.detail_json,'$.checkpointed')=1) RETURNING task_id",
                 (event_id, recipient),
             ).fetchone()
@@ -1109,7 +1108,7 @@ class TaskInbox(_TaskInspection):
         return self._write(operation)
 
     def defer_retry(self, claim: Claim, *, now_ms: int | None = None, delay_ms: int = 1000,
-                    checkpoint_runner_id: str | None = None) -> bool:
+                    checkpoint_runner_id: str | None = None, runner_id: str | None = None) -> bool:
         """Release a fenced claim after a known infrastructure interruption."""
         if claim.inbox_path != str(self.path):
             return False
@@ -1128,7 +1127,7 @@ class TaskInbox(_TaskInspection):
             if changed:
                 self._audit(claim.task_id, now, claim.owner, "retry_deferred",
                             {"fence": claim.fence, "available_ms": now + delay_ms,
-                             "runner_id": claim.owner.rsplit(":", 1)[0],
+                             "runner_id": runner_id if runner_id is not None else claim.owner.rsplit(":", 1)[0],
                              **({"checkpointed": True} if checkpoint_runner_id is not None else {})})
             return changed
         return self._write(operation)

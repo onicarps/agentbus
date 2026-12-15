@@ -1118,3 +1118,35 @@ def test_audit_index_created_and_repaired_for_current_schema(tmp_path):
         inbox._conn.execute("DROP INDEX idx_task_audit_task_id")
     with TaskInbox(path, workspace=tmp_path) as inbox:
         assert [row["name"] for row in inbox._conn.execute("PRAGMA index_info(idx_task_audit_task_id)")] == ["task_id"]
+
+
+def test_checkpoint_survives_reclaim_and_source_timeout(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        first = inbox.claim('codex', 'runner:1', now_ms=100, runner_id='runner', lease_ms=10)
+        assert inbox.defer_retry(first, now_ms=101, delay_ms=0, checkpoint_runner_id='runner')
+        retry = inbox.claim('codex', 'runner:2', now_ms=102, runner_id='runner', lease_ms=10)
+        assert inbox.requeue_expired(retry, now_ms=112, actor='operator')
+        inbox.cancel_source_timeout(1, 'codex')
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (True, None))
+        inbox.enqueue(1, 'codex', {})
+        assert inbox.claim('codex', 'runner:3', now_ms=113, runner_id='runner').task_id == task
+
+
+def test_sla_retry_can_move_to_another_runner(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        first = inbox.claim('codex', 'a:1', now_ms=100, runner_id='a')
+        assert inbox.defer_retry(first, now_ms=101, delay_ms=0)
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (False, 2_440_587.5))
+        assert inbox.claim('codex', 'b:1', now_ms=102, runner_id='b', reconcile_sla=True).task_id == task
+
+
+def test_upgrade_reinstalls_missing_legacy_resume_triggers(tmp_path):
+    path = tmp_path / 'inbox.db'
+    with TaskInbox(path) as inbox:
+        inbox._conn.execute('DROP TRIGGER task_legacy_resume_audit_no_update')
+        inbox._conn.execute('DROP TRIGGER task_legacy_resume_audit_no_delete')
+    with TaskInbox(path) as inbox:
+        names = {row[0] for row in inbox._conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        assert {'task_legacy_resume_audit_no_update', 'task_legacy_resume_audit_no_delete'} <= names
