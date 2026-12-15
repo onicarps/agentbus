@@ -1729,3 +1729,33 @@ def test_execution_intent_survives_crash_after_adapter_across_runs_dirs(tmp_path
     assert result[0]['status'] == 'quarantined'
     assert result[0]['reason'] == 'adapter outcome unknown: checkpoint not durable'
     assert effects == ['effect']
+
+
+def test_restore_ack_preserve_live_done_without_claim(tmp_path, monkeypatch):
+    from agentbus import task_backup
+
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    path = tmp_path / cfg.intake.inbox_path
+    with EventStore(tmp_path) as store:
+        backup = task_backup.backup_paired_databases(store.db_path, path, tmp_path / 'backup')
+    assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
+    task_backup.restore_paired_databases(
+        tmp_path, path, backup, actor='operator', reason='recover', preserve_live_done=True,
+    )
+    marker = loop.runner_artifact_dir(
+        tmp_path, {'runs_dir': cfg.runs_dir, '_runner_id': cfg.runner_id},
+        event_id, fallback_runner_id=cfg.runner_id,
+    ) / 'restore-ack.json'
+    assert marker.exists()
+    def no_claim(*args, **kwargs):
+        raise AssertionError('completed task was claimed')
+    monkeypatch.setattr(loop, 'get_adapter', no_claim)
+    assert run_once(tmp_path, cfg) == []
+    assert run_once(tmp_path, cfg) == []
+    assert not marker.exists()
+    with EventStore(tmp_path) as store:
+        rows = store._conn.execute('SELECT count(*) FROM events WHERE causation_id=?', (event_id,)).fetchone()[0]
+        assert rows == 1
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'

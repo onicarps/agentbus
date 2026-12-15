@@ -1066,40 +1066,7 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
             if conflict:
                 raise ValueError(f"legacy runner conflicts with inbox capture for: {', '.join(sorted(conflict))}")
         pending = collect_pending(workspace, cfg, done, store)
-        root = runner_artifact_dir(
-            workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
-            1, fallback_runner_id=cfg.runner_id,
-        ).parent
-        replay_markers = {}
-        for marker in sorted(root.glob("*/restore-ack.json")):
-            try:
-                saved = json.loads(marker.with_name("turn.json").read_text(encoding="utf-8"))
-                wake = WakeEnvelope(**saved["wake"])
-                if marker.parent.name != str(wake.event_id) or saved.get("runner_id") != cfg.runner_id:
-                    raise ValueError("invalid restored runner marker")
-                result = saved.get("result", {})
-                if isinstance(result, dict) and (result.get("suppress_ack") or result.get("status") == "skipped"):
-                    marker.unlink()
-                    sync_directory(marker.parent)
-                    continue
-                keys = (f"runner-ack:{cfg.runner_id}:{wake.event_id}",
-                        suspend_ack_idempotency_key(cfg.runner_id, wake.event_id))
-                exists = store._conn.execute(
-                    "SELECT * FROM events WHERE producer_id=? AND "
-                    "(scoped_idempotency_key IN (?, ?) OR idempotency_key IN (?, ?)) LIMIT 1",
-                    (cfg.producer_id, *keys, *keys),
-                ).fetchone()
-                if exists and store._authoritative_event_from_row(exists) is not None:
-                    marker.unlink()
-                    sync_directory(marker.parent)
-                    continue
-                done.discard(wake.event_id)
-                replay_markers[wake.event_id] = marker
-                if not any(candidate.event_id == wake.event_id and candidate.to in cfg.accept_to
-                           for candidate in pending):
-                    pending.append(wake)
-            except (ValueError, TypeError, KeyError, OSError):
-                log.exception("invalid restored runner checkpoint marker %s", marker)
+        _reconcile_restore_acks(workspace, cfg, store)
         for candidate in pending:
             # Earlier turns can change a later event's status, identity or
             # deadline. Never execute the batch's previously hydrated copy.
@@ -1134,12 +1101,6 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
                     done_path=done_path, done=done, resume_only=resume_only,
                 )
                 results.append(result)
-                if (candidate.event_id in replay_markers
-                        and result.get("status") in {"processed", "suspended"}
-                        and result.get("ack_event_id") is not None):
-                    marker = replay_markers[candidate.event_id]
-                    marker.unlink()
-                    sync_directory(marker.parent)
             except (_LegacyLiveReadError, ValueError, TypeError, KeyError, WaitRegistrationError):
                 log.exception("invalid or unavailable runner candidate event_id=%s", candidate.event_id)
         # Wait plane: resolve timeouts + fulfillments (lost-wakeup safe)
@@ -1149,6 +1110,58 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
     finally:
         store.close()
     return results
+
+
+def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> None:
+    """Republish durable restored outcomes without reopening or executing a task."""
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    root = runner_artifact_dir(workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
+                               1, fallback_runner_id=cfg.runner_id).parent
+    for marker in sorted(root.glob("*/restore-ack.json")):
+        try:
+            saved = json.loads(marker.with_name("turn.json").read_text(encoding="utf-8"))
+            marker_data = json.loads(marker.read_text(encoding="utf-8"))
+            wake = WakeEnvelope(**saved["wake"])
+            result = saved["result"]
+            if (marker_data != {"event_id": wake.event_id}
+                    or marker.parent.name != str(wake.event_id)
+                    or saved.get("runner_id") != cfg.runner_id
+                    or saved.get("workspace_id") != ensure_workspace_id(workspace)
+                    or saved.get("wake_digest") != _wake_digest(wake)
+                    or not isinstance(result, dict)
+                    or not isinstance(result.get("summary"), str)
+                    or result.get("status") not in {"ok", "error", "suspended"}
+                    or type(result.get("suppress_ack", False)) is not bool
+                    or type(saved.get("scan_from_event_id")) is not int):
+                raise ValueError("invalid restored runner checkpoint")
+            observation = store.get_verified_event(wake.event_id, enforce_replay_window=False)
+            if observation[0] is None:
+                raise ValueError("restored source event unavailable")
+            current = rehydrate_wake(workspace, store, wake, allow_ineligible=True, observation=observation)
+            if current is None or _wake_digest(current) != saved["wake_digest"]:
+                raise ValueError("restored source event does not match checkpoint")
+            if not result.get("suppress_ack"):
+                reply_to = current.from_agent or "agy"
+                if reply_to == cfg.producer_id:
+                    reply_to = current.from_agent or "all"
+                    if reply_to in BROADCAST_TO:
+                        reply_to = "agy"
+                suspended = result["status"] == "suspended"
+                pub = publish_companion_ack(
+                    store, workspace=workspace, cfg=cfg, wake=current,
+                    reply_to=reply_to, summary=result["summary"],
+                    idempotency_key=(suspend_ack_idempotency_key(cfg.runner_id, wake.event_id)
+                                     if suspended else None),
+                    spill_context={"kind": "runner_suspend_ack" if suspended else "runner_ack",
+                                   "runner_id": cfg.runner_id, "wake_event_id": wake.event_id},
+                )
+                if not pub.get("ok"):
+                    continue
+            marker.unlink()
+            sync_directory(marker.parent)
+        except (ValueError, TypeError, KeyError, OSError):
+            log.exception("invalid or unavailable restored runner checkpoint marker %s", marker)
 
 
 def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
@@ -1167,6 +1180,7 @@ def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
     broker = BrokerTransport(root, root / socket) if socket else None
     store = broker if broker else EventStore(root)
     try:
+        _reconcile_restore_acks(root, cfg, store)
         results = _process_inbox_claim(root, cfg, path, lease, interval, broker, store)
         results.extend({"status": "wait_tick", **wr} for wr in (broker.tick_waits() if broker else tick_waits(root, store)))
         return results
