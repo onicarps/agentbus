@@ -2854,3 +2854,26 @@ def test_destination_conflict_audit_window_is_bounded_and_wraps(tmp_path):
             "SELECT o.state,d.inbox_path FROM inbox_outbox o JOIN inbox_outbox_destinations d "
             "USING(event_id,recipient) WHERE o.event_id=?", (conflicted,),
         ).fetchone()) == ("PENDING", foreign)
+
+
+def test_conflict_cursor_tracks_each_inbox_independently(tmp_path):
+    first, second = tmp_path / "first.db", tmp_path / "second.db"
+    digest = hashlib.sha256(b"{}").hexdigest()
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        store._conn.executemany(
+            "INSERT INTO inbox_outbox VALUES(?,'codex','{}',?,'DELIVERED')",
+            ((n, digest) for n in range(1, 140)),
+        )
+        store._conn.executemany(
+            "INSERT INTO inbox_outbox_destinations VALUES(?,'codex',?)",
+            ((n, str(first)) for n in range(1, 140)),
+        )
+        store._conn.commit()
+        route_pending(store._conn, first, workspace=tmp_path, limit=1)
+        route_pending(store._conn, first, workspace=tmp_path, limit=1)
+        route_pending(store._conn, second, workspace=tmp_path, limit=1)
+        rows = dict(store._conn.execute(
+            "SELECT inbox_path,event_id FROM inbox_outbox_conflict_cursor_by_inbox"
+        ))
+        assert rows == {str(first): 128, str(second): 64}

@@ -252,8 +252,10 @@ can reclaim the task to finish its bookkeeping. An adapter outcome that could
 not be checkpointed is quarantined as unknown and keeps its execution intent and
 `outcome-unknown.json` evidence. Generic `task unstick` refuses such a task;
 after reconciling its effects, pass `--reconciled-unknown-outcome`. The runner
-keeps holding the task while the evidence remains, so remove the evidence only
-when replaying the turn is intended.
+keeps holding the task while the evidence remains. When replay is intended, remove
+both the `execution-intents/<sha>.json` execution-intent record and every
+`outcome-unknown.json` marker; either order works, but removing only one leaves
+the task quarantined.
 
 File-mode await resumes use the same mailbox before snapshot replacement.
 Their idempotent mailbox commit precedes `intake_delivered` progress, without

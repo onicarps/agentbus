@@ -793,13 +793,13 @@ def _audit_destination_conflicts(
 
     tables = {row[0] for row in connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' "
-        "AND name IN ('inbox_outbox_destinations','inbox_outbox_audit','inbox_outbox_conflict_cursor')"
+        "AND name IN ('inbox_outbox_destinations','inbox_outbox_audit','inbox_outbox_conflict_cursor_by_inbox')"
     )}
     if len(tables) != 3:
         return None
     budget = max(limit, _CONFLICT_SCAN_MIN)
     cursor = connection.execute(
-        "SELECT event_id,recipient FROM inbox_outbox_conflict_cursor WHERE singleton=1"
+        "SELECT event_id,recipient FROM inbox_outbox_conflict_cursor_by_inbox WHERE inbox_path=?", (str(destination),)
     ).fetchone()
     select = (
         "SELECT d.event_id,d.recipient,d.inbox_path,o.envelope_json,"
@@ -1007,9 +1007,8 @@ def _route_pending_locked(
     # saturated recipient ahead of other paused recipients.
     connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_router_cursor "
                        "(singleton INTEGER PRIMARY KEY CHECK(singleton=1), recipient TEXT NOT NULL)")
-    connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_conflict_cursor "
-                       "(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
-                       "event_id INTEGER NOT NULL, recipient TEXT NOT NULL)")
+    connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_conflict_cursor_by_inbox "
+                       "(inbox_path TEXT PRIMARY KEY, event_id INTEGER NOT NULL, recipient TEXT NOT NULL)")
     _routing_indexes(connection)
     _commit(connection)
     # Snapshot rows and artifacts together before touching inbox.db.
@@ -1289,10 +1288,10 @@ def _route_pending_locked(
                                    "ON CONFLICT(singleton) DO UPDATE SET recipient=excluded.recipient",
                                    (last_recipient,))
             if conflict_cursor is not None:
-                connection.execute("INSERT INTO inbox_outbox_conflict_cursor VALUES (1,?,?) "
-                                   "ON CONFLICT(singleton) DO UPDATE SET "
+                connection.execute("INSERT INTO inbox_outbox_conflict_cursor_by_inbox VALUES (?,?,?) "
+                                   "ON CONFLICT(inbox_path) DO UPDATE SET "
                                    "event_id=excluded.event_id,recipient=excluded.recipient",
-                                   conflict_cursor)
+                                   (str(destination), *conflict_cursor))
             _commit(connection)
         except BaseException:
             _rollback(connection)

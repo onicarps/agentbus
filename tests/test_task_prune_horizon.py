@@ -476,8 +476,9 @@ def test_retention_prune_backup_and_restore_preserves_retired_resume(tmp_path, m
         monkeypatch.setattr(task_backup, "_connect", orig_connect)
         assert (tmp_path / ".agentbus/restore_journal.json").exists()
         assert task_backup.recover_interrupted_restore(tmp_path, inbox)
-        with closing(EventStore(tmp_path, auto_prune=False)), TaskInbox(inbox, workspace=tmp_path):
-            pass
+        for db in (tmp_path / ".agentbus/events.db", inbox):
+            with closing(sqlite3.connect(db)) as conn:
+                assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     else:
         assert task_backup.prune_terminal_tasks(tmp_path, inbox, 20) == {"tasks": 1, "outbox": 1}
 

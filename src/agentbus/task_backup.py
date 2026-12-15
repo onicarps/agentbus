@@ -684,6 +684,20 @@ def _checkpoint_live_database(path: Path) -> None:
     _fsync_directory(path.parent)
 
 
+def _checkpoint_prune_database(path: Path) -> None:
+    """Checkpoint and validate a live store without changing its journal mode."""
+    _validate_live_database_paths(path)
+    with closing(_connect(path)) as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+        require_safe_sqlite(journal_mode=mode)
+        if mode == "wal":
+            result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if result[0] != 0:
+                raise ValueError(f"live database checkpoint is busy: {path}")
+        if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise ValueError(f"database integrity check failed: {path}")
+
+
 def _fsync_directory(directory: Path) -> None:
     from agentbus.state_directory import StateDirectory
 
@@ -1777,14 +1791,13 @@ def recover_interrupted_restore(
                 _validate_live_database_paths(live)
             _fsync_directory(state)
             for live in (events, inbox):
-                if any(Path(f"{live}{ext}").exists() for ext in ("-wal", "-journal")):
-                    try:
-                        _checkpoint_live_database(live)
-                    except (ValueError, sqlite3.Error) as exc:
-                        msg = str(exc).lower()
-                        if "busy" in msg or "locked" in msg or "checkpoint" in msg:
-                            raise
-                        _mark_restore_corrupt(state, "invalid prune journal", journal, [str(exc)])
+                try:
+                    _checkpoint_prune_database(live)
+                except (ValueError, sqlite3.Error) as exc:
+                    msg = str(exc).lower()
+                    if "busy" in msg or "locked" in msg or "checkpoint" in msg:
+                        raise
+                    _mark_restore_corrupt(state, "invalid prune journal", journal, [str(exc)])
             try:
                 _finish_prune(state, events, inbox, journal)
             except (ValueError, TypeError) as exc:
