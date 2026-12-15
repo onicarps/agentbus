@@ -566,14 +566,14 @@ def _final_start_gate(
             raise ValueError("inbox retained event unauthorized")
     if lease_check is not None:
         lease_check()
-    if deadline is not None and not cleared and deadline < datetime.now(timezone.utc):
-        sla_result = _sla_expiry_result(store, wake, inbox=inbox)
-        if sla_result is not None:
-            return sla_result
     if lease_lost is not None and lease_lost.is_set():
         raise _LeaseLostError("inbox lease lost before adapter execution")
     if lease_check is not None:
         lease_check()
+    if deadline is not None and not cleared and deadline < datetime.now(timezone.utc):
+        sla_result = _sla_expiry_result(store, wake, inbox=inbox)
+        if sla_result is not None:
+            return sla_result
     if lease_lost is not None and lease_lost.is_set():
         raise _LeaseLostError("inbox lease lost before adapter execution")
     return None
@@ -590,13 +590,18 @@ def _sla_expiry_result(store: Any, wake: WakeEnvelope, *, inbox: bool = False) -
         store.expire_sla_breaches(_defer_notice_errors=True, inbox_event_id=wake.event_id)
     else:
         store.expire_sla_breaches(_defer_notice_errors=True)
-    if hasattr(store, "get_verified_event"):
-        event, verification = (store.get_verified_event(wake.event_id, enforce_replay_window=False)
-                               if inbox else store.get_verified_event(wake.event_id))
-        missing = event is None and verification.reason == "event_not_found"
-    else:
-        event = store.get_event(wake.event_id)
-        missing = event is None
+    try:
+        if hasattr(store, "get_verified_event"):
+            event, verification = (store.get_verified_event(wake.event_id, enforce_replay_window=False)
+                                   if inbox else store.get_verified_event(wake.event_id))
+            missing = event is None and verification.reason == "event_not_found"
+        else:
+            event = store.get_event(wake.event_id)
+            missing = event is None
+    except OSError as exc:
+        if inbox:
+            raise
+        raise _LegacyLiveReadError from exc
     if missing or (event is not None and event.status == "TIMEOUT_FAILED"):
         return {"event_id": wake.event_id, "status": "sla_expired"}
     if event is not None and event.status == "PUBLISHED" and event.sla_cleared:
@@ -1451,6 +1456,9 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             if not has_receipt and not direct_resume:
                 raise ValueError("inbox delivery receipt unavailable")
             from agentbus.identity import configured as identity_configured, verify_envelope
+            if not direct_resume:
+                candidate.identity_verified = False
+                candidate.verification_reason = "legacy_unverified"
             if identity_configured(root) and not direct_resume:
                 protected = protected_trust(root)
                 payload = record.get("payload")

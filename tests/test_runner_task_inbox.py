@@ -394,6 +394,37 @@ def test_final_gate_rechecks_lease_after_sla_io(monkeypatch):
             retained=False, inbox=True, retained_wake_check=None, lease_check=lease_check, lease_lost=None)
 
 
+def test_final_gate_checks_sla_after_last_renewal(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    checks = []
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=30)
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return deadline + timedelta(seconds=1) if len(checks) == 2 else deadline - timedelta(seconds=1)
+    monkeypatch.setattr(loop, 'datetime', Clock)
+    monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: {'status': 'sla_expired'})
+    result = loop._final_start_gate(None, SimpleNamespace(source='resume'), '',
+        deadline=deadline, cleared=False, retained=False, inbox=True,
+        retained_wake_check=None, lease_check=lambda: checks.append(True), lease_lost=None)
+    assert result == {'status': 'sla_expired'}
+
+
+def test_sla_read_error_is_local_only_for_legacy():
+    from types import SimpleNamespace
+    class Store:
+        def expire_sla_breaches(self, **kwargs):
+            pass
+        def get_verified_event(self, *args, **kwargs):
+            raise OSError('unavailable')
+    with pytest.raises(loop._LegacyLiveReadError):
+        loop._sla_expiry_result(Store(), SimpleNamespace(event_id=1))
+    with pytest.raises(OSError):
+        loop._sla_expiry_result(Store(), SimpleNamespace(event_id=1), inbox=True)
+
+
 @pytest.mark.parametrize('tampered', [False, True])
 def test_pruned_direct_resume_requires_matching_wait(tmp_path, tampered):
     from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore, build_resume_payload
