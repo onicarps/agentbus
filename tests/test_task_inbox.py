@@ -1150,3 +1150,17 @@ def test_upgrade_reinstalls_missing_legacy_resume_triggers(tmp_path):
     with TaskInbox(path) as inbox:
         names = {row[0] for row in inbox._conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         assert {'task_legacy_resume_audit_no_update', 'task_legacy_resume_audit_no_delete'} <= names
+
+
+@pytest.mark.parametrize("payload", [None, ["resume"], "resume", 7])
+def test_non_object_payload_does_not_block_claims(tmp_path, payload):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        gated = inbox.enqueue(1, "codex", {"payload": {"resume": {"wait_id": "missing"}}})
+        odd = inbox.enqueue(2, "codex", {"payload": payload})
+        ordinary = inbox.enqueue(3, "codex", {"payload": {"task": "example"}})
+        first = inbox.claim("codex", "worker", runner_id="codex")
+        assert first is not None and first.task_id == odd
+        second = inbox.claim("codex", "worker", runner_id="codex")
+        assert second is not None and second.task_id == ordinary
+        assert inbox.claim("codex", "worker", runner_id="codex") is None
+        assert inbox.task_details(gated)["status"] == "READY"

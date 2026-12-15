@@ -849,7 +849,8 @@ class TaskInbox(_TaskInspection):
                 checkpointed_retry = (runner_id is not None and candidate["target_runner"] == runner_id
                                       and self._checkpoint_retry(candidate["task_id"], candidate["fence"]))
                 envelope = json.loads(candidate["envelope_json"])
-                resume = envelope.get("payload", {}).get("resume")
+                payload = envelope.get("payload")
+                resume = payload.get("resume") if isinstance(payload, dict) else None
                 if candidate["target_runner"] is None and isinstance(resume, dict):
                     from agentbus.runner.wait_store import WaitStore
 
