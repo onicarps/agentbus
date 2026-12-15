@@ -1570,3 +1570,37 @@ def test_delivery_reread_withholds_quarantine_preserves_requeue(tmp_path, monkey
         monkeypatch.setattr(inbox, '_write', write_then_change)
         delivered = inbox._deliver_claim(claim, now_ms=101)
         assert (delivered is not None) == (status == 'READY')
+
+
+def test_legacy_resume_rereads_cleared_source_after_wait(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_store import WaitStore
+    import agentbus.task_inbox as inbox_module
+
+    current = [time.time()]
+    deadline = (current[0] + 1) / 86400 + 2440587.5
+    monkeypatch.setattr(WaitStore, 'load', lambda *_: SimpleNamespace(producer_id='codex', runner_id='runner', intake_hint=None))
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        inbox.enqueue(1, 'codex', {'payload': {'resume': {'wait_id': 'w'}}})
+        monkeypatch.setattr(inbox, '_check_clock', lambda now: now)
+        monkeypatch.setattr(inbox_module.time, 'time', lambda: current[0])
+        calls = []
+        def expiry(*_):
+            calls.append(1)
+            if len(calls) == 2:
+                current[0] += 2
+            return (False, None if len(calls) == 3 else deadline)
+        monkeypatch.setattr(inbox, '_source_expiry', expiry)
+        assert inbox.claim('codex', 'worker', runner_id='runner', _deliver=False) is not None
+        assert len(calls) == 3
+
+
+def test_legacy_delivered_quarantine_requires_reconciliation(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, lease_ms=10)
+        assert inbox.quarantine_expired(claim, now_ms=111, actor='op', reason='expired')
+        inbox._conn.execute("DROP TRIGGER IF EXISTS task_audit_no_update")
+        inbox._conn.execute("UPDATE task_audit SET detail_json='{}' WHERE task_id=? AND operation='quarantine'", (task,))
+        assert not inbox.redrive_quarantined(task, now_ms=112, actor='op', reason='retry')
+        assert inbox.redrive_quarantined(task, now_ms=112, actor='op', reason='reviewed', reconciled_unknown_outcome=True)

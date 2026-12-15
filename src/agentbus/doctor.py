@@ -9,6 +9,7 @@ import os
 import platform
 import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -660,6 +661,8 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
         from agentbus.runner.config import load_runner_config
 
         for config_path in (workspace / ".agentbus").glob("runner.*.yaml"):
+            if not stat.S_ISREG(config_path.lstat().st_mode):
+                raise ValueError(f"invalid runner configuration path: {config_path}")
             raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or not isinstance(raw.get("intake"), dict) or str(raw["intake"].get("mode", "")).strip() != "task_inbox":
                 continue

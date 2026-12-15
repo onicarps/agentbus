@@ -502,3 +502,21 @@ def test_discovery_unsupported_env_and_python_console_script():
 
     assert not _command_matches(['env', '--chdir=/tmp', 'agentbus', 'run'], ['agentbus', 'run'])
     assert _command_matches(['python', '/venv/bin/my-service', '--once'], ['my-service', '--once'])
+
+
+@pytest.mark.parametrize('recipient,overlap', [('Codex', False), ('codex', True)])
+def test_legacy_python_recipient_matching_is_exact(tmp_path, recipient, overlap):
+    ab = tmp_path / '.agentbus'
+    ab.mkdir()
+    for name, mode in [('new', 'task_inbox'), ('old', 'wake_file')]:
+        (ab / f'{name}.yaml').write_text(yaml.safe_dump({
+            'runner_id': name, 'producer_id': 'codex', 'accept_to': [recipient],
+            'intake': {'mode': mode},
+        }))
+    _write_swarm(tmp_path, {'new': 'agentbus run --config .agentbus/new.yaml',
+                            'old': 'agentbus run --config .agentbus/old.yaml'})
+    if overlap:
+        with pytest.raises(ValueError, match='overlap'):
+            load_swarm_config(tmp_path)
+    else:
+        load_swarm_config(tmp_path)

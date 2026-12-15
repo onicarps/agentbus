@@ -994,6 +994,8 @@ class TaskInbox(_TaskInspection):
                             and not isinstance(envelope[key], bool) and envelope[key] <= now
                             for key in ("sla_deadline_ms", "expires_at_ms")
                         )
+                        if not source_expired and source_deadline is not None and source_deadline <= now / 86_400_000 + 2_440_587.5:
+                            source_expired, source_deadline = self._source_expiry(candidate["event_id"], recipient)
                         deadline_elapsed = source_deadline is not None and source_deadline <= now / 86_400_000 + 2_440_587.5
                         if deadline_elapsed and reconcile_sla and runner_id and candidate["pending_sla_reconcile"]:
                             deadline_elapsed = False
@@ -1471,7 +1473,7 @@ class TaskInbox(_TaskInspection):
                 "WHERE task_id=? AND operation='quarantine' ORDER BY audit_id DESC LIMIT 1",
                 (task_id,),
             ).fetchone()
-            if not reconciled_unknown_outcome and ((last_quarantine is not None and last_quarantine[0] == "unknown") or (row[3] == "POISON_QUARANTINE" and row[4] and (last_quarantine is None or last_quarantine[0] not in ("safe", "reconciled")))):
+            if not reconciled_unknown_outcome and ((last_quarantine is not None and last_quarantine[0] == "unknown") or (row[3] in ("QUARANTINE", "POISON_QUARANTINE") and row[4] and (last_quarantine is None or last_quarantine[0] not in ("safe", "reconciled")))):
                 return False
             changed = (
                 self._conn.execute(

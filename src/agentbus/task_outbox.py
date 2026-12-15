@@ -892,7 +892,7 @@ def _audit_destination_conflicts(
     wait_store = WaitStore(workspace)
     conflicts: list[tuple[int, str]] = []
     for event_id, recipient, bound, envelope_json, audited in scanned:
-        if envelope_json is None or audited or bound == str(destination):
+        if envelope_json is None or bound == str(destination):
             continue
         try:
             resume = _payload_resume(json.loads(envelope_json))
@@ -913,7 +913,10 @@ def _audit_destination_conflicts(
             # Missing or invalid waits are resolved by the bound inbox's router.
             if wait is None or (required is not None and str(required) == bound):
                 continue
-        conflicts.append((event_id, recipient))
+            if required == destination and _release_unrouted_binding(connection, event_id, recipient, Path(bound)):
+                continue
+        if not audited:
+            conflicts.append((event_id, recipient))
     if conflicts:
         _record_destination_conflicts(connection, conflicts)
     if len(scanned) < budget:
@@ -1299,7 +1302,17 @@ def _route_pending_locked(
                     try:
                         _bind_delivery_destination(connection, event_id, recipient, configured_dest)
                     except DeliveryDestinationConflict:
-                        _record_destination_conflict(connection, event_id, recipient)
+                        bound = connection.execute(
+                            "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                            (event_id, recipient),
+                        ).fetchone()
+                        try:
+                            if bound and _release_unrouted_binding(connection, event_id, recipient, Path(bound[0])):
+                                _bind_delivery_destination(connection, event_id, recipient, configured_dest)
+                            else:
+                                _record_destination_conflict(connection, event_id, recipient)
+                        except DeliveryDestinationConflict:
+                            _record_destination_conflict(connection, event_id, recipient)
                     continue
                 target_runner = wait.runner_id or recipient
             try:

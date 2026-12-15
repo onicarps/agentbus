@@ -123,6 +123,7 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
 
     inbox: set[str] = set()
     legacy: set[str] = set()
+    go_recipients: set[str] = set()
     wildcard = False
     for service in config.services.values():
         if not service.enabled:
@@ -182,8 +183,8 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
                 if not recipients:
                     wildcard = True
                 else:
-                    legacy.update(value.strip().lower() for value in recipients if isinstance(value, str) and value.strip().lower() not in {"", "*", "all"})
-    if not legacy and not wildcard:
+                    go_recipients.update(value.strip().lower() for value in recipients if isinstance(value, str) and value.strip().lower() not in {"", "*", "all"})
+    if not legacy and not go_recipients and not wildcard:
         return
     db = workspace / ".agentbus" / "events.db"
     if db.exists():
@@ -192,8 +193,7 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
                 inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_capture_routes"))
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'").fetchone():
                 inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_outbox"))
-    normalized_legacy = {recipient.strip().lower() for recipient in legacy}
-    conflict = {recipient for recipient in inbox if wildcard or recipient.strip().lower() in normalized_legacy}
+    conflict = {recipient for recipient in inbox if wildcard or recipient in legacy or recipient.strip().lower() in go_recipients}
     if conflict:
         raise ValueError("inbox and legacy services overlap for recipient(s): " + ", ".join(sorted(conflict)))
 

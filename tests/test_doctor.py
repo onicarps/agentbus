@@ -465,3 +465,13 @@ def test_inbox_readiness_detects_trigger_without_capture_tables(tmp_path: Path) 
     result = check_task_inbox(workspace)
     assert result.status == 'FAIL'
     assert 'incomplete' in result.message
+
+
+def test_task_inbox_rejects_fifo_runner_config(tmp_path):
+    import os
+    directory = tmp_path / '.agentbus'
+    directory.mkdir()
+    os.mkfifo(directory / 'runner.stale.yaml')
+    result = check_task_inbox(tmp_path)
+    assert result.status == 'FAIL'
+    assert 'invalid runner configuration path' in result.message

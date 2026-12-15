@@ -2701,6 +2701,8 @@ def test_resume_bound_away_from_its_wait_inbox_is_audited_once(tmp_path, limit):
         resume, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
                                   payload=_resume_payload("w_bound_away"), skip_rbac=True, skip_intercept=True)
         direct = publish(store, "after bound resume")
+        with TaskInbox(stale, workspace=tmp_path) as inbox:
+            inbox.enqueue(resume.event_id, "codex", {})
         store._conn.execute("INSERT INTO inbox_outbox_destinations VALUES(?,?,?)",
                             (resume.event_id, "codex", str(stale)))
         store._conn.commit()
@@ -3042,3 +3044,18 @@ def test_resume_inbox_rejects_nested_workspace_and_accepts_new_local_path(tmp_pa
     local.intake_hint["inbox_path"] = "nested/.agentbus/inbox.db"
     with pytest.raises(ValueError):
         _resume_wait_inbox(local, tmp_path)
+
+
+@pytest.mark.parametrize("start_at_bound", [False, True])
+def test_resume_stale_receipt_free_binding_recovers_when_only_destination_runs(tmp_path, start_at_bound):
+    a, b = tmp_path / "a.db", tmp_path / "b.db"
+    _save_inbox_wait(tmp_path, "recover", b)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                                 payload=_resume_payload("recover"), skip_rbac=True, skip_intercept=True)
+        store._conn.execute("INSERT INTO inbox_outbox_destinations VALUES(?,?,?)", (event.event_id, "codex", str(a)))
+        store._conn.commit()
+        route_pending(store._conn, a if start_at_bound else b, workspace=tmp_path)
+        assert route_pending(store._conn, b, workspace=tmp_path) == 1
+        assert _bindings(store, event.event_id) == [str(b)]
