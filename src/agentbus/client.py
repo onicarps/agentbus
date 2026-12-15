@@ -191,6 +191,9 @@ class BrokerTransport:
     def task_record_checkpoint(self, capability: dict, *, runner_id: str) -> bool:
         return self.request("task_record_checkpoint", {**capability, "checkpoint_runner_id": runner_id})
 
+    def task_record_prestart_safe(self, capability: dict) -> bool:
+        return self.request("task_record_prestart_safe", capability)
+
     def task_complete(self, capability: dict) -> bool:
         return self.request("task_complete", capability)
 

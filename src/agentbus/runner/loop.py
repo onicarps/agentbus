@@ -1649,6 +1649,31 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             ).hexdigest()
             intent = root / ".agentbus" / "execution-intents" / f"{intent_key}.json"
             if not checkpoint.is_file() and intent.exists():
+                try:
+                    prior_intent = json.loads(intent.read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError, RecursionError):
+                    prior_intent = None
+                if isinstance(prior_intent, dict):
+                    pair = {"owner": prior_intent.get("owner"), "fence": prior_intent.get("fence")}
+                    if (pair in (details.get("prestart_safe") or ())
+                            and prior_intent.get("event_id") == details["event_id"]
+                            and prior_intent.get("recipient") == cfg.producer_id):
+                        cleanup_failed = False
+                        try:
+                            _clear_execution_intent(intent, expected=prior_intent)
+                        except OSError:
+                            log.exception("could not clear attested execution intent")
+                            cleanup_failed = True
+                        if cleanup_failed or intent.exists():
+                            try:
+                                recorded = (broker.task_record_prestart_safe(claim) if broker
+                                            else inbox.record_prestart_safe(claim))
+                            except (OSError, sqlite3.Error, BrokerTransportError) as exc:
+                                raise _LeaseLostError("inbox prestart attestation unavailable") from exc
+                            if not recorded:
+                                raise _LeaseLostError("inbox prestart fence rejected")
+                            return [{"event_id": details["event_id"], "status": "retry_pending"}]
+            if not checkpoint.is_file() and intent.exists():
                 # A predecessor may have checkpointed just before its ownership
                 # fence was lost. Preserve the durable outcome across runners.
                 try:
@@ -1758,14 +1783,19 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 # A failed intent write (e.g. its directory sync) can leave the
                 # file behind although the adapter never started; the next
                 # claim would mistake this safe retry for an unknown outcome.
+                cleanup_failed = False
                 try:
                     _clear_execution_intent(intent, expected={
                         "event_id": details["event_id"], "recipient": cfg.producer_id, **intent_owner,
                     })
                 except OSError:
                     log.exception("could not clear unused execution intent event_id=%s", details["event_id"])
-                    return [{"event_id": details["event_id"], "status": "retry_pending"}]
-                if intent.exists():
+                    cleanup_failed = True
+                if cleanup_failed or intent.exists():
+                    recorded = (broker.task_record_prestart_safe(claim) if broker
+                                else inbox.record_prestart_safe(claim))
+                    if not recorded:
+                        raise _LeaseLostError("inbox prestart fence rejected")
                     return [{"event_id": details["event_id"], "status": "retry_pending"}]
             try:
                 checkpointed = bool(checkpoint is not None and (phase.get("checkpointed") or checkpoint.is_file()))

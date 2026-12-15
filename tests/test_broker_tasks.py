@@ -193,7 +193,7 @@ def test_runner_store_operations_over_socket(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 @pytest.mark.parametrize('operation', ['task_complete', 'task_renew', 'task_quarantine', 'task_defer_retry',
-                                       'task_record_checkpoint'])
+                                       'task_record_checkpoint', 'task_record_prestart_safe'])
 def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
@@ -217,7 +217,7 @@ def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
         assert app.inbox._conn.execute(
             "SELECT count(*) FROM task_audit WHERE operation='checkpoint_owner'"
         ).fetchone()[0] == audit_before
-        if operation == 'task_record_checkpoint':
+        if operation in {'task_record_checkpoint', 'task_record_prestart_safe'}:
             monkeypatch.undo()
             assert app.handle(peer, operation, {**cap, **extra}) is True
     finally:

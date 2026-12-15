@@ -25,7 +25,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Self, TypeVar
+from typing import Any, Self, TypeVar
 
 _T = TypeVar("_T")
 
@@ -116,6 +116,10 @@ class Claim:
     attempts: int
     inbox_path: str | None = None
     checkpoint_expected: bool = False
+    prestart_safe: tuple[dict[str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "prestart_safe", tuple(self.prestart_safe))
 
 
 _TASK_COLUMNS = frozenset({
@@ -1025,8 +1029,14 @@ class TaskInbox(_TaskInspection):
                 self._audit(
                     row["task_id"], now, owner, "claim", {"fence": row["fence"]}
                 )
+            safe = []
+            if row is not None:
+                for audit in self._conn.execute("SELECT actor,detail_json FROM task_audit WHERE task_id=? AND operation='prestart_safe' ORDER BY audit_id", (row["task_id"],)):
+                    pair = {"owner": audit[0], "fence": json.loads(audit[1])["fence"]}
+                    if pair not in safe:
+                        safe.append(pair)
             return Claim(**dict(row), inbox_path=str(self.path),
-                         checkpoint_expected=checkpointed_retry) if row is not None else None
+                         checkpoint_expected=checkpointed_retry, prestart_safe=tuple(safe)) if row is not None else None
 
         while True:
             claim = self._write(operation)
@@ -1315,6 +1325,31 @@ class TaskInbox(_TaskInspection):
             return changed
         return self._write(operation)
 
+    def _prestart_safe(self, claim: Claim) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM task_audit WHERE task_id=? AND operation='prestart_safe' "
+            "AND actor=? AND json_extract(detail_json,'$.fence')=? LIMIT 1",
+            (claim.task_id, claim.owner, claim.fence),
+        ).fetchone() is not None
+
+    def record_prestart_safe(self, claim: Claim, *, now_ms: int | None = None) -> bool:
+        if claim.inbox_path != str(self.path):
+            return False
+        def operation() -> bool:
+            now = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
+            row = self._conn.execute(
+                "SELECT 1 FROM task_inbox WHERE task_id=? AND status='CLAIMED' "
+                "AND owner=? AND fence=? AND event_id=? AND recipient=?",
+                (claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient),
+            ).fetchone()
+            if not row:
+                return False
+            if not self._prestart_safe(claim):
+                self._audit(claim.task_id, now, claim.owner, "prestart_safe",
+                            {"owner": claim.owner, "fence": claim.fence})
+            return True
+        return self._write(operation)
+
     def complete(self, claim: Claim, *, now_ms: int | None = None) -> bool:
         """Accept late completion until this fenced generation is revoked."""
         if claim.inbox_path != str(self.path):
@@ -1354,13 +1389,14 @@ class TaskInbox(_TaskInspection):
             now = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
             row = self._conn.execute("SELECT delivered,target_runner FROM task_inbox WHERE task_id=?", (claim.task_id,)).fetchone()
             checkpoint = bool(row and row[1] is not None and self._checkpoint_retry(claim.task_id, claim.fence))
-            if safe_reclaim and row and row[0] and not checkpoint:
+            safe = bool(row and self._prestart_safe(claim))
+            if safe_reclaim and row and row[0] and not checkpoint and not safe:
                 return False
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status=CASE WHEN delivered=1 AND ?=0 AND consecutive_crashes+1>=2 THEN 'POISON_QUARANTINE' ELSE 'READY' END, consecutive_crashes=consecutive_crashes+delivered*(1-?), consecutive_unknown=consecutive_unknown+delivered*(1-?), owner=NULL, lease_until_ms=NULL, pending_sla_reconcile=CASE WHEN delivered=1 THEN 0 ELSE pending_sla_reconcile END, available_ms=? "
                     "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND event_id=? AND recipient=? AND lease_until_ms<=?",
-                    (int(checkpoint), int(checkpoint), int(checkpoint), now, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, now),
+                    (int(checkpoint or safe), int(checkpoint or safe), int(checkpoint or safe), now, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, now),
                 ).rowcount
                 == 1
             )
@@ -1371,9 +1407,9 @@ class TaskInbox(_TaskInspection):
                     now,
                     actor,
                     "requeue_expired" if row[0] else "claim_undelivered",
-                    {"fence": claim.fence, "outcome": "unknown" if row[0] else "undelivered"},
+                    {"fence": claim.fence, "outcome": "prestart_safe" if safe else "unknown" if row[0] else "undelivered"},
                 )
-                if quarantined and row[0] and not checkpoint:
+                if quarantined and row[0] and not checkpoint and not safe:
                     self._audit(claim.task_id, now, actor, "quarantine", {"adapter_outcome": "unknown", "fence": claim.fence})
             return changed
 

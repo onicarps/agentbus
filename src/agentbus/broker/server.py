@@ -357,6 +357,7 @@ class BrokerApplication:
             if result is None:
                 return None
             payload = asdict(result)
+            payload["claim"]["prestart_safe"] = list(payload["claim"]["prestart_safe"])
             try:
                 encode_frame({
                     "protocol_version": PROTOCOL_VERSION,
@@ -388,7 +389,7 @@ class BrokerApplication:
                     raise BrokerProtocolError("task_claim_frame_too_large") from exc
                 raise
             return payload
-        if operation in {"task_renew", "task_complete", "task_quarantine", "task_defer_retry", "task_record_checkpoint"}:
+        if operation in {"task_renew", "task_complete", "task_quarantine", "task_defer_retry", "task_record_checkpoint", "task_record_prestart_safe"}:
             required = {"claim", "claim_token"}
             if operation == "task_renew":
                 required.add("lease_ms")
@@ -410,6 +411,8 @@ class BrokerApplication:
                 session = self._task_sessions.get(principal, "")
                 if operation == "task_renew":
                     return broker.renew(session, capability, lease_ms=body["lease_ms"])
+                if operation == "task_record_prestart_safe":
+                    return broker.record_prestart_safe(session, capability)
                 if operation == "task_record_checkpoint":
                     return broker.record_checkpoint_owner(session, capability, runner_id=body["checkpoint_runner_id"])
                 if operation == "task_defer_retry":

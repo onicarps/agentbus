@@ -2551,6 +2551,73 @@ def test_failed_unused_intent_cleanup_keeps_claim(tmp_path, monkeypatch):
         assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
 
 
+
+
+@pytest.mark.parametrize('via_broker', [False, True])
+def test_prestart_intent_recovery_across_expiry(tmp_path, monkeypatch, broker_start, via_broker):
+    import agentbus.wake_mailbox as mailbox
+
+    app = server = thread = None
+    if via_broker:
+        ws, event, app, server, thread, cfg = _broker_signed_inbox(tmp_path, broker_start)
+        event_id = event.event_id
+    else:
+        ws = tmp_path
+        event_id = setup_task(ws)
+        cfg = config(ws)
+    original_sync = mailbox.sync_directory
+    original_clear = loop._clear_execution_intent
+    started = []
+    def sync(path):
+        if Path(path).name == 'execution-intents':
+            raise OSError('intent sync unavailable')
+        return original_sync(path)
+    def clear(*args, **kwargs):
+        raise OSError('cleanup unavailable')
+    monkeypatch.setattr(mailbox, 'sync_directory', sync)
+    monkeypatch.setattr(loop, '_clear_execution_intent', clear)
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **kw: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    try:
+        for _ in range(2):
+            assert run_once(ws, cfg)[0]['status'] == 'retry_pending'
+            with TaskInbox(ws / cfg.intake.inbox_path, workspace=ws) as inbox:
+                now = int(time.time() * 1000)
+                inbox._conn.execute('UPDATE task_inbox SET lease_until_ms=?', (now - 1,))
+                claim = inbox.list_expired(now_ms=now)[0]
+                assert inbox.requeue_expired(claim, now_ms=now, actor='router', safe_reclaim=True)
+        monkeypatch.setattr(mailbox, 'sync_directory', original_sync)
+        monkeypatch.setattr(loop, '_clear_execution_intent', original_clear)
+        assert run_once(ws, cfg)[0]['status'] == 'processed'
+        assert started == [event_id]
+        assert not _intent_files(ws)
+    finally:
+        if server:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            app.close()
+
+
+def test_prestart_safe_survives_multiple_expiries(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        safe = []
+        for now, owner in ((100, 'one'), (112, 'two')):
+            claim = inbox.claim('codex', owner, now_ms=now, lease_ms=10)
+            assert list(claim.prestart_safe) == safe
+            assert inbox.record_prestart_safe(claim, now_ms=now + 1)
+            assert inbox.record_prestart_safe(claim, now_ms=now + 1)
+            safe.append({'owner': owner, 'fence': claim.fence})
+            assert inbox.requeue_expired(claim, now_ms=now + 11, actor='router', safe_reclaim=True)
+        third = inbox.claim('codex', 'three', now_ms=124, lease_ms=10)
+        assert list(third.prestart_safe) == safe
+        assert not inbox.record_prestart_safe(claim, now_ms=125)
+        assert not inbox.requeue_expired(third, now_ms=135, actor='router', safe_reclaim=True)
+        assert inbox.task_details(task)['status'] == 'CLAIMED'
+        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='prestart_safe'").fetchone()[0] == 2
+
+
 def test_intent_sync_failure_with_lease_loss_cleans_reservation(tmp_path, monkeypatch):
     import agentbus.wake_mailbox as mailbox
 

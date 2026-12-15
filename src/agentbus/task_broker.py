@@ -147,6 +147,9 @@ class TaskBroker:
             raise PermissionError("checkpoint runner does not match claim")
         return self._inbox.record_checkpoint_owner(claim, runner_id=runner_id)
 
+    def record_prestart_safe(self, session: str, capability: BrokerClaim) -> bool:
+        return self._inbox.record_prestart_safe(self._authorize(session, capability))
+
     def complete(self, session: str, capability: BrokerClaim) -> bool:
         claim = self._authorize(session, capability)
         result = self._inbox.complete(claim)
