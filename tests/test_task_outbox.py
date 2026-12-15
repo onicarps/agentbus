@@ -2945,3 +2945,45 @@ def test_targeted_route_leaves_other_pending_events_unbound(tmp_path):
         ).fetchone() is None
     with TaskInbox(path, workspace=tmp_path) as inbox:
         assert [task["event_id"] for task in inbox.list_tasks()] == [target.event_id]
+
+
+def test_destination_pending_pages_skip_foreign_backlog_with_paused_timeout(tmp_path):
+    from agentbus.task_outbox import _pending_page
+
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        conn = store._conn
+        envelope = json.dumps({"topic": "test/queue", "payload": {}})
+        foreign, target = str(tmp_path / "a.db"), str(tmp_path / "b.db")
+        conn.execute("BEGIN")
+        conn.executemany(
+            "INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,'codex',?)",
+            ((i, envelope) for i in range(1, 2004)),
+        )
+        conn.executemany(
+            "INSERT INTO inbox_outbox_destinations VALUES(?,'codex',?)",
+            ((i, foreign) for i in range(1, 2001)),
+        )
+        conn.executemany(
+            "INSERT INTO inbox_outbox_timeout_pending VALUES('codex',?)",
+            ((i,) for i in range(1, 2002)),
+        )
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(2001,'codex',?)", (target,))
+        conn.execute("INSERT INTO inbox_outbox_backpressure VALUES(1,'codex','BACKPRESSURE_PAUSED')")
+        conn.commit()
+        steps = [0]
+        def progress():
+            steps[0] += 100
+            return int(steps[0] > 20000)
+        conn.set_progress_handler(progress, 100)
+        try:
+            page = _pending_page(conn, '', 2, target)
+        finally:
+            conn.set_progress_handler(None, 0)
+        assert [row[0] for row in page] == [2001, 2002]
+        assert page[0][4:] == (1, True)
+        assert steps[0] < 20000
+        conn.execute("DELETE FROM inbox_outbox_timeout_pending WHERE event_id=2001")
+        assert conn.execute("SELECT is_timeout FROM inbox_outbox_bound_pending WHERE event_id=2001").fetchone()[0] == 0
+        conn.execute("DELETE FROM inbox_outbox_destinations WHERE event_id=2001")
+        assert conn.execute("SELECT is_timeout FROM inbox_outbox_unbound_pending WHERE event_id=2001").fetchone()[0] == 0

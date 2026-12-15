@@ -67,6 +67,7 @@ def _routing_indexes(connection: sqlite3.Connection) -> None:
                            "ON inbox_outbox_audit(event_id,recipient,operation)")
     _ensure_terminal_capture(connection)
     _ensure_delivered_timeouts(connection)
+    _ensure_pending_destinations(connection)
 
 
 def _triggers_current(connection: sqlite3.Connection, names: tuple[str, ...]) -> bool:
@@ -85,6 +86,9 @@ def _drop_triggers(connection: sqlite3.Connection, names: tuple[str, ...]) -> No
 _TERMINAL_TRIGGERS = ("inbox_capture_timeout_new", "inbox_capture_timeout_old")
 _PENDING_TRIGGERS = ("inbox_timeout_pending_capture", "inbox_timeout_pending_insert",
                      "inbox_timeout_pending_update", "inbox_timeout_pending_delete")
+_DESTINATION_TRIGGERS = tuple("inbox_destination_pending_" + n for n in (
+    "out_insert", "out_update", "out_delete", "dest_insert", "dest_update", "dest_delete",
+    "timeout_insert", "timeout_delete"))
 _DELIVERED_TRIGGERS = ("inbox_timeout_delivered_capture", "inbox_timeout_delivered_ack")
 
 
@@ -239,6 +243,55 @@ def _ensure_pending_timeouts(connection: sqlite3.Connection) -> None:
         raise
 
 
+def _ensure_pending_destinations(connection: sqlite3.Connection) -> None:
+    """Maintain recipient queues partitioned by binding and priority."""
+    if _triggers_current(connection, _DESTINATION_TRIGGERS):
+        return
+    connection.execute("SAVEPOINT pending_destinations")
+    try:
+        _drop_triggers(connection, _DESTINATION_TRIGGERS)
+        for table, key in (("bound", "inbox_path TEXT NOT NULL, recipient TEXT NOT NULL, event_id INTEGER NOT NULL, PRIMARY KEY(inbox_path,recipient,event_id)"),
+                           ("unbound", "recipient TEXT NOT NULL, event_id INTEGER NOT NULL, PRIMARY KEY(recipient,event_id)")):
+            name = "inbox_outbox_" + table + "_pending"
+            connection.execute(f"CREATE TABLE IF NOT EXISTS {name} ({key.replace(', PRIMARY KEY', ', is_control INTEGER NOT NULL DEFAULT 0, is_timeout INTEGER NOT NULL DEFAULT 0, PRIMARY KEY')})")
+            keys = "inbox_path,recipient,event_id" if table == "bound" else "recipient,event_id"
+            for flag in ("is_control", "is_timeout"):
+                connection.execute(f"CREATE INDEX IF NOT EXISTS {name}_{flag} ON {name}({keys}) WHERE {flag}=1")
+            connection.execute(f"DELETE FROM {name}")
+        def refresh(ref):
+            predicate = f"event_id={ref}.event_id AND recipient={ref}.recipient"
+            control = _CONTROL_ENVELOPE.replace("envelope_json", "o.envelope_json")
+            common = (f"SELECT o.recipient,o.event_id,CASE WHEN {control} THEN 1 ELSE 0 END, "
+                      "EXISTS(SELECT 1 FROM inbox_outbox_timeout_pending t WHERE t.event_id=o.event_id AND t.recipient=o.recipient) "
+                      f"FROM inbox_outbox o WHERE o.event_id={ref}.event_id AND o.recipient={ref}.recipient AND o.state='PENDING'")
+            return (f"DELETE FROM inbox_outbox_bound_pending WHERE {predicate}; "
+                    f"DELETE FROM inbox_outbox_unbound_pending WHERE {predicate}; "
+                    "INSERT INTO inbox_outbox_unbound_pending " + common + " AND NOT EXISTS(SELECT 1 FROM inbox_outbox_destinations d WHERE d.event_id=o.event_id AND d.recipient=o.recipient); "
+                    "INSERT INTO inbox_outbox_bound_pending SELECT d.inbox_path,q.* FROM (" + common + ") q "
+                    "JOIN inbox_outbox_destinations d ON d.event_id=q.event_id AND d.recipient=q.recipient;")
+        control = _CONTROL_ENVELOPE.replace("envelope_json", "o.envelope_json")
+        fields = (f"o.recipient,o.event_id,CASE WHEN {control} THEN 1 ELSE 0 END, "
+                  "EXISTS(SELECT 1 FROM inbox_outbox_timeout_pending t WHERE t.event_id=o.event_id AND t.recipient=o.recipient)")
+        connection.execute("INSERT INTO inbox_outbox_bound_pending SELECT d.inbox_path," + fields + " FROM inbox_outbox o JOIN inbox_outbox_destinations d USING(event_id,recipient) WHERE o.state='PENDING'")
+        connection.execute("INSERT INTO inbox_outbox_unbound_pending SELECT " + fields + " FROM inbox_outbox o WHERE o.state='PENDING' AND NOT EXISTS(SELECT 1 FROM inbox_outbox_destinations d WHERE d.event_id=o.event_id AND d.recipient=o.recipient)")
+        for name, table, operation, refs in (
+            ("out_insert", "inbox_outbox", "INSERT", ("NEW",)),
+            ("out_update", "inbox_outbox", "UPDATE OF state,envelope_json", ("OLD", "NEW")),
+            ("out_delete", "inbox_outbox", "DELETE", ("OLD",)),
+            ("dest_insert", "inbox_outbox_destinations", "INSERT", ("NEW",)),
+            ("dest_update", "inbox_outbox_destinations", "UPDATE", ("OLD", "NEW")),
+            ("dest_delete", "inbox_outbox_destinations", "DELETE", ("OLD",)),
+            ("timeout_insert", "inbox_outbox_timeout_pending", "INSERT", ("NEW",)),
+            ("timeout_delete", "inbox_outbox_timeout_pending", "DELETE", ("OLD",)),
+        ):
+            connection.execute(f"CREATE TRIGGER inbox_destination_pending_{name} AFTER {operation} ON {table} BEGIN " + " ".join(refresh(ref) for ref in refs) + " END")
+        connection.execute("RELEASE pending_destinations")
+    except BaseException:
+        connection.execute("ROLLBACK TO pending_destinations")
+        connection.execute("RELEASE pending_destinations")
+        raise
+
+
 def _require_delivered_bindings(connection: sqlite3.Connection) -> None:
     """Refuse legacy delivered receipts that no source-timeout path can reach.
 
@@ -348,7 +401,7 @@ def _install_capture_locked(
                 raise ValueError(
                     "legacy quarantine requires explicit archival before migration"
                 )
-            _drop_triggers(connection, _TERMINAL_TRIGGERS + _PENDING_TRIGGERS + _DELIVERED_TRIGGERS)
+            _drop_triggers(connection, _TERMINAL_TRIGGERS + _PENDING_TRIGGERS + _DELIVERED_TRIGGERS + _DESTINATION_TRIGGERS)
             connection.execute("DROP TRIGGER IF EXISTS inbox_capture_insert")
             connection.execute("DROP TRIGGER IF EXISTS inbox_capture_approval")
             connection.execute("DROP TRIGGER IF EXISTS inbox_capture_retain")
@@ -905,46 +958,36 @@ def _recipient_candidates(
         (recipient,),
     ).fetchone()
     cutoff = paused[0] if paused else None
-    columns = ("o.event_id,o.recipient,o.envelope_json,e.status,"
-               "EXISTS(SELECT 1 FROM inbox_outbox_timeout_pending t2 "
-               "WHERE t2.event_id=o.event_id AND t2.recipient=o.recipient) ")
+    columns = "o.event_id,o.recipient,o.envelope_json,e.status,p.is_timeout "
     with ExitStack() as stack:
-        def query(sql, parameters):
-            sql = sql.replace(" ORDER BY", " AND NOT EXISTS (SELECT 1 FROM inbox_outbox_destinations d WHERE d.event_id=o.event_id AND d.recipient=o.recipient AND d.inbox_path!=?) ORDER BY")
-            return stack.enter_context(closing(connection.execute(sql, (*parameters[:-1], destination, parameters[-1]))))
+        def streams(flag, minimum):
+            cursors = []
+            for table in ("bound", "unbound"):
+                name = "inbox_outbox_" + table + "_pending"
+                index = f" INDEXED BY {name}_{flag}" if flag else ""
+                conditions = "p.recipient=?"
+                params = [recipient]
+                if table == "bound":
+                    conditions += " AND p.inbox_path=?"
+                    params.append(destination)
+                if minimum is not None:
+                    conditions += " AND p.event_id>=?"
+                    params.append(minimum)
+                if flag:
+                    conditions += f" AND p.{flag}=1"
+                sql = ("SELECT " + columns + f"FROM {name} p{index} CROSS JOIN inbox_outbox o "
+                       "LEFT JOIN events e ON e.event_id=o.event_id WHERE " + conditions
+                       + " AND o.event_id=p.event_id AND o.recipient=p.recipient ORDER BY p.event_id LIMIT ?")
+                cursors.append(stack.enter_context(closing(connection.execute(sql, (*params, limit)))))
+            return merge(*cursors, key=lambda row: row[0])
 
         priority_ids = set()
         if cutoff is not None:
-            # Recipient-keyed pending streams exclude unrelated timeouts and
-            # delivered terminal history. Merge only their bounded heads.
-            controls = query(
-                "SELECT " + columns
-                + "FROM inbox_outbox o INDEXED BY inbox_outbox_control_pending_v2 "
-                "LEFT JOIN events e ON e.event_id=o.event_id "
-                "WHERE o.state='PENDING' AND o.recipient=? AND o.event_id>=? AND "
-                + _CONTROL_ENVELOPE + " ORDER BY o.event_id LIMIT ?",
-                (recipient, cutoff, limit),
-            )
-            retained_timeouts = query(
-                "SELECT " + columns
-                + "FROM inbox_outbox_timeout_pending t CROSS JOIN inbox_outbox o "
-                "LEFT JOIN events e ON e.event_id=o.event_id "
-                "WHERE t.recipient=? AND t.event_id>=? AND o.event_id=t.event_id "
-                "AND o.recipient=t.recipient AND o.state='PENDING' "
-                "ORDER BY t.event_id LIMIT ?",
-                (recipient, cutoff, limit),
-            )
-            for row in merge(controls, retained_timeouts, key=lambda row: row[0]):
+            for row in merge(streams("is_control", cutoff), streams("is_timeout", cutoff), key=lambda row: row[0]):
                 if row[0] not in priority_ids:
                     priority_ids.add(row[0])
                     yield (*row, True)
-        ordinary = query(
-            "SELECT " + columns + "FROM inbox_outbox o "
-            "LEFT JOIN events e ON e.event_id=o.event_id "
-            "WHERE o.state='PENDING' AND o.recipient=? ORDER BY o.event_id LIMIT ?",
-            (recipient, limit),
-        )
-        for row in ordinary:
+        for row in streams(None, None):
             if row[0] not in priority_ids:
                 yield (*row, cutoff is not None and row[0] >= cutoff)
 
@@ -958,13 +1001,20 @@ def _pending_page(
     for comparison in (">", "<="):
         previous = None
         while len(recipients) < limit:
-            sql = ("SELECT recipient FROM inbox_outbox WHERE state='PENDING' "
-                   f"AND recipient{comparison}?")
-            parameters = [previous if comparison == ">" and previous is not None else last_recipient]
-            if comparison == "<=" and previous is not None:
-                sql += " AND recipient>?"
-                parameters.append(previous)
-            row = connection.execute(sql + " AND NOT EXISTS (SELECT 1 FROM inbox_outbox_destinations d WHERE d.event_id=inbox_outbox.event_id AND d.recipient=inbox_outbox.recipient AND d.inbox_path!=?) ORDER BY recipient LIMIT 1", [*parameters, destination]).fetchone()
+            candidates = []
+            for table in ("bound", "unbound"):
+                sql = f"SELECT recipient FROM inbox_outbox_{table}_pending WHERE recipient{comparison}?"
+                parameters = [previous if comparison == ">" and previous is not None else last_recipient]
+                if table == "bound":
+                    sql += " AND inbox_path=?"
+                    parameters.append(destination)
+                if comparison == "<=" and previous is not None:
+                    sql += " AND recipient>?"
+                    parameters.append(previous)
+                candidate = connection.execute(sql + " ORDER BY recipient LIMIT 1", parameters).fetchone()
+                if candidate:
+                    candidates.append(candidate[0])
+            row = (min(candidates),) if candidates else None
             if row is None:
                 break
             previous = row[0]
