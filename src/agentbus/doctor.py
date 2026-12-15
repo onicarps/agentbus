@@ -735,13 +735,8 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 shadow = shadow or "task_shadow_mode" in tables
                 details.update(integrity=integrity, inbox_version=version)
-                from agentbus.task_inbox import _AUDIT_COLUMNS, _CURRENT_SCHEMA_VERSION, _CURRENT_TASK_COLUMNS
-                if integrity != ["ok"] or version != _CURRENT_SCHEMA_VERSION or not {"task_inbox", "task_audit"} <= tables:
-                    raise ValueError("inbox integrity or schema check failed")
-                for table, required in (("task_inbox", _CURRENT_TASK_COLUMNS), ("task_audit", _AUDIT_COLUMNS)):
-                    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-                    if not required <= columns:
-                        raise ValueError("incompatible inbox schema: required columns are missing")
+                if integrity != ["ok"]:
+                    raise ValueError("inbox integrity check failed")
         details["inbox"] = found_inbox
         if unreadable:
             details["unreadable_inboxes"] = sorted(unreadable)

@@ -497,6 +497,10 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
             finally:
                 inbox_reader.rollback()
                 event_reader.rollback()
+        event_horizon = _prune_horizon(staging / "events.db.bak", immutable=True)
+        inbox_horizon = _prune_horizon(staging / "inbox.db.bak", immutable=True)
+        if any(inbox_value < event_value for inbox_value, event_value in zip(inbox_horizon, event_horizon)):
+            raise ValueError("inbox predates task prune horizon")
         validate_paired_backup(staging)
         _validate_snapshot_chain(staging / "events.db.bak")
         _validate_snapshot_destinations(staging / "events.db.bak", inbox_path)

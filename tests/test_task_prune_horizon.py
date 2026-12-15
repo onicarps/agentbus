@@ -636,9 +636,9 @@ def test_replacement_inbox_backup_respects_creation_horizon(tmp_path):
     assert horizon != (0, 0, 0)
     with TaskInbox(replacement, workspace=tmp_path):
         assert _prune_horizon(replacement) == horizon
-    stale_snapshot = backup.backup_paired_databases(events, stale, tmp_path / "stale")
-    with pytest.raises(ValueError, match="snapshot predates task prune horizon"):
-        backup.restore_paired_databases(tmp_path, stale, stale_snapshot, actor="op", reason="stale inbox")
+    with pytest.raises(ValueError, match="inbox predates task prune horizon"):
+        backup.backup_paired_databases(events, stale, tmp_path / "stale")
+    assert not (tmp_path / "stale").exists()
     fresh = backup.backup_paired_databases(events, replacement, tmp_path / "fresh")
     with pytest.raises(ValueError, match="snapshot predates task prune horizon"):
         backup.restore_paired_databases(tmp_path, original, old, actor="op", reason="old snapshot")
