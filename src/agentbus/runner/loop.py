@@ -11,7 +11,7 @@ import stat
 import time
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -58,6 +58,12 @@ log = logging.getLogger("agentbus.runner")
 
 class WaitRegistrationError(OSError):
     """Retryable wait registration failure after a durable turn checkpoint."""
+
+
+# Sibling of turn.json: the adapter may have produced effects that no durable
+# checkpoint records, so a later claim must be reconciled, not re-run.
+_UNKNOWN_OUTCOME = "outcome-unknown.json"
+_UNKNOWN_OUTCOME_REASON = "adapter outcome unknown: checkpoint not durable"
 
 
 def _utc_now() -> str:
@@ -1145,16 +1151,14 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         error = None
         retry = False
         phase: dict[str, bool] = {}
+        checkpoint: Path | None = None
 
         def defer_or_hold(exc: BaseException) -> tuple[bool, str | None]:
             # Retry only when no adapter effect can be lost: before the
             # adapter starts, or once its outcome is durably checkpointed.
             if not phase.get("adapter_started") or phase.get("checkpointed"):
                 return True, None
-            return False, (
-                "adapter outcome unknown: checkpoint not durable "
-                f"({type(exc).__name__}: {exc})"
-            )
+            return False, f"{_UNKNOWN_OUTCOME_REASON} ({type(exc).__name__}: {exc})"
 
         try:
             record = json.loads(details["envelope_json"])
@@ -1254,6 +1258,8 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     lost.set()
                     raise _LeaseLostError("inbox lease lost")
 
+            if checkpoint.with_name(_UNKNOWN_OUTCOME).is_file() and not checkpoint.is_file():
+                raise ValueError(_UNKNOWN_OUTCOME_REASON)
             result = process_envelope(root, cfg, wake, store=store, budget=budget,
                                       done_path=Path(), done=set(), resume_only=checkpoint.is_file(),
                                       lease_lost=lost, lease_check=check_lease, phase=phase)
@@ -1286,6 +1292,15 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         finally:
             stop.set()
             worker.join(timeout=10)
+        if checkpoint is not None and phase.get("adapter_started") and not phase.get("checkpointed"):
+            # Must be durable before any broker call that may fail and leave
+            # the claim to expire and be reclaimed.
+            try:
+                write_synced_json(checkpoint.with_name(_UNKNOWN_OUTCOME), {
+                    "runner_id": cfg.runner_id, "event_id": details["event_id"],
+                })
+            except OSError:
+                log.exception("could not record unknown adapter outcome")
         if worker.is_alive() or lost.is_set():
             raise RuntimeError("inbox lease renewal lost or did not stop; claim retained")
         if retry:
@@ -1304,16 +1319,24 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             ok = broker.task_complete(claim) if broker else inbox.complete(claim)
             if not ok:
                 raise RuntimeError("inbox completion fence rejected")
+            _clear_unknown_outcome(checkpoint)
             return [result]
         reason = (error or f"runner outcome: {result.get('status')}")[:500]
         ok = (broker.task_quarantine(claim, reason=reason) if broker
               else inbox.quarantine_claim(claim, actor=owner, reason=reason))
         if not ok:
             raise RuntimeError("inbox quarantine fence rejected")
+        _clear_unknown_outcome(checkpoint)
         return [{"event_id": details["event_id"], "status": "quarantined", "reason": reason}]
     finally:
         if inbox:
             inbox.close()
+
+
+def _clear_unknown_outcome(checkpoint: Path | None) -> None:
+    if checkpoint is not None:
+        with suppress(OSError):
+            checkpoint.with_name(_UNKNOWN_OUTCOME).unlink(missing_ok=True)
 
 
 def run_loop(workspace: Path, cfg: RunnerConfig, *, once: bool = False) -> int:

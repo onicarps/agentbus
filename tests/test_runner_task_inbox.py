@@ -982,6 +982,7 @@ def test_checkpoint_failure_after_adapter_quarantines(tmp_path, monkeypatch, fai
     assert 'adapter outcome unknown' in res[0]['reason']
     assert started == [event_id]
     assert not list(tmp_path.rglob('turn.json'))
+    assert not list(tmp_path.rglob('outcome-unknown.json'))
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
     _make_task_available(tmp_path)
@@ -1028,6 +1029,80 @@ def test_failure_after_durable_checkpoint_retries_and_completes_once(tmp_path, m
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'DONE'
 
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+@pytest.mark.parametrize('failure', ['oserror', 'broker_unavailable'])
+def test_unknown_outcome_survives_unreachable_broker_quarantine(tmp_path, monkeypatch, failure):
+    from agentbus.client import BrokerTransportError
+    from agentbus.identity import _active_key, load_trust_state
+
+    ws, key, _ = _workspace(tmp_path)
+    key_id = _active_key(load_trust_state(ws), 'codex')['key_id']
+    default_key = ws / '.agentbus' / 'identity' / 'private' / f'{key_id}.pem'
+    default_key.parent.mkdir(parents=True, exist_ok=True)
+    default_key.write_bytes(key.read_bytes())
+    default_key.chmod(0o600)
+    with EventStore(ws) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                 payload={'from': 'codex', 'to': 'codex', 'summary': 'signed work'},
+                                 skip_rbac=True, signing_key_path=key)
+    with TaskInbox(ws / '.agentbus/task_inbox.db', workspace=ws) as inbox:
+        inbox.enqueue(event.event_id, 'codex', event.to_dict())
+    app = BrokerApplication(ws, inbox_path=ws / '.agentbus/task_inbox.db')
+    sockdir = tmp_path / 'socket'
+    sockdir.mkdir(mode=0o700)
+    server = BrokerServer(sockdir / 's', app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cfg = config(ws, broker_socket=str(server.socket_path))
+    cfg.producer_id = 'codex'
+    cfg.accept_to = ['codex']
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    orig_write = loop.write_synced_json
+
+    def fail_checkpoint(path, data):
+        if Path(path).name == 'turn.json':
+            raise OSError('fsync failed') if failure == 'oserror' else BrokerTransportError('broker_unavailable')
+        return orig_write(path, data)
+
+    def unreachable(self, capability, *, reason):
+        raise BrokerTransportError('broker_unavailable')
+
+    monkeypatch.setattr(loop, 'write_synced_json', fail_checkpoint)
+    monkeypatch.setattr(BrokerTransport, 'task_quarantine', unreachable)
+    try:
+        # The adapter ran, the checkpoint failed and the broker is gone: the
+        # claim stays CLAIMED, but the unknown outcome is durably recorded.
+        with pytest.raises(BrokerTransportError, match='broker_unavailable'):
+            run_once(ws, cfg)
+        assert started == [event.event_id]
+        assert not list(ws.rglob('turn.json'))
+        assert len(list(ws.rglob('outcome-unknown.json'))) == 1
+        assert app.inbox.list_tasks()[0]['status'] == 'CLAIMED'
+
+        # Lease expiry returns the generation to READY for another claim.
+        now_ms = int(time.time() * 1000)
+        app.inbox._conn.execute('UPDATE task_inbox SET lease_until_ms=?', (now_ms - 1,))
+        app.inbox._conn.commit()
+        expired = app.inbox.list_expired(now_ms=now_ms)
+        assert app.inbox.requeue_expired(expired[0], now_ms=now_ms, actor='reaper')
+        app.inbox._conn.execute('UPDATE task_inbox SET available_ms=0')
+        app.inbox._conn.commit()
+        assert app.inbox.list_tasks()[0]['status'] == 'READY'
+
+        monkeypatch.undo()
+        monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+        res = run_once(ws, cfg)
+        assert res[0]['status'] == 'quarantined'
+        assert res[0]['reason'] == 'adapter outcome unknown: checkpoint not durable'
+        assert started == [event.event_id]
+        assert app.inbox.list_tasks()[0]['status'] == 'QUARANTINE'
+        assert not list(ws.rglob('outcome-unknown.json'))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 def test_deliver_resume_intake_binds_unbound_pending_row(tmp_path):
     from agentbus.identity import bootstrap_workspace_identity, enroll_identity
