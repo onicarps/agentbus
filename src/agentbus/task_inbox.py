@@ -474,6 +474,7 @@ class TaskInbox(_TaskInspection):
             ("restore", "restore", "restore audit is immutable"),
             ("restore_completion", "restore_%", "restore completion audit is immutable"),
             ("redrive", "redrive", "redrive audit is immutable"),
+            ("legacy_resume", "legacy_resume_target", "legacy resume target is immutable"),
         ):
             for operation in ("UPDATE", "DELETE"):
                 self._conn.execute(
@@ -605,12 +606,26 @@ class TaskInbox(_TaskInspection):
                 (event_id, recipient),
             ).fetchone()
             if existing is not None:
-                if existing["target_runner"] != target_runner and not (target_runner is None and self._checkpoint_retry(existing["task_id"], existing["fence"])):
+                binding = self._conn.execute(
+                    "SELECT json_extract(detail_json,'$.runner_id') FROM task_audit "
+                    "WHERE task_id=? AND operation='legacy_resume_target' LIMIT 1",
+                    (existing["task_id"],),
+                ).fetchone()
+                resume = envelope.get("payload", {}).get("resume") if isinstance(envelope.get("payload"), dict) else None
+                legacy_resume = (existing["target_runner"] is None and target_runner is not None
+                                 and isinstance(resume, dict) and isinstance(resume.get("wait_id"), str)
+                                 and bool(resume["wait_id"]) and existing["envelope_json"] == data)
+                if binding and target_runner is not None and binding[0] != target_runner:
+                    raise InboxConflict("delivery key already has different target")
+                if existing["target_runner"] != target_runner and not legacy_resume and not (target_runner is None and self._checkpoint_retry(existing["task_id"], existing["fence"])):
                     raise InboxConflict("delivery key already has different target")
                 if existing["envelope_json"] != data and not (
                     expired and existing["envelope_json"] == original
                 ):
                     raise InboxConflict("delivery key already has different content")
+                if legacy_resume and not binding:
+                    self._audit(existing["task_id"], int(time.time() * 1000), "router",
+                                "legacy_resume_target", {"runner_id": target_runner})
                 if (terminal and not self._checkpoint_retry(existing["task_id"], existing["fence"]) and existing["status"] not in ("CLAIMED", "DONE")
                         and (existing["envelope_json"] != data or existing["status"] == "READY")):
                     # A previous inbox commit may have outlived its source ACK.
@@ -816,7 +831,9 @@ class TaskInbox(_TaskInspection):
                     "SELECT task_id,event_id,envelope_json,fence,target_runner FROM task_inbox "
                     "WHERE recipient=? AND status='READY' AND available_ms<=? "
                     "AND (target_runner IS NULL OR target_runner=?) "
-                    "ORDER BY available_ms,task_id LIMIT 1", (recipient, now, runner_id),
+                    "AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id "
+                    "AND a.operation='legacy_resume_target' AND json_extract(a.detail_json,'$.runner_id') IS NOT ?) "
+                    "ORDER BY available_ms,task_id LIMIT 1", (recipient, now, runner_id, runner_id),
                 ).fetchone()
                 if candidate is None:
                     return None
@@ -876,14 +893,10 @@ class TaskInbox(_TaskInspection):
                 """
                 UPDATE task_inbox SET status='CLAIMED', owner=?, lease_until_ms=?,
                     fence=fence+1, attempts=attempts+1, delivered=0
-                WHERE task_id=(SELECT task_id FROM task_inbox
-                    WHERE recipient=? AND status='READY' AND available_ms<=?
-                    AND (target_runner IS NULL OR target_runner=?)
-                    AND COALESCE(json_extract(envelope_json,'$.status'),'') <> 'TIMEOUT_FAILED'
-                    ORDER BY available_ms, task_id LIMIT 1) AND status='READY'
+                WHERE task_id=? AND status='READY'
                 RETURNING task_id,event_id,recipient,envelope_json,owner,fence,lease_until_ms,attempts
             """,
-                (owner, now + lease_ms, recipient, now, runner_id),
+                (owner, now + lease_ms, candidate["task_id"]),
             ).fetchone()
             if row is not None:
                 self._audit(

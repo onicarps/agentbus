@@ -2493,6 +2493,47 @@ def test_route_pending_skips_wrong_inbox_when_wait_configures_target(tmp_path):
         assert len(inbox.list_tasks()) == 1
 
 
+def test_legacy_resume_reconciles_and_claims_only_wait_runner(tmp_path, monkeypatch):
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
+
+    path = tmp_path / "inbox.db"
+    WaitStore(tmp_path).save(WaitRegistration(
+        wait_id="w_legacy", runner_id="r-a", producer_id="codex", chain_key="1",
+        origin_event_id=1, suspended_at="", timeout_at="", reason="", predicate=WaitPredicate(),
+    ))
+    original = TaskInbox.enqueue
+    def legacy_enqueue(self, *args, **kwargs):
+        kwargs["target_runner"] = None
+        return original(self, *args, **kwargs)
+
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event, _ = store.publish(
+            topic="okf/handoff", producer_id="agy", schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": "resume", "resume": {"wait_id": "w_legacy"}},
+            skip_rbac=True, skip_intercept=True,
+        )
+        store._conn.execute("CREATE TRIGGER interrupt_ack BEFORE UPDATE OF state ON inbox_outbox "
+                            "WHEN NEW.state='DELIVERED' BEGIN SELECT RAISE(ABORT,'ack interrupted'); END")
+        store._conn.commit()
+        with monkeypatch.context() as patcher:
+            patcher.setattr(TaskInbox, "enqueue", legacy_enqueue)
+            with pytest.raises(sqlite3.IntegrityError, match="ack interrupted"):
+                route_pending(store._conn, path, workspace=tmp_path)
+        store._conn.execute("DROP TRIGGER interrupt_ack")
+        store._conn.commit()
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+        assert store._conn.execute("SELECT state FROM inbox_outbox").fetchone()[0] == "DELIVERED"
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        row = inbox._conn.execute("SELECT target_runner,envelope_json FROM task_inbox").fetchone()
+        assert row[0] is None
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(event.event_id, "codex", json.loads(row[1]), target_runner="r-b")
+        assert inbox.claim("codex", "other", runner_id="r-b") is None
+        assert inbox.claim("codex", "other") is None
+        assert inbox.claim("codex", "right", runner_id="r-a").event_id == event.event_id
+
+
 def test_redrive_refuses_terminal_source_timeout(tmp_path):
     from agentbus import store as store_module
     from datetime import datetime, timezone
