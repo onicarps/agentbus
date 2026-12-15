@@ -78,3 +78,19 @@ def test_corrupt_wait_is_not_overwritten(tmp_path, data):
         with pytest.raises((ValueError, RecursionError)):
             action()
         assert path.read_bytes() == data
+
+
+def test_tick_skips_wait_with_non_string_status(tmp_path):
+    import json
+    waits = WaitStore(tmp_path)
+    waits.create(runner_id='r', producer_id='r', chain_key='c', origin_event_id=1,
+                 predicate=WaitPredicate(), wait_id='w')
+    path = waits.path_for('w')
+    data = json.loads(path.read_text())
+    data['status'] = []
+    path.write_text(json.dumps(data))
+    with EventStore(tmp_path) as store:
+        assert wait_tick.tick_waits(tmp_path, store, waits=waits, producer_id='r') == []
+    with pytest.raises(ValueError, match='invalid wait status'):
+        waits._load_strict('w')
+    assert json.loads(path.read_text())['status'] == []

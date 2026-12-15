@@ -2918,7 +2918,7 @@ def test_final_sla_renewal_rechecks_trust(monkeypatch):
     event = SimpleNamespace(status='TIMEOUT_FAILED', sla_deadline=None, sla_cleared=False)
     renewals = []
     def verify(*args, **kwargs):
-        if len(renewals) == 3:
+        if len(renewals) == 4:
             raise ValueError('revoked during SLA renewal')
         return event
     monkeypatch.setattr(loop, '_verify_final_trust', verify)
@@ -3326,6 +3326,8 @@ def test_claimed_timeout_survives_source_prune(tmp_path, monkeypatch):
     monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
     assert run_once(tmp_path, cfg)[0]['status'] == 'sla_expired'
     assert len(reads) >= 2 and not started
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db') as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 
 def test_legacy_retained_envelope_verifies_without_key_fields(tmp_path, monkeypatch):
@@ -3347,7 +3349,17 @@ def test_intent_clear_serializes_successor_reservation(tmp_path, monkeypatch):
     intent = tmp_path / "intent.json"
     old, new = {"owner": "old"}, {"owner": "new"}
     loop._reserve_execution_intent(intent, old)
-    entered, release, reserved = threading.Event(), threading.Event(), threading.Event()
+    entered, release, reserved, contended = (threading.Event() for _ in range(4))
+    from agentbus import restore_lock
+    original_lock = restore_lock._lock
+    def observed_lock(*args, **kwargs):
+        try:
+            return original_lock(*args, **kwargs)
+        except OSError as exc:
+            if restore_lock._is_lock_contention(exc):
+                contended.set()
+            raise
+    monkeypatch.setattr(restore_lock, "_lock", observed_lock)
     original_unlink = Path.unlink
 
     def paused_unlink(path, *args, **kwargs):
@@ -3365,10 +3377,36 @@ def test_intent_clear_serializes_successor_reservation(tmp_path, monkeypatch):
     assert entered.wait(5)
     successor = threading.Thread(target=reserve)
     successor.start()
-    assert not reserved.wait(0.1)
+    assert contended.wait(5)
+    assert not reserved.is_set()
     release.set()
     clear.join(5)
     successor.join(5)
     assert not clear.is_alive() and not successor.is_alive()
     assert reserved.is_set()
     assert json.loads(intent.read_text()) == new
+
+
+@pytest.mark.parametrize("sla_path", [False, True])
+@pytest.mark.parametrize("renewal_ok", [False, True])
+def test_final_gate_renews_after_last_trust_read(monkeypatch, sla_path, renewal_ok):
+    from types import SimpleNamespace
+    reads = []
+    event = SimpleNamespace(status='TIMEOUT_FAILED' if sla_path else 'PUBLISHED', sla_deadline=None, sla_cleared=False)
+    def verify(*args, **kwargs):
+        reads.append(True)
+        return event
+    def renew():
+        if len(reads) == (3 if sla_path else 2) and not renewal_ok:
+            raise loop._LeaseLostError('lease no longer owned')
+    monkeypatch.setattr(loop, '_verify_final_trust', verify)
+    monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: None)
+    def run():
+        return loop._final_start_gate(None, SimpleNamespace(source='task_inbox'), '', deadline=None,
+            cleared=False, retained=False, inbox=True, retained_wake_check=None,
+            lease_check=renew, lease_lost=None)
+    if renewal_ok:
+        assert run() is None
+    else:
+        with pytest.raises(loop._LeaseLostError):
+            run()

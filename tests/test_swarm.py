@@ -250,7 +250,7 @@ def test_inbox_exclusivity_skips_database_without_legacy(tmp_path: Path, monkeyp
     load_swarm_config(tmp_path)
 
 
-@pytest.mark.parametrize('prefix', ['env -u DEBUG', 'env -i --unset=DEBUG -- X=1', 'env', 'python -P -m', 'python -i -m'])
+@pytest.mark.parametrize('prefix', ['env X=1 env Y=2', 'env -u DEBUG', 'env -i --unset=DEBUG -- X=1', 'env', 'python -P -m', 'python -i -m'])
 def test_inbox_exclusivity_env_and_last_config(tmp_path, prefix):
     ab = tmp_path / '.agentbus'
     ab.mkdir()
@@ -557,3 +557,11 @@ def test_discovery_shebang_without_service_marker(tmp_path, monkeypatch):
     assert swarm.discover_processes(tmp_path, config)["watcher"]["pid"] == pid
     monkeypatch.setattr(swarm, "_proc_command", lambda candidate: ["unrelated-command"])
     assert "watcher" not in swarm.discover_processes(tmp_path, config)
+
+
+def test_service_match_shebang_interpreter_argument():
+    from agentbus.swarm import ServiceSpec, _service_match_score
+    spec = ServiceSpec(name="script", command="/opt/bin/runner --once")
+    assert _service_match_score({}, ["/usr/bin/python", "-u", "/opt/bin/runner", "--once"], spec) == 90
+    assert _service_match_score({}, ["/usr/bin/python", "/opt/bin/runner", "--once"], spec) == 90
+    assert _service_match_score({}, ["/usr/bin/python", "-u", "/opt/bin/runner", "--other"], spec) == 0

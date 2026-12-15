@@ -570,6 +570,8 @@ def _final_start_gate(
     if lease_check is not None:
         lease_check()
     event = _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
+    if lease_check is not None:
+        lease_check()
     if lease_lost is not None and lease_lost.is_set():
         raise _LeaseLostError("inbox lease lost before adapter execution")
     final_deadline = _parse_iso_utc(str(event.sla_deadline or "")) if event is not None else deadline
@@ -583,6 +585,8 @@ def _final_start_gate(
         if lease_lost is not None and lease_lost.is_set():
             raise _LeaseLostError("inbox lease lost before adapter execution")
         _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
+        if lease_check is not None:
+            lease_check()
         if lease_lost is not None and lease_lost.is_set():
             raise _LeaseLostError("inbox lease lost before adapter execution")
     return None

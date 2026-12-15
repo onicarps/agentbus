@@ -488,7 +488,8 @@ class WaitStore:
         for key in ("origin_event_id", "fulfilled_by", "scan_from_event_id", "scan_cursor", "resume_event_id"):
             if data.get(key) is not None and (isinstance(data[key], bool) or not isinstance(data[key], int)):
                 raise ValueError(f"invalid wait field {key}: {path}")
-        if data.get("status", "pending") not in ({"pending", CLAIMING_STATUS} | TERMINAL_STATUSES):
+        status = data.get("status", "pending")
+        if not isinstance(status, str) or status not in ({"pending", CLAIMING_STATUS} | TERMINAL_STATUSES):
             raise ValueError(f"invalid wait status: {path}")
         wait = WaitRegistration.from_dict(data)
         if wait.wait_id != wait_id:

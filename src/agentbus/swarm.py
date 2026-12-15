@@ -369,7 +369,7 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
 
     def unwrap(argv: list[str]) -> list[str]:
         argv = list(argv)
-        if argv and Path(argv[0]).name == "env":
+        while argv and Path(argv[0]).name == "env":
             argv.pop(0)
             while argv:
                 option = argv[0]
@@ -428,8 +428,10 @@ def _service_match_score(
     if _command_matches(actual, expected):
         return 90
     # A kernel shebang inserts its interpreter before the configured script.
-    if (len(actual) > 1 and expected and ntpath.basename(actual[1]) == ntpath.basename(expected[0])
-            and actual[2:] == expected[1:]):
+    if expected and any(
+        len(actual) > index and ntpath.basename(actual[index]) == ntpath.basename(expected[0])
+        and actual[index + 1:] == expected[1:] for index in (1, 2)
+    ):
         return 90
     # Older launchers did not set AGENTBUS_SWARM_SERVICE and the Go worker
     # replaces `agentbus worker up` in argv.  Its workspace-scoped config path
