@@ -608,7 +608,12 @@ def test_legacy_candidate_transient_sqlite_error_continues_batch(tmp_path, monke
         return candidate
     monkeypatch.setattr(loop, 'rehydrate_wake', rehydrate)
     monkeypatch.setattr(loop, '_event_headers', lambda wake: {})
-    monkeypatch.setattr(loop, 'process_envelope', lambda *args, **kwargs: {'status': 'processed'})
+    processed = []
+    def process(workspace, cfg, wake, **kwargs):
+        processed.append(wake.event_id)
+        return {'status': 'processed'}
+    monkeypatch.setattr(loop, 'process_envelope', process)
     monkeypatch.setattr(loop, 'tick_waits', lambda *args: [{'id': 'tick'}])
     results = run_once(tmp_path, cfg)
     assert results == [{'status': 'processed'}, {'status': 'wait_tick', 'id': 'tick'}]
+    assert processed == [2]

@@ -3062,13 +3062,17 @@ def test_heartbeat_retries_transient_renewal(tmp_path, monkeypatch):
     original_renew = TaskInbox.renew
     original_process = loop.process_envelope
     failures = []
+    renewed = threading.Event()
     def renew(self, *args, **kwargs):
         if threading.current_thread() is not threading.main_thread() and not failures:
             failures.append(True)
             raise sqlite3.OperationalError('database is locked')
-        return original_renew(self, *args, **kwargs)
+        result = original_renew(self, *args, **kwargs)
+        if threading.current_thread() is not threading.main_thread() and failures and result is True:
+            renewed.set()
+        return result
     def slow(*args, **kwargs):
-        time.sleep(.15)
+        assert renewed.wait(timeout=5), 'background renewal did not recover'
         return original_process(*args, **kwargs)
     monkeypatch.setattr(TaskInbox, 'renew', renew)
     monkeypatch.setattr(loop, 'process_envelope', slow)
@@ -3108,12 +3112,15 @@ def test_restore_ack_transport_error_keeps_marker(tmp_path, monkeypatch):
                                        event_id, fallback_runner_id=cfg.runner_id)
     marker = artifact / 'restore-ack.json'
     marker.write_text(json.dumps({'event_id': event_id}))
+    reads = []
     with EventStore(tmp_path) as store:
-        def unavailable(*args, **kwargs):
+        def unavailable(requested, **kwargs):
+            reads.append(requested)
             raise BrokerTransportError('broker_unavailable')
         monkeypatch.setattr(store, 'get_verified_event', unavailable)
         assert loop._reconcile_restore_acks(tmp_path, cfg, store) == []
     assert marker.exists()
+    assert reads == [event_id]
 
 
 def test_synthetic_final_trust_rechecks_protected_mode(tmp_path, monkeypatch):
@@ -3131,9 +3138,15 @@ def test_claimed_timeout_survives_source_prune(tmp_path, monkeypatch):
     from types import SimpleNamespace
     event_id = setup_task(tmp_path)
     cfg = config(tmp_path)
-    with EventStore(tmp_path) as store:
-        store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event_id,))
-        store._conn.commit()
+    original_claim = TaskInbox.claim
+    def timeout_after_claim(self, *args, **kwargs):
+        claim = original_claim(self, *args, **kwargs)
+        if claim is not None:
+            with EventStore(tmp_path, auto_prune=False) as store:
+                store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event_id,))
+                store._conn.commit()
+        return claim
+    monkeypatch.setattr(TaskInbox, 'claim', timeout_after_claim)
     get_verified = EventStore.get_verified_event
     reads = []
     def pruned(self, requested, **kwargs):
