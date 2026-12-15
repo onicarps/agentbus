@@ -108,17 +108,13 @@ class BrokerTransport:
         retry_error = "broker_busy"
         while True:
             timeout = self.timeout_seconds
-            if operation == "task_renew" and not retry:
-                timeout = min(timeout, max(0.05, budget * 0.5))
-            if retry:
-                timeout = deadline - time.monotonic()
-                if timeout <= 0:
-                    raise BrokerTransportError(retry_error)
+            if retry and time.monotonic() >= deadline:
+                raise BrokerTransportError(retry_error)
             try:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                     conn.settimeout(timeout)
                     def remaining_timeout():
-                        remaining = deadline - time.monotonic()
+                        remaining = response_deadline - time.monotonic()
                         if remaining <= 0:
                             raise TimeoutError("renewal deadline elapsed")
                         conn.settimeout(min(timeout, remaining))
@@ -129,11 +125,12 @@ class BrokerTransport:
                             return conn.recv(size)
 
                     conn.connect(os.fspath(self.socket_path))
+                    response_deadline = time.monotonic() + self.timeout_seconds
                     if operation == "task_renew":
                         remaining_timeout()
                     send_frame(conn, request)
                     response = recv_frame(DeadlineReader() if operation == "task_renew" else conn)
-                    if operation == "task_renew" and time.monotonic() >= deadline:
+                    if operation == "task_renew" and time.monotonic() >= response_deadline:
                         raise TimeoutError("renewal deadline elapsed")
             except (OSError, TimeoutError, BrokerFrameEOF) as exc:
                 remaining = deadline - time.monotonic()

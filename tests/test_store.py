@@ -746,11 +746,28 @@ def test_deferred_rejection_hides_uncommitted_state(store, monkeypatch):
         return original(name, amount)
     monkeypatch.setattr(store, '_counter', pause)
     monkeypatch.setattr('agentbus.store.check_approve_rbac', lambda *args, **kwargs: None)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    original_mutex = store._source_lifetime.mutex
+    contended = threading.Event()
+    class ObservedMutex:
+        def __enter__(self):
+            if threading.current_thread().name.startswith('verified'):
+                acquired = original_mutex.acquire(blocking=False)
+                if acquired:
+                    original_mutex.release()
+                else:
+                    contended.set()
+            return original_mutex.__enter__()
+        def __exit__(self, *args):
+            return original_mutex.__exit__(*args)
+        def _is_owned(self):
+            return original_mutex._is_owned()
+    monkeypatch.setattr(store._source_lifetime, 'mutex', ObservedMutex())
+    with ThreadPoolExecutor(max_workers=1) as pool, ThreadPoolExecutor(max_workers=1, thread_name_prefix='verified') as readers:
         expiry = pool.submit(store._defer_expired_rejection, event.event_id, '2026-01-01T00:00:00Z')
         try:
             assert entered.wait(5)
-            reader = pool.submit(store.get_verified_event, event.event_id)
+            reader = readers.submit(store.get_verified_event, event.event_id)
+            assert contended.wait(5)
             assert not reader.done()
         finally:
             release.set()

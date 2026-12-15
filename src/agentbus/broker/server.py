@@ -10,6 +10,7 @@ import socketserver
 import stat
 import struct
 import threading
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -458,8 +459,9 @@ class BrokerApplication:
 class _BrokerHandler(socketserver.BaseRequestHandler):
     server: "BrokerServer"
 
-    def __init__(self, request, client_address, server, *, task_only=False):
+    def __init__(self, request, client_address, server, *, task_only=False, frame=None):
         self.task_only = task_only
+        self.frame = frame
         super().__init__(request, client_address, server)
 
     def handle(self) -> None:
@@ -470,7 +472,7 @@ class _BrokerHandler(socketserver.BaseRequestHandler):
         try:
             self.request.settimeout(self.server.read_timeout_seconds)
             peer = peer_credentials(self.request)
-            frame = recv_frame(self.request)
+            frame = self.frame if self.frame is not None else recv_frame(self.request)
             request_id, operation, body = validate_request(frame)
             if operation.startswith("task_"):
                 result = self.server.application.handle(peer, operation, body)
@@ -555,6 +557,7 @@ class BrokerServer(socketserver.ThreadingUnixStreamServer):
             self.max_connections if application.inbox is None else max(1, self.max_connections - 1)
         )
         self._task_slots = threading.BoundedSemaphore(self.max_connections) if application.inbox is not None else None
+        self._preflight_slots = threading.BoundedSemaphore(self.max_connections)
 
         # Unix sockets are created from mode 0777. Apply 0117 at bind time so the
         # path is 0660 from its first observable instant, with no bind/chmod gap.
@@ -627,21 +630,17 @@ class BrokerServer(socketserver.ThreadingUnixStreamServer):
         slots = self._connection_slots
         task_only = False
         if not slots.acquire(blocking=False):
-            slots = self._task_slots
-            if slots is None:
-                request.close()
+            if self._task_slots is None or not self._preflight_slots.acquire(blocking=False):
+                self._reject_busy(request)
                 return
-            if not slots.acquire(blocking=False):
-                try:
-                    request.settimeout(min(0.05, self.read_timeout_seconds))
-                    send_frame(request, {"protocol_version": PROTOCOL_VERSION, "request_id": "unknown",
-                                         "ok": False, "error": {"code": "broker_busy"}})
-                except OSError:
-                    pass
-                finally:
-                    request.close()
-                return
-            task_only = True
+            try:
+                thread = threading.Thread(target=self._preflight, args=(request, client_address),
+                                          daemon=self.daemon_threads)
+                thread.start()
+            except Exception:
+                self._preflight_slots.release()
+                raise
+            return
         try:
             thread = threading.Thread(target=self._serve_admitted, args=(request, client_address, slots, task_only),
                                       daemon=self.daemon_threads)
@@ -649,6 +648,45 @@ class BrokerServer(socketserver.ThreadingUnixStreamServer):
         except Exception:
             slots.release()
             raise
+
+    @staticmethod
+    def _reject_busy(request: socket.socket) -> None:
+        try:
+            request.settimeout(0.05)
+            send_frame(request, {"protocol_version": PROTOCOL_VERSION, "request_id": "unknown",
+                                 "ok": False, "error": {"code": "broker_busy"}})
+        except OSError:
+            pass
+        finally:
+            request.close()
+
+    def _preflight(self, request: socket.socket, client_address: Any) -> None:
+        deadline = time.monotonic() + min(0.1, self.read_timeout_seconds)
+        class Reader:
+            def recv(self, size):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                request.settimeout(remaining)
+                return request.recv(size)
+        try:
+            frame = recv_frame(Reader())
+            request_id, operation, _ = validate_request(frame)
+            if not operation.startswith("task_"):
+                send_frame(request, {"protocol_version": PROTOCOL_VERSION, "request_id": request_id,
+                                     "ok": False, "error": {"code": "broker_store_busy"}})
+            elif self._task_slots.acquire(blocking=False):
+                try:
+                    _BrokerHandler(request, client_address, self, task_only=True, frame=frame)
+                finally:
+                    self._task_slots.release()
+            else:
+                self._reject_busy(request)
+        except (OSError, ValueError, IdentityError):
+            pass
+        finally:
+            self.shutdown_request(request)
+            self._preflight_slots.release()
 
     def _serve_admitted(self, request: socket.socket, client_address: Any,
                         slots: threading.BoundedSemaphore, task_only: bool) -> None:
