@@ -1613,13 +1613,15 @@ def test_deliver_resume_intake_binds_unbound_pending_row(tmp_path):
 def test_resume_retirement_prevents_direct_enqueue(tmp_path):
     from types import SimpleNamespace
     from agentbus.runner.wait_tick import deliver_resume_intake
+    from agentbus.workspace_identity import ensure_workspace_id
 
     cfg = config(tmp_path)
     wait = SimpleNamespace(intake_hint=loop._intake_hint(cfg), producer_id=cfg.producer_id,
                            runner_id=cfg.runner_id, wait_id='retired')
     with EventStore(tmp_path, auto_prune=False) as store:
-        store._conn.execute('CREATE TABLE task_resume_retirement (event_id INTEGER, recipient TEXT, wait_id TEXT)')
-        store._conn.execute('INSERT INTO task_resume_retirement VALUES (?, ?, ?)', (123, cfg.producer_id, wait.wait_id))
+        store._conn.execute('CREATE TABLE task_resume_retirement (event_id INTEGER, recipient TEXT, wait_id TEXT, workspace_id TEXT)')
+        store._conn.execute('INSERT INTO task_resume_retirement VALUES (?, ?, ?, ?)',
+                            (123, cfg.producer_id, wait.wait_id, ensure_workspace_id(tmp_path)))
         store._conn.commit()
     deliver_resume_intake(tmp_path, wait, resume_event_id=123, payload={}, causation_id=1)
     assert not (tmp_path / '.agentbus/task_inbox.db').exists()

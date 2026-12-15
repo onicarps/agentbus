@@ -224,8 +224,14 @@ class TaskInbox(_TaskInspection):
             state = self.workspace / ".agentbus"
             events = state / "events.db"
             restore_files = (state / "restore_journal.json", state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION")
+            def fresh_inbox():
+                try:
+                    return resolved_path.stat().st_size == 0
+                except FileNotFoundError:
+                    return True
+
             fd = None
-            if not resolved_path.exists() and events.is_file() and not any(p.exists() for p in restore_files):
+            if fresh_inbox() and events.is_file() and not any(p.exists() for p in restore_files):
                 try:
                     fd = acquire_exclusive_restore_lock(self.workspace)
                 except OSError as exc:
@@ -240,7 +246,7 @@ class TaskInbox(_TaskInspection):
                         from agentbus.task_backup import _fsync_directory, _prune_horizon, _validate_live_database_paths
 
                         _fsync_directory(state)
-                        if not resolved_path.exists() and events.is_file() and not any(
+                        if fresh_inbox() and events.is_file() and not any(
                             Path(f"{events}{ext}").exists() for ext in ("-wal", "-shm", "-journal")
                         ):
                             _validate_live_database_paths(events)
@@ -959,9 +965,11 @@ class TaskInbox(_TaskInspection):
                     deadline_elapsed = False
                 expired = (expired or deadline_elapsed) and not checkpointed_retry
                 if not expired:
+                    wait_loaded = False
                     if candidate["target_runner"] is None and isinstance(resume, dict):
                         from agentbus.runner.wait_store import WaitStore
 
+                        wait_loaded = True
                         try:
                             wait = WaitStore(self.workspace).load(resume.get("wait_id")) if self.workspace else None
                         except (OSError, ValueError, TypeError, OverflowError, UnicodeDecodeError):
@@ -978,7 +986,7 @@ class TaskInbox(_TaskInspection):
                             if scanned >= 64:
                                 return (batch_limit, local_cursor)
                             continue
-                    if now_ms is None:
+                    if wait_loaded and now_ms is None:
                         now = self._check_clock(int(time.time() * 1000))
                         expired = any(
                             isinstance(envelope.get(key), (int, float))
