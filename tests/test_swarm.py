@@ -312,6 +312,10 @@ def test_worker_default_config_uses_workspace_root_when_cwd_set(tmp_path: Path):
     sub = tmp_path / "subdir"
     sub.mkdir()
     (ab / "worker.yaml").write_text(yaml.safe_dump({"subscribe": [{"to": ["codex"]}]}))
+    (sub / ".agentbus").mkdir()
+    (sub / ".agentbus" / "worker.yaml").write_text(
+        yaml.safe_dump({"subscribe": [{"to": ["other"]}]})
+    )
     (ab / "new.yaml").write_text(yaml.safe_dump({
         "runner_id": "new", "producer_id": "codex", "accept_to": ["codex"],
         "intake": {"mode": "task_inbox"},
@@ -322,6 +326,11 @@ def test_worker_default_config_uses_workspace_root_when_cwd_set(tmp_path: Path):
     })
     with pytest.raises(ValueError, match="overlap.*codex"):
         load_swarm_config(tmp_path)
+    (ab / "worker.yaml").write_text(yaml.safe_dump({"subscribe": [{"to": ["other"]}]}))
+    (sub / ".agentbus" / "worker.yaml").write_text(
+        yaml.safe_dump({"subscribe": [{"to": ["codex"]}]})
+    )
+    load_swarm_config(tmp_path)
 
 
 @pytest.mark.parametrize("subscription,overlap", [

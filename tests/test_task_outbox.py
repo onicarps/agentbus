@@ -943,6 +943,31 @@ def test_capture_admission_rolls_back_source_event(tmp_path: Path, limits: dict)
         assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == before
 
 
+def test_capture_byte_limit_counts_utf8_bytes(tmp_path: Path) -> None:
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        def insert():
+            store._conn.execute(
+                "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status) "
+                "VALUES(?,?,?,?,?,?,?)",
+                ("okf/handoff", "agy", "2020-01-01T00:00:00Z", "1.0",
+                 json.dumps({"from": "agy", "to": "codex", "summary": "漢" * 100}, ensure_ascii=False),
+                 "PUBLISHED", "verified"),
+            )
+        insert()
+        envelope = store._conn.execute("SELECT envelope_json FROM inbox_outbox").fetchone()[0]
+        chars, size = len(envelope), len(envelope.encode("utf-8"))
+        assert size > chars + 1
+        store._conn.execute("DELETE FROM inbox_outbox")
+        store._conn.execute("DELETE FROM events")
+        store._conn.execute("UPDATE inbox_capture_limits SET max_pending_bytes=?", ((chars + size) // 2,))
+        store._conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="inbox outbox"):
+            insert()
+        assert store._conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+        assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("limit_kind", ["count", "bytes"])
 def test_capture_admission_bounds_requeue_and_preserves_quarantine(tmp_path: Path, limit_kind: str) -> None:
     with EventStore(tmp_path, auto_prune=False) as store:
