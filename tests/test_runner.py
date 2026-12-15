@@ -426,6 +426,7 @@ def test_legacy_candidate_live_read_oserror_keeps_pending_and_ticks(tmp_path, mo
     original_read = EventStore.get_verified_event
     collected = []
     reads = []
+    failed_ids = []
     def collect(*args):
         result = original_collect(*args)
         collected.append(True)
@@ -434,6 +435,7 @@ def test_legacy_candidate_live_read_oserror_keeps_pending_and_ticks(tmp_path, mo
         if collected and event_id == events[0].event_id:
             reads.append(True)
             if len(reads) == fail_at:
+                failed_ids.append(event_id)
                 raise OSError('temporary source read failure')
         return original_read(self, event_id)
     ticks = []
@@ -441,6 +443,7 @@ def test_legacy_candidate_live_read_oserror_keeps_pending_and_ticks(tmp_path, mo
     monkeypatch.setattr(EventStore, 'get_verified_event', read)
     monkeypatch.setattr(loop, 'tick_waits', lambda *args: ticks.append(True) or [])
     result = run_once(tmp_path, cfg)
+    assert failed_ids == [events[0].event_id]
     assert [item['event_id'] for item in result] == [events[1].event_id]
     assert result[0]['status'] == 'processed'
     assert result[0]['ok'] is True
@@ -483,6 +486,7 @@ def test_legacy_sla_read_error_isolates_candidate_and_ticks(tmp_path, monkeypatc
     monkeypatch.setattr(loop, 'collect_pending', collect)
     monkeypatch.setattr(EventStore, 'expire_sla_breaches', lambda *args, **kwargs: None)
     in_sla = []
+    failed_ids = []
     original_sla = loop._sla_expiry_result
     def sla(store, wake, **kwargs):
         in_sla.append(wake.event_id)
@@ -492,6 +496,7 @@ def test_legacy_sla_read_error_isolates_candidate_and_ticks(tmp_path, monkeypatc
             in_sla.pop()
     def read(self, event_id, *args, **kwargs):
         if in_sla and event_id == events[0].event_id:
+            failed_ids.append(event_id)
             raise OSError('temporary SLA read failure')
         return original(self, event_id, *args, **kwargs)
     ticks = []
@@ -499,6 +504,7 @@ def test_legacy_sla_read_error_isolates_candidate_and_ticks(tmp_path, monkeypatc
     monkeypatch.setattr(EventStore, 'get_verified_event', read)
     monkeypatch.setattr(loop, 'tick_waits', lambda *args: ticks.append(True) or [])
     result = run_once(tmp_path, cfg)
+    assert failed_ids == [events[0].event_id]
     assert [(r['event_id'], r['status']) for r in result] == [(events[1].event_id, 'processed')]
     assert ticks == [True]
     done = loop.load_done_ids(loop._done_path(tmp_path, cfg), strict=True)

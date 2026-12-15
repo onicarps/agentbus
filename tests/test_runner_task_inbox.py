@@ -382,12 +382,14 @@ def test_direct_resume_rejects_shadow_inbox(tmp_path):
 def test_final_gate_rechecks_lease_after_sla_io(monkeypatch):
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
-    checks = []
+    sla_read = []
     def lease_check():
-        checks.append(True)
-        if len(checks) == 3:
+        if sla_read:
             raise loop._LeaseLostError('lease expired during SLA read')
-    monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: None)
+    def read_sla(*args, **kwargs):
+        sla_read.append(True)
+        return None
+    monkeypatch.setattr(loop, '_sla_expiry_result', read_sla)
     with pytest.raises(loop._LeaseLostError, match='during SLA'):
         loop._final_start_gate(None, SimpleNamespace(source='resume'), '',
             deadline=datetime.now(timezone.utc) - timedelta(seconds=1), cleared=False,
@@ -1242,8 +1244,17 @@ def test_checkpoint_directory_sync_failure_quarantines_after_rename(tmp_path, mo
     assert result[0]['status'] == 'quarantined'
     assert len(list(tmp_path.rglob('turn.json'))) == 1
     assert len(list(tmp_path.rglob('outcome-unknown.json'))) == 1
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        task = inbox.list_tasks()[0]
+        assert task['status'] == 'QUARANTINE'
+        assert inbox.redrive_quarantined(task['task_id'], now_ms=int(time.time() * 1000), actor='op', reason='reconciled',
+                                        reconciled_unknown_outcome=True)
     _make_task_available(tmp_path)
-    assert run_once(tmp_path, cfg) == []
+    result = run_once(tmp_path, cfg)
+    assert result[0]['status'] == 'quarantined'
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
+    assert len(list(tmp_path.rglob('turn.json'))) == 1
     assert started == [event_id]
     assert acks == []
     assert len(list(tmp_path.rglob('outcome-unknown.json'))) == 1

@@ -313,23 +313,33 @@ def test_concurrent_publish_and_verified_read_same_store(store):
 
 
 def test_prune_holds_source_mutex_during_precheck(store, monkeypatch):
-    mutex = store._source_lifetime.mutex
-    held = []
-    original = store._prune_expired_locked
+    import threading
 
-    class ObservedMutex:
+    class ObservableRLock:
+        def __init__(self):
+            self.lock = threading.RLock()
+
         def __enter__(self):
-            held.append(True)
-            return mutex.__enter__()
+            return self.lock.__enter__()
 
         def __exit__(self, *args):
-            held.pop()
-            return mutex.__exit__(*args)
+            return self.lock.__exit__(*args)
 
-    def check():
-        assert held
-        return original()
+        def locked(self):
+            return self.lock._is_owned()
 
-    monkeypatch.setattr(store._source_lifetime, "mutex", ObservedMutex())
-    monkeypatch.setattr(store, "_prune_expired_locked", check)
-    store.prune_expired()
+    mutex = ObservableRLock()
+    monkeypatch.setattr(store._source_lifetime, "mutex", mutex)
+    store.retention_days = 1
+    observed = []
+
+    def trace(sql):
+        if sql.startswith("SELECT 1 FROM events WHERE timestamp <"):
+            observed.append(mutex.locked())
+
+    store._conn.set_trace_callback(trace)
+    try:
+        store.prune_expired()
+    finally:
+        store._conn.set_trace_callback(None)
+    assert observed == [True]
