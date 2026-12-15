@@ -39,7 +39,7 @@ def publish(store: EventStore, summary: str, *, recipient: str = "codex", **opti
     )[0]
 
 
-def test_cli_routes_one_bounded_batch_and_retries_without_duplicates(tmp_path):
+def test_cli_routes_bounded_batches_and_repeated_poll_after_success(tmp_path):
     from agentbus.cli import main
     from test_task_cli import _runner
 
@@ -48,8 +48,7 @@ def test_cli_routes_one_bounded_batch_and_retries_without_duplicates(tmp_path):
         pass
     with EventStore(tmp_path, auto_prune=False) as store:
         install_capture(store._conn, [("codex", "agy")])
-        publish(store, "first")
-        publish(store, "second")
+        event_ids = {publish(store, "first").event_id, publish(store, "second").event_id}
     args = ["task", "--workspace", str(tmp_path), "--inbox", str(path),
             "route", "--once", "--batch-size", "1"]
     for expected in (1, 1, 0):
@@ -57,7 +56,7 @@ def test_cli_routes_one_bounded_batch_and_retries_without_duplicates(tmp_path):
         assert result.exit_code == 0, result.output
         assert json.loads(result.output) == {"routed": expected}
     with TaskInbox(path, workspace=tmp_path) as inbox:
-        assert len(inbox.list_tasks()) == 2
+        assert {row["event_id"] for row in inbox.list_tasks()} == event_ids
 
 
 def test_cli_route_requires_installed_capture(tmp_path):

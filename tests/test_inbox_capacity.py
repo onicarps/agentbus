@@ -71,6 +71,7 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
             inbox._conn.execute(f"DROP TRIGGER task_legacy_resume_audit_no_{operation}")
         inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN delivered")
         inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN target_runner")
+        inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN pending_sla_reconcile")
         before = [dict(row) for row in inbox._conn.execute("SELECT * FROM task_inbox ORDER BY task_id")]
         audit = [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_audit ORDER BY audit_id")]
         inbox._conn.execute("PRAGMA user_version=4")
@@ -80,6 +81,7 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
         after = [dict(row) for row in inbox._conn.execute("SELECT * FROM task_inbox ORDER BY task_id")]
         assert [{key: row[key] for key in old} for row, old in zip(after, before, strict=True)] == before
         assert all(row["target_runner"] is None for row in after)
+        assert all(row["pending_sla_reconcile"] == 0 for row in after)
         assert inbox._conn.execute("SELECT delivered FROM task_inbox WHERE task_id=?", (first,)).fetchone()[0] == 1
         assert [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_audit ORDER BY audit_id")] == audit
         index = inbox._conn.execute(

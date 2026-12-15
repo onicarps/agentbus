@@ -20,8 +20,10 @@ def test_expired_list_samples_clock_after_writer_acquired(tmp_path, monkeypatch)
         clock = [0.105]
         monkeypatch.setattr('agentbus.task_inbox.time.time', lambda: clock[0])
         def delayed(operation):
-            clock[0] = 0.111
-            return original(operation)
+            def locked():
+                clock[0] = 0.111
+                return operation()
+            return original(locked)
         monkeypatch.setattr(inbox, '_write', delayed)
         assert inbox.list_expired() == [claim]
 

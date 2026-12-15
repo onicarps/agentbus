@@ -377,7 +377,7 @@ def _unsupported_inbox(path, kind, journal_mode="delete"):
                     "CREATE TABLE task_inbox (task_id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER, "
                     "recipient TEXT, envelope_json TEXT, status TEXT, available_ms INTEGER, owner TEXT, "
                     "lease_until_ms INTEGER, fence INTEGER, attempts INTEGER, consecutive_crashes INTEGER, "
-                    "consecutive_unknown INTEGER, delivered INTEGER)"
+                    "consecutive_unknown INTEGER, delivered INTEGER, target_runner TEXT)"
                 )
                 conn.execute(
                     "CREATE TABLE task_audit (audit_id INTEGER PRIMARY KEY, task_id INTEGER, at_ms INTEGER, "
@@ -407,7 +407,7 @@ def test_task_inspection_refuses_unsupported_inbox_without_mutation(tmp_path, ki
     # A workspace missing its mutex now refuses before any SQLite open.
     release_restore_lock(acquire_exclusive_restore_lock(workspace))
     before = _tree(workspace)
-    result = _runner().invoke(main, ["task", "--inbox", str(path)] + command)
+    result = _runner().invoke(main, ["task", "--workspace", str(workspace), "--inbox", str(path)] + command)
     assert result.exit_code == 1, result.output
     assert "Traceback" not in result.stderr
     assert "inbox" in result.stderr and "schema" in result.stderr
@@ -735,14 +735,25 @@ def test_capture_status_reads_one_snapshot(tmp_path, monkeypatch):
         pass
     result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "capture-install", "--route", "codex:agy"])
     assert result.exit_code == 0, result.output
+    db_path = tmp_path / ".agentbus" / "events.db"
+    with sqlite3.connect(db_path) as writer:
+        writer.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (1, 'codex', '{}', 'PENDING')")
     original = source_connection.open_source_connection
     traces = []
+    mutated = []
 
     def traced(*args, **kwargs):
         conn = original(*args, **kwargs)
         statements = []
         traces.append(statements)
-        conn.set_trace_callback(statements.append)
+        def trace(sql):
+            statements.append(sql)
+            if "GROUP BY recipient" in sql and not mutated:
+                with sqlite3.connect(db_path, timeout=1) as writer:
+                    writer.execute("UPDATE inbox_outbox SET state='QUARANTINE' WHERE event_id=1")
+                    writer.execute("INSERT INTO inbox_outbox (event_id, recipient, envelope_json, state) VALUES (2, 'agy', '{}', 'PENDING')")
+                mutated.append(True)
+        conn.set_trace_callback(trace)
         return conn
 
     monkeypatch.setattr(source_connection, "open_source_connection", traced)
@@ -762,6 +773,12 @@ def test_capture_status_reads_one_snapshot(tmp_path, monkeypatch):
                     break
         return False
 
+    assert mutated == [True]
+    status = json.loads(result.output)
+    assert status["pinned_event_id"] == 1
+    assert status["backlog_by_recipient"] == {"codex": 1}
+    with sqlite3.connect(db_path) as writer:
+        assert writer.execute("SELECT event_id, recipient FROM inbox_outbox WHERE state='PENDING'").fetchall() == [(2, "agy")]
     assert any(has_snapshot(statements) for statements in traces), traces
 
 

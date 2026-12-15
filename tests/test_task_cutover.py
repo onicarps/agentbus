@@ -331,6 +331,8 @@ def test_cutover_wake_staging_and_strict_json(tmp_path, name, content, ok):
     directory = tmp_path / '.agentbus' / 'WAKE.codex.json.d'
     directory.mkdir()
     (directory / name).write_text(content)
+    if "NaN" in content:
+        (tmp_path / ".agentbus" / "runner.codex.done.ids").write_text("1\n")
     result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover',
                                     '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
     assert (result.exit_code == 0) == ok, result.output
