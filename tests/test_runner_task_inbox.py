@@ -1781,3 +1781,264 @@ def test_restore_ack_preserve_live_done_without_claim(tmp_path, monkeypatch):
         assert rows == 1
     with TaskInbox(path, workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'DONE'
+
+
+def _intent_files(ws):
+    return sorted((ws / '.agentbus' / 'execution-intents').glob('*.json'))
+
+
+def _hook_intent_sync(monkeypatch, hook):
+    """Run hook() right after the execution intent is durably written."""
+    orig_write = loop.write_synced_json
+    synced = []
+
+    def write(path, body):
+        orig_write(path, body)
+        if Path(path).parent.name == 'execution-intents':
+            synced.append(Path(path))
+            assert Path(path).exists()
+            hook()
+
+    monkeypatch.setattr(loop, 'write_synced_json', write)
+    return synced
+
+
+@pytest.mark.parametrize('signal', ['event', 'fence'])
+def test_lease_lost_during_intent_sync_never_starts_adapter(tmp_path, monkeypatch, signal):
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    lost = []
+    original = loop.process_envelope
+
+    def capture(*args, **kwargs):
+        lost.append(kwargs['lease_lost'])
+        return original(*args, **kwargs)
+
+    def lose():
+        if signal == 'event':
+            lost[0].set()
+        else:
+            with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+                inbox._conn.execute('UPDATE task_inbox SET fence=fence+1')
+
+    monkeypatch.setattr(loop, 'process_envelope', capture)
+    orig_write = loop.write_synced_json
+    synced = _hook_intent_sync(monkeypatch, lose)
+    with pytest.raises(RuntimeError, match='lease renewal lost'):
+        run_once(tmp_path, cfg)
+    assert len(synced) == 1
+    assert started == []
+    assert _intent_files(tmp_path) == []
+    assert not list(tmp_path.rglob('turn.json'))
+    assert not list(tmp_path.rglob('outcome-unknown.json'))
+    with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
+        # Let the retained claim lapse without moving the inbox clock.
+        now_ms = int(time.time() * 1000)
+        inbox._conn.execute('UPDATE task_inbox SET lease_until_ms=?', (now_ms - 1,))
+        expired = inbox.list_expired(now_ms=now_ms)
+        assert inbox.requeue_expired(expired[0], now_ms=now_ms, actor='reaper')
+    # The halted claim is a safe retry: a successor runs the adapter once.
+    monkeypatch.setattr(loop, 'process_envelope', original)
+    monkeypatch.setattr(loop, 'write_synced_json', orig_write)
+    result = run_once(tmp_path, cfg)
+    assert result[0]['status'] == 'processed'
+    assert started == [event_id]
+    assert _intent_files(tmp_path) == []
+    with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
+
+
+def test_sla_deadline_during_intent_sync_never_starts_adapter(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    event_id = setup_task(tmp_path)
+    clock = [datetime.now(timezone.utc)]
+    deadline = (clock[0] + timedelta(seconds=1)).isoformat()
+
+    class ControlledDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(loop, 'datetime', ControlledDateTime)
+    monkeypatch.setattr('agentbus.store.datetime', ControlledDateTime)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        store._conn.execute('UPDATE events SET sla_cleared=0, sla_deadline=? WHERE event_id=?', (deadline, event_id))
+        store._conn.commit()
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
+
+    def expire():
+        clock[0] += timedelta(seconds=2)
+
+    synced = _hook_intent_sync(monkeypatch, expire)
+    result = run_once(tmp_path, config(tmp_path))
+    assert len(synced) == 1
+    assert result[0]['status'] == 'sla_expired' and not started
+    assert _intent_files(tmp_path) == []
+    assert not list(tmp_path.rglob('turn.json'))
+    assert not list(tmp_path.rglob('outcome-unknown.json'))
+    with EventStore(tmp_path, auto_prune=False) as store:
+        assert store.get_event(event_id).status == 'TIMEOUT_FAILED'
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
+
+
+def _retained_signed_task(ws, mode):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity, set_policy_mode
+    from agentbus.task_outbox import install_capture, route_pending
+
+    bootstrap_workspace_identity(ws)
+    for producer in ('agy', 'hermes'):
+        enroll_identity(ws, producer, capabilities=('message',), topics=('okf/handoff',))
+    if mode == 'protected':
+        set_policy_mode(ws, mode)
+    with EventStore(ws, auto_prune=False) as store:
+        install_capture(store._conn, [('hermes', 'agy')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'hermes', 'summary': 'work'})
+        assert route_pending(store._conn, ws / '.agentbus/task_inbox.db', workspace=ws) == 1
+        # Pruned before the claim, so the wake is retained from the receipt.
+        store._conn.execute('DELETE FROM events WHERE event_id=?', (event.event_id,))
+        store._conn.commit()
+    return event
+
+
+@pytest.mark.parametrize('mode', ['audit', 'protected'])
+def test_retained_wake_revoked_during_adapter_setup_fails_closed(tmp_path, monkeypatch, mode):
+    from agentbus.identity import revoke_identity_key
+
+    event = _retained_signed_task(tmp_path, mode)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **k: started.append(wake) or TurnResult(ok=True, summary='done'))
+    sources = []
+    original_process = loop.process_envelope
+    original_adapter = loop.get_adapter
+
+    def process(root, cfg, wake, **kwargs):
+        sources.append((wake.source, wake.identity_verified))
+        return original_process(root, cfg, wake, **kwargs)
+
+    def adapter(*args, **kwargs):
+        result = original_adapter(*args, **kwargs)
+        revoke_identity_key(tmp_path, event.identity_envelope['signed']['key_id'])
+        return result
+
+    monkeypatch.setattr(loop, 'process_envelope', process)
+    monkeypatch.setattr(loop, 'get_adapter', adapter)
+    res = run_once(tmp_path, config(tmp_path))
+    assert sources == [('task_inbox', True)]
+    assert started == []
+    assert res[0]['status'] == 'quarantined'
+    assert 'retained' in res[0]['reason']
+    assert _intent_files(tmp_path) == []
+    assert not list(tmp_path.rglob('turn.json'))
+    assert not list(tmp_path.rglob('outcome-unknown.json'))
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
+
+
+def test_retained_wake_policy_tightened_during_intent_sync_fails_closed(tmp_path, monkeypatch):
+    import hashlib
+    from datetime import datetime, timezone
+    from agentbus.identity import bootstrap_workspace_identity, set_policy_mode
+    from agentbus.task_outbox import install_capture
+
+    bootstrap_workspace_identity(tmp_path)  # audit: an unsigned retained wake may run
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('hermes', 'agy')])
+        record = {
+            'event_id': 99, 'topic': 'okf/handoff', 'producer_id': 'agy',
+            'timestamp': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'schema_version': '1.0',
+            'payload': {'from': 'agy', 'to': 'hermes', 'summary': 'legacy'},
+        }
+        raw_json = json.dumps(record, sort_keys=True, separators=(',', ':'))
+        digest = hashlib.sha256(raw_json.encode()).hexdigest()
+        store._conn.execute(
+            "INSERT INTO inbox_outbox(event_id,recipient,envelope_json,envelope_digest,state) VALUES(99,'hermes',NULL,?,'DELIVERED')",
+            (digest,),
+        )
+        store._conn.commit()
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        inbox.enqueue(99, 'hermes', json.loads(raw_json))
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **k: started.append(wake) or TurnResult(ok=True, summary='done'))
+    synced = _hook_intent_sync(monkeypatch, lambda: set_policy_mode(tmp_path, 'protected'))
+    res = run_once(tmp_path, config(tmp_path))
+    assert len(synced) == 1
+    assert started == []
+    assert res[0]['status'] == 'quarantined'
+    assert 'retained inbox identity rejected' in res[0]['reason']
+    assert _intent_files(tmp_path) == []
+    assert not list(tmp_path.rglob('turn.json'))
+    assert not list(tmp_path.rglob('outcome-unknown.json'))
+
+
+def test_retained_wake_still_trusted_runs_after_final_recheck(tmp_path, monkeypatch):
+    event = _retained_signed_task(tmp_path, 'protected')
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **k: started.append((wake.event_id, wake.source, wake.identity_verified))
+                        or TurnResult(ok=True, summary='done'))
+    receipts = []
+    original_receipt = EventStore.verify_inbox_receipt
+
+    def receipt(self, *args, **kwargs):
+        receipts.append(len(_intent_files(tmp_path)))
+        return original_receipt(self, *args, **kwargs)
+
+    monkeypatch.setattr(EventStore, 'verify_inbox_receipt', receipt)
+    res = run_once(tmp_path, config(tmp_path))
+    assert res[0]['status'] == 'processed' and res[0]['ok']
+    assert started == [(event.event_id, 'task_inbox', True)]
+    # Checked once at claim and once more after the intent became durable.
+    assert receipts == [0, 1]
+    assert _intent_files(tmp_path) == []
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
+
+
+def test_budget_exceeded_without_intent_dir_does_not_sync_missing_dir(tmp_path, monkeypatch):
+    from agentbus.runner.budget import ChainBudget
+
+    event_id = setup_task(tmp_path)
+    cfg = load_runner_config(_write_runner_yaml(tmp_path / 'runner.yaml', intake={'mode': 'task_inbox'},
+                                                budget={'max_turns_per_chain': 1}))
+    budget = ChainBudget(loop.runner_state_path(tmp_path, cfg.runner_id), 1, strict=True)
+    budget.record(str(event_id))
+    assert budget.would_exceed(str(event_id))
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
+    intents = tmp_path / '.agentbus' / 'execution-intents'
+    assert not intents.exists()
+    res = run_once(tmp_path, cfg)
+    assert started == []
+    assert res[0]['status'] == 'quarantined'
+    assert res[0]['reason'] == 'runner outcome: processed'
+    assert not intents.exists()
+    checkpoint = json.loads(next(tmp_path.rglob('turn.json')).read_text())
+    assert checkpoint['result']['summary'].startswith('RUNNER_ERROR: budget exceeded')
+    with EventStore(tmp_path, auto_prune=False) as store:
+        acks = store._conn.execute('SELECT payload FROM events WHERE causation_id=?', (event_id,)).fetchall()
+    assert len(acks) == 1 and 'budget exceeded' in acks[0][0]
+
+
+def test_clear_execution_intent_syncs_parent_only_after_unlink(tmp_path, monkeypatch):
+    synced = []
+    monkeypatch.setattr(loop, 'sync_directory', synced.append)
+    missing = tmp_path / 'never-created' / 'intent.json'
+    assert loop._clear_execution_intent(missing) is False
+    assert synced == [] and not missing.parent.exists()
+    present = tmp_path / 'intents' / 'intent.json'
+    present.parent.mkdir()
+    absent = present.parent / 'other.json'
+    assert loop._clear_execution_intent(absent) is False
+    assert synced == []
+    present.write_text('{}')
+    assert loop._clear_execution_intent(present) is True
+    assert not present.exists() and synced == [present.parent]

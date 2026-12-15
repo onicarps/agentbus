@@ -481,6 +481,58 @@ class _LegacyLiveReadError(RuntimeError):
     """A legacy candidate could not be rechecked before execution."""
 
 
+def _clear_execution_intent(intent: Path) -> bool:
+    """Durably remove an execution intent; report whether one was removed.
+
+    Only a removal needs a directory sync. The intent directory may never have
+    been created, e.g. when a turn is checkpointed without starting the adapter.
+    """
+    try:
+        intent.unlink()
+    except FileNotFoundError:
+        return False
+    sync_directory(intent.parent)
+    return True
+
+
+def _final_start_gate(
+    store: Any,
+    wake: WakeEnvelope,
+    wake_digest: str,
+    *,
+    deadline: datetime | None,
+    cleared: Any,
+    retained: bool,
+    retained_wake_check: Callable[[], WakeEnvelope] | None,
+    lease_check: Callable[[], None] | None,
+    lease_lost: threading.Event | None,
+) -> dict[str, Any] | None:
+    """Recheck trust, lease and SLA immediately before the adapter starts.
+
+    Returns an SLA result when the turn must not start; raises when the lease
+    or the retained wake's identity/trust no longer holds.
+    """
+    if retained:
+        if retained_wake_check is None:
+            raise ValueError("inbox retained event unavailable")
+        # The refreshed wake may be the same object, updated in place.
+        was_verified = wake.identity_verified
+        refreshed = retained_wake_check()
+        if _wake_digest(refreshed) != wake_digest:
+            raise ValueError("inbox retained event mismatch")
+        if was_verified and not refreshed.identity_verified:
+            raise ValueError("inbox retained event unauthorized")
+    if lease_check is not None:
+        lease_check()
+    if deadline is not None and not cleared and deadline < datetime.now(timezone.utc):
+        sla_result = _sla_expiry_result(store, wake)
+        if sla_result is not None:
+            return sla_result
+    if lease_lost is not None and lease_lost.is_set():
+        raise _LeaseLostError("inbox lease lost before adapter execution")
+    return None
+
+
 def _sla_expiry_result(store: Any, wake: WakeEnvelope) -> dict[str, Any] | None:
     """Report ``sla_expired`` only once the source timeout is durable.
 
@@ -660,6 +712,8 @@ def process_envelope(
             if lease_check is not None:
                 lease_check()
             live_event = None
+            recheck_retained = (cfg.intake.mode == "task_inbox" and retained_wake_check is not None
+                                and not wake.source.endswith(":store"))
             if wake.source.endswith(":store") and hasattr(store, "get_verified_event"):
                 try:
                     if cfg.intake.mode == "task_inbox":
@@ -681,6 +735,7 @@ def process_envelope(
                         raise ValueError("inbox retained event mismatch")
                     if was_verified and not retained.identity_verified:
                         raise ValueError("inbox retained event unauthorized")
+                    recheck_retained = True
                 # A key revoked or a row altered after rehydration must not
                 # reach the adapter, whatever the protected read returned.
                 if (not (cfg.intake.mode == "task_inbox" and live_verification.reason == "event_not_found")
@@ -707,10 +762,6 @@ def process_envelope(
                     sla_result = _sla_expiry_result(store, wake)
                     if sla_result is not None:
                         return sla_result
-            # The live read can stall past the lease; ownership must hold at
-            # the last point before the adapter can produce effects.
-            if lease_check is not None:
-                lease_check()
             deadline = live_deadline if live_event is not None else recheck
             cleared = live_event.sla_cleared if live_event is not None else _event_headers(wake).get("sla_cleared")
             if deadline is not None and not cleared and deadline < datetime.now(timezone.utc):
@@ -721,6 +772,28 @@ def process_envelope(
                 raise _LeaseLostError("inbox lease lost before adapter execution")
             if execution_intent is not None:
                 write_synced_json(execution_intent, {"event_id": wake.event_id, "recipient": cfg.producer_id})
+            # The live read and the intent sync can outlast the lease, the SLA
+            # deadline or the retained wake's trust, so ownership is renewed only
+            # here, at the last point before the adapter can produce effects. A
+            # turn halted here never started; its intent must go, or recovery
+            # would mistake a safe retry for an unknown outcome.
+            try:
+                halted = _final_start_gate(
+                    store, wake, wake_digest, deadline=deadline, cleared=cleared,
+                    retained=recheck_retained, retained_wake_check=retained_wake_check,
+                    lease_check=lease_check, lease_lost=lease_lost,
+                )
+            except BaseException:
+                if execution_intent is not None:
+                    try:
+                        _clear_execution_intent(execution_intent)
+                    except OSError:
+                        log.exception("could not clear unused execution intent event_id=%s", wake.event_id)
+                raise
+            if halted is not None:
+                if execution_intent is not None:
+                    _clear_execution_intent(execution_intent)
+                return halted
             phase["adapter_started"] = True
             try:
                 result = adapter.start_turn(wake, budget_remaining=remaining)
@@ -779,8 +852,7 @@ def process_envelope(
     })
     phase["checkpointed"] = True
     if execution_intent is not None:
-        execution_intent.unlink(missing_ok=True)
-        sync_directory(execution_intent.parent)
+        _clear_execution_intent(execution_intent)
     reply_to = wake.from_agent or "agy"
     if not reply_to or reply_to == cfg.producer_id:
         reply_to = wake.from_agent or "all"
@@ -1423,9 +1495,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             raise RuntimeError("inbox quarantine fence rejected")
         _clear_unknown_outcome(checkpoint)
         if "intent" in locals():
-            intent.unlink(missing_ok=True)
-            if intent.parent.exists():
-                sync_directory(intent.parent)
+            _clear_execution_intent(intent)
         return [{"event_id": details["event_id"], "status": "quarantined", "reason": reason}]
     finally:
         if inbox:
