@@ -1,4 +1,5 @@
 import json
+import time
 import hashlib
 import os
 import sqlite3
@@ -2434,6 +2435,14 @@ def test_router_quarantines_expired_delivered_claim(tmp_path):
         route_pending(store._conn, path, workspace=tmp_path, reclaim_expired=True)
         with TaskInbox(path, workspace=tmp_path) as inbox:
             assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == "QUARANTINE"
+            detail = json.loads(inbox._conn.execute(
+                "SELECT detail_json FROM task_audit WHERE operation='quarantine'"
+            ).fetchone()[0])
+            assert detail["adapter_outcome"] == "unknown"
+            now = int(time.time() * 1000)
+            assert not inbox.redrive_quarantined(claim.task_id, now_ms=now, actor="op", reason="retry")
+            assert inbox.redrive_quarantined(claim.task_id, now_ms=now, actor="op", reason="reconciled",
+                                             reconciled_unknown_outcome=True)
 
 
 def test_route_pending_works_when_event_recipients_table_absent(tmp_path):

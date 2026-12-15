@@ -1276,6 +1276,9 @@ class TaskInbox(_TaskInspection):
 
         def operation() -> bool:
             now = self._check_clock(now_ms)
+            row = self._conn.execute(
+                "SELECT delivered FROM task_inbox WHERE task_id=?", (claim.task_id,)
+            ).fetchone()
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status='QUARANTINE',owner=NULL,lease_until_ms=NULL "
@@ -1285,12 +1288,15 @@ class TaskInbox(_TaskInspection):
                 == 1
             )
             if changed:
+                detail = {"fence": claim.fence, "reason": reason, "outcome": "unknown"}
+                if row[0]:
+                    detail["adapter_outcome"] = "unknown"
                 self._audit(
                     claim.task_id,
                     now,
                     actor,
                     "quarantine",
-                    {"fence": claim.fence, "reason": reason, "outcome": "unknown"},
+                    detail,
                 )
             return changed
 

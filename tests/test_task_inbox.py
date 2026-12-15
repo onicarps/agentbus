@@ -557,11 +557,25 @@ def test_audit_failure_rolls_back_claim(tmp_path: Path) -> None:
         )
 
 
+def test_quarantine_expired_audit_failure_rolls_back(tmp_path: Path) -> None:
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        task = inbox.enqueue(1, "codex", {})
+        claim = inbox.claim("codex", "worker", now_ms=100, lease_ms=10)
+        assert claim is not None
+        inbox._conn.execute(
+            "CREATE TRIGGER refuse_quarantine BEFORE INSERT ON task_audit "
+            "WHEN NEW.operation='quarantine' BEGIN SELECT RAISE(ABORT,'no audit'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="no audit"):
+            inbox.quarantine_expired(claim, now_ms=110, actor="op", reason="expired")
+        assert inbox.task_details(task)["status"] == "CLAIMED"
+
+
 def test_quarantine_and_explicit_redrive_are_audited_and_fenced(tmp_path: Path) -> None:
     path = tmp_path / "inbox.db"
     with TaskInbox(path) as inbox:
         inbox.enqueue(1, "codex", {})
-        first = inbox.claim("codex", "old", now_ms=100, lease_ms=10)
+        first = inbox.claim("codex", "old", now_ms=100, lease_ms=10, _deliver=False)
         assert first is not None
         assert not inbox.quarantine_expired(
             first, now_ms=109, actor="op", reason="investigate"
@@ -669,7 +683,8 @@ def test_observed_expiry_survives_backward_clock_correction(tmp_path, monkeypatc
             assert not inbox.renew(claim, now_ms=now, lease_ms=5000)
         else:
             assert inbox.quarantine_expired(claim, now_ms=now, actor="operator", reason="inspect")
-            assert inbox.redrive_quarantined(claim.task_id, now_ms=now, actor="operator", reason="retry")
+            assert inbox.redrive_quarantined(claim.task_id, now_ms=now, actor="operator", reason="reconciled",
+                                             reconciled_unknown_outcome=True)
             assert inbox.task_details(claim.task_id)["available_ms"] == 103_000
         assert inbox._conn.execute("SELECT high_water_ms FROM task_clock").fetchone()[0] == 103_000
         assert all(row[0] == 103_000 for row in inbox._conn.execute(
