@@ -231,3 +231,19 @@ def test_lifecycle_request_frames_fit_quarantine_preflight():
                              ('task_defer_retry', {}), ('task_complete', {})]:
         assert len(encode_frame({**frame, 'operation': operation,
                                  'body': {**capability, **extra}})) <= len(quarantine)
+
+
+def test_generic_broker_claim_cancels_elapsed_deferred_sla(tmp_path, monkeypatch):
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    peer = _peer(username)
+    try:
+        app.inbox.enqueue(1, 'codex', {})
+        cap = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'codex:worker'})
+        assert app.handle(peer, 'task_defer_retry', cap)
+        app.inbox._conn.execute('UPDATE task_inbox SET available_ms=0')
+        monkeypatch.setattr(app.inbox, '_source_expiry', lambda *args: (False, 1.0))
+        assert app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'generic', 'runner_id': 'codex'}) is None
+        assert app.inbox.list_tasks()[0]['status'] == 'CANCELLED'
+    finally:
+        app.close()

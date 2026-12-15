@@ -1415,7 +1415,8 @@ def test_broker_completion_unverifiable_holds_claim(tmp_path, monkeypatch):
         thread.join()
 
 
-def test_ack_spillover_defers_for_checkpoint_replay(tmp_path, monkeypatch):
+@pytest.mark.parametrize("source_timeout", [False, True])
+def test_ack_spillover_defers_for_checkpoint_replay(tmp_path, monkeypatch, source_timeout):
     import sqlite3
 
     event_id = setup_task(tmp_path)
@@ -1441,6 +1442,13 @@ def test_ack_spillover_defers_for_checkpoint_replay(tmp_path, monkeypatch):
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'READY'
     _make_task_available(tmp_path)
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.claim(cfg.producer_id, 'other:worker', runner_id='other') is None
+        if source_timeout:
+            with EventStore(tmp_path, auto_prune=False) as store:
+                store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event_id,))
+                store._conn.commit()
+            inbox.cancel_source_timeout(event_id, cfg.producer_id)
     res = run_once(tmp_path, cfg)
     assert res[0]['status'] == 'processed' and res[0]['ok'] and res[0]['ack_event_id'] is not None
     assert started == [event_id]

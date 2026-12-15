@@ -1135,7 +1135,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
     try:
         owner = f"{cfg.runner_id}:{uuid.uuid4().hex}"
         claim = (broker.task_claim(cfg.producer_id, owner, lease_ms=lease, expected_inbox=str(path), runner_id=cfg.runner_id) if broker
-                 else inbox.claim(cfg.producer_id, owner, lease_ms=lease, runner_id=cfg.runner_id))
+                 else inbox.claim(cfg.producer_id, owner, lease_ms=lease, runner_id=cfg.runner_id, reconcile_sla=True))
         if claim is None:
             return []
         details = claim["claim"] if broker else vars(claim)
@@ -1335,7 +1335,10 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 retry = True
         if retry:
             try:
-                released = broker.task_defer_retry(claim) if broker else inbox.defer_retry(claim)
+                checkpointed = bool(checkpoint is not None and (phase.get("checkpointed") or checkpoint.is_file()))
+                checkpoint_runner_id = cfg.runner_id if checkpointed else None
+                released = (broker.task_defer_retry(claim, checkpoint_runner_id=checkpoint_runner_id) if broker
+                            else inbox.defer_retry(claim, checkpoint_runner_id=checkpoint_runner_id))
             except BrokerTransportError as exc:
                 if str(exc) != "broker_unavailable":
                     raise

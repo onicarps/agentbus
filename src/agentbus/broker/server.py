@@ -277,6 +277,12 @@ class BrokerApplication:
                     "operation": "task_quarantine",
                     "body": {**payload, "reason": "\x00" * 500},
                 })
+                encode_frame({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "request_id": "x" * 128,
+                    "operation": "task_defer_retry",
+                    "body": {**payload, "checkpoint_runner_id": "\x00" * 500},
+                })
             except BrokerProtocolError as exc:
                 if str(exc) == "invalid_broker_frame_size":
                     broker.quarantine(session, result, reason="task_claim response exceeds broker MAX_FRAME_BYTES")
@@ -289,7 +295,8 @@ class BrokerApplication:
                 required.add("lease_ms")
             if operation == "task_quarantine":
                 required.add("reason")
-            self._require_fields(body, required, required)
+            optional = {"checkpoint_runner_id"} if operation == "task_defer_retry" else set()
+            self._require_fields(body, required | optional, required)
             try:
                 if not isinstance(body["claim"], dict) or not isinstance(body["claim_token"], str):
                     raise IdentityError("invalid_task_capability")
@@ -300,7 +307,7 @@ class BrokerApplication:
                 if operation == "task_renew":
                     return broker.renew(session, capability, lease_ms=body["lease_ms"])
                 if operation == "task_defer_retry":
-                    result = broker.defer_retry(session, capability)
+                    result = broker.defer_retry(session, capability, checkpoint_runner_id=body.get("checkpoint_runner_id"))
                 elif operation == "task_complete":
                     result = broker.complete(session, capability)
                 else:

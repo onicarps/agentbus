@@ -1099,3 +1099,13 @@ def test_claim_cancels_expired_backlog_in_bounded_transactions(tmp_path, monkeyp
         claim = inbox.claim("alice", "worker", now_ms=1000, _deliver=False)
         assert claim.event_id == 131
         assert batches == [64, 128, 130]
+
+
+def test_generic_claim_cancels_elapsed_deferred_sla(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'tasks.db') as inbox:
+        inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'codex:worker', runner_id='codex')
+        assert inbox.defer_retry(claim, delay_ms=0)
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *args: (False, 1.0))
+        assert inbox.claim('codex', 'generic', runner_id='codex') is None
+        assert inbox.list_tasks()[0]['status'] == 'CANCELLED'

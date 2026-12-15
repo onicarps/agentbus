@@ -601,17 +601,17 @@ class TaskInbox(_TaskInspection):
 
         def operation() -> int | None:
             existing = self._conn.execute(
-                "SELECT task_id,envelope_json,status,target_runner FROM task_inbox WHERE event_id=? AND recipient=?",
+                "SELECT task_id,envelope_json,status,target_runner,fence FROM task_inbox WHERE event_id=? AND recipient=?",
                 (event_id, recipient),
             ).fetchone()
             if existing is not None:
-                if existing["target_runner"] != target_runner:
+                if existing["target_runner"] != target_runner and not (target_runner is None and self._checkpoint_retry(existing["task_id"], existing["fence"])):
                     raise InboxConflict("delivery key already has different target")
                 if existing["envelope_json"] != data and not (
                     expired and existing["envelope_json"] == original
                 ):
                     raise InboxConflict("delivery key already has different content")
-                if (terminal and existing["status"] not in ("CLAIMED", "DONE")
+                if (terminal and not self._checkpoint_retry(existing["task_id"], existing["fence"]) and existing["status"] not in ("CLAIMED", "DONE")
                         and (existing["envelope_json"] != data or existing["status"] == "READY")):
                     # A previous inbox commit may have outlived its source ACK.
                     # Retire unstarted work, never preempt a worker or rewrite
@@ -761,6 +761,14 @@ class TaskInbox(_TaskInspection):
         self._clock_wall, self._clock_mono, self._clock_generation = self._write(operation)
         self._clock_unhealthy = False
 
+    def _checkpoint_retry(self, task_id: int, fence: int) -> bool:
+        return bool(self._conn.execute(
+            "SELECT 1 FROM task_audit WHERE task_id=? AND operation='retry_deferred' "
+            "AND json_extract(detail_json,'$.fence')=? "
+            "AND json_extract(detail_json,'$.checkpointed')=1 LIMIT 1",
+            (task_id, fence - 1),
+        ).fetchone())
+
     def claim(
         self,
         recipient: str,
@@ -769,6 +777,7 @@ class TaskInbox(_TaskInspection):
         now_ms: int | None = None,
         lease_ms: int = 60_000,
         runner_id: str | None = None,
+        reconcile_sla: bool = False,
         _deliver: bool = True,
     ) -> Claim | None:
         if (
@@ -804,13 +813,15 @@ class TaskInbox(_TaskInspection):
             # after this read sees already-active work and must not preempt it.
             while True:
                 candidate = self._conn.execute(
-                    "SELECT task_id,event_id,envelope_json,fence FROM task_inbox "
+                    "SELECT task_id,event_id,envelope_json,fence,target_runner FROM task_inbox "
                     "WHERE recipient=? AND status='READY' AND available_ms<=? "
                     "AND (target_runner IS NULL OR target_runner=?) "
                     "ORDER BY available_ms,task_id LIMIT 1", (recipient, now, runner_id),
                 ).fetchone()
                 if candidate is None:
                     return None
+                checkpointed_retry = (runner_id is not None and candidate["target_runner"] == runner_id
+                                      and self._checkpoint_retry(candidate["task_id"], candidate["fence"]))
                 envelope = json.loads(candidate["envelope_json"])
                 expired = envelope.get("status") == "TIMEOUT_FAILED" or any(
                     isinstance(envelope.get(key), (int, float))
@@ -840,17 +851,19 @@ class TaskInbox(_TaskInspection):
                     source_deadline is not None
                     and source_deadline <= now / 86_400_000 + 2_440_587.5
                 )
-                if deadline_elapsed and not expired and self._conn.execute(
+                if deadline_elapsed and not expired and reconcile_sla and runner_id and self._conn.execute(
                     "SELECT 1 FROM task_audit WHERE task_id=? AND operation='retry_deferred' "
-                    "AND json_extract(detail_json,'$.fence')=? LIMIT 1",
-                    (candidate["task_id"], candidate["fence"] - 1),
+                    "AND json_extract(detail_json,'$.fence')=? "
+                    "AND COALESCE(json_extract(detail_json,'$.checkpointed'),0)=0 "
+                    "AND json_extract(detail_json,'$.runner_id')=? LIMIT 1",
+                    (candidate["task_id"], candidate["fence"] - 1, runner_id),
                 ).fetchone():
                     # A runner released this task to retry and rechecks the
                     # SLA itself, committing the source timeout before it
                     # completes. Until that commits or a reply clears the SLA,
                     # an elapsed deadline alone must not cancel the task.
                     deadline_elapsed = False
-                expired = expired or deadline_elapsed
+                expired = (expired or deadline_elapsed) and not checkpointed_retry
                 if not expired:
                     break
                 self._conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE task_id=?",
@@ -1015,7 +1028,10 @@ class TaskInbox(_TaskInspection):
         def operation() -> None:
             row = self._conn.execute(
                 "UPDATE task_inbox SET status='CANCELLED' "
-                "WHERE event_id=? AND recipient=? AND status='READY' RETURNING task_id",
+                "WHERE event_id=? AND recipient=? AND status='READY' "
+                "AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id "
+                "AND a.operation='retry_deferred' AND json_extract(a.detail_json,'$.fence')=task_inbox.fence-1 "
+                "AND json_extract(a.detail_json,'$.checkpointed')=1) RETURNING task_id",
                 (event_id, recipient),
             ).fetchone()
             if row is not None:
@@ -1072,23 +1088,28 @@ class TaskInbox(_TaskInspection):
 
         return self._write(operation)
 
-    def defer_retry(self, claim: Claim, *, now_ms: int | None = None, delay_ms: int = 1000) -> bool:
+    def defer_retry(self, claim: Claim, *, now_ms: int | None = None, delay_ms: int = 1000,
+                    checkpoint_runner_id: str | None = None) -> bool:
         """Release a fenced claim after a known infrastructure interruption."""
         if claim.inbox_path != str(self.path):
             return False
         if type(delay_ms) is not int or delay_ms < 0:
             raise ValueError("delay_ms must be a non-negative integer")
+        if checkpoint_runner_id is not None and (not isinstance(checkpoint_runner_id, str) or not checkpoint_runner_id.strip() or len(checkpoint_runner_id) > 500):
+            raise ValueError("checkpoint_runner_id must be a non-empty string")
         def operation() -> bool:
             now = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
             changed = self._conn.execute(
                 "UPDATE task_inbox SET status='READY', owner=NULL, lease_until_ms=NULL, "
-                "delivered=0, available_ms=?, fence=fence+1 WHERE task_id=? AND status='CLAIMED' "
+                "delivered=0, available_ms=?, fence=fence+1, target_runner=COALESCE(?,target_runner) WHERE task_id=? AND status='CLAIMED' "
                 "AND owner=? AND fence=? AND event_id=? AND recipient=?",
-                (now + delay_ms, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient),
+                (now + delay_ms, checkpoint_runner_id, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient),
             ).rowcount == 1
             if changed:
                 self._audit(claim.task_id, now, claim.owner, "retry_deferred",
-                            {"fence": claim.fence, "available_ms": now + delay_ms})
+                            {"fence": claim.fence, "available_ms": now + delay_ms,
+                             "runner_id": claim.owner.rsplit(":", 1)[0],
+                             **({"checkpointed": True} if checkpoint_runner_id is not None else {})})
             return changed
         return self._write(operation)
 
