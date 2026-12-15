@@ -292,7 +292,8 @@ class BrokerApplication:
             staging = (self.workspace / ".agentbus" / "identity" / "incoming").resolve()
             if staging not in candidate.parents:
                 raise IdentityError("admin_bundle_outside_staging")
-            return import_signed_policy(self.workspace, candidate)
+            with self._lock:
+                return import_signed_policy(self.workspace, candidate)
         raise BrokerProtocolError("unsupported_broker_operation")
 
     def _handle_task(self, principal: str, operation: str, body: dict) -> Any:

@@ -103,10 +103,16 @@ class BrokerTransport:
             "body": body,
         }
         deadline = time.monotonic() + min(self.timeout_seconds * 0.25, 1.0)
+        retry = False
         while True:
+            timeout = self.timeout_seconds
+            if retry:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    raise BrokerTransportError("broker_busy")
             try:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                    conn.settimeout(self.timeout_seconds)
+                    conn.settimeout(timeout)
                     conn.connect(os.fspath(self.socket_path))
                     send_frame(conn, request)
                     response = recv_frame(conn)
@@ -121,6 +127,7 @@ class BrokerTransport:
                 remaining = deadline - time.monotonic()
                 if operation == "task_renew" and remaining > 0:
                     time.sleep(min(0.02, remaining))
+                    retry = True
                     continue
                 raise BrokerTransportError("broker_busy")
             if response.get("request_id") != request_id:
@@ -136,6 +143,7 @@ class BrokerTransport:
                         remaining = deadline - time.monotonic()
                         if remaining > 0:
                             time.sleep(min(0.02, remaining))
+                            retry = True
                             continue
                     raise BrokerTransportError(code)
             raise BrokerTransportError("invalid_broker_response")

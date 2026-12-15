@@ -261,8 +261,10 @@ that task, using the runner’s configured `runs_dir`.
 Identify the intent by its JSON `event_id` and `recipient` and the SHA-256 of
 the resolved inbox path, recipient and event ID joined with NUL bytes,
 and identify markers by their event directory and saved task evidence; preserve
-evidence for all other tasks. Claiming while either artifact remains
-re-quarantines the task. The runner writes the outcome marker when it handles
+evidence for all other tasks. An outcome marker, or an execution intent without
+a durable checkpoint, causes re-quarantine. If a durable turn checkpoint exists
+and the intent remains, the runner removes the intent and completes bookkeeping
+without starting the adapter; a later claim resumes from the checkpoint. The runner writes the outcome marker when it handles
 an adapter failure; if it stops first, `quarantine_expired` can leave only the
 execution intent, and generic `task unstick` still refuses the task.
 

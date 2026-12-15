@@ -533,6 +533,7 @@ def test_socket_response_keeps_store_slot_and_retracts_failed_claim(tmp_path, mo
     thread.start()
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(3)
             client.connect(str(server.socket_path))
             body = {'recipient': 'codex', 'worker_id': 'worker'} if operation == 'task_claim' else {}
             send_frame(client, {'protocol_version': PROTOCOL_VERSION, 'request_id': 'held',
@@ -661,10 +662,15 @@ def test_broker_tick_waits_scopes_pending_and_recovery(tmp_path, monkeypatch):
         seen.append(wait.wait_id)
         return {'wait_id': wait.wait_id, 'status': kwargs['status'], 'resume_event_id': 12}
     monkeypatch.setattr(wait_tick, 'fulfill_wait', fulfill)
-    monkeypatch.setattr(wait_tick, '_publish_wait_timeout_dead_letter', lambda *args: SimpleNamespace(event_id=1))
+    dead_letters = []
+    def publish_dead_letter(_store, wait):
+        dead_letters.append(wait.wait_id)
+        return SimpleNamespace(event_id=1)
+    monkeypatch.setattr(wait_tick, '_publish_wait_timeout_dead_letter', publish_dead_letter)
     try:
         result = app.handle(_peer(username), 'tick_waits', {})
         assert set(seen) == {'codex-pending', 'codex-fulfilling'}
+        assert dead_letters == ['codex-pending']
         assert {row['wait_id'] for row in result} == set(seen)
         assert waits.load('agy-pending').status == 'pending'
         assert waits.load('agy-fulfilling').status == 'fulfilling'
@@ -715,6 +721,7 @@ def test_socket_completion_busy_leaves_capacity_for_renewal(tmp_path, monkeypatc
         thread.join()
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_renew_retries_only_explicit_busy(tmp_path, monkeypatch):
     from agentbus.broker.protocol import PROTOCOL_VERSION
     from agentbus import client as client_module
@@ -744,3 +751,84 @@ def test_renew_retries_only_explicit_busy(tmp_path, monkeypatch):
     with pytest.raises(BrokerTransportError, match='broker_busy'):
         client.request('task_complete', {})
     assert len(attempts) == 1
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+@pytest.mark.parametrize('unknown_id', [True, False])
+@pytest.mark.parametrize('expire', [True, False])
+def test_renew_retry_deadline_and_socket_budget(tmp_path, monkeypatch, unknown_id, expire):
+    from agentbus import client as client_module
+    from agentbus.broker.protocol import PROTOCOL_VERSION
+
+    now = [0.0]
+    timeouts = []
+    requests = []
+
+    class Socket:
+        def __enter__(self): return self
+        def __exit__(self, *args): return None
+        def settimeout(self, timeout): timeouts.append(timeout)
+        def connect(self, path): pass
+
+    def receive(_conn):
+        if len(requests) == 1:
+            now[0] = 0.99 if expire else 0.5
+            return {'protocol_version': PROTOCOL_VERSION,
+                    'request_id': 'unknown' if unknown_id else requests[-1]['request_id'],
+                    'ok': False, 'error': {'code': 'broker_busy'}}
+        return {'protocol_version': PROTOCOL_VERSION, 'request_id': requests[-1]['request_id'],
+                'ok': True, 'result': True}
+
+    monkeypatch.setattr(client_module.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(client_module.time, 'sleep', lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(client_module.socket, 'socket', lambda *args: Socket())
+    monkeypatch.setattr(client_module, 'send_frame', lambda _conn, request: requests.append(request))
+    monkeypatch.setattr(client_module, 'recv_frame', receive)
+    client = BrokerTransport(tmp_path, tmp_path / 's', timeout_seconds=30)
+    if expire:
+        with pytest.raises(BrokerTransportError, match='broker_busy'):
+            client.task_renew({}, lease_ms=1000)
+        assert timeouts == [30]
+    else:
+        assert client.task_renew({}, lease_ms=1000)
+        assert timeouts == pytest.approx([30, 0.48])
+
+
+def test_policy_import_holds_binding_lock(tmp_path, monkeypatch):
+    import threading
+    from agentbus.broker import server as server_module
+
+    workspace, _, _ = _workspace(tmp_path)
+    app = BrokerApplication(workspace)
+    entered = threading.Event()
+    release = threading.Event()
+    acquired = threading.Event()
+    candidate = workspace / '.agentbus' / 'identity' / 'incoming' / 'bundle.json'
+
+    def import_policy(_workspace, _candidate):
+        entered.set()
+        assert release.wait(3)
+        return {'ok': True}
+
+    def read_binding():
+        with app._lock:
+            acquired.set()
+
+    monkeypatch.setattr(server_module, 'import_signed_policy', import_policy)
+    from concurrent.futures import ThreadPoolExecutor
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            importing = pool.submit(app._handle_store, 'identity-admin', 'admin_import',
+                                    {'bundle_path': str(candidate)})
+            assert entered.wait(3)
+            reader = pool.submit(read_binding)
+            try:
+                assert not acquired.wait(0.1)
+            finally:
+                release.set()
+            assert importing.result(timeout=3) == {'ok': True}
+            reader.result(timeout=3)
+            assert acquired.is_set()
+    finally:
+        release.set()
+        app.close()
