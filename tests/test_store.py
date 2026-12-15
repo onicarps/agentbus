@@ -162,3 +162,23 @@ def test_concurrent_verification_transactions_are_serialized(store, monkeypatch)
         release.set()
         assert first.result(timeout=5).reason == "legacy_unverified"
         assert second.result(timeout=5)[0].event_id == event.event_id
+
+
+def test_verified_event_uses_authoritative_verdict_after_revocation(store, monkeypatch):
+    from types import SimpleNamespace
+
+    from agentbus.identity import VerificationResult
+
+    event, _ = store.publish(topic="okf/handoff", producer_id="codex", schema_version="1.0",
+                             payload={"from": "codex", "to": "agy", "summary": "work"}, skip_rbac=True)
+    store._conn.execute("UPDATE events SET identity_envelope='{}' WHERE event_id=?", (event.event_id,))
+    diagnostic = VerificationResult(True, "codex", "key", 1, "verified")
+    revoked = VerificationResult(False, "codex", "key", 1, "key_revoked")
+    monkeypatch.setattr(store, "_verify_loaded_event", lambda event: diagnostic)
+    monkeypatch.setattr("agentbus.store.identity_configured", lambda workspace: True)
+    monkeypatch.setattr("agentbus.store.load_trust_state", lambda *a, **kw: SimpleNamespace(mode="audit"))
+    monkeypatch.setattr("agentbus.store.verify_envelope", lambda *a, **kw: revoked)
+    loaded, verdict = store.get_verified_event(event.event_id)
+    assert verdict == revoked
+    assert loaded.verification_status == "unverified"
+    assert loaded.verification_reason == "key_revoked"

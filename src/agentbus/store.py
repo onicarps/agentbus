@@ -1535,7 +1535,7 @@ class EventStore:
         return hydrated
 
     def _authoritative_events_from_rows(
-        self, rows: list[sqlite3.Row]
+        self, rows: list[sqlite3.Row], *, verdicts: dict[int, VerificationResult] | None = None
     ) -> list[Event]:
         """Recompute identity/artifact integrity before exposing stored events."""
         if not rows:
@@ -1563,6 +1563,8 @@ class EventStore:
                     expected_idempotency_key=event.idempotency_key,
                     expected_trace_id=event.trace_id,
                 )
+                if verdicts is not None:
+                    verdicts[event.event_id] = result
                 event.verification_status = (
                     "verified" if result.verified else "unverified"
                 )
@@ -1757,7 +1759,10 @@ class EventStore:
                     return None, VerificationResult(False, None, None, None, "event_not_found")
                 raw_event = self._row_to_event(row)
                 result = self._verify_loaded_event(raw_event)
-                event = self._authoritative_event_from_row(row)
+                verdicts: dict[int, VerificationResult] = {}
+                events = self._authoritative_events_from_rows([row], verdicts=verdicts)
+                event = events[0] if events else None
+                result = verdicts.get(event_id, result)
                 if event is None:
                     # The authoritative check reloads trust independently of the
                     # diagnostic one; a withheld event is never reported verified.
@@ -1767,8 +1772,9 @@ class EventStore:
                             result.policy_version, "withheld_by_trust_policy",
                         )
                     return None, result
-                event.verification_status = "verified" if result.verified else "unverified"
-                event.verification_reason = result.reason
+                if event_id not in verdicts and event.verification_status != "legacy_unverified":
+                    event.verification_status = "verified" if result.verified else "unverified"
+                    event.verification_reason = result.reason
                 return event, result
             finally:
                 if started and self._conn.in_transaction:

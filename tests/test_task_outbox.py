@@ -2419,10 +2419,9 @@ def test_router_quarantines_expired_delivered_claim(tmp_path):
     with EventStore(tmp_path, auto_prune=False) as store:
         _routed_task(store, tmp_path, path)
         with TaskInbox(path, workspace=tmp_path) as inbox:
-            claim = inbox.claim("codex", "worker", lease_ms=200, _deliver=True)
+            claim = inbox.claim("codex", "worker", lease_ms=60_000, _deliver=True)
             assert claim is not None
-        import time
-        time.sleep(0.25)
+            inbox._conn.execute("UPDATE task_inbox SET lease_until_ms=0 WHERE task_id=?", (claim.task_id,))
         route_pending(store._conn, path, workspace=tmp_path, reclaim_expired=True)
         with TaskInbox(path, workspace=tmp_path) as inbox:
             assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == "QUARANTINE"
