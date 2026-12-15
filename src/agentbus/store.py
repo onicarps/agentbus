@@ -1535,7 +1535,8 @@ class EventStore:
         return hydrated
 
     def _authoritative_events_from_rows(
-        self, rows: list[sqlite3.Row], *, verdicts: dict[int, VerificationResult] | None = None
+        self, rows: list[sqlite3.Row], *, verdicts: dict[int, VerificationResult] | None = None,
+        enforce_replay_window: bool = True,
     ) -> list[Event]:
         """Recompute identity/artifact integrity before exposing stored events."""
         if not rows:
@@ -1562,6 +1563,7 @@ class EventStore:
                     expected_causation_id=event.causation_id,
                     expected_idempotency_key=event.idempotency_key,
                     expected_trace_id=event.trace_id,
+                    enforce_replay_window=enforce_replay_window,
                 )
                 if verdicts is not None:
                     verdicts[event.event_id] = result
@@ -1725,7 +1727,7 @@ class EventStore:
                 if started and self._conn.in_transaction:
                     self._conn.rollback()
 
-    def _verify_loaded_event(self, event: Event) -> VerificationResult:
+    def _verify_loaded_event(self, event: Event, *, enforce_replay_window: bool = True) -> VerificationResult:
         # Verification is itself a diagnostic read and must report invalid
         # records rather than filtering them through protected-mode policy.
         if not event.identity_envelope:
@@ -1742,10 +1744,11 @@ class EventStore:
             expected_causation_id=event.causation_id,
             expected_idempotency_key=event.idempotency_key,
             expected_trace_id=event.trace_id,
+            enforce_replay_window=enforce_replay_window,
         )
 
     def get_verified_event(
-        self, event_id: int
+        self, event_id: int, *, enforce_replay_window: bool = True
     ) -> tuple[Event | None, VerificationResult]:
         with self._source_lifetime.mutex:
             started = not self._conn.in_transaction
@@ -1758,9 +1761,12 @@ class EventStore:
                 if row is None:
                     return None, VerificationResult(False, None, None, None, "event_not_found")
                 raw_event = self._row_to_event(row)
-                result = self._verify_loaded_event(raw_event)
+                result = (self._verify_loaded_event(raw_event) if enforce_replay_window else
+                          self._verify_loaded_event(raw_event, enforce_replay_window=False))
                 verdicts: dict[int, VerificationResult] = {}
-                events = self._authoritative_events_from_rows([row], verdicts=verdicts)
+                events = self._authoritative_events_from_rows(
+                    [row], verdicts=verdicts, enforce_replay_window=enforce_replay_window
+                )
                 event = events[0] if events else None
                 result = verdicts.get(event_id, result)
                 if event is None:

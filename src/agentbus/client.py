@@ -266,8 +266,11 @@ class BrokerTransport:
         event = result.get("event")
         return _event_from_dict(event) if event is not None else None
 
-    def get_verified_event(self, event_id: int) -> tuple[Event | None, VerificationResult]:
-        result = self.request("get_event", {"event_id": event_id})
+    def get_verified_event(self, event_id: int, *, enforce_replay_window: bool = True) -> tuple[Event | None, VerificationResult]:
+        body = {"event_id": event_id}
+        if not enforce_replay_window:
+            body["enforce_replay_window"] = False
+        result = self.request("get_event", body)
         if not isinstance(result, dict) or not isinstance(result.get("verified"), bool):
             raise BrokerTransportError("invalid_broker_get_event_result")
         event_value = result.get("event")

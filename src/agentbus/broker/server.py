@@ -182,9 +182,12 @@ class BrokerApplication:
                     limit=int(body.get("limit", 50)),
                 )
             if operation == "get_event":
-                self._require_fields(body, {"event_id"}, {"event_id"})
+                self._require_fields(body, {"event_id", "enforce_replay_window"}, {"event_id"})
+                enforce = body.get("enforce_replay_window", True)
+                if type(enforce) is not bool:
+                    raise BrokerProtocolError("invalid_broker_operation_fields")
                 event, verification = self.store.get_verified_event(
-                    int(body["event_id"])
+                    int(body["event_id"]), enforce_replay_window=enforce
                 )
                 return {
                     "event": event.to_dict() if event is not None else None,

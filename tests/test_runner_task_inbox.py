@@ -703,7 +703,7 @@ def test_get_verified_event_event_not_found_uses_receipt_check(tmp_path, monkeyp
         return orig_verify(self, eid, recipient, env_json)
     monkeypatch.setattr(EventStore, 'verify_inbox_receipt', spy_receipt)
     monkeypatch.setattr(EventStore, 'get_verified_event',
-                        lambda self, eid: (None, VerificationResult(False, None, None, None, 'event_not_found')))
+                        lambda self, eid, **kwargs: (None, VerificationResult(False, None, None, None, 'event_not_found')))
     run_once(tmp_path, config(tmp_path))
     assert receipt_calls == [(event_id, 'hermes')]
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
@@ -988,8 +988,8 @@ def test_live_event_withheld_after_stale_verification_never_starts_adapter(tmp_p
     revoke_next = []
     live = []
 
-    def verify_then_revoke(self, loaded):
-        result = orig_verify(self, loaded)
+    def verify_then_revoke(self, loaded, **kwargs):
+        result = orig_verify(self, loaded, **kwargs)
         if revoke_next and threading.get_ident() == main:
             revoke_next.clear()
             # The revocation commits between the diagnostic verification and
@@ -997,16 +997,16 @@ def test_live_event_withheld_after_stale_verification_never_starts_adapter(tmp_p
             revoke_identity_key(tmp_path, event.identity_envelope['signed']['key_id'])
         return result
 
-    def live_read(self, eid):
+    def live_read(self, eid, **kwargs):
         nonlocal reads
         if threading.get_ident() == main:
             reads += 1
             if reads == 2:  # the live read inside process_envelope
                 revoke_next.append(True)
-                res = orig_read(self, eid)
+                res = orig_read(self, eid, **kwargs)
                 live.append(res)
                 return res
-        return orig_read(self, eid)
+        return orig_read(self, eid, **kwargs)
 
     monkeypatch.setattr(EventStore, '_verify_loaded_event', verify_then_revoke)
     monkeypatch.setattr(EventStore, 'get_verified_event', live_read)
@@ -1633,3 +1633,54 @@ def test_sla_cleared_after_live_read_continues_task(tmp_path, monkeypatch):
     assert result[0]['status'] == 'processed'
     assert started == [event_id]
     assert reads >= 3
+
+@pytest.mark.parametrize('mode', ['audit', 'protected'])
+@pytest.mark.parametrize('receipt', [True, False])
+def test_pruned_during_claim_requires_matching_receipt(tmp_path, monkeypatch, mode, receipt):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity, set_policy_mode
+    from agentbus.task_outbox import install_capture, route_pending
+
+    bootstrap_workspace_identity(tmp_path)
+    for producer in ('agy', 'hermes'):
+        enroll_identity(tmp_path, producer, capabilities=('message',), topics=('okf/handoff',))
+    if mode == 'protected':
+        set_policy_mode(tmp_path, mode)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('hermes', 'agy')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'hermes', 'summary': 'work'})
+        route_pending(store._conn, tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True) or TurnResult(ok=True, summary='done'))
+    def prune(call, renew):
+        result = renew()
+        if call == 1:
+            with EventStore(tmp_path, auto_prune=False) as store:
+                store._conn.execute('DELETE FROM events WHERE event_id=?', (event.event_id,))
+                if not receipt:
+                    store._conn.execute('DELETE FROM inbox_outbox WHERE event_id=?', (event.event_id,))
+                store._conn.commit()
+        return result
+    patch_main_thread_renew(monkeypatch, prune)
+    result = run_once(tmp_path, config(tmp_path))
+    assert bool(started) is receipt
+    assert result[0]['status'] == ('processed' if receipt else 'quarantined')
+
+def test_stale_retained_source_runs_but_default_read_rejects(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    import agentbus.identity as identity
+
+    event = setup_signed_task(tmp_path, 'protected')
+    class FutureDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(hours=2)
+    monkeypatch.setattr(identity, 'datetime', FutureDateTime)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        assert store.get_verified_event(event.event_id)[1].reason == 'envelope_stale'
+        assert store.get_verified_event(event.event_id, enforce_replay_window=False)[1].verified
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True) or TurnResult(ok=True, summary='done'))
+    result = run_once(tmp_path, config(tmp_path))
+    assert result[0]['status'] == 'processed'
+    assert started == [True]
