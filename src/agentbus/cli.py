@@ -1226,7 +1226,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
     from agentbus.source_connection import open_source_connection
     from agentbus.swarm import _pid_alive
     from agentbus.task_inbox import TaskInbox, TaskInboxReader
-    from agentbus.task_outbox import _require_operational_inbox, install_capture
+    from agentbus.task_outbox import CAPTURE_ELIGIBILITY, _require_operational_inbox, install_capture
 
     try:
         workspace = _task_child_workspace(ctx, None, inbox_path or ctx.obj["inbox_path"])
@@ -1355,6 +1355,31 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                 _require_operational_inbox(existing)
         timestamp = datetime.now(timezone.utc).isoformat()
         routes = {(recipient, sender)}
+        def check_accounted(source, watermark, selected_routes, inbox_connection):
+            tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            eligibility = CAPTURE_ELIGIBILITY.replace("NEW.", "e.")
+            for route_recipient, route_sender in selected_routes:
+                events = source.execute(
+                    f"SELECT e.event_id FROM events e JOIN (SELECT ? AS recipient, ? AS sender) r "
+                    f"WHERE e.event_id <= ? AND {eligibility}",
+                    (route_recipient, route_sender, watermark),
+                )
+                for (event_id,) in events:
+                    if route_recipient == recipient and any(event_id in ledger for ledger in active_ledgers):
+                        continue
+                    if "inbox_outbox" in tables and source.execute(
+                        "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=?", (event_id, route_recipient)
+                    ).fetchone():
+                        continue
+                    if inbox_connection is not None:
+                        inbox_tables = {row[0] for row in inbox_connection.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'")}
+                        if any(inbox_connection.execute(
+                            f"SELECT 1 FROM {table} WHERE event_id=? AND recipient=?", (event_id, route_recipient)
+                        ).fetchone() for table in ("task_inbox", "task_restore_completions") if table in inbox_tables):
+                            continue
+                    raise ValueError(f"unaccounted eligible source event {event_id} for {route_recipient}")
+
         if dry_run:
             from agentbus.sqlite_safety import require_safe_sqlite
 
@@ -1364,6 +1389,15 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                 exists = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone()
                 if exists:
                     routes |= {tuple(row) for row in source.execute("SELECT recipient,sender FROM inbox_capture_routes")}
+                if source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_cutover_pending'").fetchone():
+                    pending = source.execute("SELECT source_event_id FROM inbox_cutover_pending WHERE recipient=? AND sender=? AND inbox=?", (recipient, sender, str(path.resolve()))).fetchone()
+                    if pending:
+                        latest = pending[0]
+                if path.exists():
+                    with TaskInboxReader(path, workspace=workspace) as existing:
+                        check_accounted(source, latest, routes, existing._conn)
+                else:
+                    check_accounted(source, latest, routes, None)
             route_count = len(routes)
         else:
             watermark: dict[str, int] = {}
@@ -1378,6 +1412,9 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                 if watermark:
                     latest = watermark["source_event_id"]
                     route_count = watermark["routes"]
+                    with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
+                        installed_routes = source.execute("SELECT recipient,sender FROM inbox_capture_routes").fetchall()
+                        check_accounted(source, latest, installed_routes, inbox._conn)
                 else:
                     latest = 0
                     route_count = len(routes)

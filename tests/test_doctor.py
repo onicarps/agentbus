@@ -555,3 +555,16 @@ def test_runner_fifo_is_rejected_before_read(tmp_path):
     os.mkfifo(directory / "runner.blocked.yaml")
     assert not _broker_only_source(tmp_path)
     assert check_task_inbox(tmp_path).status == "FAIL"
+
+
+def test_schema_registry_broker_only_unreadable(tmp_path, monkeypatch):
+    from agentbus import doctor
+    db = tmp_path / '.agentbus' / 'events.db'
+    db.parent.mkdir()
+    db.touch()
+    monkeypatch.setattr(doctor.os, 'access', lambda *args: False)
+    monkeypatch.setattr(doctor, '_broker_only_source', lambda workspace: True)
+    monkeypatch.setattr(doctor.sqlite3, 'connect', lambda *args, **kwargs: (_ for _ in ()).throw(PermissionError('denied')))
+    assert doctor.check_schema_registry(tmp_path).status == 'WARN'
+    monkeypatch.setattr(doctor, '_broker_only_source', lambda workspace: False)
+    assert doctor.check_schema_registry(tmp_path).status == 'FAIL'

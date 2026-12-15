@@ -3160,3 +3160,22 @@ def test_resume_ack_clears_retry_atomically(tmp_path, recovery):
         store._conn.commit()
         assert route_pending(store._conn, path, workspace=tmp_path) == 1
         assert store._conn.execute("SELECT 1 FROM inbox_outbox_wait_retries WHERE event_id=?", (event.event_id,)).fetchone() is None
+
+
+def test_pending_legacy_envelope_gets_source_idempotency_keys(tmp_path):
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'agy')])
+        event = publish(store, 'legacy', idempotency_key='legacy-key')
+        store._conn.execute("UPDATE inbox_outbox SET envelope_json=json_remove(envelope_json, '$.idempotency_key', '$.signed_idempotency_key') WHERE event_id=?", (event.event_id,))
+        store._conn.commit()
+        install_capture(store._conn, [('codex', 'agy')])
+        record = json.loads(store._conn.execute('SELECT envelope_json FROM inbox_outbox WHERE event_id=?', (event.event_id,)).fetchone()[0])
+        assert record['signed_idempotency_key'] == 'legacy-key'
+        assert record['idempotency_key']
+
+
+def test_receipt_probe_keeps_binding_when_stat_denied(tmp_path, monkeypatch):
+    def denied(_path):
+        raise PermissionError('denied')
+    monkeypatch.setattr(task_outbox.os, 'lstat', denied)
+    assert task_outbox._inbox_may_hold_receipt(tmp_path / 'inbox.db', 1, 'codex')

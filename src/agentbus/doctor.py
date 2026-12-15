@@ -368,9 +368,9 @@ def check_identity(workspace: Path) -> DiagnosticCheck:
 
 def check_schema_registry(workspace: Path) -> DiagnosticCheck:
     db = workspace / ".agentbus" / "events.db"
-    if not db.is_file():
-        return DiagnosticCheck("schema_registry", "WARN", "schema registry is not initialized")
     try:
+        if not db.is_file():
+            return DiagnosticCheck("schema_registry", "WARN", "schema registry is not initialized")
         conn = sqlite3.connect(
             f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=5
         )
@@ -387,6 +387,9 @@ def check_schema_registry(workspace: Path) -> DiagnosticCheck:
             if not isinstance(topic, str) or not topic:
                 raise ValueError("empty topic name")
     except Exception as exc:
+        if (isinstance(exc, (OSError, sqlite3.OperationalError))
+                and not os.access(db, os.R_OK) and _broker_only_source(workspace)):
+            return DiagnosticCheck("schema_registry", "WARN", "broker-only schema source is unreadable")
         return DiagnosticCheck("schema_registry", "FAIL", f"schema registry invalid: {exc}")
     return DiagnosticCheck("schema_registry", "OK", f"validated {len(rows)} registered schema(s)")
 

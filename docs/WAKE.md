@@ -275,8 +275,10 @@ regular `.agentbus/runner.*.yaml` configs for matching `turn.json` checkpoints
 in each configured `runs_dir` and pins the task to the checkpoint holder. For
 external runner configs, supply `--target-runner` with the checkpoint holder's
 runner ID. If multiple runners hold checkpoints, select the reconciled holder with
-`--target-runner`. This affinity prevents
-a runner using a different `runs_dir` from executing the adapter again. If effects
+`--target-runner`. Affinity matches only the `runner_id`; it does not check
+`runs_dir` or prove that the checkpoint is accessible. Preserve the checkpoint
+holder's effective `runs_dir` when restarting that runner. Independently verify
+the checkpoint and its effects before resuming. If effects
 were manually aborted instead of preserving the checkpoint for replay, remove the
 stale unowned `turn.json` only after fully reconciling the outcome.
 The runner writes the outcome marker when it handles

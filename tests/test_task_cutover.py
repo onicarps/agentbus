@@ -421,3 +421,22 @@ def test_cutover_default_wake_uses_owning_runner_ledger(tmp_path):
     assert "undrained wake event 42" in explicit.stderr
     explicit_done = _runner().invoke(main, [*args, "--wake-file", str(wake), "--done-file", str(state / "other.done")])
     assert explicit_done.exit_code == 0, explicit_done.output
+
+
+@pytest.mark.parametrize('dry_run', [True, False])
+def test_cutover_refuses_unaccounted_eligible_source(tmp_path, dry_run):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'codex', 'summary': 'work'},
+                                 skip_rbac=True, skip_intercept=True)
+    args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy']
+    result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
+    assert result.exit_code != 0
+    assert f'unaccounted eligible source event {event.event_id}' in result.stderr
+    if not dry_run:
+        import sqlite3
+        with sqlite3.connect(tmp_path / '.agentbus' / 'events.db') as db:
+            assert db.execute('SELECT source_event_id FROM inbox_cutover_pending').fetchone() == (event.event_id,)

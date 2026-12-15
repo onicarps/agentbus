@@ -2079,7 +2079,7 @@ def test_sla_deadline_during_intent_sync_never_starts_adapter(tmp_path, monkeypa
         assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 
-def _retained_signed_task(ws, mode, idempotency_key=None):
+def _retained_signed_task(ws, mode, idempotency_key=None, legacy_envelope=False):
     from agentbus.identity import bootstrap_workspace_identity, enroll_identity, set_policy_mode
     from agentbus.task_outbox import install_capture, route_pending
 
@@ -2108,6 +2108,9 @@ def _retained_signed_task(ws, mode, idempotency_key=None):
             store._conn.execute('DELETE FROM events WHERE event_id=?', (event.event_id,))
             from types import SimpleNamespace
             event = SimpleNamespace(event_id=cursor.lastrowid)
+            store._conn.commit()
+        if legacy_envelope:
+            store._conn.execute("UPDATE inbox_outbox SET envelope_json=json_remove(envelope_json, '$.idempotency_key', '$.signed_idempotency_key') WHERE event_id=?", (event.event_id,))
             store._conn.commit()
         assert route_pending(store._conn, ws / '.agentbus/task_inbox.db', workspace=ws) == 1
         # Pruned before the claim, so the wake is retained from the receipt.
@@ -3328,3 +3331,15 @@ def test_claimed_timeout_survives_source_prune(tmp_path, monkeypatch):
     monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
     assert run_once(tmp_path, cfg)[0]['status'] == 'sla_expired'
     assert len(reads) >= 2 and not started
+
+
+def test_legacy_retained_envelope_verifies_without_key_fields(tmp_path, monkeypatch):
+    event = _retained_signed_task(tmp_path, 'protected', idempotency_key='caller-key', legacy_envelope=True)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **kw: started.append(wake.identity_verified)
+                        or TurnResult(ok=True, summary='done'))
+    result = run_once(tmp_path, config(tmp_path))
+    assert result[0]['status'] == 'processed' and result[0]['ok']
+    assert started == [True]
+    assert event.event_id

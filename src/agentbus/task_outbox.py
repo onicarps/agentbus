@@ -360,6 +360,27 @@ def install_capture(
                                 watermark_out=watermark_out, cutover_key=cutover_key)
 
 
+
+CAPTURE_ELIGIBILITY = """NEW.topic='okf/handoff' AND NEW.status='PUBLISHED'
+              AND NEW.verification_status='verified'
+              AND CASE WHEN json_valid(NEW.payload) THEN
+                  json_type(NEW.payload)='object'
+                  AND json_type(NEW.payload,'$.to')='text'
+                  AND json_type(NEW.payload,'$.from')='text'
+                  AND json_type(NEW.payload,'$.summary')='text'
+                  AND json_extract(NEW.payload,'$.to')=r.recipient
+                  AND json_extract(NEW.payload,'$.from')=r.sender
+                  AND NEW.producer_id=r.sender
+                  AND length(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))) > 0
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'RUNNER_ACK') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'RUNNER_ERROR') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'RUNNER_SUSPEND') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'NO-OP') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'TERMINAL_IDLE') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'CHAIN_BREAK') <> 1
+                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'SUPPRESS ACK') <> 1
+              ELSE 0 END"""
+
 def _install_capture_locked(
     connection: sqlite3.Connection, items: list[tuple[str, str]], *, replace_routes: bool = False,
     max_pending: int | None = None, max_pending_bytes: int | None = None,
@@ -536,25 +557,7 @@ def _install_capture_locked(
             PRIMARY KEY(event_id, recipient))""")
         # Triggers capture both inserts and approval transitions in the same
         # transaction as the event. No unapproved event enters the outbox.
-        eligibility = """NEW.topic='okf/handoff' AND NEW.status='PUBLISHED'
-              AND NEW.verification_status='verified'
-              AND CASE WHEN json_valid(NEW.payload) THEN
-                  json_type(NEW.payload)='object'
-                  AND json_type(NEW.payload,'$.to')='text'
-                  AND json_type(NEW.payload,'$.from')='text'
-                  AND json_type(NEW.payload,'$.summary')='text'
-                  AND json_extract(NEW.payload,'$.to')=r.recipient
-                  AND json_extract(NEW.payload,'$.from')=r.sender
-                  AND NEW.producer_id=r.sender
-                  AND length(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))) > 0
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'RUNNER_ACK') <> 1
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'RUNNER_ERROR') <> 1
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'RUNNER_SUSPEND') <> 1
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'NO-OP') <> 1
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'TERMINAL_IDLE') <> 1
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'CHAIN_BREAK') <> 1
-                  AND instr(upper(trim(json_extract(NEW.payload,'$.summary'),char(9,10,11,12,13,32))),'SUPPRESS ACK') <> 1
-              ELSE 0 END"""
+        eligibility = CAPTURE_ELIGIBILITY
         normalize = f"""INSERT INTO event_recipients(event_id,recipient,routing_type)
             SELECT NEW.event_id,r.recipient,
                 CASE WHEN json_type(NEW.payload,'$.resume') NOT IN ('null')
@@ -571,6 +574,15 @@ def _install_capture_locked(
             "COALESCE(NEW.idempotency_key,NEW.scoped_idempotency_key)"
             if "scoped_idempotency_key" in event_cols else "NEW.idempotency_key"
         )
+        # Older pending envelopes predate the two key fields. Only enrich rows
+        # whose source still exists; retained receipts are immutable.
+        connection.execute(f"""UPDATE inbox_outbox SET envelope_json=json_set(
+            envelope_json, '$.idempotency_key', (SELECT {idempotency_expr.replace('NEW.', 'e.')} FROM events e WHERE e.event_id=inbox_outbox.event_id),
+            '$.signed_idempotency_key', (SELECT {signed_key_expr.replace('NEW.', 'e.')} FROM events e WHERE e.event_id=inbox_outbox.event_id))
+            WHERE state='PENDING' AND json_valid(envelope_json)
+              AND json_type(envelope_json,'$.idempotency_key') IS NULL
+              AND json_type(envelope_json,'$.signed_idempotency_key') IS NULL
+              AND EXISTS (SELECT 1 FROM events e WHERE e.event_id=inbox_outbox.event_id)""")
         select = f"""INSERT INTO inbox_outbox(event_id,recipient,envelope_json)
             SELECT NEW.event_id, r.recipient,
                 json_object('event_id',NEW.event_id,'topic',NEW.topic,
@@ -931,8 +943,12 @@ def _audit_destination_conflicts(
 
 
 def _inbox_may_hold_receipt(inbox_path: Path, event_id: int, recipient: str) -> bool:
-    if not os.path.lexists(inbox_path):
+    try:
+        os.lstat(inbox_path)
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except (OSError, ValueError):
+        return True
     try:
         with closing(sqlite3.connect(f"{inbox_path.as_uri()}?mode=ro", uri=True, timeout=0)) as reader:
             for table in ("task_inbox", "task_restore_completions"):
