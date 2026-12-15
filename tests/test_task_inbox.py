@@ -1001,6 +1001,7 @@ def test_clock_recovery_reaches_already_open_peers(tmp_path, monkeypatch, peer_d
         assert operator.redrive_quarantined(
             stale.task_id, now_ms=int(clock[0] * 1000), actor="op",
             reason="old worker stopped and external outcome reconciled",
+            reconciled_unknown_outcome=True,
         )
         assert peer.claim("codex", "peer") is not None
 
@@ -1291,3 +1292,59 @@ def test_legacy_scan_releases_write_lock_between_pages(tmp_path, monkeypatch):
         claim = inbox.claim('codex', 'worker', runner_id='codex')
         assert claim.task_id == eligible
         assert writes >= 4
+
+
+def test_review_clock_recovery_delivered_requires_reconciliation(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        delivered = inbox.enqueue(1, 'codex', {})
+        undelivered = inbox.enqueue(2, 'codex', {})
+        assert inbox.claim('codex', 'a')
+        assert inbox.claim('codex', 'b', _deliver=False)
+        inbox.recover_clock(actor='op', reason='clock corrected')
+        now = int(time.time() * 1000)
+        assert not inbox.redrive_quarantined(delivered, now_ms=now, actor='op', reason='retry')
+        assert inbox.redrive_quarantined(delivered, now_ms=now, actor='op', reason='reconciled', reconciled_unknown_outcome=True)
+        assert inbox.redrive_quarantined(undelivered, now_ms=now, actor='op', reason='retry')
+
+
+def test_review_expired_legacy_resume_and_timeout_replay(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        envelope = {'payload': {'resume': {'wait_id': 'missing'}}, 'expires_at_ms': 10}
+        task = inbox.enqueue(1, 'codex', envelope)
+        assert inbox.claim('codex', 'worker', now_ms=11, runner_id='a') is None
+        assert inbox.task_details(task)['status'] == 'CANCELLED'
+        assert inbox.enqueue(1, 'codex', envelope, expired=True, target_runner='a') == task
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', envelope, expired=True, target_runner='b')
+
+
+def test_review_safe_reclaim_is_scoped_to_generation(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        first = inbox.claim('codex', 'one', now_ms=100, lease_ms=10, runner_id='a')
+        assert inbox.record_checkpoint_owner(first, runner_id='a', now_ms=101)
+        assert inbox.requeue_expired(first, now_ms=111, actor='router', safe_reclaim=True)
+        second = inbox.claim('codex', 'two', now_ms=112, lease_ms=10, runner_id='a')
+        assert not inbox.requeue_expired(second, now_ms=123, actor='router', safe_reclaim=True)
+        assert inbox.quarantine_expired(second, now_ms=123, actor='router', reason='unknown', skip_checkpoint=True)
+        assert inbox.task_details(task)['status'] == 'QUARANTINE'
+
+
+@pytest.mark.parametrize('quarantine', [False, True])
+def test_review_reclaim_samples_clock_inside_write(tmp_path, monkeypatch, quarantine):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, lease_ms=10)
+        original = inbox._write
+        clock = [0.105]
+        monkeypatch.setattr('agentbus.task_inbox.time.time', lambda: clock[0])
+        def delayed(operation):
+            def locked():
+                clock[0] = 0.111
+                return operation()
+            return original(locked)
+        monkeypatch.setattr(inbox, '_write', delayed)
+        if quarantine:
+            assert inbox.quarantine_expired(claim, actor='router', reason='unknown')
+        else:
+            assert inbox.requeue_expired(claim, actor='router')

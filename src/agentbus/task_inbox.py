@@ -622,7 +622,8 @@ class TaskInbox(_TaskInspection):
                 resume = envelope.get("payload", {}).get("resume") if isinstance(envelope.get("payload"), dict) else None
                 legacy_resume = (existing["target_runner"] is None and target_runner is not None
                                  and isinstance(resume, dict) and isinstance(resume.get("wait_id"), str)
-                                 and bool(resume["wait_id"]) and existing["envelope_json"] == data)
+                                 and bool(resume["wait_id"]) and (existing["envelope_json"] == data
+                                 or (expired and existing["envelope_json"] == original)))
                 if binding and target_runner is not None and binding[0] != target_runner:
                     raise InboxConflict("delivery key already has different target")
                 if existing["target_runner"] != target_runner and not legacy_resume and not (target_runner is None and self._checkpoint_retry(existing["task_id"], existing["fence"])):
@@ -758,8 +759,13 @@ class TaskInbox(_TaskInspection):
             old_high_water_ms = previous[0] if previous is not None else None
             invalidated = self._conn.execute(
                 "UPDATE task_inbox SET status='QUARANTINE',owner=NULL,lease_until_ms=NULL,"
-                "fence=fence+1 WHERE status='CLAIMED' RETURNING task_id,event_id,recipient,fence"
+                "fence=fence+1 WHERE status='CLAIMED' RETURNING task_id,event_id,recipient,fence,delivered"
             ).fetchall()
+            for row in invalidated:
+                if row["delivered"]:
+                    self._audit(row["task_id"], now_ms, actor, "quarantine",
+                                {"fence": row["fence"] - 1, "reason": "clock recovery",
+                                 "adapter_outcome": "unknown"})
             self._conn.execute(
                 "INSERT INTO task_clock_sample(id,wall,mono,boot_id,recovery_generation) VALUES(1,?,?,?,1) "
                 "ON CONFLICT(id) DO UPDATE SET wall=excluded.wall,mono=excluded.mono,"
@@ -855,19 +861,6 @@ class TaskInbox(_TaskInspection):
                 envelope = json.loads(candidate["envelope_json"])
                 payload = envelope.get("payload")
                 resume = payload.get("resume") if isinstance(payload, dict) else None
-                if candidate["target_runner"] is None and isinstance(resume, dict):
-                    from agentbus.runner.wait_store import WaitStore
-
-                    try:
-                        wait = WaitStore(self.workspace).load(resume.get("wait_id")) if self.workspace else None
-                    except (OSError, ValueError, TypeError, OverflowError, UnicodeDecodeError):
-                        wait = None
-                    if wait is None or wait.producer_id != recipient or (wait.runner_id or recipient) != runner_id:
-                        scan_cursor = (candidate["available_ms"], candidate["task_id"])
-                        scanned += 1
-                        if scanned >= 64:
-                            return batch_limit
-                        continue
                 expired = envelope.get("status") == "TIMEOUT_FAILED" or any(
                     isinstance(envelope.get(key), (int, float))
                     and not isinstance(envelope[key], bool) and envelope[key] <= now
@@ -909,6 +902,19 @@ class TaskInbox(_TaskInspection):
                     deadline_elapsed = False
                 expired = (expired or deadline_elapsed) and not checkpointed_retry
                 if not expired:
+                    if candidate["target_runner"] is None and isinstance(resume, dict):
+                        from agentbus.runner.wait_store import WaitStore
+
+                        try:
+                            wait = WaitStore(self.workspace).load(resume.get("wait_id")) if self.workspace else None
+                        except (OSError, ValueError, TypeError, OverflowError, UnicodeDecodeError):
+                            wait = None
+                        if wait is None or wait.producer_id != recipient or (wait.runner_id or recipient) != runner_id:
+                            scan_cursor = (candidate["available_ms"], candidate["task_id"])
+                            scanned += 1
+                            if scanned >= 64:
+                                return batch_limit
+                            continue
                     break
                 self._conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE task_id=?",
                                    (candidate["task_id"],))
@@ -1206,7 +1212,7 @@ class TaskInbox(_TaskInspection):
 
         return self._write(operation)
 
-    def requeue_expired(self, claim: Claim, *, now_ms: int, actor: str) -> bool:
+    def requeue_expired(self, claim: Claim, *, now_ms: int | None = None, actor: str, safe_reclaim: bool = False) -> bool:
         """Explicitly retry an expired generation; its external outcome is unknown."""
         if not isinstance(actor, str) or not actor:
             raise ValueError("actor is required")
@@ -1215,13 +1221,19 @@ class TaskInbox(_TaskInspection):
             return False
 
         def operation() -> bool:
-            now = self._check_clock(now_ms)
+            now = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
             row = self._conn.execute("SELECT delivered FROM task_inbox WHERE task_id=?", (claim.task_id,)).fetchone()
+            checkpoint = self._conn.execute(
+                "SELECT 1 FROM task_audit WHERE task_id=? AND operation='checkpoint_owner' "
+                "AND json_extract(detail_json,'$.fence')=? LIMIT 1", (claim.task_id, claim.fence),
+            ).fetchone() is not None
+            if safe_reclaim and row and row[0] and not checkpoint:
+                return False
             changed = (
                 self._conn.execute(
-                    "UPDATE task_inbox SET status=CASE WHEN delivered=1 AND consecutive_crashes+1>=2 THEN 'POISON_QUARANTINE' ELSE 'READY' END, consecutive_crashes=consecutive_crashes+delivered, consecutive_unknown=consecutive_unknown+delivered, owner=NULL, lease_until_ms=NULL, available_ms=? "
+                    "UPDATE task_inbox SET status=CASE WHEN delivered=1 AND ?=0 AND consecutive_crashes+1>=2 THEN 'POISON_QUARANTINE' ELSE 'READY' END, consecutive_crashes=consecutive_crashes+delivered*(1-?), consecutive_unknown=consecutive_unknown+delivered*(1-?), owner=NULL, lease_until_ms=NULL, available_ms=? "
                     "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND event_id=? AND recipient=? AND lease_until_ms<=?",
-                    (now, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, now),
+                    (int(checkpoint), int(checkpoint), int(checkpoint), now, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, now),
                 ).rowcount
                 == 1
             )
@@ -1266,7 +1278,7 @@ class TaskInbox(_TaskInspection):
         return self._write(operation)
 
     def quarantine_expired(
-        self, claim: Claim, *, now_ms: int, actor: str, reason: str
+        self, claim: Claim, *, now_ms: int | None = None, actor: str, reason: str, skip_checkpoint: bool = False
     ) -> bool:
         """Set aside an expired claim without asserting how its worker died."""
         if not actor or not reason or len(reason) > 500:
@@ -1275,10 +1287,15 @@ class TaskInbox(_TaskInspection):
             return False
 
         def operation() -> bool:
-            now = self._check_clock(now_ms)
+            now = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
             row = self._conn.execute(
                 "SELECT delivered FROM task_inbox WHERE task_id=?", (claim.task_id,)
             ).fetchone()
+            if skip_checkpoint and self._conn.execute(
+                "SELECT 1 FROM task_audit WHERE task_id=? AND operation='checkpoint_owner' "
+                "AND json_extract(detail_json,'$.fence')=? LIMIT 1", (claim.task_id, claim.fence),
+            ).fetchone():
+                return False
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status='QUARANTINE',owner=NULL,lease_until_ms=NULL "

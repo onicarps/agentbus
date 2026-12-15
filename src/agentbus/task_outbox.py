@@ -1058,16 +1058,11 @@ def _route_pending_locked(
         if reclaim_expired:
             now_ms = int(time.time() * 1000)
             for claim in inbox.list_expired(now_ms=now_ms, limit=limit):
-                delivered_row = inbox._conn.execute(
-                    "SELECT delivered FROM task_inbox WHERE task_id=?", (claim.task_id,),
-                ).fetchone()
-                if delivered_row and delivered_row[0]:
+                if not inbox.requeue_expired(claim, actor="router", safe_reclaim=True):
                     inbox.quarantine_expired(
-                        claim, now_ms=now_ms, actor="router",
+                        claim, actor="router", skip_checkpoint=True,
                         reason="delivered claim lease expired; outcome unknown",
                     )
-                else:
-                    inbox.requeue_expired(claim, now_ms=now_ms, actor="router")
         _reconcile_delivered_timeouts(connection, inbox, limit)
         has_recipients = bool(connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_recipients'"
