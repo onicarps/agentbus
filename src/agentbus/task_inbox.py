@@ -804,7 +804,7 @@ class TaskInbox(_TaskInspection):
             # after this read sees already-active work and must not preempt it.
             while True:
                 candidate = self._conn.execute(
-                    "SELECT task_id,event_id,envelope_json FROM task_inbox "
+                    "SELECT task_id,event_id,envelope_json,fence FROM task_inbox "
                     "WHERE recipient=? AND status='READY' AND available_ms<=? "
                     "AND (target_runner IS NULL OR target_runner=?) "
                     "ORDER BY available_ms,task_id LIMIT 1", (recipient, now, runner_id),
@@ -841,8 +841,9 @@ class TaskInbox(_TaskInspection):
                     and source_deadline <= now / 86_400_000 + 2_440_587.5
                 )
                 if deadline_elapsed and not expired and self._conn.execute(
-                    "SELECT 1 FROM task_audit WHERE task_id=? AND operation='retry_deferred' LIMIT 1",
-                    (candidate["task_id"],),
+                    "SELECT 1 FROM task_audit WHERE task_id=? AND operation='retry_deferred' "
+                    "AND json_extract(detail_json,'$.fence')=? LIMIT 1",
+                    (candidate["task_id"], candidate["fence"] - 1),
                 ).fetchone():
                     # A runner released this task to retry and rechecks the
                     # SLA itself, committing the source timeout before it
