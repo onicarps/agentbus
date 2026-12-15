@@ -516,6 +516,7 @@ def _final_start_gate(
     deadline: datetime | None,
     cleared: Any,
     retained: bool,
+    inbox: bool,
     retained_wake_check: Callable[[], WakeEnvelope] | None,
     lease_check: Callable[[], None] | None,
     lease_lost: threading.Event | None,
@@ -538,7 +539,7 @@ def _final_start_gate(
     if lease_check is not None:
         lease_check()
     if deadline is not None and not cleared and deadline < datetime.now(timezone.utc):
-        sla_result = _sla_expiry_result(store, wake)
+        sla_result = _sla_expiry_result(store, wake, inbox=inbox)
         if sla_result is not None:
             return sla_result
     if lease_lost is not None and lease_lost.is_set():
@@ -546,16 +547,20 @@ def _final_start_gate(
     return None
 
 
-def _sla_expiry_result(store: Any, wake: WakeEnvelope) -> dict[str, Any] | None:
+def _sla_expiry_result(store: Any, wake: WakeEnvelope, *, inbox: bool = False) -> dict[str, Any] | None:
     """Report ``sla_expired`` only once the source timeout is durable.
 
     ``expire_sla_breaches`` swallows notice-publication failures and leaves
     the source PUBLISHED as its retry intent; completing the task then would
     discard it. A missing row (synthetic or pruned wake) has nothing to retry.
     """
-    store.expire_sla_breaches(_defer_notice_errors=True)
+    if inbox:
+        store.expire_sla_breaches(_defer_notice_errors=True, inbox_event_id=wake.event_id)
+    else:
+        store.expire_sla_breaches(_defer_notice_errors=True)
     if hasattr(store, "get_verified_event"):
-        event, verification = store.get_verified_event(wake.event_id)
+        event, verification = (store.get_verified_event(wake.event_id, enforce_replay_window=False)
+                               if inbox else store.get_verified_event(wake.event_id))
         missing = event is None and verification.reason == "event_not_found"
     else:
         event = store.get_event(wake.event_id)
@@ -629,7 +634,8 @@ def process_envelope(
         # A timeout may commit after the claim but before rehydration. Confirm
         # it from the store rather than from caller-influenced wake headers.
         if hasattr(store, "get_verified_event"):
-            source, _ = store.get_verified_event(wake.event_id)
+            source, _ = (store.get_verified_event(wake.event_id, enforce_replay_window=False)
+                         if cfg.intake.mode == "task_inbox" else store.get_verified_event(wake.event_id))
         else:
             source = store.get_event(wake.event_id)
         if source is not None and source.status == "TIMEOUT_FAILED":
@@ -659,7 +665,7 @@ def process_envelope(
         deadline = _parse_iso_utc(str(event.get("sla_deadline") or ""))
         if (deadline is not None and not event.get("sla_cleared")
                 and deadline < datetime.now(timezone.utc)):
-            sla_result = _sla_expiry_result(store, wake)
+            sla_result = _sla_expiry_result(store, wake, inbox=cfg.intake.mode == "task_inbox")
             if sla_result is not None:
                 return sla_result
     skip = should_skip(wake, cfg)
@@ -699,7 +705,7 @@ def process_envelope(
         deadline = _parse_iso_utc(str(event.get("sla_deadline") or ""))
         if (deadline is not None and not event.get("sla_cleared")
                 and deadline < datetime.now(timezone.utc)):
-            sla_result = _sla_expiry_result(store, wake)
+            sla_result = _sla_expiry_result(store, wake, inbox=cfg.intake.mode == "task_inbox")
             if sla_result is not None:
                 return sla_result
         if lease_lost is not None and lease_lost.is_set():
@@ -770,20 +776,20 @@ def process_envelope(
                 live_deadline = _parse_iso_utc(str(live_event.sla_deadline or ""))
                 if (live_deadline is not None and not live_event.sla_cleared
                         and live_deadline < datetime.now(timezone.utc)):
-                    sla_result = _sla_expiry_result(store, wake)
+                    sla_result = _sla_expiry_result(store, wake, inbox=cfg.intake.mode == "task_inbox")
                     if sla_result is not None:
                         return sla_result
             else:
                 recheck = _parse_iso_utc(str(_event_headers(wake).get("sla_deadline") or ""))
                 if (recheck is not None and not _event_headers(wake).get("sla_cleared")
                         and recheck < datetime.now(timezone.utc)):
-                    sla_result = _sla_expiry_result(store, wake)
+                    sla_result = _sla_expiry_result(store, wake, inbox=cfg.intake.mode == "task_inbox")
                     if sla_result is not None:
                         return sla_result
             deadline = live_deadline if live_event is not None else recheck
             cleared = live_event.sla_cleared if live_event is not None else _event_headers(wake).get("sla_cleared")
             if deadline is not None and not cleared and deadline < datetime.now(timezone.utc):
-                sla_result = _sla_expiry_result(store, wake)
+                sla_result = _sla_expiry_result(store, wake, inbox=cfg.intake.mode == "task_inbox")
                 if sla_result is not None:
                     return sla_result
             if lease_lost is not None and lease_lost.is_set():
@@ -799,7 +805,7 @@ def process_envelope(
             try:
                 halted = _final_start_gate(
                     store, wake, wake_digest, deadline=deadline, cleared=cleared,
-                    retained=recheck_retained, retained_wake_check=retained_wake_check,
+                    retained=recheck_retained, inbox=cfg.intake.mode == "task_inbox", retained_wake_check=retained_wake_check,
                     lease_check=lease_check, lease_lost=lease_lost,
                 )
             except BaseException:

@@ -948,7 +948,7 @@ class EventStore:
                     self._conn.rollback()
                 raise
 
-    def expire_sla_breaches(self, *, _defer_notice_errors: bool = False) -> list[int]:
+    def expire_sla_breaches(self, *, _defer_notice_errors: bool = False, inbox_event_id: int | None = None) -> list[int]:
         """Mark SLA-expired events TIMEOUT_FAILED and publish okf/dead-letter escalations."""
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         rows = self._conn.execute(
@@ -962,7 +962,10 @@ class EventStore:
         ).fetchall()
         timed_out: list[int] = []
         for row in rows:
-            event = self._authoritative_event_from_row(row)
+            events = self._authoritative_events_from_rows(
+                [row], enforce_replay_window=row["event_id"] != inbox_event_id
+            )
+            event = events[0] if events else None
             if event is None:
                 continue
             class _NoLongerExpired(Exception):

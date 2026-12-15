@@ -335,7 +335,7 @@ def test_wait_registration_retry_uses_checkpoint(tmp_path, monkeypatch):
     def unavailable(*args, **kwargs):
         raise OSError('temporary failure')
     monkeypatch.setattr(loop, 'register_wait_from_await_drop', unavailable)
-    cfg = config(tmp_path, lease_ms=100, renew_interval_ms=20)
+    cfg = config(tmp_path)
     assert run_once(tmp_path, cfg)[0]['status'] == 'retry_deferred'
     inbox = TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path)
     try:
@@ -1713,6 +1713,42 @@ def test_stale_retained_source_runs_but_default_read_rejects(tmp_path, monkeypat
     result = run_once(tmp_path, config(tmp_path))
     assert result[0]['status'] == 'processed'
     assert started == [True]
+
+
+def test_stale_inbox_source_sla_expires(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    import agentbus.identity as identity
+    import agentbus.store as store_module
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity, set_policy_mode
+
+    bootstrap_workspace_identity(tmp_path)
+    for producer in ('agy', 'hermes'):
+        enroll_identity(tmp_path, producer, capabilities=('message',), topics=('okf/handoff',))
+    set_policy_mode(tmp_path, 'protected')
+    with EventStore(tmp_path, auto_prune=False) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'hermes', 'summary': 'work'},
+                                 sla_timeout_minutes=1)
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        inbox.enqueue(event.event_id, 'hermes', event.to_dict())
+
+    class FutureDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(hours=2)
+
+    monkeypatch.setattr(identity, 'datetime', FutureDateTime)
+    monkeypatch.setattr(store_module, 'datetime', FutureDateTime)
+    monkeypatch.setattr(loop, 'datetime', FutureDateTime)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        assert store.get_verified_event(event.event_id)[1].reason == 'envelope_stale'
+        assert store.expire_sla_breaches() == []
+    result = run_once(tmp_path, config(tmp_path))
+    assert result[0]['status'] == 'sla_expired'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        source, verification = store.get_verified_event(event.event_id, enforce_replay_window=False)
+        assert verification.verified
+        assert source.status == 'TIMEOUT_FAILED'
 
 
 def test_execution_intent_quarantines_across_runs_dirs(tmp_path, monkeypatch):

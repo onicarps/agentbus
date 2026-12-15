@@ -218,11 +218,16 @@ class BrokerApplication:
             self._require_fields(body, set(), set())
             return self.store.latest_event_id()
         if operation == "expire_sla_breaches":
-            self._require_fields(body, {"defer_notice_errors"}, set())
+            self._require_fields(body, {"defer_notice_errors", "inbox_event_id"}, set())
             defer = body.get("defer_notice_errors", False)
             if type(defer) is not bool:
                 raise BrokerProtocolError("invalid_broker_operation_fields")
-            return self.store.expire_sla_breaches(_defer_notice_errors=defer)
+            event_id = body.get("inbox_event_id")
+            if event_id is not None and (type(event_id) is not int or event_id <= 0):
+                raise BrokerProtocolError("invalid_broker_operation_fields")
+            if event_id is None:
+                return self.store.expire_sla_breaches(_defer_notice_errors=defer)
+            return self.store.expire_sla_breaches(_defer_notice_errors=defer, inbox_event_id=event_id)
         if operation == "status":
             self._require_fields(body, set(), set())
             return self.store.status(producer_id=producer)

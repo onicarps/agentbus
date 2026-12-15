@@ -309,8 +309,11 @@ class BrokerTransport:
             raise BrokerTransportError("invalid_broker_latest_event_id_result")
         return result
 
-    def expire_sla_breaches(self, *, _defer_notice_errors: bool = False) -> list[int]:
-        result = self.request("expire_sla_breaches", {"defer_notice_errors": _defer_notice_errors})
+    def expire_sla_breaches(self, *, _defer_notice_errors: bool = False, inbox_event_id: int | None = None) -> list[int]:
+        body = {"defer_notice_errors": _defer_notice_errors}
+        if inbox_event_id is not None:
+            body["inbox_event_id"] = inbox_event_id
+        result = self.request("expire_sla_breaches", body)
         if not isinstance(result, list) or any(type(item) is not int or item <= 0 for item in result):
             raise BrokerTransportError("invalid_broker_expire_sla_breaches_result")
         return result
