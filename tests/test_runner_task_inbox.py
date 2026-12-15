@@ -1880,6 +1880,7 @@ def test_execution_intent_survives_crash_after_adapter_across_runs_dirs(tmp_path
     assert effects == ['effect']
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='paired restore unsupported on Windows')
 def test_restore_ack_preserve_live_done_without_claim(tmp_path, monkeypatch):
     from agentbus import task_backup
 
@@ -1913,6 +1914,7 @@ def test_restore_ack_preserve_live_done_without_claim(tmp_path, monkeypatch):
         assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='paired restore unsupported on Windows')
 def test_restored_suspend_ack_waits_for_inbox_checkpoint_wait_registration(tmp_path, monkeypatch):
     from agentbus import task_backup
     from agentbus.runner.wait_store import WaitStore
@@ -2902,12 +2904,15 @@ def test_broker_busy_completion_defers_checkpoint_and_ticks(tmp_path, monkeypatc
 def test_reservation_survives_stage_unlink_error(tmp_path, monkeypatch):
     intent = tmp_path / 'intent'
     unlink = Path.unlink
+    intercepted = []
     def refuse_stage(self, *args, **kwargs):
         if self.name.startswith('.intent-'):
+            intercepted.append(self)
             raise OSError('cleanup denied')
         return unlink(self, *args, **kwargs)
     monkeypatch.setattr(Path, 'unlink', refuse_stage)
     loop._reserve_execution_intent(intent, {'event_id': 1})
+    assert intercepted
     assert json.loads(intent.read_text()) == {'event_id': 1}
 
 
@@ -3035,3 +3040,54 @@ def test_broker_turn_holds_shared_restore_lock(tmp_path, monkeypatch):
     assert loop._run_inbox_once(tmp_path, cfg) == []
     fd = restore_lock.acquire_exclusive_restore_lock(tmp_path)
     restore_lock.release_restore_lock(fd)
+
+
+def test_restore_ack_transport_error_keeps_marker(tmp_path, monkeypatch):
+    from agentbus.client import BrokerTransportError
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
+    artifact = loop.runner_artifact_dir(tmp_path, {'runs_dir': cfg.runs_dir, '_runner_id': cfg.runner_id},
+                                       event_id, fallback_runner_id=cfg.runner_id)
+    marker = artifact / 'restore-ack.json'
+    marker.write_text(json.dumps({'event_id': event_id}))
+    with EventStore(tmp_path) as store:
+        def unavailable(*args, **kwargs):
+            raise BrokerTransportError('broker_unavailable')
+        monkeypatch.setattr(store, 'get_verified_event', unavailable)
+        assert loop._reconcile_restore_acks(tmp_path, cfg, store) == []
+    assert marker.exists()
+
+
+def test_synthetic_final_trust_rechecks_protected_mode(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    wake = SimpleNamespace(source='legacy', event_id=1)
+    store = SimpleNamespace(workspace=tmp_path)
+    monkeypatch.setattr(loop, 'protected_trust', lambda workspace: False)
+    assert loop._verify_final_trust(store, wake, '', retained=False, inbox=False, retained_wake_check=None) is None
+    monkeypatch.setattr(loop, 'protected_trust', lambda workspace: True)
+    with pytest.raises(ValueError, match='synthetic wake unauthorized'):
+        loop._verify_final_trust(store, wake, '', retained=False, inbox=False, retained_wake_check=None)
+
+
+def test_claimed_timeout_survives_source_prune(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    with EventStore(tmp_path) as store:
+        store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event_id,))
+        store._conn.commit()
+    get_verified = EventStore.get_verified_event
+    reads = []
+    def pruned(self, requested, **kwargs):
+        if requested == event_id:
+            reads.append(requested)
+            if len(reads) > 1:
+                return None, SimpleNamespace(reason='event_not_found')
+        return get_verified(self, requested, **kwargs)
+    monkeypatch.setattr(EventStore, 'get_verified_event', pruned)
+    monkeypatch.setattr(EventStore, 'verify_inbox_receipt', lambda *args: True)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
+    assert run_once(tmp_path, cfg)[0]['status'] == 'sla_expired'
+    assert len(reads) >= 2 and not started

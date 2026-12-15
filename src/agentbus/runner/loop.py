@@ -582,6 +582,8 @@ def _final_start_gate(
 def _verify_final_trust(store: Any, wake: WakeEnvelope, wake_digest: str, *, retained: bool,
                         inbox: bool, retained_wake_check: Callable[[], WakeEnvelope] | None) -> Any:
     event = None
+    if not inbox and not wake.source.endswith(":store") and protected_trust(store.workspace):
+        raise ValueError("legacy synthetic wake unauthorized in protected mode")
     if not retained and wake.source.endswith(":store") and hasattr(store, "get_verified_event"):
         try:
             event, verification = (store.get_verified_event(wake.event_id, enforce_replay_window=False)
@@ -657,6 +659,7 @@ def process_envelope(
     execution_intent: Path | None = None,
     execution_intent_owner: dict[str, Any] | None = None,
     record_checkpoint_owner: Callable[[], None] | None = None,
+    observed_timeout: bool = False,
 ) -> dict[str, Any]:
     """Run one wake; record reached lifecycle phases in ``phase`` if given.
 
@@ -702,10 +705,16 @@ def process_envelope(
         # A timeout may commit after the claim but before rehydration. Confirm
         # it from the store rather than from caller-influenced wake headers.
         if hasattr(store, "get_verified_event"):
-            source, _ = (store.get_verified_event(wake.event_id, enforce_replay_window=False)
+            source, verification = (store.get_verified_event(wake.event_id, enforce_replay_window=False)
                          if cfg.intake.mode == "task_inbox" else store.get_verified_event(wake.event_id))
         else:
             source = store.get_event(wake.event_id)
+        if (source is None and cfg.intake.mode == "task_inbox" and observed_timeout
+                and hasattr(store, "get_verified_event") and verification.reason == "event_not_found" and retained_wake_check is not None):
+            refreshed = retained_wake_check()
+            if _wake_digest(refreshed) != wake_digest:
+                raise ValueError("inbox retained event mismatch")
+            return {"event_id": wake.event_id, "status": "sla_expired"}
         if source is not None and source.status == "TIMEOUT_FAILED":
             return {"event_id": wake.event_id, "status": "sla_expired"}
     if (resume_only or _event_headers(wake).get("status", "PUBLISHED") != "PUBLISHED") and completed is None:
@@ -1326,6 +1335,7 @@ def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> list[d
     Returns one result per ACK this call newly published.
     """
     from agentbus.workspace_identity import ensure_workspace_id
+    from agentbus.client import BrokerTransportError
 
     published: list[dict[str, Any]] = []
     root = runner_artifact_dir(workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id},
@@ -1390,7 +1400,7 @@ def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> list[d
                     })
             marker.unlink()
             sync_directory(marker.parent)
-        except (ValueError, TypeError, KeyError, OSError):
+        except (ValueError, TypeError, KeyError, OSError, BrokerTransportError):
             log.exception("invalid or unavailable restored runner checkpoint marker %s", marker)
     return published
 
@@ -1468,6 +1478,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                         lost.set()
                         return
                     try:
+                        renewal_started = time.monotonic()
                         ok = (broker.task_renew(claim, lease_ms=lease) if broker
                               else other.renew(claim, lease_ms=lease))
                     except (BrokerTransportError, sqlite3.Error, OSError):
@@ -1476,7 +1487,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     if not ok:
                         lost.set()
                         return
-                    confirmed_deadline = time.monotonic() + lease / 1000
+                    confirmed_deadline = renewal_started + lease / 1000
             except Exception:
                 log.exception("inbox lease renewal failed")
                 lost.set()
@@ -1660,7 +1671,8 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                                       lease_lost=lost, lease_check=check_lease, phase=phase,
                                       retained_wake_check=retained_wake_check, execution_intent=intent,
                                       execution_intent_owner=intent_owner,
-                                      record_checkpoint_owner=record_checkpoint_owner)
+                                      record_checkpoint_owner=record_checkpoint_owner,
+                                      observed_timeout=event is not None and event.status == "TIMEOUT_FAILED")
             if result.get("status") == "sla_pending":
                 retry = True
         except _LeaseLostError:
