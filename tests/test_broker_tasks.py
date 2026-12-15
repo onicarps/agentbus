@@ -48,6 +48,10 @@ def test_socket_store_saturation_reserves_lease_capacity(tmp_path):
                 send_frame(extra, {'protocol_version': PROTOCOL_VERSION, 'request_id': 'extra',
                                    'operation': 'get_event', 'body': {'event_id': 1}})
                 assert recv_frame(extra)['error']['code'] == 'broker_store_busy'
+            deadline = time.monotonic() + 2
+            while server._connection_slots._value < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert server._connection_slots._value >= 1
             assert client.task_renew(cap, lease_ms=30000)
     finally:
         for sock in sockets:
@@ -462,3 +466,20 @@ def test_broker_checkpoint_requires_issued_runner(tmp_path, issued):
         with pytest.raises(PermissionError):
             broker.defer_retry(session, claim, checkpoint_runner_id='runner-b')
         assert broker.defer_retry(session, claim)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_single_connection_broker_serves_store_request(tmp_path):
+    workspace, _, _ = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    socket_dir = tmp_path / 'socket'
+    socket_dir.mkdir(mode=0o700)
+    server = BrokerServer(socket_dir / 's', app, max_connections=1)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert BrokerTransport(workspace, server.socket_path).get_event(999999) is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

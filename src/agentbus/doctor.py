@@ -655,7 +655,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
     broker_inboxes: set[Path] = set()
     direct_inboxes: set[Path] = set()
     runner_configured = False
-    details: dict[str, Any] = {"capture": False, "inbox": inbox.exists()}
+    details: dict[str, Any] = {"capture": False, "inbox": False}
     try:
         from agentbus.runner.config import load_runner_config
 
@@ -681,7 +681,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 broker_inboxes.add(configured)
             else:
                 direct_inboxes.add(configured)
-        if inbox.exists() or inbox.is_symlink():
+        if inbox not in inboxes and (inbox.exists() or inbox.is_symlink()):
             inboxes.add(inbox)
         details["inbox_paths"] = [str(path) for path in sorted(inboxes)]
         if source.is_symlink():
@@ -712,14 +712,16 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
         shadow = False
         unreadable = []
         from agentbus.task_inbox import TaskInboxReader
+        found_inbox = False
         for inbox in inboxes:
-            if not inbox.exists() and not inbox.is_symlink():
-                continue
-            if inbox.is_symlink() or not inbox.is_file() or inbox.stat().st_nlink != 1:
-                raise ValueError("inbox is not a regular unlinked database")
-            if os.name == "posix" and inbox.stat().st_mode & 0o7777 != 0o600:
-                raise ValueError("inbox permissions must be 0600")
             try:
+                if not inbox.exists() and not inbox.is_symlink():
+                    continue
+                found_inbox = True
+                if inbox.is_symlink() or not inbox.is_file() or inbox.stat().st_nlink != 1:
+                    raise ValueError("inbox is not a regular unlinked database")
+                if os.name == "posix" and inbox.stat().st_mode & 0o7777 != 0o600:
+                    raise ValueError("inbox permissions must be 0600")
                 reader_context = TaskInboxReader(inbox, workspace=workspace)
             except (PermissionError, sqlite3.OperationalError):
                 if inbox not in broker_inboxes or inbox in direct_inboxes or os.access(inbox, os.R_OK):
@@ -740,7 +742,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                     columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
                     if not required <= columns:
                         raise ValueError("incompatible inbox schema: required columns are missing")
-        details["inbox"] = any(path.exists() for path in inboxes)
+        details["inbox"] = found_inbox
         if unreadable:
             details["unreadable_inboxes"] = sorted(unreadable)
             return DiagnosticCheck("task_inbox", "WARN", "broker-configured inbox is unreadable; health was not verified", details)

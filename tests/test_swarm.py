@@ -249,7 +249,7 @@ def test_inbox_exclusivity_skips_database_without_legacy(tmp_path: Path, monkeyp
     load_swarm_config(tmp_path)
 
 
-@pytest.mark.parametrize('prefix', ['env -u DEBUG', 'env -i -0 --unset=DEBUG X=1 --', 'env'])
+@pytest.mark.parametrize('prefix', ['env -u DEBUG', 'env -i -0 --unset=DEBUG X=1 --', 'env', 'python -P -m'])
 def test_inbox_exclusivity_env_and_last_config(tmp_path, prefix):
     ab = tmp_path / '.agentbus'
     ab.mkdir()
@@ -472,3 +472,8 @@ def test_command_executable_platform_case(monkeypatch):
     monkeypatch.setattr(swarm_mod.sys, "platform", "win32")
     assert swarm_mod._command_matches(["AGENTBUS.EXE", "run"], expected)
     assert swarm_mod._command_matches([r"C:\venv\python.exe", r"C:\venv\agentbus.exe", "run"], expected)
+
+
+def test_env_non_agentbus_option_is_ignored(tmp_path):
+    _write_swarm(tmp_path, {'x': 'env --chdir=/tmp /usr/bin/sleep 60'})
+    load_swarm_config(tmp_path)

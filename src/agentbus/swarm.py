@@ -383,7 +383,9 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
                 elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", option):
                     argv.pop(0)
                 elif option.startswith("-"):
-                    raise ValueError(f"unsupported env launcher option: {option}")
+                    if any(executable(token) in {"agentbus", "agentbus.__main__"} for token in argv[1:]):
+                        raise ValueError(f"unsupported env launcher option: {option}")
+                    return []
                 else:
                     break
         while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
@@ -392,7 +394,7 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
             index = 1
             while index < len(argv):
                 flag = argv[index]
-                if flag in {"-u", "-B", "-E", "-O", "-OO", "-s", "-S", "-I", "-q", "-v"}:
+                if flag in {"-u", "-B", "-E", "-O", "-OO", "-s", "-S", "-I", "-q", "-v", "-P"}:
                     index += 1
                 elif flag in {"-W", "-X"} and index + 1 < len(argv):
                     index += 2

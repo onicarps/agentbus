@@ -435,3 +435,24 @@ def test_unreadable_broker_does_not_hide_other_corrupt_inbox(tmp_path, monkeypat
     assert check_task_inbox(workspace).status == 'FAIL'
     assert inspected == [broker, bad]
     assert access_checks == [broker]
+
+
+def test_inbox_readiness_handles_denied_stat(tmp_path, monkeypatch):
+    workspace = initialized_workspace(tmp_path)
+    inbox = workspace / '.agentbus' / 'task_inbox.db'
+    (workspace / '.agentbus' / 'runner.broker.yaml').write_text(
+        'runner_id: r\nproducer_id: codex\naccept_to: [codex]\n'
+        'intake:\n  mode: task_inbox\n  broker_socket: .agentbus/broker.sock\n'
+    )
+    original = Path.exists
+    def exists(path):
+        if path == inbox:
+            raise PermissionError('denied')
+        return original(path)
+    monkeypatch.setattr(Path, 'exists', exists)
+    monkeypatch.setattr('agentbus.doctor.os.access', lambda path, mode: False)
+    assert check_task_inbox(workspace).status == 'WARN'
+    (workspace / '.agentbus' / 'runner.direct.yaml').write_text(
+        'runner_id: direct\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: task_inbox\n'
+    )
+    assert check_task_inbox(workspace).status == 'FAIL'
