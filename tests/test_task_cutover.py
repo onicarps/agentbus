@@ -2,10 +2,78 @@ import json
 import os
 from contextlib import closing
 
+import pytest
+
 from test_task_cli import _runner
 
 from agentbus.cli import main
 from agentbus.store import EventStore
+from agentbus.task_inbox import TaskInbox
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("kind", ["shadow", "corrupt", "permissions", "hardlink", "schema", "nested"])
+def test_cutover_rejects_ineligible_existing_inbox(tmp_path, monkeypatch, dry_run, kind):
+    from agentbus import task_outbox
+
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    inbox = tmp_path / ".agentbus" / "task_inbox.db"
+    if kind == "nested":
+        nested = tmp_path / "nested"
+        inbox = nested / ".agentbus" / "task_inbox.db"
+        with TaskInbox(inbox, workspace=nested):
+            pass
+    else:
+        with TaskInbox(inbox, workspace=tmp_path) as db:
+            if kind == "shadow":
+                db._conn.execute("CREATE TABLE task_shadow_mode (id INTEGER)")
+            elif kind == "schema":
+                db._conn.execute("PRAGMA user_version = 9999")
+        if kind == "corrupt":
+            inbox.write_bytes(b"not a database")
+        elif kind == "permissions":
+            inbox.chmod(0o644)
+        elif kind == "hardlink":
+            os.link(inbox, inbox.with_suffix(".link"))
+    called = []
+    monkeypatch.setattr(task_outbox, "install_capture", lambda *a, **kw: called.append(True))
+    args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--inbox", str(inbox)]
+    result = _runner().invoke(main, args + (["--dry-run"] if dry_run else []))
+    assert result.exit_code != 0, result.output
+    assert not called
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("drained", [True, False])
+def test_cutover_webhook_queue(tmp_path, monkeypatch, dry_run, drained):
+    from agentbus import task_outbox
+
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    state = tmp_path / ".agentbus"
+    (state / "runner.codex.yaml").write_text(
+        "runner_id: codex\nproducer_id: codex\naccept_to: [codex]\n"
+        "intake:\n  mode: webhook_queue\n  queue_path: .agentbus/queue.jsonl\n"
+        "  done_path: .agentbus/queue.done\n"
+    )
+    (state / "queue.jsonl").write_text(json.dumps({"event_id": 42, "to": "codex"}) + "\n")
+    if drained:
+        (state / "queue.done").write_text("42\n")
+    original = task_outbox.install_capture
+    called = []
+
+    def track(*args, **kwargs):
+        called.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(task_outbox, "install_capture", track)
+    args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy"]
+    result = _runner().invoke(main, args + (["--dry-run"] if dry_run else []))
+    assert (result.exit_code == 0) == drained, result.output
+    assert bool(called) == (drained and not dry_run)
+    if not drained:
+        assert "undrained webhook event 42" in result.stderr
 
 
 def test_cutover_checks_and_installs(tmp_path):

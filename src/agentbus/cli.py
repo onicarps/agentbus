@@ -1215,14 +1215,15 @@ def _task_child_workspace(ctx: click.Context, workspace: str | None, path: Path 
 def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_run):
     """Prepare a cutover while all publishers and workers are stopped."""
     import re
+    import stat
     from datetime import datetime, timezone
 
     import yaml
 
     from agentbus.source_connection import open_source_connection
     from agentbus.swarm import _pid_alive
-    from agentbus.task_inbox import TaskInbox
-    from agentbus.task_outbox import install_capture
+    from agentbus.task_inbox import TaskInbox, TaskInboxReader
+    from agentbus.task_outbox import _require_operational_inbox, install_capture
 
     try:
         workspace = _task_child_workspace(ctx, None, inbox_path or ctx.obj["inbox_path"])
@@ -1236,14 +1237,22 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
         wake = wake_file or workspace / ".agentbus" / f"WAKE.{recipient}.json"
         done_path = done_file or workspace / ".agentbus" / f"runner.{recipient}.done.ids"
         from agentbus.runner.config import load_runner_config
-        from agentbus.runner.loop import _done_path, _wake_file_path
+        from agentbus.runner.intake import iter_queue_envelopes
+        from agentbus.runner.loop import _done_path, _queue_path, _wake_file_path
+
+        queue_runners = []
 
         for config_path in (workspace / ".agentbus").glob("runner.*.yaml"):
             try:
                 cfg = load_runner_config(config_path)
             except (TypeError, yaml.YAMLError) as exc:
                 raise ValueError(f"invalid runner config {config_path}: {exc}") from exc
-            if recipient not in cfg.accept_to or cfg.intake.mode != "wake_file":
+            if recipient not in cfg.accept_to:
+                continue
+            if cfg.intake.mode == "webhook_queue":
+                queue_runners.append(cfg)
+                continue
+            if cfg.intake.mode != "wake_file":
                 continue
             if _wake_file_path(workspace, cfg).resolve() != wake.resolve():
                 raise ValueError("runner has a different wake path; specify --wake-file")
@@ -1259,9 +1268,11 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
                     raise ValueError("invalid swarm service record")
                 if _pid_alive(record["pid"]):
                     raise ValueError("swarm has live services; stop all publishers and workers")
-        done = set()
-        if done_path.exists():
-            data = done_path.read_bytes()
+        def read_done(path):
+            done = set()
+            if not path.exists():
+                return done
+            data = path.read_bytes()
             if data and not data.endswith(b"\n"):
                 raise ValueError("incomplete done ledger")
             for line in data.split(b"\n"):
@@ -1270,6 +1281,14 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
                 if not re.fullmatch(rb"[0-9]+\r?", line) or not 0 < int(line) <= 2**63 - 1:
                     raise ValueError("invalid done ledger")
                 done.add(int(line))
+            return done
+
+        done = read_done(done_path)
+        for cfg in queue_runners:
+            queue_done = read_done(_done_path(workspace, cfg))
+            for envelope in iter_queue_envelopes(_queue_path(workspace, cfg), queue_done):
+                if envelope.to == recipient:
+                    raise ValueError(f"undrained webhook event {envelope.event_id}")
 
         def check_wake(entry):
             if entry.is_symlink() or not entry.is_file():
@@ -1294,6 +1313,11 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
         db = workspace / ".agentbus" / "events.db"
         if not db.is_file():
             raise ValueError("source events database does not exist")
+        if path.exists() or path.is_symlink():
+            with TaskInboxReader(path, workspace=workspace) as existing:
+                if os.name != "nt" and stat.S_IMODE(path.stat().st_mode) != 0o600:
+                    raise ValueError("inbox file permissions must be 0600")
+                _require_operational_inbox(existing)
         timestamp = datetime.now(timezone.utc).isoformat()
         routes = {(recipient, sender)}
         if dry_run:
