@@ -458,3 +458,46 @@ def test_runner_rejects_nonfinite_budget(tmp_path, field):
     config = _write_runner_yaml(tmp_path / 'runner.yaml', budget={field: float('inf')})
     with pytest.raises(ValueError, match='finite'):
         load_runner_config(config)
+
+
+def test_legacy_sla_read_error_isolates_candidate_and_ticks(tmp_path, monkeypatch):
+    from agentbus.runner import loop
+
+    with EventStore(tmp_path) as store:
+        events = [store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                payload={'from': 'agy', 'to': 'hermes', 'summary': f'work {i}'},
+                                skip_rbac=True)[0] for i in range(2)]
+    for event in events:
+        _enqueue(tmp_path, event.event_id)
+    cfg = load_runner_config(_write_runner_yaml(tmp_path / 'runner.yaml'))
+    original = EventStore.get_verified_event
+    original_collect = loop.collect_pending
+    def collect(*args):
+        result = original_collect(*args)
+        with EventStore(tmp_path) as store:
+            store._conn.execute("UPDATE events SET sla_cleared=0, sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (events[0].event_id,))
+            store._conn.commit()
+        return result
+    monkeypatch.setattr(loop, 'collect_pending', collect)
+    monkeypatch.setattr(EventStore, 'expire_sla_breaches', lambda *args, **kwargs: None)
+    in_sla = []
+    original_sla = loop._sla_expiry_result
+    def sla(store, wake, **kwargs):
+        in_sla.append(wake.event_id)
+        try:
+            return original_sla(store, wake, **kwargs)
+        finally:
+            in_sla.pop()
+    def read(self, event_id, *args, **kwargs):
+        if in_sla and event_id == events[0].event_id:
+            raise OSError('temporary SLA read failure')
+        return original(self, event_id, *args, **kwargs)
+    ticks = []
+    monkeypatch.setattr(loop, '_sla_expiry_result', sla)
+    monkeypatch.setattr(EventStore, 'get_verified_event', read)
+    monkeypatch.setattr(loop, 'tick_waits', lambda *args: ticks.append(True) or [])
+    result = run_once(tmp_path, cfg)
+    assert [(r['event_id'], r['status']) for r in result] == [(events[1].event_id, 'processed')]
+    assert ticks == [True]
+    done = loop.load_done_ids(loop._done_path(tmp_path, cfg), strict=True)
+    assert events[0].event_id not in done and events[1].event_id in done

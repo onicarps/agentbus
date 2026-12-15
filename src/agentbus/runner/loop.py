@@ -1418,7 +1418,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         phase: dict[str, bool] = {}
         checkpoint: Path | None = None
         intent: Path | None = None
-        intent_owner = {"owner": details["owner"], "fence": details["fence"]}
+        intent_owner = {"owner": details["owner"], "fence": details["fence"], "runner_id": cfg.runner_id}
 
         def defer_or_hold(exc: BaseException) -> tuple[bool, str | None]:
             # Retry only when no adapter effect can be lost: before the
@@ -1536,6 +1536,35 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 f"{path.resolve()}\0{cfg.producer_id}\0{details['event_id']}".encode()
             ).hexdigest()
             intent = root / ".agentbus" / "execution-intents" / f"{intent_key}.json"
+            if not checkpoint.is_file() and intent.exists():
+                # A predecessor may have checkpointed just before its ownership
+                # fence was lost. Preserve the durable outcome across runners.
+                try:
+                    intent_data = json.loads(intent.read_text(encoding="utf-8"))
+                    prior_id = intent_data.get("runner_id") if isinstance(intent_data, dict) else None
+                    if not isinstance(prior_id, str) or not prior_id:
+                        raise ValueError("missing runner id")
+                    prior = runner_artifact_dir(
+                        root, {"runs_dir": cfg.runs_dir, "_runner_id": prior_id},
+                        wake.event_id, fallback_runner_id=cfg.runner_id,
+                    ) / "turn.json"
+                    saved = json.loads(prior.read_text(encoding="utf-8"))
+                    from agentbus.workspace_identity import ensure_workspace_id
+                    if (not isinstance(saved, dict) or saved.get("runner_id") != prior_id
+                            or saved.get("workspace_id") != ensure_workspace_id(root)
+                            or not isinstance(saved.get("wake"), dict)
+                            or saved["wake"].get("event_id") != wake.event_id
+                            or saved.get("wake_digest") != _wake_digest(wake)
+                            or _wake_digest(WakeEnvelope(**saved["wake"])) != _wake_digest(wake)
+                            or not isinstance(saved.get("result"), dict)
+                            or not isinstance(saved["result"].get("summary"), str)
+                            or saved["result"].get("status") not in {"ok", "error", "suspended"}
+                            or type(saved.get("scan_from_event_id")) is not int):
+                        raise ValueError("invalid prior checkpoint")
+                except (OSError, ValueError, TypeError):
+                    pass
+                else:
+                    write_synced_json(checkpoint, {**saved, "runner_id": cfg.runner_id})
             if not checkpoint.is_file() and (intent.exists() or _unknown_outcome_markers(checkpoint)):
                 raise ValueError(_UNKNOWN_OUTCOME_REASON)
 

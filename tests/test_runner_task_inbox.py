@@ -2556,3 +2556,43 @@ def test_store_wake_revoked_after_live_read_fails_final_start(tmp_path, monkeypa
     assert not started
     assert result[0]['status'] == 'quarantined'
     assert not _intent_files(tmp_path)
+
+
+def test_successor_recovers_checkpoint_before_owner_record(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    original = TaskInbox.record_checkpoint_owner
+    monkeypatch.setattr(TaskInbox, 'record_checkpoint_owner',
+                        lambda *args, **kwargs: (_ for _ in ()).throw(SystemExit('crash')))
+    with pytest.raises(SystemExit, match='crash'):
+        run_once(tmp_path, cfg)
+    assert json.loads(_intent_files(tmp_path)[0].read_text())['runner_id'] == cfg.runner_id
+    _expire_and_requeue(tmp_path, cfg)
+    monkeypatch.setattr(TaskInbox, 'record_checkpoint_owner', original)
+    successor = config(tmp_path)
+    successor.runner_id = 'test-runner-2'
+    result = run_once(tmp_path, successor)
+    assert result[0]['status'] == 'processed' and result[0]['ok']
+    assert started == [event_id]
+    assert not _intent_files(tmp_path)
+
+
+def test_retained_wake_trust_unavailable_at_final_check(tmp_path, monkeypatch):
+    import agentbus.identity as identity
+
+    _retained_signed_task(tmp_path, 'audit')
+    started = []
+    original = loop.get_adapter
+    def adapter(*args, **kwargs):
+        value = original(*args, **kwargs)
+        monkeypatch.setattr(identity, 'configured', lambda root: False)
+        return value
+    monkeypatch.setattr(loop, 'get_adapter', adapter)
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **k: started.append(wake.identity_verified) or TurnResult(ok=True, summary='done'))
+    result = run_once(tmp_path, config(tmp_path))
+    assert result[0]['status'] == 'quarantined'
+    assert started == []
