@@ -561,12 +561,9 @@ def _final_start_gate(
             lease_check()
         if lease_lost is not None and lease_lost.is_set():
             raise _LeaseLostError("inbox lease lost before adapter execution")
-    event = _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
-    if lease_lost is not None and lease_lost.is_set():
-        raise _LeaseLostError("inbox lease lost before adapter execution")
-    # The trust read can outlast the lease; renew again without rereading trust.
     if lease_check is not None:
         lease_check()
+    event = _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
     if lease_lost is not None and lease_lost.is_set():
         raise _LeaseLostError("inbox lease lost before adapter execution")
     final_deadline = _parse_iso_utc(str(event.sla_deadline or "")) if event is not None else deadline
@@ -1284,6 +1281,11 @@ def _run_once_locked(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]
                     done_path=done_path, done=done, resume_only=resume_only,
                 )
                 results.append(result)
+            except sqlite3.Error as exc:
+                from agentbus.retry import is_transient_sqlite_error
+                if not is_transient_sqlite_error(exc):
+                    raise
+                log.exception("temporarily unavailable runner candidate event_id=%s", candidate.event_id)
             except (_LegacyLiveReadError, ValueError, TypeError, KeyError, WaitRegistrationError):
                 log.exception("invalid or unavailable runner candidate event_id=%s", candidate.event_id)
         # Wait plane: resolve timeouts + fulfillments (lost-wakeup safe)
@@ -1407,8 +1409,11 @@ def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
         raise ValueError("inbox recipient must be accepted by runner")
     socket = cfg.intake.broker_socket
     broker = BrokerTransport(root, root / socket) if socket else None
-    store = broker if broker else EventStore(root)
+    from agentbus.restore_lock import acquire_shared_restore_lock, release_restore_lock
+    lock_fd = acquire_shared_restore_lock(root) if broker else None
+    store = None
     try:
+        store = broker if broker else EventStore(root)
         # Inbox runs report claim outcomes only; restored ACKs are a side effect.
         _reconcile_restore_acks(root, cfg, store)
         results = _process_inbox_claim(root, cfg, path, lease, interval, broker, store)
@@ -1418,7 +1423,12 @@ def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
             log.exception("inbox wait tick transport failure")
         return results
     finally:
-        store.close()
+        try:
+            if store is not None:
+                store.close()
+        finally:
+            if lock_fd is not None:
+                release_restore_lock(lock_fd)
 
 
 def _wait_for_heartbeat(stop: threading.Event, interval: float) -> bool:
@@ -1448,16 +1458,25 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         lost = threading.Event()
 
         def heartbeat() -> None:
+            confirmed_deadline = time.monotonic() + max(0, details["lease_until_ms"] / 1000 - time.time())
             other = None
             try:
                 if not broker:
                     other = TaskInbox(path, workspace=root)
-                while not _wait_for_heartbeat(stop, interval / 1000):
-                    ok = (broker.task_renew(claim, lease_ms=lease) if broker
-                          else other.renew(claim, lease_ms=lease))
+                while not _wait_for_heartbeat(stop, min(interval / 1000, max(0, confirmed_deadline - time.monotonic()))):
+                    if time.monotonic() >= confirmed_deadline:
+                        lost.set()
+                        return
+                    try:
+                        ok = (broker.task_renew(claim, lease_ms=lease) if broker
+                              else other.renew(claim, lease_ms=lease))
+                    except (BrokerTransportError, sqlite3.Error, OSError):
+                        log.exception("transient inbox lease renewal error")
+                        continue
                     if not ok:
                         lost.set()
                         return
+                    confirmed_deadline = time.monotonic() + lease / 1000
             except Exception:
                 log.exception("inbox lease renewal failed")
                 lost.set()

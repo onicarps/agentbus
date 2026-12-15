@@ -2845,19 +2845,34 @@ def test_restore_ack_skips_non_dict_wake_raw(tmp_path, monkeypatch):
 
 def test_final_gate_rechecks_lease_after_last_trust_read(monkeypatch):
     from types import SimpleNamespace
+    import threading
 
     reads = []
+    lost = threading.Event()
     def verify(*args, **kwargs):
         reads.append(True)
-        return None
-    def check():
         if len(reads) == 2:
-            raise loop._LeaseLostError('expired during final read')
+            lost.set()
+        return None
     monkeypatch.setattr(loop, '_verify_final_trust', verify)
-    with pytest.raises(loop._LeaseLostError, match='expired during final read'):
+    with pytest.raises(loop._LeaseLostError):
         loop._final_start_gate(None, SimpleNamespace(source='task_inbox'), '', deadline=None,
             cleared=False, retained=False, inbox=True, retained_wake_check=None,
-            lease_check=check, lease_lost=None)
+            lease_check=lambda: None, lease_lost=lost)
+
+
+def test_final_gate_detects_revocation_during_final_renewal(monkeypatch):
+    from types import SimpleNamespace
+
+    checks = []
+    def verify(*args, **kwargs):
+        if len(checks) == 2:
+            raise ValueError('revoked during renewal')
+    monkeypatch.setattr(loop, '_verify_final_trust', verify)
+    with pytest.raises(ValueError, match='revoked during renewal'):
+        loop._final_start_gate(None, SimpleNamespace(source='task_inbox'), '', deadline=None,
+            cleared=False, retained=False, inbox=True, retained_wake_check=None,
+            lease_check=lambda: checks.append(True), lease_lost=None)
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
@@ -2975,3 +2990,48 @@ def test_restored_suspended_ack_finalizes_summary(tmp_path, monkeypatch):
     with EventStore(tmp_path) as store:
         loop._reconcile_restore_acks(tmp_path, cfg, store)
     assert published[0]['summary'] == f'RUNNER_SUSPEND: event_id={event_id} wait_id=wait-1'
+
+
+def test_heartbeat_retries_transient_renewal(tmp_path, monkeypatch):
+    import sqlite3
+
+    setup_task(tmp_path)
+    cfg = config(tmp_path, lease_ms=1000, renew_interval_ms=30)
+    original_renew = TaskInbox.renew
+    original_process = loop.process_envelope
+    failures = []
+    def renew(self, *args, **kwargs):
+        if threading.current_thread() is not threading.main_thread() and not failures:
+            failures.append(True)
+            raise sqlite3.OperationalError('database is locked')
+        return original_renew(self, *args, **kwargs)
+    def slow(*args, **kwargs):
+        time.sleep(.15)
+        return original_process(*args, **kwargs)
+    monkeypatch.setattr(TaskInbox, 'renew', renew)
+    monkeypatch.setattr(loop, 'process_envelope', slow)
+    assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
+    assert failures == [True]
+
+
+def test_broker_turn_holds_shared_restore_lock(tmp_path, monkeypatch):
+    from agentbus import client, restore_lock
+
+    cfg = config(tmp_path, broker_socket='.agentbus/fake.sock')
+    class Broker:
+        def __init__(self, *args):
+            pass
+        def close(self):
+            pass
+        def tick_waits(self):
+            return []
+    def claim(*args):
+        with pytest.raises((OSError, RuntimeError)):
+            restore_lock.acquire_exclusive_restore_lock(tmp_path)
+        return []
+    monkeypatch.setattr(client, 'BrokerTransport', Broker)
+    monkeypatch.setattr(loop, '_reconcile_restore_acks', lambda *args: [])
+    monkeypatch.setattr(loop, '_process_inbox_claim', claim)
+    assert loop._run_inbox_once(tmp_path, cfg) == []
+    fd = restore_lock.acquire_exclusive_restore_lock(tmp_path)
+    restore_lock.release_restore_lock(fd)

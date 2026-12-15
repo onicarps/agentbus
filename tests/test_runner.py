@@ -578,3 +578,31 @@ def test_wake_file_ignores_unused_inbox_settings(tmp_path):
         'lease_ms': 'unused', 'renew_interval_ms': -1,
     }))
     assert cfg.intake.mode == 'wake_file'
+
+
+@pytest.mark.parametrize("mode", ["wake_file", "webhook_queue"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 42, "  "])
+def test_legacy_inbox_path_invalid_defaults(tmp_path, mode, value):
+    cfg = load_runner_config(_write_runner_yaml(tmp_path / "runner.yaml", intake={"mode": mode, "inbox_path": value}))
+    assert cfg.intake.inbox_path == ".agentbus/task_inbox.db"
+
+
+def test_legacy_candidate_transient_sqlite_error_continues_batch(tmp_path, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    from agentbus.runner import loop
+
+    cfg = load_runner_config(_write_runner_yaml(tmp_path / 'runner.yaml'))
+    candidates = [SimpleNamespace(event_id=1), SimpleNamespace(event_id=2)]
+    monkeypatch.setattr(loop, 'collect_pending', lambda *args: candidates)
+    monkeypatch.setattr(loop, '_reconcile_restore_acks', lambda *args: [])
+    def rehydrate(workspace, store, candidate, **kwargs):
+        if candidate.event_id == 1:
+            raise sqlite3.OperationalError('database is locked')
+        return candidate
+    monkeypatch.setattr(loop, 'rehydrate_wake', rehydrate)
+    monkeypatch.setattr(loop, '_event_headers', lambda wake: {})
+    monkeypatch.setattr(loop, 'process_envelope', lambda *args, **kwargs: {'status': 'processed'})
+    monkeypatch.setattr(loop, 'tick_waits', lambda *args: [{'id': 'tick'}])
+    results = run_once(tmp_path, cfg)
+    assert results == [{'status': 'processed'}, {'status': 'wait_tick', 'id': 'tick'}]

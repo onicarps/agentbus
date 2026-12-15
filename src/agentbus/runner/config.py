@@ -158,7 +158,7 @@ def load_runner_config(path: Path) -> RunnerConfig:
             queue_path=intake_raw.get("queue_path"),
             done_path=intake_raw.get("done_path"),
             wake_file=intake_raw.get("wake_file"),
-            inbox_path=inbox_path or ".agentbus/task_inbox.db",
+            inbox_path=inbox_path if isinstance(inbox_path, str) and inbox_path.strip() else ".agentbus/task_inbox.db",
             broker_socket=broker_socket,
             lease_ms=lease_ms,
             renew_interval_ms=renew_ms,
