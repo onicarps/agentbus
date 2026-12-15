@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import socket
 import stat
+import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -101,38 +102,43 @@ class BrokerTransport:
             "operation": operation,
             "body": body,
         }
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                conn.settimeout(self.timeout_seconds)
-                conn.connect(os.fspath(self.socket_path))
-                send_frame(conn, request)
-                response = recv_frame(conn)
-        except (OSError, TimeoutError, BrokerFrameEOF) as exc:
-            raise BrokerTransportError("broker_unavailable") from exc
+        deadline = time.monotonic() + min(self.timeout_seconds * 0.25, 1.0)
+        while True:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                    conn.settimeout(self.timeout_seconds)
+                    conn.connect(os.fspath(self.socket_path))
+                    send_frame(conn, request)
+                    response = recv_frame(conn)
+            except (OSError, TimeoutError, BrokerFrameEOF) as exc:
+                raise BrokerTransportError("broker_unavailable") from exc
 
-        if response.get("protocol_version") != PROTOCOL_VERSION:
-            raise BrokerTransportError("invalid_broker_response_protocol")
-        if response.get("request_id") != request_id:
-            raise BrokerTransportError("broker_response_request_id_mismatch")
-        ok = response.get("ok")
-        if ok is True and set(response) == {
-            "protocol_version",
-            "request_id",
-            "ok",
-            "result",
-        }:
-            return response["result"]
-        if ok is False and set(response) == {
-            "protocol_version",
-            "request_id",
-            "ok",
-            "error",
-        }:
-            error = response.get("error")
-            code = error.get("code") if isinstance(error, dict) else None
-            if isinstance(code, str) and code:
-                raise BrokerTransportError(code)
-        raise BrokerTransportError("invalid_broker_response")
+            if response.get("protocol_version") != PROTOCOL_VERSION:
+                raise BrokerTransportError("invalid_broker_response_protocol")
+            busy = response == {"protocol_version": PROTOCOL_VERSION, "request_id": "unknown",
+                                "ok": False, "error": {"code": "broker_busy"}}
+            if busy:
+                remaining = deadline - time.monotonic()
+                if operation == "task_renew" and remaining > 0:
+                    time.sleep(min(0.02, remaining))
+                    continue
+                raise BrokerTransportError("broker_busy")
+            if response.get("request_id") != request_id:
+                raise BrokerTransportError("broker_response_request_id_mismatch")
+            ok = response.get("ok")
+            if ok is True and set(response) == {"protocol_version", "request_id", "ok", "result"}:
+                return response["result"]
+            if ok is False and set(response) == {"protocol_version", "request_id", "ok", "error"}:
+                error = response.get("error")
+                code = error.get("code") if isinstance(error, dict) else None
+                if isinstance(code, str) and code:
+                    if code == "broker_busy" and operation == "task_renew":
+                        remaining = deadline - time.monotonic()
+                        if remaining > 0:
+                            time.sleep(min(0.02, remaining))
+                            continue
+                    raise BrokerTransportError(code)
+            raise BrokerTransportError("invalid_broker_response")
 
     def tick_waits(self) -> list[dict[str, Any]]:
         return self.request("tick_waits", {})

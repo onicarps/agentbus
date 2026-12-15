@@ -46,16 +46,19 @@ def test_socket_store_saturation_reserves_lease_capacity(tmp_path):
             while server._store_slots._value and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert server._store_slots._value == 0
+            slow = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            slow.connect(str(server.socket_path))
+            sockets.append(slow)
+            deadline = time.monotonic() + 2
+            while server._connection_slots._value and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert server._connection_slots._value == 0
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as extra:
                 extra.settimeout(2)
                 extra.connect(str(server.socket_path))
                 send_frame(extra, {'protocol_version': PROTOCOL_VERSION, 'request_id': 'extra',
                                    'operation': 'get_event', 'body': {'event_id': 1}})
                 assert recv_frame(extra)['error']['code'] == 'broker_store_busy'
-            deadline = time.monotonic() + 2
-            while server._connection_slots._value < 1 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert server._connection_slots._value >= 1
             assert client.task_renew(cap, lease_ms=30000)
     finally:
         for sock in sockets:
@@ -710,3 +713,34 @@ def test_socket_completion_busy_leaves_capacity_for_renewal(tmp_path, monkeypatc
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_renew_retries_only_explicit_busy(tmp_path, monkeypatch):
+    from agentbus.broker.protocol import PROTOCOL_VERSION
+    from agentbus import client as client_module
+
+    attempts = []
+    class Socket:
+        def __enter__(self): return self
+        def __exit__(self, *args): return None
+        def settimeout(self, timeout): pass
+        def connect(self, path): pass
+    def send(conn, request):
+        attempts.append(request.copy())
+    def receive(conn):
+        request = attempts[-1]
+        if len(attempts) == 1:
+            return {"protocol_version": PROTOCOL_VERSION, "request_id": "unknown",
+                    "ok": False, "error": {"code": "broker_busy"}}
+        return {"protocol_version": PROTOCOL_VERSION, "request_id": request["request_id"],
+                "ok": True, "result": True}
+    monkeypatch.setattr(client_module.socket, 'socket', lambda *args: Socket())
+    monkeypatch.setattr(client_module, 'send_frame', send)
+    monkeypatch.setattr(client_module, 'recv_frame', receive)
+    client = BrokerTransport(tmp_path, tmp_path / 's', timeout_seconds=1)
+    assert client.task_renew({}, lease_ms=1000)
+    assert len(attempts) == 2
+    attempts.clear()
+    with pytest.raises(BrokerTransportError, match='broker_busy'):
+        client.request('task_complete', {})
+    assert len(attempts) == 1

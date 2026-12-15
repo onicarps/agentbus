@@ -422,6 +422,10 @@ class BrokerApplication:
 class _BrokerHandler(socketserver.BaseRequestHandler):
     server: "BrokerServer"
 
+    def __init__(self, request, client_address, server, *, task_only=False):
+        self.task_only = task_only
+        super().__init__(request, client_address, server)
+
     def handle(self) -> None:
         request_id = "unknown"
         operation = ""
@@ -435,6 +439,8 @@ class _BrokerHandler(socketserver.BaseRequestHandler):
             if operation.startswith("task_"):
                 result = self.server.application.handle(peer, operation, body)
             else:
+                if self.task_only:
+                    raise BrokerProtocolError("broker_store_busy")
                 if not self.server._store_slots.acquire(blocking=False):
                     raise BrokerProtocolError("broker_store_busy")
                 store_slot = True
@@ -510,6 +516,7 @@ class BrokerServer(socketserver.ThreadingUnixStreamServer):
         self._connection_slots = threading.BoundedSemaphore(self.max_connections)
         # Bound concurrently dispatched store requests, leaving capacity for task requests.
         self._store_slots = threading.BoundedSemaphore(max(1, self.max_connections - 1))
+        self._task_slots = threading.BoundedSemaphore(self.max_connections) if application.inbox is not None else None
 
         # Unix sockets are created from mode 0777. Apply 0117 at bind time so the
         # path is 0660 from its first observable instant, with no bind/chmod gap.
@@ -579,22 +586,43 @@ class BrokerServer(socketserver.ThreadingUnixStreamServer):
         self.socket_path.unlink()
 
     def process_request(self, request: socket.socket, client_address: Any) -> None:
-        if not self._connection_slots.acquire(blocking=False):
-            request.close()
-            return
+        slots = self._connection_slots
+        task_only = False
+        if not slots.acquire(blocking=False):
+            slots = self._task_slots
+            if slots is None:
+                request.close()
+                return
+            if not slots.acquire(blocking=False):
+                try:
+                    request.settimeout(min(0.05, self.read_timeout_seconds))
+                    send_frame(request, {"protocol_version": PROTOCOL_VERSION, "request_id": "unknown",
+                                         "ok": False, "error": {"code": "broker_busy"}})
+                except OSError:
+                    pass
+                finally:
+                    request.close()
+                return
+            task_only = True
         try:
-            super().process_request(request, client_address)
+            thread = threading.Thread(target=self._serve_admitted, args=(request, client_address, slots, task_only),
+                                      daemon=self.daemon_threads)
+            thread.start()
         except Exception:
-            self._connection_slots.release()
+            slots.release()
             raise
 
-    def process_request_thread(
-        self, request: socket.socket, client_address: Any
-    ) -> None:
+    def _serve_admitted(self, request: socket.socket, client_address: Any,
+                        slots: threading.BoundedSemaphore, task_only: bool) -> None:
         try:
-            super().process_request_thread(request, client_address)
+            try:
+                _BrokerHandler(request, client_address, self, task_only=task_only)
+            except Exception:
+                self.handle_error(request, client_address)
+            finally:
+                self.shutdown_request(request)
         finally:
-            self._connection_slots.release()
+            slots.release()
 
     def server_close(self) -> None:
         try:
