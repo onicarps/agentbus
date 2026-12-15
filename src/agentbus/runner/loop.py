@@ -527,8 +527,13 @@ def _final_start_gate(
     or the retained wake's identity/trust no longer holds.
     """
     if not retained and wake.source.endswith(":store") and hasattr(store, "get_verified_event"):
-        event, verification = (store.get_verified_event(wake.event_id, enforce_replay_window=False)
-                               if inbox else store.get_verified_event(wake.event_id))
+        try:
+            event, verification = (store.get_verified_event(wake.event_id, enforce_replay_window=False)
+                                   if inbox else store.get_verified_event(wake.event_id))
+        except OSError as exc:
+            if inbox:
+                raise
+            raise _LegacyLiveReadError from exc
         if event is None and verification.reason == "event_not_found" and inbox:
             retained = True
         elif event is None or (not verification.verified and
@@ -550,6 +555,10 @@ def _final_start_gate(
         sla_result = _sla_expiry_result(store, wake, inbox=inbox)
         if sla_result is not None:
             return sla_result
+    if lease_lost is not None and lease_lost.is_set():
+        raise _LeaseLostError("inbox lease lost before adapter execution")
+    if lease_check is not None:
+        lease_check()
     if lease_lost is not None and lease_lost.is_set():
         raise _LeaseLostError("inbox lease lost before adapter execution")
     return None

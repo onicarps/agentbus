@@ -409,7 +409,8 @@ def test_lease_upper_bound(tmp_path, mode):
         load_runner_config(path)
 
 
-def test_legacy_candidate_live_read_oserror_keeps_pending_and_ticks(tmp_path, monkeypatch):
+@pytest.mark.parametrize('fail_at', [1, 2])
+def test_legacy_candidate_live_read_oserror_keeps_pending_and_ticks(tmp_path, monkeypatch, fail_at):
     from agentbus.runner import loop
 
     with EventStore(tmp_path) as store:
@@ -422,13 +423,16 @@ def test_legacy_candidate_live_read_oserror_keeps_pending_and_ticks(tmp_path, mo
     original_collect = loop.collect_pending
     original_read = EventStore.get_verified_event
     collected = []
+    reads = []
     def collect(*args):
         result = original_collect(*args)
         collected.append(True)
         return result
     def read(self, event_id):
         if collected and event_id == events[0].event_id:
-            raise OSError('temporary source read failure')
+            reads.append(True)
+            if len(reads) == fail_at:
+                raise OSError('temporary source read failure')
         return original_read(self, event_id)
     ticks = []
     monkeypatch.setattr(loop, 'collect_pending', collect)

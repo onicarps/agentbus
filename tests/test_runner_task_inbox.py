@@ -363,6 +363,37 @@ def test_resume_delivery_to_configured_inbox_is_idempotent(tmp_path):
     assert not list(tmp_path.rglob('WAKE.*.json'))
 
 
+def test_direct_resume_rejects_shadow_inbox(tmp_path):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_tick import deliver_resume_intake
+    from agentbus.task_shadow import initialize_shadow
+
+    cfg = config(tmp_path, inbox_path='.agentbus/custom.db')
+    path = tmp_path / '.agentbus/custom.db'
+    initialize_shadow(path, workspace=tmp_path)
+    wait = SimpleNamespace(intake_hint=loop._intake_hint(cfg), producer_id=cfg.producer_id, runner_id='runner-a')
+    with pytest.raises(ValueError, match='shadow inbox'):
+        deliver_resume_intake(tmp_path, wait, resume_event_id=123,
+                              payload={'from': 'agentbus', 'to': cfg.producer_id, 'summary': 'resume'}, causation_id=1)
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks() == []
+
+
+def test_final_gate_rechecks_lease_after_sla_io(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    checks = []
+    def lease_check():
+        checks.append(True)
+        if len(checks) == 2:
+            raise loop._LeaseLostError('lease expired during SLA read')
+    monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: None)
+    with pytest.raises(loop._LeaseLostError, match='during SLA'):
+        loop._final_start_gate(None, SimpleNamespace(source='resume'), '',
+            deadline=datetime.now(timezone.utc) - timedelta(seconds=1), cleared=False,
+            retained=False, inbox=True, retained_wake_check=None, lease_check=lease_check, lease_lost=None)
+
+
 @pytest.mark.parametrize('tampered', [False, True])
 def test_pruned_direct_resume_requires_matching_wait(tmp_path, tampered):
     from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore, build_resume_payload
@@ -1174,7 +1205,7 @@ def test_failure_after_durable_checkpoint_retries_and_completes_once(tmp_path, m
         monkeypatch.setattr(loop, 'publish_companion_ack', ack_once)
     else:
         def fail_ack_check(call, renew):
-            if call == 3 and not failed:  # the ACK-phase check after the checkpoint
+            if started and list(tmp_path.rglob('turn.json')) and not failed:
                 failed.append(True)
                 raise BrokerTransportError('broker_unavailable')
             return renew()

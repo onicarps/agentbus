@@ -233,6 +233,9 @@ def deliver_resume_intake(
         }
         expected_target = wait.runner_id or producer
         with TaskInbox(path, workspace=workspace) as inbox:
+            from agentbus.task_outbox import _require_operational_inbox
+
+            _require_operational_inbox(inbox)
             if not headers:
                 existing = inbox._conn.execute(
                     "SELECT envelope_json, target_runner FROM task_inbox WHERE event_id=? AND recipient=?",
