@@ -344,3 +344,32 @@ def test_broker_records_checkpoint_owner_and_unknown_outcome_quarantine(tmp_path
         assert app.inbox.task_details(task_id)['status'] == 'QUARANTINE'
     finally:
         app.close()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+@pytest.mark.parametrize('response', [b'', b'\x00\x00\x00\x10{"ok":'])
+def test_complete_eof_is_broker_unavailable(tmp_path, response):
+    import socket
+
+    from agentbus.broker.protocol import recv_frame
+
+    path = tmp_path / 'broker.sock'
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(path))
+    listener.listen(1)
+
+    def serve():
+        with listener:
+            conn, _ = listener.accept()
+            with conn:
+                recv_frame(conn)
+                conn.sendall(response)
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    try:
+        with pytest.raises(BrokerTransportError, match='^broker_unavailable$'):
+            BrokerTransport(tmp_path, path).request('task_complete', {})
+    finally:
+        thread.join(timeout=5)
+    assert not thread.is_alive()

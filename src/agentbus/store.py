@@ -1421,9 +1421,13 @@ class EventStore:
                         pass
                 raise
 
+        def _locked_insert_commit() -> int:
+            with self._source_lifetime.mutex:
+                return _insert_commit()
+
         try:
             event_id = call_with_retry(
-                _insert_commit,
+                _locked_insert_commit,
                 policy=default_publish_policy(),
                 is_retryable=is_transient_sqlite_error,
             )

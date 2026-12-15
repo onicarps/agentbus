@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from agentbus.artifacts import extract_artifacts
-from agentbus.broker.protocol import PROTOCOL_VERSION, recv_frame, send_frame
+from agentbus.broker.protocol import BrokerFrameEOF, PROTOCOL_VERSION, recv_frame, send_frame
 from agentbus.errors import IdentityError
 from agentbus.store import Event, EventStore
 
@@ -107,7 +107,7 @@ class BrokerTransport:
                 conn.connect(os.fspath(self.socket_path))
                 send_frame(conn, request)
                 response = recv_frame(conn)
-        except (OSError, TimeoutError) as exc:
+        except (OSError, TimeoutError, BrokerFrameEOF) as exc:
             raise BrokerTransportError("broker_unavailable") from exc
 
         if response.get("protocol_version") != PROTOCOL_VERSION:

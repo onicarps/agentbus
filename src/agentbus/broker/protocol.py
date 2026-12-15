@@ -19,13 +19,17 @@ class BrokerProtocolError(IdentityError):
     """A stable protocol-boundary error."""
 
 
+class BrokerFrameEOF(BrokerProtocolError):
+    """The peer closed before the frame was complete."""
+
+
 def _read_exact(sock: socket.socket, size: int) -> bytes:
     chunks: list[bytes] = []
     remaining = size
     while remaining:
         chunk = sock.recv(remaining)
         if not chunk:
-            raise BrokerProtocolError("truncated_broker_frame")
+            raise BrokerFrameEOF("truncated_broker_frame")
         chunks.append(chunk)
         remaining -= len(chunk)
     return b"".join(chunks)

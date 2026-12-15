@@ -526,6 +526,14 @@ def _final_start_gate(
     Returns an SLA result when the turn must not start; raises when the lease
     or the retained wake's identity/trust no longer holds.
     """
+    if not retained and wake.source.endswith(":store") and hasattr(store, "get_verified_event"):
+        event, verification = (store.get_verified_event(wake.event_id, enforce_replay_window=False)
+                               if inbox else store.get_verified_event(wake.event_id))
+        if event is None and verification.reason == "event_not_found" and inbox:
+            retained = True
+        elif event is None or (not verification.verified and
+                               (wake.identity_verified or protected_trust(store.workspace))):
+            raise ValueError(f"live source event unauthorized: {verification.reason}")
     if retained:
         if retained_wake_check is None:
             raise ValueError("inbox retained event unavailable")
