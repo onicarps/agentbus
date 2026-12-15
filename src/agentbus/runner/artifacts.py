@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
-_SAFE_RUNNER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_SAFE_RUNNER_ID = re.compile(r"^[^\W_][\w.-]*$")
 
 
 def runner_artifact_dir(

@@ -567,3 +567,8 @@ def test_service_match_shebang_interpreter_argument():
     assert _service_match_score({}, ["/usr/bin/python", "-u", "/opt/bin/runner", "--other"], spec) == 0
     assert _service_match_score({}, ["echo", "/opt/bin/runner", "--once"], spec) == 0
     assert _service_match_score({}, ["/bin/sh", "/opt/bin/runner", "--once"], spec) == 90
+
+
+def test_env_split_unrelated_service_is_allowed(tmp_path):
+    _write_swarm(tmp_path, {'x': 'env -S sleep 60'})
+    load_swarm_config(tmp_path)

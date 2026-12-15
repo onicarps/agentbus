@@ -41,7 +41,11 @@ class IntakeConfig:
     inbox_path: str = ".agentbus/task_inbox.db"
     broker_socket: str | None = None
     lease_ms: int = 60_000
-    renew_interval_ms: int = 20_000
+    renew_interval_ms: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.renew_interval_ms is None:
+            self.renew_interval_ms = max(1, self.lease_ms // 3) if type(self.lease_ms) is int else 0
 
 
 @dataclass
@@ -192,8 +196,8 @@ def runner_done_path(workspace: Path, runner_id: str) -> Path:
 
 
 def validate_runner_id(runner_id: str) -> None:
-    if not isinstance(runner_id, str) or not runner_id.strip() or len(f"runner.{runner_id}.state.lock".encode("utf-8")) > 255:
-        raise ValueError("runner_id required and state lock filename must fit 255 UTF-8 bytes")
+    if not isinstance(runner_id, str) or not re.fullmatch(r"[^\W_][\w.-]*", runner_id) or len(f"runner.{runner_id}.state.json.events.jsonl".encode("utf-8")) > 255:
+        raise ValueError("runner_id required and state ledger filename must fit 255 UTF-8 bytes")
 
 
 def runner_state_path(workspace: Path, runner_id: str) -> Path:

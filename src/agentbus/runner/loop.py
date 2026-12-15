@@ -610,6 +610,10 @@ def _verify_final_trust(store: Any, wake: WakeEnvelope, wake_digest: str, *, ret
         elif event is None or (not verification.verified and
                                (wake.identity_verified or protected_trust(store.workspace))):
             raise ValueError(f"live source event unauthorized: {verification.reason}")
+    if event is not None and inbox:
+        refreshed = rehydrate_wake(store.workspace, store, wake, allow_ineligible=True, observation=(event, verification))
+        if refreshed is None or _wake_digest(refreshed) != wake_digest:
+            raise ValueError("inbox live event mismatch")
     if retained:
         if retained_wake_check is None:
             raise ValueError("inbox retained event unavailable")
@@ -864,6 +868,10 @@ def process_envelope(
                 if live_event is None and live_verification.reason != "event_not_found":
                     raise ValueError("live source event unauthorized: withheld by trust policy")
             if live_event is not None:
+                if cfg.intake.mode == "task_inbox":
+                    refreshed = rehydrate_wake(workspace, store, wake, allow_ineligible=True, observation=(live_event, live_verification))
+                    if refreshed is None or _wake_digest(refreshed) != _wake_digest(wake):
+                        raise ValueError("inbox live event mismatch")
                 if live_event.status == "TIMEOUT_FAILED":
                     return {"event_id": wake.event_id, "status": "sla_expired"}
                 live_deadline = _parse_iso_utc(str(live_event.sla_deadline or ""))
@@ -1639,24 +1647,32 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 wake.event_id, fallback_runner_id=cfg.runner_id,
             ) / "turn.json"
             def check_lease():
-                if lost.is_set():
-                    raise _LeaseLostError("inbox lease lost")
-                try:
-                    renewal_started = time.monotonic()
-                    valid = (broker.task_renew(claim, lease_ms=lease) if broker
-                             else inbox.renew(claim, lease_ms=lease))
-                except PermissionError as exc:
-                    lost.set()
-                    raise _LeaseLostError("inbox lease lost") from exc
-                except BrokerTransportError as exc:
-                    if str(exc) in {"broker_unavailable", "broker_store_busy"}:
+                nonlocal confirmed_deadline
+                with deadline_lock:
+                    if lost.is_set():
+                        raise _LeaseLostError("inbox lease lost")
+                    try:
+                        renewal_started = time.monotonic()
+                        valid = (broker.task_renew(claim, lease_ms=lease) if broker
+                                 else inbox.renew(claim, lease_ms=lease))
+                    except PermissionError as exc:
+                        lost.set()
+                        raise _LeaseLostError("inbox lease lost") from exc
+                    except BrokerTransportError as exc:
+                        if str(exc) not in {"broker_unavailable", "broker_store_busy"}:
+                            lost.set()
+                            raise _LeaseLostError("inbox lease lost") from exc
+                        if time.monotonic() >= confirmed_deadline:
+                            lost.set()
                         raise
-                    lost.set()
-                    raise _LeaseLostError("inbox lease lost") from exc
-                if not valid:
-                    lost.set()
-                    raise _LeaseLostError("inbox lease lost")
-                extend_deadline(renewal_started)
+                    except (sqlite3.Error, OSError):
+                        if time.monotonic() >= confirmed_deadline:
+                            lost.set()
+                        raise
+                    if not valid:
+                        lost.set()
+                        raise _LeaseLostError("inbox lease lost")
+                    confirmed_deadline = max(confirmed_deadline, renewal_started + lease / 1000)
 
             intent_key = hashlib.sha256(
                 f"{path.resolve()}\0{cfg.producer_id}\0{details['event_id']}".encode()

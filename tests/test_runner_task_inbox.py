@@ -2794,6 +2794,8 @@ def test_final_gate_checks_live_status_and_lease_after_last_read(monkeypatch):
             status = 'PUBLISHED' if len(reads) == 1 else 'TIMEOUT_FAILED'
             return SimpleNamespace(status=status, sla_deadline=None, sla_cleared=False), SimpleNamespace(verified=True)
     wake = SimpleNamespace(source='wake:store', event_id=1, identity_verified=True)
+    monkeypatch.setattr(loop, 'rehydrate_wake', lambda *a, **k: wake)
+    monkeypatch.setattr(loop, '_wake_digest', lambda wake: '')
     monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: {'status': 'sla_expired'})
     assert loop._final_start_gate(Store(), wake, '', deadline=None, cleared=False,
         retained=False, inbox=True, retained_wake_check=None, lease_check=None, lease_lost=lost) == {'status': 'sla_expired'}
@@ -3425,3 +3427,66 @@ def test_inbox_rejects_excessive_lease_before_open(tmp_path, monkeypatch):
     monkeypatch.setattr(loop, 'EventStore', lambda *args: pytest.fail('store opened'))
     with pytest.raises(ValueError, match='lease'):
         loop._run_inbox_once(tmp_path, cfg)
+
+
+@pytest.mark.parametrize('field', ['topic', 'producer_id', 'payload'])
+def test_live_recheck_rejects_changed_wake_identity(tmp_path, monkeypatch, field):
+    import copy
+    from agentbus.runner.intake import envelope_from_queue_record, rehydrate_wake
+
+    event_id = setup_task(tmp_path)
+    with EventStore(tmp_path) as store:
+        event, verification = store.get_verified_event(event_id)
+        candidate = envelope_from_queue_record(event.to_dict())
+        candidate.source = 'task_inbox'
+        wake = rehydrate_wake(tmp_path, store, candidate, observation=(event, verification))
+        changed = copy.copy(event)
+        setattr(changed, field, {'from': 'agy', 'to': 'hermes', 'summary': 'changed'} if field == 'payload' else 'changed')
+        monkeypatch.setattr(store, 'get_verified_event', lambda *a, **k: (changed, verification))
+        with pytest.raises(ValueError, match='live event mismatch'):
+            loop._verify_final_trust(store, wake, loop._wake_digest(wake), retained=False,
+                                     inbox=True, retained_wake_check=None)
+
+
+def test_heartbeat_waits_for_inflight_foreground_renewal(tmp_path, monkeypatch):
+    setup_task(tmp_path)
+    cfg = config(tmp_path, lease_ms=120, renew_interval_ms=20)
+    observed = []
+    original_renew = TaskInbox.renew
+    def renew(self, claim, **kwargs):
+        if threading.current_thread() is threading.main_thread() and not observed:
+            observed.append('started')
+            time.sleep(.08)
+            return True
+        return original_renew(self, claim, **kwargs)
+    def process(*args, **kwargs):
+        time.sleep(.08)
+        kwargs['lease_check']()
+        observed.append(kwargs['lease_lost'].is_set())
+        raise ValueError('stop after lease observation')
+    monkeypatch.setattr(TaskInbox, 'renew', renew)
+    monkeypatch.setattr(loop, '_wait_for_heartbeat', lambda stop, delay: stop.wait(.12))
+    monkeypatch.setattr(loop, 'process_envelope', process)
+    with pytest.raises((ValueError, RuntimeError)):
+        run_once(tmp_path, cfg)
+    assert observed == ['started', False]
+
+
+@pytest.mark.parametrize('sla_path', [False, True])
+def test_final_renewal_revocation_sets_lost(monkeypatch, sla_path):
+    from types import SimpleNamespace
+    reads = []
+    lost = threading.Event()
+    event = SimpleNamespace(status='TIMEOUT_FAILED' if sla_path else 'PUBLISHED', sla_deadline=None, sla_cleared=False)
+    def verify(*args, **kwargs):
+        reads.append(True)
+        return event
+    def renew():
+        if len(reads) == (3 if sla_path else 2):
+            lost.set()
+    monkeypatch.setattr(loop, '_verify_final_trust', verify)
+    monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: None)
+    with pytest.raises(loop._LeaseLostError):
+        loop._final_start_gate(None, SimpleNamespace(source='task_inbox'), '', deadline=None,
+                               cleared=False, retained=False, inbox=True, retained_wake_check=None,
+                               lease_check=renew, lease_lost=lost)

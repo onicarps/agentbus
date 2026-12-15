@@ -383,8 +383,7 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
                 elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", option):
                     argv.pop(0)
                 elif option.startswith("-"):
-                    if strict and (option.startswith(("-S", "--split-string"))
-                                   or any(executable(token) in {"agentbus", "agentbus.__main__"} for token in argv[1:])):
+                    if strict and any(re.search(r"(?:^|[ /=])agentbus(?:\.__main__)?(?:$|[ /])", token) for token in argv):
                         raise ValueError(f"unsupported env launcher option: {option}")
                     return []
                 else:

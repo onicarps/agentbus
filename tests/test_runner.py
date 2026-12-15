@@ -600,7 +600,7 @@ def test_legacy_candidate_transient_sqlite_error_continues_batch(tmp_path, monke
 
     cfg = load_runner_config(_write_runner_yaml(tmp_path / 'runner.yaml'))
     candidates = [SimpleNamespace(event_id=1), SimpleNamespace(event_id=2)]
-    monkeypatch.setattr(loop, 'collect_pending', lambda *args: candidates)
+    monkeypatch.setattr(loop, 'collect_pending', lambda workspace, cfg, done, store: [c for c in candidates if c.event_id not in done])
     monkeypatch.setattr(loop, '_reconcile_restore_acks', lambda *args: [])
     def rehydrate(workspace, store, candidate, **kwargs):
         if candidate.event_id == 1:
@@ -611,6 +611,8 @@ def test_legacy_candidate_transient_sqlite_error_continues_batch(tmp_path, monke
     processed = []
     def process(workspace, cfg, wake, **kwargs):
         processed.append(wake.event_id)
+        loop._mark_done(cfg, kwargs['done_path'], wake.event_id)
+        kwargs['done'].add(wake.event_id)
         return {'status': 'processed'}
     monkeypatch.setattr(loop, 'process_envelope', process)
     monkeypatch.setattr(loop, 'tick_waits', lambda *args: [{'id': 'tick'}])
@@ -620,17 +622,26 @@ def test_legacy_candidate_transient_sqlite_error_continues_batch(tmp_path, monke
     assert 1 not in loop.load_done_ids(loop._done_path(tmp_path, cfg), strict=True)
     monkeypatch.setattr(loop, 'rehydrate_wake', lambda workspace, store, candidate, **kwargs: candidate)
     run_once(tmp_path, cfg)
-    assert processed.count(1) == 1
+    assert processed == [2, 1]
 
-@pytest.mark.parametrize('runner_id,valid', [('a' * 237, True), ('a' * 238, False), ('é' * 118, True), ('é' * 119, False)])
+@pytest.mark.parametrize('runner_id,valid', [('a' * 224, True), ('a' * 225, False), ('é' * 112, True), ('é' * 112 + 'a', False)])
 def test_runner_id_state_filename_limit(tmp_path, runner_id, valid):
     from agentbus.runner.config import runner_state_path
     path = _write_runner_yaml(tmp_path / 'runner.yaml', runner_id=runner_id)
     if valid:
         assert load_runner_config(path).runner_id == runner_id
-        assert runner_state_path(tmp_path, runner_id).name
+        from agentbus.runner.budget import ChainBudget
+        ChainBudget(runner_state_path(tmp_path, runner_id), 10)
+        run_once(tmp_path, load_runner_config(path))
     else:
         with pytest.raises(ValueError, match='255'):
             load_runner_config(path)
         with pytest.raises(ValueError, match='255'):
             runner_state_path(tmp_path, runner_id)
+
+
+def test_direct_intake_uses_lease_derived_renewal(tmp_path):
+    from agentbus.runner.config import IntakeConfig
+    direct = IntakeConfig(mode="task_inbox", lease_ms=90)
+    loaded = load_runner_config(_write_runner_yaml(tmp_path / "runner.yaml", intake={"mode": "task_inbox", "lease_ms": 90}))
+    assert direct.renew_interval_ms == loaded.intake.renew_interval_ms == 30
