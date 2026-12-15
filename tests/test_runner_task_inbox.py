@@ -1817,9 +1817,12 @@ def test_restore_ack_preserve_live_done_without_claim(tmp_path, monkeypatch):
         event_id, fallback_runner_id=cfg.runner_id,
     ) / 'restore-ack.json'
     assert marker.exists()
-    def no_claim(*args, **kwargs):
-        raise AssertionError('completed task was claimed')
-    monkeypatch.setattr(loop, 'get_adapter', no_claim)
+    original_claim = TaskInbox.claim
+    def no_claim(self, *args, **kwargs):
+        claim = original_claim(self, *args, **kwargs)
+        assert claim is None or claim.event_id != event_id, 'completed task was claimed'
+        return claim
+    monkeypatch.setattr(TaskInbox, 'claim', no_claim)
     assert run_once(tmp_path, cfg) == []
     assert run_once(tmp_path, cfg) == []
     assert not marker.exists()

@@ -155,6 +155,7 @@ def test_concurrent_verification_transactions_are_serialized(store, monkeypatch)
             entered.set()
             assert release.wait(5)
         else:
+            assert store._conn.in_transaction
             second_entered.set()
         return original(event)
 

@@ -556,7 +556,16 @@ def test_blocked_publish_does_not_block_renew_or_close_early(tmp_path, monkeypat
     peer = _peer(username)
     app.inbox.enqueue(1, 'codex', {'message': 'work'})
     claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'worker', 'lease_ms': 1000})
-    entered, release = threading.Event(), threading.Event()
+    entered, release, close_attempted = threading.Event(), threading.Event(), threading.Event()
+    cleaned = threading.Event()
+    app._store_lock = _ContentionLock(app._store_lock, close_attempted)
+    original_close = app.store.close
+
+    def close_store():
+        cleaned.set()
+        original_close()
+
+    monkeypatch.setattr(app.store, 'close', close_store)
     from types import SimpleNamespace
 
     def blocked(**kwargs):
@@ -572,8 +581,11 @@ def test_blocked_publish_does_not_block_renew_or_close_early(tmp_path, monkeypat
             assert entered.wait(5)
             assert pool.submit(app.handle, peer, 'task_renew', {**claim, 'lease_ms': 1000}).result(timeout=0.8)
             closing = pool.submit(app.close)
+            assert close_attempted.wait(5)
             assert not closing.done()
+            assert not cleaned.is_set()
         finally:
             release.set()
         publish.result(timeout=5)
         closing.result(timeout=5)
+        assert cleaned.is_set()

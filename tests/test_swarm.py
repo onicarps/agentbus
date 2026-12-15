@@ -427,4 +427,5 @@ def test_windows_pid_alive_uses_process_wait(monkeypatch):
     assert kernel.OpenProcess.calls == [(0x00100000, False, 42)]
     kernel.WaitForSingleObject.result = 0
     assert not swarm._pid_alive(42)
-    assert len(kernel.CloseHandle.calls) == 2
+    assert kernel.WaitForSingleObject.calls == [(123, 0), (123, 0)]
+    assert kernel.CloseHandle.calls == [(123,), (123,)]

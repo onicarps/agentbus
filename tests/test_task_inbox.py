@@ -711,7 +711,8 @@ def test_legacy_rebuild_preserves_issued_task_sequence(tmp_path, version, remain
         assert inbox.enqueue(21, "codex", {}) == 21
         assert inbox._conn.execute("PRAGMA foreign_key_check").fetchall() == []
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("SELECT target_runner FROM task_inbox").fetchone()[0] is None
+        assert inbox._conn.execute("SELECT count(*) FROM task_inbox WHERE task_id <= 20 AND target_runner IS NOT NULL").fetchone()[0] == 0
+        assert inbox._conn.execute("SELECT target_runner FROM task_inbox WHERE task_id=21").fetchone()[0] is None
     with TaskInbox(path) as inbox:
         assert inbox.enqueue(22, "codex", {}) == 22
 

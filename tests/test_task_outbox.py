@@ -262,13 +262,17 @@ def test_review_timeout_retry_after_inbox_commit_preserves_terminal_receipt(tmp_
         if boundary == "adopt_receipt":
             expire()
         with TaskInbox(path, workspace=tmp_path) as inbox:
+            bound_id = inbox.enqueue(event.event_id + 1000000, "codex", {}, target_runner="r-a")
             assert inbox.claim("codex", "other", runner_id="r-b") is None
+            bound_claim = inbox.claim("codex", "bound", runner_id="r-a")
+            assert bound_claim is not None and bound_claim.task_id == bound_id
+            assert inbox.complete(bound_claim)
         store._conn.execute("DROP TRIGGER interrupt_ack")
         store._conn.commit()
         assert deliver()
         assert not deliver()
         with TaskInbox(path) as inbox:
-            task = inbox._conn.execute("SELECT envelope_json,status FROM task_inbox").fetchone()
+            task = inbox._conn.execute("SELECT envelope_json,status FROM task_inbox WHERE event_id=?", (event.event_id,)).fetchone()
             if boundary == "adopt_receipt":
                 assert task["status"] == "CLAIMED"
                 assert task["envelope_json"] == old_claim.envelope_json
