@@ -1242,7 +1242,9 @@ class EventStore:
                 ).fetchone()
                 if replay is not None:
                     raise _identity_error()("identity_nonce_replay")
-            duplicate = self._authoritative_event_from_row(existing, enforce_replay_window=False)
+            duplicate = self._authoritative_event_from_row(
+                existing, enforce_replay_window=not (bool(idempotency_key) and self._is_companion_ack_row(existing))
+            )
             if duplicate is None:
                 raise _identity_error()("403 Forbidden: unverified_duplicate_record")
             return duplicate, True
@@ -1464,7 +1466,9 @@ class EventStore:
                 "SELECT * FROM events WHERE event_id = ?",
                 (concurrent_duplicate_event_id,),
             ).fetchone()
-            event = self._authoritative_event_from_row(row, enforce_replay_window=False)
+            event = self._authoritative_event_from_row(
+                row, enforce_replay_window=not (bool(idempotency_key) and self._is_companion_ack_row(row))
+            )
             if event is None:  # fail closed if storage changed after insertion
                 raise _identity_error()(
                     "403 Forbidden: inserted_event_failed_verification"
@@ -1561,6 +1565,19 @@ class EventStore:
                 data["payload"] = {**data["payload"], "artifacts": arts}
             hydrated.append(data)
         return hydrated
+
+    @staticmethod
+    def _is_companion_ack_row(row: sqlite3.Row | None) -> bool:
+        if row is None or row["topic"] != "okf/handoff" or not (
+            row["idempotency_key"] or row["scoped_idempotency_key"]
+        ):
+            return False
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            return False
+        action = payload.get("action") if isinstance(payload, dict) else None
+        return isinstance(action, dict) and action.get("type") == "runner_ack" and action.get("status") == "ops_only"
 
     def _authoritative_events_from_rows(
         self, rows: list[sqlite3.Row], *, verdicts: dict[int, VerificationResult] | None = None,

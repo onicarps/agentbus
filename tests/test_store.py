@@ -24,12 +24,12 @@ def process_timeout(test):
         env = os.environ.copy()
         env["AGENTBUS_LOCK_TEST_CHILD"] = test.__name__
         try:
-            result = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q",
-                 f"--basetemp={tempfile.gettempdir()}/codex-pytest-child-{os.getpid()}",
-                 f"{__file__}::{test.__name__}"],
-                env=env, capture_output=True, text=True, timeout=12,
-            )
+            with tempfile.TemporaryDirectory() as td:
+                result = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                     f"--basetemp={td}/pytest", f"{__file__}::{test.__name__}"],
+                    env=env, capture_output=True, text=True, timeout=12,
+                )
         except subprocess.TimeoutExpired:
             pytest.fail(f"{test.__name__} exceeded the process timeout")
         assert result.returncode == 0, result.stdout + result.stderr
