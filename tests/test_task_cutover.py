@@ -235,6 +235,8 @@ def test_cutover_retry_after_watermark_insert(tmp_path):
         db.commit()
     second = runner.invoke(main, args)
     assert second.exit_code == 0, second.output
+    with closing(sqlite3.connect(state / 'events.db')) as db:
+        assert db.execute('SELECT * FROM inbox_cutover_pending').fetchall() == []
     with closing(sqlite3.connect(state / 'task_inbox.db')) as db:
         assert db.execute('SELECT source_event_id FROM task_cutovers').fetchall() == [(1,)]
 
@@ -246,7 +248,7 @@ def test_cutover_dry_run_validates_new_inbox_lock_domain(tmp_path):
     invalid = tmp_path / "nested" / ".agentbus" / "new.db"
     result = _runner().invoke(main, args + [str(invalid)])
     assert result.exit_code != 0
-    assert "lock domain" in result.output
+    assert "lock domain" in result.stderr
     valid = tmp_path / "new.db"
     result = _runner().invoke(main, args + [str(valid)])
     assert result.exit_code == 0, result.output
@@ -265,7 +267,7 @@ def test_cutover_standalone_runner_configs(tmp_path):
     args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--dry-run", "--runner-config", str(config), "--runner-config", str(config)]
     result = _runner().invoke(main, args)
     assert result.exit_code != 0
-    assert "undrained webhook event 42" in result.output
+    assert "undrained webhook event 42" in result.stderr
     (state / "queue.done").write_text("42\n")
     result = _runner().invoke(main, args)
     assert result.exit_code == 0, result.output
