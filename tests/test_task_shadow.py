@@ -142,7 +142,7 @@ def test_parity_oracle_routes_and_detects_damage(tmp_path: Path, signed_handoff)
         with TaskInbox(path) as inbox:
             assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 600
             assert {tuple(row) for row in inbox._conn.execute(
-                "SELECT recipient, target_runner FROM task_inbox WHERE kind='RESUME'"
+                "SELECT recipient, target_runner FROM task_inbox WHERE json_type(envelope_json, '$.payload.resume') = 'object'"
             )} == {("codex", "runner-codex"), ("pi", "runner-pi")}
             assert not inbox._conn.execute("SELECT 1 FROM sqlite_master WHERE name='task_shadow_mode'").fetchone()
             report = verify_inbox_shadow_parity(store._conn, inbox._conn)
@@ -182,7 +182,6 @@ def test_shadow_detects_missing_capture(tmp_path: Path) -> None:
         store._conn.execute("DELETE FROM inbox_outbox")
         store._conn.commit()
         with closing(sqlite3.connect(path)) as inbox:
-            assert inbox.execute("SELECT target_runner FROM task_inbox WHERE kind='RESUME'").fetchone()[0] == "runner-pi"
             assert verify_inbox_shadow_parity(store._conn, inbox).missing_capture == ((event_id, "codex"),)
     finally:
         store.close()
@@ -243,6 +242,9 @@ def test_watermark_and_route_archetypes(tmp_path: Path, signed_handoff) -> None:
         store._conn.commit()
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 2
         with closing(sqlite3.connect(path)) as inbox:
+            assert {tuple(row) for row in inbox.execute(
+                "SELECT recipient, target_runner FROM task_inbox"
+            )} == {("codex", None), ("pi", "runner-pi")}
             assert verify_inbox_shadow_parity(store._conn, inbox).missing_capture == ((historical, "codex"),)
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=historical)).values())
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=approval)).values())
