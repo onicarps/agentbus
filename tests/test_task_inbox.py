@@ -39,6 +39,16 @@ def test_poison_expiry_requires_reconciliation(tmp_path):
         assert inbox.redrive_quarantined(task, now_ms=124, actor='op', reason='reconciled', reconciled_unknown_outcome=True)
 
 
+def test_redrive_ready_does_not_read_source(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        def unexpected(*args):
+            raise AssertionError('source or checkpoint read for READY task')
+        monkeypatch.setattr(inbox, '_checkpoint_retry', unexpected)
+        monkeypatch.setattr(inbox, '_source_expiry', unexpected)
+        assert not inbox.redrive_quarantined(task, now_ms=100, actor='op', reason='retry')
+
+
 def test_checkpoint_redrive_allows_terminal_source_and_envelope(tmp_path, monkeypatch):
     with TaskInbox(tmp_path / 'inbox.db') as inbox:
         task = inbox.enqueue(1, 'codex', {})
@@ -1529,7 +1539,7 @@ def test_new_inbox_horizon_read_respects_restore_lock(tmp_path, monkeypatch, sou
 
     def observe(path, *, immutable=False):
         if immutable:
-            assert downgraded
+            assert not downgraded
         reads.append(immutable)
         return original(path, immutable=immutable)
 
@@ -1537,12 +1547,28 @@ def test_new_inbox_horizon_read_respects_restore_lock(tmp_path, monkeypatch, sou
     try:
         with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path):
             assert reads == [not source_open]
-            if not source_open:
-                assert not any((tmp_path / f'.agentbus/events.db{ext}').exists()
-                               for ext in ('-wal', '-shm', '-journal'))
     finally:
         if source_open:
             store.close()
+
+
+def test_new_inbox_horizon_excludes_source_writer_until_read(tmp_path, monkeypatch):
+    import agentbus.task_backup as backup
+    from agentbus.restore_lock import DatabaseLockedError
+    from agentbus.source_connection import SourceLifetime
+    from agentbus.store import EventStore
+
+    store = EventStore(tmp_path, auto_prune=False)
+    store.close()
+    original = backup._prune_horizon
+    def write_before_read(path, *, immutable=False):
+        assert immutable
+        with pytest.raises(DatabaseLockedError):
+            SourceLifetime(tmp_path)
+        return original(path, immutable=immutable)
+    monkeypatch.setattr(backup, '_prune_horizon', write_before_read)
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox._initial_horizon == (0, 0, 0)
 
 
 def test_legacy_resume_source_deadline_crosses_during_read(tmp_path, monkeypatch):

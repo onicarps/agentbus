@@ -262,9 +262,15 @@ Identify the intent by its JSON `event_id` and `recipient` and the SHA-256 of
 the resolved inbox path, recipient and event ID joined with NUL bytes,
 and identify markers by their event directory and saved task evidence; preserve
 evidence for all other tasks. An outcome marker, or an execution intent without
-a durable checkpoint, causes re-quarantine. If a durable turn checkpoint exists
-and the intent remains, the runner removes the intent and completes bookkeeping
-without starting the adapter; a later claim resumes from the checkpoint. The runner writes the outcome marker when it handles
+a durable checkpoint, causes re-quarantine. If the checkpoint owner has been
+recorded, the pinned runner removes any remaining intent and completes bookkeeping
+without starting the adapter. A crash after writing `turn.json` but before recording
+the checkpoint owner leaves expired-claim handling unable to discover a checkpoint
+in an arbitrary `runs_dir`: it quarantines the claim with an unknown outcome.
+The operator must verify `turn.json` and the adapter's effects, preserve the
+checkpoint for replay or reconciliation, and reconcile using
+`task unstick --reconciled-unknown-outcome` and the evidence cleanup above.
+The runner writes the outcome marker when it handles
 an adapter failure; if it stops first, `quarantine_expired` can leave only the
 execution intent, and generic `task unstick` still refuses the task.
 

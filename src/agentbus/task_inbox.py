@@ -246,12 +246,14 @@ class TaskInbox(_TaskInspection):
                         from agentbus.task_backup import _fsync_directory, _prune_horizon, _validate_live_database_paths
 
                         _fsync_directory(state)
-                        downgrade_exclusive_restore_lock(fd)
                         if fresh_inbox() and events.is_file() and not any(
                             Path(f"{events}{ext}").exists() for ext in ("-wal", "-shm", "-journal")
                         ):
                             _validate_live_database_paths(events)
+                            # SourceLifetime writers also hold this restore lock;
+                            # keep exclusive ownership through the immutable read.
                             self._initial_horizon = _prune_horizon(events, immutable=True)
+                        downgrade_exclusive_restore_lock(fd)
                 except BaseException:
                     if fd is not None:
                         release_restore_lock(fd)
@@ -1455,7 +1457,7 @@ class TaskInbox(_TaskInspection):
         def operation() -> bool:
             now = self._check_clock(now_ms)
             row = self._conn.execute("SELECT event_id,recipient,fence,status,delivered FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
-            if row is None:
+            if row is None or row[3] not in ("QUARANTINE", "POISON_QUARANTINE"):
                 return False
             checkpoint = self._checkpoint_retry(task_id, row[2])
             if not checkpoint:
