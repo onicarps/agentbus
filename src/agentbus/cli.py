@@ -1329,11 +1329,13 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
             route_count = len(routes)
         else:
             watermark: dict[str, int] = {}
+            cutover_key = (recipient, sender, str(path.resolve()))
             with TaskInbox(path, workspace=workspace) as inbox:
                 with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
                     install_capture(
                         source, sorted(routes), workspace=workspace, replace_routes=True,
                         inbox_path=path, merge_existing_routes=True, watermark_out=watermark,
+                        cutover_key=cutover_key,
                     )
                 if watermark:
                     latest = watermark["source_event_id"]
@@ -1346,6 +1348,8 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, dry_r
                     inbox._conn.execute("INSERT INTO task_cutovers VALUES (?,?,?,?,?)", (recipient, sender, latest, max(done, default=0), timestamp))
                 except sqlite3.Error as exc:
                     raise RuntimeError("capture is active but cutover watermark write failed; inspect and recover before retrying") from exc
+                with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
+                    source.execute("DELETE FROM inbox_cutover_pending WHERE recipient=? AND sender=? AND inbox=?", cutover_key)
         click.echo(json.dumps({"recipient": recipient, "sender": sender, "source_event_id": latest, "done_max": max(done, default=0), "timestamp": timestamp, "routes": route_count, "dry_run": dry_run}))
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc

@@ -19,6 +19,67 @@ def _runner():
     return CliRunner(**options)
 
 
+def test_capture_install_rejects_selected_shadow_inbox(tmp_path):
+    from agentbus.store import EventStore
+
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    with TaskInbox(tmp_path / ".agentbus" / "task_inbox.db", workspace=tmp_path):
+        pass
+    shadow = tmp_path / ".agentbus" / "shadow.db"
+    with TaskInbox(shadow, workspace=tmp_path) as inbox:
+        inbox._conn.execute("CREATE TABLE task_shadow_mode (id INTEGER)")
+    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(shadow), "capture-install", "--route", "codex:agy"])
+    assert result.exit_code != 0
+    assert "shadow" in result.stderr.lower()
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("gone"), PermissionError("denied")])
+def test_capture_status_wal_stat_errors(tmp_path, monkeypatch, error):
+    from pathlib import Path
+
+    original = Path.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path).endswith("-wal"):
+            raise error
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "capture-status"])
+    if isinstance(error, FileNotFoundError):
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output)["inbox_wal_bytes"] == 0
+    else:
+        assert result.exit_code != 0
+        assert "denied" in result.stderr
+
+
+def test_windows_pid_alive_uses_read_only_process_query(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from agentbus import swarm
+
+    class Function:
+        def __init__(self, func):
+            self.func = func
+
+        def __call__(self, *args):
+            return self.func(*args)
+
+    calls = []
+    kernel = SimpleNamespace(
+        OpenProcess=Function(lambda access, inherit, pid: calls.append((access, inherit, pid)) or 123),
+        GetExitCodeProcess=Function(lambda handle, code: setattr(code._obj, "value", 259) or 1),
+        CloseHandle=Function(lambda handle: calls.append(handle) or 1),
+    )
+    monkeypatch.setattr(swarm, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: kernel, raising=False)
+    monkeypatch.setattr(os, "kill", lambda *args: pytest.fail("os.kill called"))
+    assert swarm._pid_alive(42)
+    assert calls == [(0x1000, False, 42), 123]
+
+
 @pytest.mark.parametrize("recover", [False, True])
 def test_windows_restore_cli_reports_refusal_without_mutation(tmp_path, monkeypatch, recover):
     from types import SimpleNamespace

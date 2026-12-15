@@ -157,3 +157,43 @@ def test_cutover_invalid_inbox_does_not_install_capture(tmp_path):
     assert "not a database" in (result.output + result.stderr).lower()
     with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as db:
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_capture_routes'").fetchone()
+
+
+def test_cutover_retry_preserves_interrupted_watermark(tmp_path):
+    import sqlite3
+
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        store.publish(topic="test", producer_id="agy", schema_version="1.0", payload={}, skip_rbac=True)
+    path = tmp_path / ".agentbus" / "task_inbox.db"
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        inbox._conn.execute("CREATE TABLE task_cutovers (recipient TEXT, sender TEXT, source_event_id INTEGER, done_max INTEGER, timestamp TEXT)")
+        inbox._conn.execute("CREATE TRIGGER reject_cutover BEFORE INSERT ON task_cutovers BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+    args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy"]
+    assert _runner().invoke(main, args).exit_code != 0
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        store.publish(topic="test", producer_id="agy", schema_version="1.0", payload={}, skip_rbac=True)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("DROP TRIGGER reject_cutover")
+    result = _runner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["source_event_id"] == 1
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT source_event_id FROM task_cutovers").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("accept_all", [True, False])
+def test_cutover_broadcast_queue_respects_runner_destinations(tmp_path, accept_all):
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    state = tmp_path / ".agentbus"
+    recipients = "codex, all" if accept_all else "codex"
+    (state / "runner.codex.yaml").write_text(
+        f"runner_id: codex\nproducer_id: codex\naccept_to: [{recipients}]\n"
+        "intake:\n  mode: webhook_queue\n  queue_path: .agentbus/queue.jsonl\n"
+        "  done_path: .agentbus/queue.done\n"
+    )
+    (state / "queue.jsonl").write_text(json.dumps({"event_id": 42, "to": "all"}) + "\n")
+    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy"])
+    assert (result.exit_code != 0) == accept_all, result.output
+    if accept_all:
+        assert "undrained webhook event 42" in result.stderr

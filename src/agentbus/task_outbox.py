@@ -261,6 +261,7 @@ def install_capture(
     replace_routes: bool = False, max_pending: int | None = None,
     max_pending_bytes: int | None = None, inbox_path: Path | None = None,
     merge_existing_routes: bool = False, watermark_out: dict[str, int] | None = None,
+    cutover_key: tuple[str, str, str] | None = None,
 ) -> None:
     """Install immutable routes for future eligible events in a quiesced store.
 
@@ -290,13 +291,14 @@ def install_capture(
         _install_capture_locked(connection, items, replace_routes=replace_routes,
                                 max_pending=max_pending, max_pending_bytes=max_pending_bytes,
                                 merge_existing_routes=merge_existing_routes,
-                                watermark_out=watermark_out)
+                                watermark_out=watermark_out, cutover_key=cutover_key)
 
 
 def _install_capture_locked(
     connection: sqlite3.Connection, items: list[tuple[str, str]], *, replace_routes: bool = False,
     max_pending: int | None = None, max_pending_bytes: int | None = None,
     merge_existing_routes: bool = False, watermark_out: dict[str, int] | None = None,
+    cutover_key: tuple[str, str, str] | None = None,
 ) -> None:
     # A trigger is atomic with its source write, but NORMAL WAL commits need
     # not survive power loss. EXTRA also syncs DELETE-mode journal removal.
@@ -535,6 +537,10 @@ def _install_capture_locked(
             watermark_out["source_event_id"] = connection.execute(
                 "SELECT COALESCE(MAX(event_id),0) FROM events"
             ).fetchone()[0]
+            if cutover_key is not None:
+                connection.execute("CREATE TABLE IF NOT EXISTS inbox_cutover_pending (recipient TEXT NOT NULL, sender TEXT NOT NULL, inbox TEXT NOT NULL, source_event_id INTEGER NOT NULL, PRIMARY KEY(recipient, sender, inbox))")
+                connection.execute("INSERT OR IGNORE INTO inbox_cutover_pending VALUES (?,?,?,?)", (*cutover_key, watermark_out["source_event_id"]))
+                watermark_out["source_event_id"] = connection.execute("SELECT source_event_id FROM inbox_cutover_pending WHERE recipient=? AND sender=? AND inbox=?", cutover_key).fetchone()[0]
             watermark_out["routes"] = len(items)
         _commit(connection)
     except BaseException:
