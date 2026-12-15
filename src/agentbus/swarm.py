@@ -128,9 +128,9 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
         if not service.enabled:
             continue
         args = _parse_command(service.command)
-        is_runner = _command_matches(args, ["agentbus", "run"], prefix=True)
+        is_runner = _command_matches(args, ["agentbus", "run"], prefix=True, strict=True)
         is_worker = any(
-            _command_matches(args, ["agentbus", "worker", command], prefix=True)
+            _command_matches(args, ["agentbus", "worker", command], prefix=True, strict=True)
             for command in ("up", "once")
         )
         if not (is_runner or is_worker):
@@ -359,7 +359,7 @@ def _config_argument(argv: list[str]) -> str | None:
     return result
 
 
-def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = False) -> bool:
+def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = False, strict: bool = False) -> bool:
     """Match executable and arguments after supported launcher prefixes."""
     def executable(token: str) -> str:
         name = ntpath.basename(token)
@@ -383,7 +383,8 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
                 elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", option):
                     argv.pop(0)
                 elif option.startswith("-"):
-                    if any(executable(token) in {"agentbus", "agentbus.__main__"} for token in argv[1:]):
+                    if strict and (option.startswith(("-S", "--split-string"))
+                                   or any(executable(token) in {"agentbus", "agentbus.__main__"} for token in argv[1:])):
                         raise ValueError(f"unsupported env launcher option: {option}")
                     return []
                 else:
@@ -404,7 +405,7 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
                     break
             if index + 1 < len(argv) and argv[index] == "-m":
                 argv = argv[index + 1:]
-            elif index < len(argv) and executable(argv[index]) == "agentbus":
+            elif index < len(argv) and not argv[index].startswith("-"):
                 argv = argv[index:]
         return argv
 

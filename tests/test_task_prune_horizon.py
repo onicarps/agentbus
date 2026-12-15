@@ -641,3 +641,18 @@ def test_replacement_inbox_backup_respects_creation_horizon(tmp_path):
         backup.restore_paired_databases(tmp_path, original, old, actor="op", reason="old snapshot")
     backup.restore_paired_databases(tmp_path, replacement, fresh, actor="op", reason="fresh snapshot")
     assert _prune_horizon(replacement) == horizon
+
+@pytest.mark.parametrize('event_id,recipient,status', [(2, 'a', 'DONE'), (1, 'b', 'DONE'), (1, 'a', 'READY')])
+def test_prune_changed_task_cannot_advance_horizon(tmp_path, event_id, recipient, status):
+    from agentbus.task_backup import _finish_prune
+
+    events, inbox = tmp_path / 'events.db', tmp_path / 'inbox.db'
+    with sqlite3.connect(events):
+        pass
+    with sqlite3.connect(inbox) as conn:
+        conn.executescript('CREATE TABLE task_inbox(task_id INTEGER, event_id INTEGER, recipient TEXT, status TEXT); CREATE TABLE task_audit(task_id INTEGER, operation TEXT);')
+        conn.execute('INSERT INTO task_inbox VALUES (1, ?, ?, ?)', (event_id, recipient, status))
+    journal = {'target_horizon': [1, 20, 1], 'task_ids': [1], 'outbox_keys': [[1, 'a']]}
+    with pytest.raises(ValueError, match='task changed'):
+        _finish_prune(tmp_path, events, inbox, journal)
+    assert _prune_horizon(events) == _prune_horizon(inbox) == (0, 0, 0)

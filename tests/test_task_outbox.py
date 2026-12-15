@@ -3005,3 +3005,16 @@ def test_bound_delivery_index_installed_for_existing_triggers(tmp_path):
             (1, 'codex'),
         ).fetchall()
         assert any('inbox_outbox_bound_pending_delivery' in row[3] for row in plan)
+
+@pytest.mark.parametrize('table', ['bound', 'unbound'])
+def test_missing_pending_destination_table_is_rebuilt(tmp_path, table):
+    from agentbus.task_outbox import _ensure_pending_destinations
+
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'agy')])
+        store._conn.execute("INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(1,'codex','{}')")
+        if table == 'bound':
+            store._conn.execute("INSERT INTO inbox_outbox_destinations(event_id,recipient,inbox_path) VALUES(1,'codex','/inbox')")
+        store._conn.execute(f'DROP TABLE inbox_outbox_{table}_pending')
+        _ensure_pending_destinations(store._conn)
+        assert [tuple(row) for row in store._conn.execute(f'SELECT event_id,recipient FROM inbox_outbox_{table}_pending')] == [(1, 'codex')]

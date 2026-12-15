@@ -477,3 +477,20 @@ def test_command_executable_platform_case(monkeypatch):
 def test_env_non_agentbus_option_is_ignored(tmp_path):
     _write_swarm(tmp_path, {'x': 'env --chdir=/tmp /usr/bin/sleep 60'})
     load_swarm_config(tmp_path)
+
+@pytest.mark.parametrize('option', ['-S "agentbus run --config old.yaml"', '--split-string=agentbus'])
+def test_split_env_rejected_at_startup_but_unmatched_in_discovery(tmp_path, option):
+    from agentbus.swarm import _command_matches, _parse_command
+
+    command = f'env {option}'
+    _write_swarm(tmp_path, {'x': command})
+    with pytest.raises(ValueError, match='unsupported env'):
+        load_swarm_config(tmp_path)
+    assert not _command_matches(_parse_command(command), ['agentbus', 'run'])
+
+
+def test_discovery_unsupported_env_and_python_console_script():
+    from agentbus.swarm import _command_matches
+
+    assert not _command_matches(['env', '--chdir=/tmp', 'agentbus', 'run'], ['agentbus', 'run'])
+    assert _command_matches(['python', '/venv/bin/my-service', '--once'], ['my-service', '--once'])

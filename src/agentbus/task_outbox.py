@@ -245,7 +245,11 @@ def _ensure_pending_timeouts(connection: sqlite3.Connection) -> None:
 
 def _ensure_pending_destinations(connection: sqlite3.Connection) -> None:
     """Maintain recipient queues partitioned by binding and priority."""
-    if _triggers_current(connection, _DESTINATION_TRIGGERS):
+    tables = {row[0] for row in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+        "('inbox_outbox_bound_pending', 'inbox_outbox_unbound_pending')"
+    )}
+    if len(tables) == 2 and _triggers_current(connection, _DESTINATION_TRIGGERS):
         connection.execute("CREATE INDEX IF NOT EXISTS inbox_outbox_bound_pending_delivery ON inbox_outbox_bound_pending(event_id,recipient)")
         return
     connection.execute("SAVEPOINT pending_destinations")

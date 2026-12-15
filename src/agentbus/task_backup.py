@@ -1596,17 +1596,21 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
             or any(not isinstance(k, list) or len(k) != 2 or type(k[0]) is not int
                    or k[0] <= 0 or not isinstance(k[1], str) or not k[1] for k in keys)):
         raise ValueError("invalid prune journal")
+    key_set = {(event_id, recipient) for event_id, recipient in keys}
     retired = journal.get("retired_resumes", [])
     if not isinstance(retired, list) or any(
         not isinstance(item, dict) or set(item) != {"event_id", "recipient", "wait_id"}
         or type(item["event_id"]) is not int or not isinstance(item["recipient"], str)
         or not isinstance(item["wait_id"], str) or not item["wait_id"]
-        or [item["event_id"], item["recipient"]] not in keys for item in retired
+        or (item["event_id"], item["recipient"]) not in key_set for item in retired
     ):
         raise ValueError("invalid prune journal retired resumes")
     # Validate all journal targets before either durable horizon is advanced.
     with closing(_connect(inbox, readonly=True)) as conn:
-        for task_id in ids:
+        for task_id, (event_id, recipient) in zip(ids, keys, strict=True):
+            row = conn.execute("SELECT event_id,recipient,status FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
+            if row is not None and (row[:2] != (event_id, recipient) or row[2] not in ("DONE", "CANCELLED")):
+                raise ValueError("prune journal task changed")
             if conn.execute("SELECT 1 FROM task_audit WHERE task_id=? AND (operation IN ('clock_recover','restore','redrive','legacy_resume_target') OR operation LIKE 'restore_%')", (task_id,)).fetchone():
                 raise ValueError("prune journal task has protected audit")
     _advance_prune_horizon(events, inbox, *horizon)
