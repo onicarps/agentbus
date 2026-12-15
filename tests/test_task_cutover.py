@@ -2,7 +2,7 @@ import json
 import os
 from contextlib import closing
 
-from click.testing import CliRunner
+from test_task_cli import _runner
 
 from agentbus.cli import main
 from agentbus.store import EventStore
@@ -16,7 +16,7 @@ def test_cutover_checks_and_installs(tmp_path):
     done = state / "done.ids"
     inbox = state / "task_inbox.db"
     args = ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy", "--done-file", str(done)]
-    runner = CliRunner()
+    runner = _runner()
     wake.write_text(json.dumps({"event_id": 1}))
     result = runner.invoke(main, args)
     assert result.exit_code != 0
@@ -63,7 +63,7 @@ def test_cutover_install_error_does_not_write_watermark(tmp_path, monkeypatch):
         raise RuntimeError("capture installation error")
 
     monkeypatch.setattr(task_outbox, "install_capture", broken)
-    result = CliRunner().invoke(main, ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy"])
+    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy"])
     assert result.exit_code != 0
     inbox = tmp_path / ".agentbus" / "task_inbox.db"
     if inbox.exists():
@@ -79,7 +79,7 @@ def test_cutover_invalid_inbox_does_not_install_capture(tmp_path):
     inbox = tmp_path / ".agentbus" / "task_inbox.db"
     inbox.write_bytes(b"not a database")
     inbox.chmod(0o600)
-    result = CliRunner().invoke(main, ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy"])
+    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "cutover", "--recipient", "codex", "--sender", "agy"])
     assert result.exit_code != 0
     assert "not a database" in (result.output + result.stderr).lower()
     with closing(sqlite3.connect(tmp_path / ".agentbus" / "events.db")) as db:

@@ -310,7 +310,7 @@ def _unsupported_inbox(path, kind, journal_mode="delete"):
                     "CREATE TABLE task_audit (audit_id INTEGER PRIMARY KEY, task_id INTEGER, at_ms INTEGER, "
                     "actor TEXT, operation TEXT, detail_json TEXT)"
                 )
-                conn.execute("PRAGMA user_version = 5")
+                conn.execute("PRAGMA user_version = 6")
             conn.commit()
     path.chmod(0o600)
 

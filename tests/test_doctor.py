@@ -231,19 +231,30 @@ def test_inbox_readiness_rejects_insecure_permissions(tmp_path: Path) -> None:
     assert check_task_inbox(workspace).status == 'OK'
 
 
-def test_inbox_readiness_rejects_dangling_symlink_and_missing_columns(tmp_path: Path) -> None:
+def test_inbox_readiness_rejects_dangling_symlink(tmp_path: Path) -> None:
     import os
-    import sqlite3
 
     workspace = initialized_workspace(tmp_path)
     path = workspace / '.agentbus' / 'task_inbox.db'
-    if hasattr(os, 'symlink'):
+    if not hasattr(os, 'symlink'):
+        pytest.skip('symlinks unavailable')
+    try:
         path.symlink_to(workspace / '.agentbus' / 'missing.db')
-        result = check_task_inbox(workspace)
-        assert result.status == 'FAIL'
-        path.unlink()
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) in (1314,) or isinstance(exc, PermissionError):
+            pytest.skip(f'symlink privilege required: {exc}')
+        raise
+    assert check_task_inbox(workspace).status == 'FAIL'
+
+
+def test_inbox_readiness_rejects_missing_columns(tmp_path: Path) -> None:
+    import sqlite3
+    from agentbus.task_inbox import _CURRENT_SCHEMA_VERSION
+
+    workspace = initialized_workspace(tmp_path)
+    path = workspace / '.agentbus' / 'task_inbox.db'
     with sqlite3.connect(path) as conn:
-        conn.execute('PRAGMA user_version=5')
+        conn.execute(f'PRAGMA user_version={_CURRENT_SCHEMA_VERSION}')
         conn.execute('CREATE TABLE task_inbox (task_id INTEGER PRIMARY KEY)')
         conn.execute('CREATE TABLE task_audit (audit_id INTEGER PRIMARY KEY)')
     path.chmod(0o600)

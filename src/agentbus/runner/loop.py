@@ -6,6 +6,7 @@ import json
 import hashlib
 import logging
 import os
+import sqlite3
 import stat
 import time
 import threading
@@ -603,6 +604,23 @@ def process_envelope(
         else:
             if lease_check is not None:
                 lease_check()
+            live_event = None
+            if wake.source.endswith(":store") and hasattr(store, "get_verified_event"):
+                live_event, _ = store.get_verified_event(wake.event_id)
+            if live_event is not None:
+                if live_event.status == "TIMEOUT_FAILED":
+                    return {"event_id": wake.event_id, "status": "sla_expired"}
+                live_deadline = _parse_iso_utc(str(live_event.sla_deadline or ""))
+                if (live_deadline is not None and not live_event.sla_cleared
+                        and live_deadline < datetime.now(timezone.utc)):
+                    store.expire_sla_breaches(_defer_notice_errors=True)
+                    return {"event_id": wake.event_id, "status": "sla_expired"}
+            else:
+                recheck = _parse_iso_utc(str(_event_headers(wake).get("sla_deadline") or ""))
+                if (recheck is not None and not _event_headers(wake).get("sla_cleared")
+                        and recheck < datetime.now(timezone.utc)):
+                    store.expire_sla_breaches(_defer_notice_errors=True)
+                    return {"event_id": wake.event_id, "status": "sla_expired"}
             try:
                 result = adapter.start_turn(wake, budget_remaining=remaining)
             except _LeaseLostError:
@@ -618,8 +636,6 @@ def process_envelope(
                     detail={"error": str(exc)},
                 )
         result = detect_suspend(workspace, wake, result)
-        if lease_check is not None:
-            lease_check()
         try:
             from agentbus.posthog import emit_runner_generation
 
@@ -1091,6 +1107,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         result = None
         error = None
         retry = False
+        entered_turn = False
         try:
             record = json.loads(details["envelope_json"])
             if not isinstance(record, dict) or record.get("event_id") != details["event_id"]:
@@ -1190,6 +1207,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     lost.set()
                     raise _LeaseLostError("inbox lease lost")
 
+            entered_turn = True
             result = process_envelope(root, cfg, wake, store=store, budget=budget,
                                       done_path=Path(), done=set(), resume_only=checkpoint.is_file(),
                                       lease_lost=lost, lease_check=check_lease)
@@ -1205,6 +1223,15 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         except OSError:
             log.exception("inbox infrastructure failure deferred")
             retry = True
+        except sqlite3.Error as exc:
+            from agentbus.retry import is_transient_sqlite_error
+
+            if not entered_turn and is_transient_sqlite_error(exc):
+                log.exception("inbox transient sqlite error deferred")
+                retry = True
+            else:
+                log.exception("inbox turn failed")
+                error = str(exc) or type(exc).__name__
         except Exception as exc:
             log.exception("inbox turn failed")
             error = str(exc) or type(exc).__name__
@@ -1225,7 +1252,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             if not released:
                 raise _LeaseLostError("inbox retry fence rejected")
             return [{"event_id": details["event_id"], "status": "retry_deferred"}]
-        if error is None and result.get("status") in {"processed", "suspended", "skipped"} and result.get("ok", True) and not result.get("ack_spillover"):
+        if error is None and result.get("status") in {"processed", "suspended", "skipped", "sla_expired"} and result.get("ok", True) and not result.get("ack_spillover"):
             ok = broker.task_complete(claim) if broker else inbox.complete(claim)
             if not ok:
                 raise RuntimeError("inbox completion fence rejected")

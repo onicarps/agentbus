@@ -72,7 +72,7 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
         inbox._conn.execute("PRAGMA user_version=4")
         assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 4
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 6
         assert [tuple(row)[:-1] for row in inbox._conn.execute("SELECT * FROM task_inbox")] == before
         assert inbox._conn.execute("SELECT delivered FROM task_inbox WHERE task_id=?", (first,)).fetchone()[0] == 1
         assert [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_audit")] == audit

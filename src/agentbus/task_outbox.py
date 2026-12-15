@@ -899,6 +899,9 @@ def _route_pending_locked(
                 else:
                     inbox.requeue_expired(claim, now_ms=now_ms, actor="router")
         _reconcile_delivered_timeouts(connection, inbox, limit)
+        has_recipients = bool(connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_recipients'"
+        ).fetchone())
         for event_id, recipient, envelope_json, envelope, event_status, retained_timeout, paused, valid_artifacts in prepared:
             last_recipient = recipient
             topic = envelope.get("topic", "")
@@ -929,11 +932,14 @@ def _route_pending_locked(
                                      canonical, digest, "artifact_digest_mismatch")
                 continue
             target_runner = None
-            routing = connection.execute(
+            routing = (connection.execute(
                 "SELECT routing_type FROM event_recipients WHERE event_id=? AND recipient=?",
                 (event_id, recipient),
-            ).fetchone()
-            if routing and routing[0] == "RESUME":
+            ).fetchone() if has_recipients else None)
+            routing_type = routing[0] if routing else (
+                "RESUME" if isinstance(envelope.get("payload", {}).get("resume"), dict) else "DIRECT"
+            )
+            if routing_type == "RESUME":
                 from agentbus.runner.wait_store import WaitStore
 
                 resume = envelope.get("payload", {}).get("resume", {})
@@ -942,13 +948,16 @@ def _route_pending_locked(
                     _quarantine_delivery(connection, event_id, recipient, envelope_json,
                                          canonical, digest, "missing_resume_wait_id")
                     continue
+                wait_store = WaitStore(workspace)
                 try:
-                    wait = WaitStore(workspace).load(wait_id)
+                    wait_store.path_for(wait_id)
                 except ValueError:
                     _quarantine_delivery(connection, event_id, recipient, envelope_json,
                                          canonical, digest, "invalid_resume_wait_id")
                     continue
-                except OSError:
+                try:
+                    wait = wait_store.load(wait_id)
+                except (OSError, ValueError, OverflowError, UnicodeDecodeError):
                     wait = None
                 if wait is None:
                     # Bounded wait-lookup retry budget (MAX=3 router passes) so temporary wait
@@ -993,6 +1002,31 @@ def _route_pending_locked(
                     _quarantine_delivery(connection, event_id, recipient, envelope_json,
                                          canonical, digest, "resume_wait_recipient_mismatch")
                     continue
+                hint = wait.intake_hint if isinstance(wait.intake_hint, dict) else {}
+                if hint.get("mode") == "task_inbox":
+                    raw_hint = hint.get("inbox_path")
+                    if not isinstance(raw_hint, str) or not raw_hint:
+                        _quarantine_delivery(connection, event_id, recipient, envelope_json,
+                                             canonical, digest, "invalid_resume_inbox")
+                        continue
+                    raw_p = Path(raw_hint)
+                    joined_p = raw_p if raw_p.is_absolute() else workspace / raw_p
+                    configured_dest = joined_p.parent.resolve() / joined_p.name
+                    if joined_p.is_symlink() or not configured_dest.is_relative_to(workspace.resolve()):
+                        _quarantine_delivery(connection, event_id, recipient, envelope_json,
+                                             canonical, digest, "invalid_resume_inbox")
+                        continue
+                    if configured_dest != destination:
+                        has_dest_tbl = connection.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_destinations'"
+                        ).fetchone()
+                        existing_dest = (connection.execute(
+                            "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                            (event_id, recipient),
+                        ).fetchone() if has_dest_tbl else None)
+                        if existing_dest and existing_dest[0] != str(configured_dest):
+                            _record_destination_conflict(connection, event_id, recipient)
+                        continue
                 target_runner = wait.runner_id or recipient
             try:
                 # The snapshot's SLA status may already be stale. Hold the

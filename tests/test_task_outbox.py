@@ -38,8 +38,8 @@ def publish(store: EventStore, summary: str, *, recipient: str = "codex", **opti
 
 
 def test_cli_routes_one_bounded_batch_and_retries_without_duplicates(tmp_path):
-    from click.testing import CliRunner
     from agentbus.cli import main
+    from test_task_cli import _runner
 
     path = tmp_path / "inbox.db"
     with TaskInbox(path, workspace=tmp_path):
@@ -51,7 +51,7 @@ def test_cli_routes_one_bounded_batch_and_retries_without_duplicates(tmp_path):
     args = ["task", "--workspace", str(tmp_path), "--inbox", str(path),
             "route", "--once", "--batch-size", "1"]
     for expected in (1, 1, 0):
-        result = CliRunner().invoke(main, args)
+        result = _runner().invoke(main, args)
         assert result.exit_code == 0, result.output
         assert json.loads(result.output) == {"routed": expected}
     with TaskInbox(path, workspace=tmp_path) as inbox:
@@ -59,22 +59,22 @@ def test_cli_routes_one_bounded_batch_and_retries_without_duplicates(tmp_path):
 
 
 def test_cli_route_requires_installed_capture(tmp_path):
-    from click.testing import CliRunner
     from agentbus.cli import main
+    from test_task_cli import _runner
 
     path = tmp_path / "inbox.db"
     with TaskInbox(path, workspace=tmp_path), EventStore(tmp_path, auto_prune=False):
-        result = CliRunner().invoke(main, ["task", "--workspace", str(tmp_path),
+        result = _runner().invoke(main, ["task", "--workspace", str(tmp_path),
                                          "--inbox", str(path), "route", "--once"])
     assert result.exit_code != 0
     assert "inbox capture is not installed" in result.output
 
 
 def test_cli_capture_install_and_status(tmp_path):
-    from click.testing import CliRunner
     from agentbus.cli import main
+    from test_task_cli import _runner
 
-    runner = CliRunner()
+    runner = _runner()
     with EventStore(tmp_path, auto_prune=False):
         base = ["task", "--workspace", str(tmp_path)]
         result = runner.invoke(main, base + ["capture-install", "--route", "codex:agy"])
@@ -97,10 +97,10 @@ def test_cli_capture_install_and_status(tmp_path):
 
 
 def test_capture_status_without_events_db_does_not_create_file(tmp_path):
-    from click.testing import CliRunner
     from agentbus.cli import main
+    from test_task_cli import _runner
 
-    result = CliRunner().invoke(main, ["task", "--workspace", str(tmp_path), "capture-status"])
+    result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "capture-status"])
     assert result.exit_code == 0, result.output
     data = json.loads(result.output)
     assert data["installed"] is False
@@ -2297,8 +2297,8 @@ def test_router_requeues_expired_claim(tmp_path):
 
 
 def test_unstick_redrives_quarantined_task(tmp_path):
-    from click.testing import CliRunner
     from agentbus.cli import main
+    from test_task_cli import _runner
 
     path = tmp_path / "inbox.db"
     with EventStore(tmp_path, auto_prune=False) as store:
@@ -2307,7 +2307,7 @@ def test_unstick_redrives_quarantined_task(tmp_path):
             task_id = inbox._conn.execute("SELECT task_id FROM task_inbox").fetchone()[0]
             inbox._conn.execute("UPDATE task_inbox SET status='QUARANTINE'")
             before_audit = inbox._conn.execute("SELECT count(*) FROM task_audit").fetchone()[0]
-        result = CliRunner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(path),
+        result = _runner().invoke(main, ["task", "--workspace", str(tmp_path), "--inbox", str(path),
                                           "unstick", str(task_id), "--actor", "operator", "--reason", "checked"])
         assert result.exit_code == 0, result.output
         with TaskInbox(path, workspace=tmp_path) as inbox:
@@ -2401,6 +2401,72 @@ def test_router_quarantines_expired_delivered_claim(tmp_path):
         route_pending(store._conn, path, workspace=tmp_path, reclaim_expired=True)
         with TaskInbox(path, workspace=tmp_path) as inbox:
             assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == "QUARANTINE"
+
+
+def test_route_pending_works_when_event_recipients_table_absent(tmp_path):
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        _routed_task(store, tmp_path, path)
+        publish(store, "legacy capture row")
+        store._conn.execute("DROP TABLE event_recipients")
+        store._conn.commit()
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert len(inbox.list_tasks()) == 2
+
+
+def test_corrupt_wait_file_uses_bounded_retry_not_invalid_id(tmp_path):
+    from agentbus.runner.wait_store import WaitStore
+
+    inbox = tmp_path / "inbox.db"
+    WaitStore(tmp_path).path_for("w_corrupt").parent.mkdir(parents=True, exist_ok=True)
+    WaitStore(tmp_path).path_for("w_corrupt").write_text("{corrupt", encoding="utf-8")
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event, _ = store.publish(
+            topic="okf/handoff", producer_id="agy", schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": "resume", "resume": {"wait_id": "w_corrupt"}},
+            skip_rbac=True, skip_intercept=True,
+        )
+        assert route_pending(store._conn, inbox, workspace=tmp_path) == 0
+        assert store._conn.execute(
+            "SELECT state FROM inbox_outbox WHERE event_id=?", (event.event_id,)
+        ).fetchone()[0] == "PENDING"
+        route_pending(store._conn, inbox, workspace=tmp_path)
+        route_pending(store._conn, inbox, workspace=tmp_path)
+        assert store._conn.execute(
+            "SELECT state FROM inbox_outbox WHERE event_id=?", (event.event_id,)
+        ).fetchone()[0] == "QUARANTINED_DETACHED"
+        reason = store._conn.execute(
+            "SELECT reason FROM inbox_outbox_audit WHERE event_id=? AND operation='quarantine'",
+            (event.event_id,),
+        ).fetchone()[0]
+        assert reason == "missing_resume_wait"
+
+
+def test_route_pending_skips_wrong_inbox_when_wait_configures_target(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
+
+    configured = tmp_path / ".agentbus" / "custom_inbox.db"
+    wrong = tmp_path / ".agentbus" / "other_inbox.db"
+    WaitStore(tmp_path).save(WaitRegistration(
+        wait_id="w_targeted", runner_id="r-a", producer_id="codex",
+        chain_key="1", origin_event_id=1, suspended_at="", timeout_at="",
+        reason="", predicate=WaitPredicate(),
+        intake_hint={"mode": "task_inbox", "inbox_path": ".agentbus/custom_inbox.db"},
+    ))
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        store.publish(
+            topic="okf/handoff", producer_id="agy", schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": "resume", "resume": {"wait_id": "w_targeted"}},
+            skip_rbac=True, skip_intercept=True,
+        )
+        assert route_pending(store._conn, wrong, workspace=tmp_path) == 0
+        assert not (wrong.exists() and TaskInbox(wrong, workspace=tmp_path).list_tasks())
+        assert route_pending(store._conn, configured, workspace=tmp_path) == 1
+    with TaskInbox(configured, workspace=tmp_path) as inbox:
+        assert len(inbox.list_tasks()) == 1
 
 
 def test_redrive_refuses_terminal_source_timeout(tmp_path):

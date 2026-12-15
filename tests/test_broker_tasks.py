@@ -109,7 +109,7 @@ def test_runner_store_operations_over_socket(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
-@pytest.mark.parametrize('operation', ['task_complete', 'task_renew', 'task_quarantine'])
+@pytest.mark.parametrize('operation', ['task_complete', 'task_renew', 'task_quarantine', 'task_defer_retry'])
 def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')

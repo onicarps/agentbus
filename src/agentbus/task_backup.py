@@ -1591,7 +1591,9 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
         conn.execute("PRAGMA synchronous=EXTRA")
         with conn:
             for event_id, recipient in keys:
-                conn.execute("DELETE FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='DELIVERED' AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption WHERE event_id=? AND recipient=?)", (event_id, recipient, event_id, recipient))
+                cur = conn.execute("DELETE FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='DELIVERED' AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption WHERE event_id=? AND recipient=?)", (event_id, recipient, event_id, recipient))
+                if cur.rowcount:
+                    conn.execute("DELETE FROM inbox_outbox_destinations WHERE event_id=? AND recipient=? AND inbox_path=?", (event_id, recipient, str(inbox)))
     (state / "restore_journal.json").unlink()
     _fsync_directory(state)
 
@@ -1711,11 +1713,17 @@ def recover_interrupted_restore(
         if events == inbox:
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events and inbox paths coincide"])
         if journal.get("operation") == "prune":
-            try:
-                _fsync_directory(state)
-                for live in (events, inbox):
-                    if any(Path(f"{live}{ext}").exists() for ext in ("-wal", "-journal")):
+            _fsync_directory(state)
+            for live in (events, inbox):
+                if any(Path(f"{live}{ext}").exists() for ext in ("-wal", "-journal")):
+                    try:
                         _checkpoint_live_database(live)
+                    except (ValueError, sqlite3.Error) as exc:
+                        msg = str(exc).lower()
+                        if "busy" in msg or "locked" in msg or "checkpoint" in msg:
+                            raise
+                        _mark_restore_corrupt(state, "invalid prune journal", journal, [str(exc)])
+            try:
                 _finish_prune(state, events, inbox, journal)
             except (ValueError, TypeError) as exc:
                 _mark_restore_corrupt(state, "invalid prune journal", journal, [str(exc)])

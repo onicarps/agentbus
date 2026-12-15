@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import sys
 import threading
 import time
@@ -369,10 +370,23 @@ def test_pruned_direct_resume_requires_matching_wait(tmp_path, tampered):
     assert result[0]['status'] == ('quarantined' if tampered else 'processed')
 
 
+def _symlink_or_skip(link: Path, target: str) -> None:
+    import os
+
+    if not hasattr(os, 'symlink'):
+        pytest.skip('symlinks unavailable')
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) in (1314,) or isinstance(exc, PermissionError):
+            pytest.skip(f'symlink privilege required: {exc}')
+        raise
+
+
 def test_configured_inbox_symlink_is_rejected(tmp_path):
     setup_task(tmp_path)
     alias = tmp_path / '.agentbus' / 'alias.db'
-    alias.symlink_to('task_inbox.db')
+    _symlink_or_skip(alias, 'task_inbox.db')
     cfg = config(tmp_path, inbox_path=str(alias))
     with pytest.raises(ValueError, match='regular file'):
         run_once(tmp_path, cfg)
@@ -384,7 +398,7 @@ def test_resume_delivery_rejects_final_symlink(tmp_path):
 
     setup_task(tmp_path)
     alias = tmp_path / '.agentbus' / 'alias.db'
-    alias.symlink_to('task_inbox.db')
+    _symlink_or_skip(alias, 'task_inbox.db')
     wait = SimpleNamespace(intake_hint={'mode': 'task_inbox', 'inbox_path': str(alias)},
                            producer_id='hermes', runner_id='runner-a')
     with pytest.raises(ValueError, match='regular file'):
@@ -504,7 +518,11 @@ def test_lost_lease_before_suppress_ack_skips_budget(tmp_path, monkeypatch):
     from agentbus.runner.budget import ChainBudget
 
     event_id = setup_task(tmp_path)
-    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: TurnResult(ok=True, summary='NO-OP', suppress_ack=True))
+    called = []
+    monkeypatch.setattr(
+        EchoAdapter, 'start_turn',
+        lambda self, wake, **k: called.append(wake.event_id) or TurnResult(ok=True, summary='NO-OP', suppress_ack=True),
+    )
     orig_renew = TaskInbox.renew
     calls = 0
 
@@ -516,6 +534,7 @@ def test_lost_lease_before_suppress_ack_skips_budget(tmp_path, monkeypatch):
     monkeypatch.setattr(TaskInbox, 'renew', fail_on_ack_check)
     with pytest.raises(RuntimeError, match='lease renewal lost'):
         run_once(tmp_path, config(tmp_path))
+    assert called == [event_id]
     budget = ChainBudget(loop.runner_state_path(tmp_path, 'test-runner-1'), 5, strict=True)
     assert budget.remaining(f'event-{event_id}') == 5
 
@@ -621,29 +640,101 @@ def test_get_verified_event_event_not_found_uses_receipt_check(tmp_path, monkeyp
     from agentbus.identity import VerificationResult
 
     event_id = setup_task(tmp_path)
+    receipt_calls = []
     with EventStore(tmp_path, auto_prune=False) as store:
         ev = store.get_event(event_id)
+    orig_verify = EventStore.verify_inbox_receipt
+    def spy_receipt(self, eid, recipient, env_json):
+        receipt_calls.append((eid, recipient))
+        return orig_verify(self, eid, recipient, env_json)
+    monkeypatch.setattr(EventStore, 'verify_inbox_receipt', spy_receipt)
     monkeypatch.setattr(EventStore, 'get_verified_event',
                         lambda self, eid: (ev, VerificationResult(False, None, None, None, 'event_not_found')))
     run_once(tmp_path, config(tmp_path))
+    assert receipt_calls == [(event_id, 'hermes')]
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
 
 
-def test_lease_lost_during_start_turn_skips_checkpoint(tmp_path, monkeypatch):
-    setup_task(tmp_path)
+def test_lease_lost_during_start_turn_keeps_checkpoint_and_fences_ack(tmp_path, monkeypatch):
+    from agentbus.runner.budget import ChainBudget
+
+    event_id = setup_task(tmp_path)
     orig_renew = TaskInbox.renew
     calls = 0
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
 
-    def drop_after_turn(self, claim, **kwargs):
+    def drop_before_ack(self, claim, **kwargs):
         nonlocal calls
         calls += 1
         return False if calls >= 2 else orig_renew(self, claim, **kwargs)
 
-    monkeypatch.setattr(TaskInbox, 'renew', drop_after_turn)
+    monkeypatch.setattr(TaskInbox, 'renew', drop_before_ack)
     with pytest.raises(RuntimeError, match='lease renewal lost'):
         run_once(tmp_path, config(tmp_path))
-    assert not list(tmp_path.rglob('turn.json'))
+    assert started == [event_id]
+    assert list(tmp_path.rglob('turn.json'))
+    with EventStore(tmp_path, auto_prune=False) as store:
+        assert store.latest_event_id() == event_id
+    budget = ChainBudget(loop.runner_state_path(tmp_path, 'test-runner-1'), 5, strict=True)
+    assert budget.remaining(f'event-{event_id}') == 5
+
+
+def test_direct_resume_retry_is_idempotent_after_source_pruned(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore, build_resume_payload
+    from agentbus.runner.wait_tick import deliver_resume_intake
+
+    cfg = config(tmp_path)
+    wait = WaitRegistration(
+        wait_id='w-prune-retry', runner_id=cfg.runner_id, producer_id=cfg.producer_id,
+        chain_key='1', origin_event_id=1, suspended_at='', timeout_at='', reason='',
+        predicate=WaitPredicate(), intake_hint=loop._intake_hint(cfg),
+    )
+    WaitStore(tmp_path).save(wait)
+    payload = build_resume_payload(wait, fulfilled_by=2, status='ok', reason='matched')
+    with EventStore(tmp_path, auto_prune=False) as store:
+        ev, _ = store.publish(topic='okf/handoff', producer_id='agentbus', schema_version='1.0',
+                              payload=payload, skip_rbac=True, skip_intercept=True)
+        deliver_resume_intake(tmp_path, wait, resume_event_id=ev.event_id, payload=payload, causation_id=1)
+        store._conn.execute('DELETE FROM events WHERE event_id=?', (ev.event_id,))
+        store._conn.commit()
+    deliver_resume_intake(tmp_path, wait, resume_event_id=ev.event_id, payload=payload, causation_id=1)
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert len(inbox.list_tasks()) == 1
+
+
+def test_live_source_timeout_rechecked_after_preturn_lease_check(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
+    orig_renew = TaskInbox.renew
+
+    def timeout_during_renew(self, claim, **kwargs):
+        res = orig_renew(self, claim, **kwargs)
+        with EventStore(tmp_path, auto_prune=False) as store:
+            store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event_id,))
+            store._conn.commit()
+        return res
+
+    monkeypatch.setattr(TaskInbox, 'renew', timeout_during_renew)
+    res = run_once(tmp_path, config(tmp_path))
+    assert res[0]['status'] == 'sla_expired'
+    assert started == []
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
+
+
+def test_transient_sqlite_lock_before_turn_defers_retry(tmp_path, monkeypatch):
+    import sqlite3
+
+    setup_task(tmp_path)
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError('database is locked')
+    monkeypatch.setattr(EventStore, 'get_verified_event', locked)
+    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'retry_deferred'
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'READY'
 
 
 def test_deliver_resume_intake_binds_unbound_pending_row(tmp_path):
@@ -671,7 +762,9 @@ def test_deliver_resume_intake_binds_unbound_pending_row(tmp_path):
         deliver_resume_intake(tmp_path, wait, resume_event_id=event.event_id, payload=payload, causation_id=1)
         assert not expected_path.exists()
         assert route_pending(store._conn, other_path, workspace=tmp_path) == 0
+        with TaskInbox(other_path, workspace=tmp_path) as other:
+            assert other.list_tasks() == []
         assert store._conn.execute(
             "SELECT count(*) FROM inbox_outbox_audit WHERE operation='destination_conflict'"
-        ).fetchone()[0] == 1
+        ).fetchone()[0] == 0
         assert route_pending(store._conn, expected_path, workspace=tmp_path) == 1

@@ -663,8 +663,12 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 continue
             cfg = load_runner_config(config_path)
             runner_configured = True
-            configured = cfg.resolve(workspace, cfg.intake.inbox_path)
-            configured = configured.parent.resolve() / configured.name
+            raw_inbox = cfg.intake.inbox_path
+            if not raw_inbox:
+                raise ValueError("configured inbox path is missing")
+            raw_path = Path(raw_inbox)
+            joined = raw_path if raw_path.is_absolute() else workspace / raw_path
+            configured = joined.parent.resolve() / joined.name
             if not configured.is_relative_to(workspace.resolve()):
                 raise ValueError("configured inbox must be inside workspace")
             inboxes.add(configured)
@@ -704,9 +708,9 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 details.update(integrity=integrity, inbox_version=version)
-                if integrity != ["ok"] or version != 5 or not {"task_inbox", "task_audit"} <= tables:
+                from agentbus.task_inbox import _AUDIT_COLUMNS, _CURRENT_SCHEMA_VERSION, _CURRENT_TASK_COLUMNS
+                if integrity != ["ok"] or version != _CURRENT_SCHEMA_VERSION or not {"task_inbox", "task_audit"} <= tables:
                     raise ValueError("inbox integrity or schema check failed")
-                from agentbus.task_inbox import _AUDIT_COLUMNS, _CURRENT_TASK_COLUMNS
                 for table, required in (("task_inbox", _CURRENT_TASK_COLUMNS), ("task_audit", _AUDIT_COLUMNS)):
                     columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
                     if not required <= columns:

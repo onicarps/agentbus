@@ -757,7 +757,7 @@ def test_legacy_migration_rolls_back_if_audit_protection_cannot_be_restored(tmp_
         with pytest.raises(sqlite3.IntegrityError, match="immutable"):
             connection.execute("DELETE FROM task_audit WHERE operation='restore'")
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 6
 
 
 def test_task_inspection_filters_and_paginates_without_payload(tmp_path: Path) -> None:
@@ -863,7 +863,7 @@ def test_v2_migration_preserves_tasks_and_audit(tmp_path: Path) -> None:
         """)
     path.chmod(0o600)
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 6
         assert tuple(inbox._conn.execute(
             "SELECT event_id,recipient,envelope_json,status,available_ms,fence,attempts FROM task_inbox"
         ).fetchone()) == (1, "codex", '{"task":1}', "DONE", 23, 7, 4)

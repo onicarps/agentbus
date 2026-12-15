@@ -188,8 +188,28 @@ def deliver_resume_intake(
             "payload": payload,
             "source": "resume",
         }
+        expected_target = wait.runner_id or producer
         with TaskInbox(path, workspace=workspace) as inbox:
-            inbox.enqueue(resume_event_id, producer, envelope, target_runner=wait.runner_id or producer)
+            if not headers:
+                existing = inbox._conn.execute(
+                    "SELECT envelope_json, target_runner FROM task_inbox WHERE event_id=? AND recipient=?",
+                    (resume_event_id, producer),
+                ).fetchone()
+                if existing is not None:
+                    try:
+                        prior = json.loads(existing["envelope_json"])
+                    except (ValueError, TypeError):
+                        prior = None
+                    if (
+                        isinstance(prior, dict)
+                        and existing["target_runner"] == expected_target
+                        and prior.get("source") == "resume"
+                        and prior.get("topic") == "okf/handoff"
+                        and prior.get("causation_id") == causation_id
+                        and prior.get("payload") == payload
+                    ):
+                        return
+            inbox.enqueue(resume_event_id, producer, envelope, target_runner=expected_target)
         return
 
     # Resolve every path before writing. An explicit queue is independently

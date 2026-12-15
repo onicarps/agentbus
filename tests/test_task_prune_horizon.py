@@ -276,3 +276,40 @@ def test_prune_horizon_validation_rejects_corrupt_or_negative_inputs(tmp_path):
         _advance_prune_horizon(ev, ib, -1, 1)
     with pytest.raises(ValueError):
         _advance_prune_horizon(ev, ib, 1, 1, True)
+
+
+def test_prune_removes_destination_bindings_and_keeps_busy_wal_retryable(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    import agentbus.task_backup as backup
+    from agentbus.task_inbox import TaskInbox
+
+    state = tmp_path / ".agentbus"
+    state.mkdir()
+    inbox = state / "inbox.db"
+    events = state / "events.db"
+    with sqlite3.connect(events) as conn:
+        conn.execute("CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT)")
+        conn.execute("CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT)")
+        conn.execute("CREATE TABLE inbox_outbox_adoption(event_id INTEGER, recipient TEXT)")
+        conn.execute("CREATE TABLE inbox_outbox_timeout_delivered(event_id INTEGER, recipient TEXT)")
+        conn.execute("INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED')")
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(1,'a',?)", (str(inbox),))
+    with TaskInbox(inbox, workspace=tmp_path) as ti:
+        tid = ti.enqueue(1, "a", {"ok": True})
+        ti._conn.execute("UPDATE task_inbox SET status='DONE' WHERE task_id=?", (tid,))
+        ti._conn.execute("INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(?,10,'op','complete','{}')", (tid,))
+        ti._conn.execute("UPDATE task_audit SET at_ms=10 WHERE task_id=?", (tid,))
+        ti._conn.commit()
+    assert backup.prune_terminal_tasks(tmp_path, inbox, 20) == {"tasks": 1, "outbox": 1}
+    with sqlite3.connect(events) as conn:
+        assert conn.execute("SELECT count(*) FROM inbox_outbox_destinations").fetchone()[0] == 0
+
+    # Busy WAL during prune journal recovery preserves journal instead of marking corrupt
+    (Path(f"{events}-wal")).write_bytes(b"")
+    (state / "restore_journal.json").write_text(json.dumps({"operation": "prune", "inbox_path": str(inbox)}))
+    monkeypatch.setattr(backup, "_checkpoint_live_database", lambda p: (_ for _ in ()).throw(ValueError("WAL checkpoint busy")))
+    with pytest.raises(ValueError, match="busy"):
+        backup.recover_interrupted_restore(tmp_path, inbox)
+    assert (state / "restore_journal.json").exists()
+    assert not (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists()

@@ -121,9 +121,9 @@ _TASK_COLUMNS = frozenset({
     "task_id", "event_id", "recipient", "envelope_json", "status", "available_ms",
     "owner", "lease_until_ms", "fence", "attempts",
 })
-_CURRENT_TASK_COLUMNS = _TASK_COLUMNS | {"consecutive_crashes", "consecutive_unknown", "delivered"}
+_CURRENT_TASK_COLUMNS = _TASK_COLUMNS | {"consecutive_crashes", "consecutive_unknown", "delivered", "target_runner"}
 _AUDIT_COLUMNS = frozenset({"audit_id", "task_id", "at_ms", "actor", "operation", "detail_json"})
-_CURRENT_SCHEMA_VERSION = 5
+_CURRENT_SCHEMA_VERSION = 6
 
 
 class _TaskInspection:
@@ -292,7 +292,7 @@ class TaskInbox(_TaskInspection):
         self._conn.execute("PRAGMA synchronous = FULL")
         self._conn.execute("PRAGMA foreign_keys = ON")
         version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, 3, 4, 5):
+        if version not in (0, 1, 2, 3, 4, 5, 6):
             raise ValueError("unsupported inbox schema version")
         if (
             version == 0
@@ -310,35 +310,40 @@ class TaskInbox(_TaskInspection):
 
         def initialize() -> None:
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5):
+            if version not in (0, 1, 2, 3, 4, 5, 6):
                 raise ValueError("unsupported inbox schema version")
-            if version in (1, 2, 3, 4, 5):
+            if version in (1, 2, 3, 4, 5, 6):
                 columns = {
                     row["name"]
                     for row in self._conn.execute("PRAGMA table_info(task_inbox)")
                 }
                 if not _TASK_COLUMNS.issubset(columns):
                     raise ValueError("incompatible inbox schema")
-            if version in (2, 3, 4, 5):
+            if version in (2, 3, 4, 5, 6):
                 audit_columns = {
                     row["name"]
                     for row in self._conn.execute("PRAGMA table_info(task_audit)")
                 }
                 if not _AUDIT_COLUMNS.issubset(audit_columns):
                     raise ValueError("incompatible inbox audit schema")
-                if version in (3, 4, 5):
+                if version in (3, 4, 5, 6):
                     if not {"consecutive_crashes", "consecutive_unknown"}.issubset(
                         columns
                     ):
                         raise ValueError("incompatible inbox schema")
-                    if version in (4, 5):
-                        if version == 4:
-                            if "delivered" not in columns:
-                                self._conn.execute("ALTER TABLE task_inbox ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0")
-                                self._conn.execute("UPDATE task_inbox SET delivered=1 WHERE status='CLAIMED'")
-                            self._conn.execute("PRAGMA user_version = 5")
-                        elif "delivered" not in columns:
+                    if version in (4, 5, 6):
+                        if version >= 5 and "delivered" not in columns:
                             raise ValueError("incompatible inbox schema")
+                        if version == 6:
+                            if "target_runner" not in columns:
+                                raise ValueError("incompatible inbox schema")
+                            return
+                        if version == 4 and "delivered" not in columns:
+                            self._conn.execute("ALTER TABLE task_inbox ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0")
+                            self._conn.execute("UPDATE task_inbox SET delivered=1 WHERE status='CLAIMED'")
+                        if "target_runner" not in columns:
+                            self._conn.execute("ALTER TABLE task_inbox ADD COLUMN target_runner TEXT")
+                        self._conn.execute("PRAGMA user_version = 6")
                         return
                     self._conn.execute("CREATE TEMP TABLE inbox_saved_audit AS SELECT * FROM task_audit")
                     self._conn.execute("DROP TABLE task_audit")
@@ -431,20 +436,15 @@ class TaskInbox(_TaskInspection):
             if "delivered" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(task_inbox)")}:
                 self._conn.execute("ALTER TABLE task_inbox ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0")
                 self._conn.execute("UPDATE task_inbox SET delivered=1 WHERE status='CLAIMED'")
+            if "target_runner" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(task_inbox)")}:
+                self._conn.execute("ALTER TABLE task_inbox ADD COLUMN target_runner TEXT")
             self._protect_audit()
-            self._conn.execute("PRAGMA user_version = 5")
+            self._conn.execute("PRAGMA user_version = 6")
 
-        if version == 5:
+        if version == 6:
             initialize()
         else:
             self._write(initialize)
-        def add_target_runner() -> None:
-            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(task_inbox)")}
-            if "target_runner" not in columns:
-                self._conn.execute("ALTER TABLE task_inbox ADD COLUMN target_runner TEXT")
-
-        if "target_runner" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(task_inbox)")}:
-            self._write(add_target_runner)
         if not self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='index' AND name='task_active'"
         ).fetchone():

@@ -1756,6 +1756,8 @@ class EventStore:
             raw_event = self._row_to_event(row)
             result = self._verify_loaded_event(raw_event)
             event = self._authoritative_event_from_row(row)
+            if event is None:
+                return None, result
             event.verification_status = "verified" if result.verified else "unverified"
             event.verification_reason = result.reason
             return event, result
