@@ -473,7 +473,7 @@ class WaitStore:
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, json.JSONDecodeError, RecursionError) as exc:
             log.warning("corrupt wait file %s: %s", path, exc)
             return None
         if not isinstance(data, dict):
@@ -492,7 +492,7 @@ class WaitStore:
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+            except (OSError, json.JSONDecodeError, RecursionError) as exc:
                 log.warning("skip corrupt wait %s: %s", path.name, exc)
                 continue
             if not isinstance(data, dict):

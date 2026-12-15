@@ -861,11 +861,13 @@ class TaskInbox(_TaskInspection):
         self._clock_unhealthy = False
 
     def _checkpoint_retry(self, task_id: int, fence: int) -> bool:
-        return bool(self._conn.execute(
-            "SELECT 1 FROM task_audit WHERE task_id=? AND operation IN ('retry_deferred','checkpoint_owner') "
-            "AND json_extract(detail_json,'$.checkpointed')=1 LIMIT 1",
-            (task_id,),
-        ).fetchone())
+        row = self._conn.execute(
+            "SELECT COALESCE(json_extract(detail_json,'$.checkpointed'),0) FROM task_audit "
+            "WHERE task_id=? AND (operation IN ('retry_deferred','checkpoint_owner') "
+            "OR (operation='requeue_expired' AND COALESCE(json_extract(detail_json,'$.outcome'),'')!='undelivered')) "
+            "ORDER BY audit_id DESC LIMIT 1", (task_id,),
+        ).fetchone()
+        return bool(row and row[0] == 1)
 
     def claim(
         self,

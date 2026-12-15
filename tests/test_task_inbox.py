@@ -1654,3 +1654,23 @@ def test_retract_rejects_foreign_inbox_claim(tmp_path):
         assert not second.retract_undelivered_grant(foreign)
         assert second.retract_undelivered_grant(local)
         assert second.task_details(local.task_id)['status'] == 'READY'
+
+
+def test_latest_uncheckpointed_retry_supersedes_checkpoint(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        task = inbox.enqueue(1, "codex", {})
+        claim = inbox.claim("codex", "worker", now_ms=100, runner_id="runner")
+        assert inbox.record_checkpoint_owner(claim, runner_id="runner", now_ms=101)
+        assert inbox._checkpoint_retry(task, claim.fence)
+        assert inbox.defer_retry(claim, now_ms=102, delay_ms=0)
+        assert not inbox._checkpoint_retry(task, claim.fence)
+
+
+def test_deep_wait_json_is_ignored(tmp_path):
+    from agentbus.runner.wait_store import WaitStore
+
+    store = WaitStore(tmp_path)
+    store.ensure_dir()
+    store.path_for("deep").write_text("[" * 2000 + "]" * 2000)
+    assert store.load("deep") is None
+    assert store.list_waits() == []
