@@ -395,10 +395,7 @@ def test_command_matches_only_executable_and_supported_wrappers():
     expected = ['agentbus', 'run', '--config', 'new.yaml']
     assert _command_matches(['env', 'FOO=bar', '/usr/bin/agentbus', 'run', '--config', 'new.yaml'], expected)
     assert not _command_matches(['echo', *expected], expected)
-    assert _command_matches(['agentbus.EXE', 'run', '--config', 'new.yaml'], expected)
     assert _command_matches(['/venv/bin/python', '/venv/bin/agentbus', *expected[1:]], expected)
-    assert _command_matches([r'C:\venv\python.exe', r'C:\venv\agentbus.exe', *expected[1:]], expected)
-    assert _command_matches(['AGENTBUS.EXE', *expected[1:]], expected)
     assert _command_matches(['python', '-u', '-B', '-W', 'ignore', '-X', 'dev', '/venv/bin/agentbus', *expected[1:]], expected)
     assert _command_matches(['python', '-OO', '-Xdev', '-m', 'agentbus', *expected[1:]], expected)
     assert not _command_matches(['python', '-u', 'echo', *expected], expected)
@@ -433,3 +430,22 @@ def test_windows_pid_alive_uses_process_wait(monkeypatch):
     assert not swarm._pid_alive(42)
     assert kernel.WaitForSingleObject.calls == [(123, 0), (123, 0)]
     assert kernel.CloseHandle.calls == [(123,), (123,)]
+
+
+@pytest.mark.parametrize("command", ["agentbus run --config x --workspace ../other", "agentbus worker once --workspace=../other"])
+def test_consumers_reject_other_workspace(tmp_path, command):
+    _write_swarm(tmp_path, {"service": command})
+    with pytest.raises(ValueError, match="workspace different"):
+        load_swarm_config(tmp_path)
+
+
+def test_command_executable_platform_case(monkeypatch):
+    import agentbus.swarm as swarm_mod
+    expected = ["agentbus", "run"]
+    monkeypatch.setattr(swarm_mod.sys, "platform", "linux")
+    if swarm_mod.os.name != "nt":
+        assert not swarm_mod._command_matches(["AGENTBUS", "run"], expected)
+        assert not swarm_mod._command_matches(["agentbus.exe", "run"], expected)
+    monkeypatch.setattr(swarm_mod.sys, "platform", "win32")
+    assert swarm_mod._command_matches(["AGENTBUS.EXE", "run"], expected)
+    assert swarm_mod._command_matches([r"C:\venv\python.exe", r"C:\venv\agentbus.exe", "run"], expected)

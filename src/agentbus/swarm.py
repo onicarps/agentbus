@@ -135,6 +135,17 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
         )
         if not (is_runner or is_worker):
             continue
+        cwd = workspace.resolve()
+        if service.cwd:
+            service_cwd = Path(service.cwd)
+            cwd = (service_cwd if service_cwd.is_absolute() else cwd / service_cwd).resolve()
+        workspace_args = [i for i, token in enumerate(args) if token == "--workspace" or token.startswith("--workspace=")]
+        if workspace_args:
+            index = workspace_args[-1]
+            token = args[index]
+            value = token.split("=", 1)[1] if "=" in token else (args[index + 1] if index + 1 < len(args) else "")
+            if not value or (cwd / Path(value).expanduser()).resolve() != workspace.resolve():
+                raise ValueError(f"service {service.name} has a workspace different from the swarm root")
         name = _config_argument(args)
         if not name and is_worker:
             path = workspace.resolve() / ".agentbus" / "worker.yaml"
@@ -166,6 +177,7 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
                     raise ValueError(f"invalid worker subscription: {path}")
                 if subscription.get("topic", "") not in ("", "okf/handoff"):
                     continue
+                # Go workers match * and all only to broadcasts; an empty list matches all recipients.
                 recipients = subscription.get("to", [])
                 if not recipients:
                     wildcard = True
@@ -350,7 +362,9 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
     """Match executable and arguments after supported launcher prefixes."""
     def executable(token: str) -> str:
         name = ntpath.basename(token)
-        return (name[:-4] if name.lower().endswith(".exe") else name).lower()
+        if os.name == "nt" or sys.platform == "win32":
+            return (name[:-4] if name.lower().endswith(".exe") else name).lower()
+        return name
 
     def unwrap(argv: list[str]) -> list[str]:
         argv = list(argv)
@@ -358,7 +372,7 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
             argv.pop(0)
         while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
             argv.pop(0)
-        if len(argv) >= 2 and re.fullmatch(r"python(?:[0-9.]+)?", executable(argv[0]), re.IGNORECASE):
+        if len(argv) >= 2 and re.fullmatch(r"python(?:[0-9.]+)?", executable(argv[0])):
             index = 1
             while index < len(argv):
                 flag = argv[index]

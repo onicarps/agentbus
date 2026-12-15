@@ -705,6 +705,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                     if not details["routes"]:
                         raise ValueError("capture has no routes")
         shadow = False
+        unreadable = []
         from agentbus.task_inbox import TaskInboxReader
         for inbox in inboxes:
             if not inbox.exists() and not inbox.is_symlink():
@@ -715,10 +716,11 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 raise ValueError("inbox permissions must be 0600")
             try:
                 reader_context = TaskInboxReader(inbox, workspace=workspace)
-            except PermissionError:
-                if inbox not in broker_inboxes:
+            except (PermissionError, sqlite3.OperationalError):
+                if inbox not in broker_inboxes or os.access(inbox, os.R_OK):
                     raise
-                return DiagnosticCheck("task_inbox", "WARN", "broker-configured inbox is unreadable; health was not verified", details)
+                unreadable.append(str(inbox))
+                continue
             with reader_context as reader:
                 conn = reader._conn
                 integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
@@ -734,6 +736,9 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                     if not required <= columns:
                         raise ValueError("incompatible inbox schema: required columns are missing")
         details["inbox"] = any(path.exists() for path in inboxes)
+        if unreadable:
+            details["unreadable_inboxes"] = sorted(unreadable)
+            return DiagnosticCheck("task_inbox", "WARN", "broker-configured inbox is unreadable; health was not verified", details)
         if shadow:
             return DiagnosticCheck("task_inbox", "WARN", "shadow inbox available for inspection only; unavailable for live routing", details)
         if details["capture"] and not inboxes:

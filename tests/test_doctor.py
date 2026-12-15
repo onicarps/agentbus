@@ -329,7 +329,12 @@ def test_inbox_readiness_rejects_symlinked_events(tmp_path):
     source = workspace / '.agentbus' / 'events.db'
     target = source.with_name('other.db')
     source.rename(target)
-    source.symlink_to(target)
+    try:
+        source.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314 or isinstance(exc, PermissionError):
+            pytest.skip(f"symlink privilege required: {exc}")
+        raise
     result = check_task_inbox(workspace)
     assert result.status == 'FAIL'
     assert 'symlink' in result.message
@@ -350,6 +355,54 @@ def test_inbox_readiness_warns_when_broker_inbox_unreadable(tmp_path, monkeypatc
         raise PermissionError('denied')
 
     monkeypatch.setattr(TaskInboxReader, '__init__', denied)
+    monkeypatch.setattr('agentbus.doctor.os.access', lambda path, mode: False)
     result = check_task_inbox(workspace)
     assert result.status == 'WARN'
     assert 'not verified' in result.message
+
+
+@pytest.mark.parametrize("readable,broker,expected", [(False, True, "WARN"), (True, True, "FAIL"), (False, False, "FAIL")])
+def test_broker_operational_error_requires_unreadable_path(tmp_path, monkeypatch, readable, broker, expected):
+    import sqlite3
+    from agentbus.task_inbox import TaskInbox, TaskInboxReader
+
+    workspace = initialized_workspace(tmp_path)
+    inbox = workspace / ".agentbus" / "task_inbox.db"
+    with TaskInbox(inbox, workspace=workspace):
+        pass
+    if broker:
+        (workspace / ".agentbus" / "runner.broker.yaml").write_text(
+            "runner_id: r\nproducer_id: codex\naccept_to: [codex]\n"
+            "intake:\n  mode: task_inbox\n  broker_socket: .agentbus/broker.sock\n"
+        )
+    def denied(*args, **kwargs):
+        raise sqlite3.OperationalError("cannot open database")
+    monkeypatch.setattr(TaskInboxReader, "__init__", denied)
+    monkeypatch.setattr("agentbus.doctor.os.access", lambda path, mode: readable)
+    assert check_task_inbox(workspace).status == expected
+
+
+def test_unreadable_broker_does_not_hide_other_corrupt_inbox(tmp_path, monkeypatch):
+    import sqlite3
+    from agentbus.task_inbox import TaskInbox, TaskInboxReader
+
+    workspace = initialized_workspace(tmp_path)
+    broker = workspace / '.agentbus' / 'broker.db'
+    with TaskInbox(broker, workspace=workspace):
+        pass
+    bad = workspace / '.agentbus' / 'task_inbox.db'
+    bad.write_bytes(b'corrupt')
+    bad.chmod(0o600)
+    (workspace / '.agentbus' / 'runner.broker.yaml').write_text(
+        'runner_id: r\nproducer_id: codex\naccept_to: [codex]\n'
+        'intake:\n  mode: task_inbox\n  inbox_path: .agentbus/broker.db\n'
+        '  broker_socket: .agentbus/broker.sock\n'
+    )
+    original = TaskInboxReader.__init__
+    def denied(self, path, *args, **kwargs):
+        if path == broker:
+            raise sqlite3.OperationalError('cannot open database')
+        original(self, path, *args, **kwargs)
+    monkeypatch.setattr(TaskInboxReader, '__init__', denied)
+    monkeypatch.setattr('agentbus.doctor.os.access', lambda path, mode: False)
+    assert check_task_inbox(workspace).status == 'FAIL'
