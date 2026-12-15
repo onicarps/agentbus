@@ -428,7 +428,7 @@ def _service_match_score(
     if _command_matches(actual, expected):
         return 90
     # A kernel shebang inserts its interpreter before the configured script.
-    if (len(actual) > 1 and expected and actual[1] == expected[0]
+    if (len(actual) > 1 and expected and ntpath.basename(actual[1]) == ntpath.basename(expected[0])
             and actual[2:] == expected[1:]):
         return 90
     # Older launchers did not set AGENTBUS_SWARM_SERVICE and the Go worker

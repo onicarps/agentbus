@@ -2405,14 +2405,14 @@ def test_reserve_execution_intent_write_failure_and_existing_intent(tmp_path, mo
     monkeypatch.setattr(loop.json, 'dump', fail_write)
     with pytest.raises(OSError, match='staging write failed'):
         loop._reserve_execution_intent(intent, body)
-    assert list(tmp_path.iterdir()) == []
+    assert list(tmp_path.iterdir()) == [tmp_path / "intent.json.lock"]
 
     monkeypatch.setattr(loop.json, 'dump', original_dump)
     intent.write_text('existing')
     with pytest.raises(FileExistsError):
         loop._reserve_execution_intent(intent, body)
     assert intent.read_text() == 'existing'
-    assert list(tmp_path.iterdir()) == [intent]
+    assert set(tmp_path.iterdir()) == {intent, tmp_path / "intent.json.lock"}
 
 
 def test_clear_execution_intent_expected_body_only_removes_matching_intent(tmp_path, monkeypatch):
@@ -3343,3 +3343,37 @@ def test_legacy_retained_envelope_verifies_without_key_fields(tmp_path, monkeypa
     assert result[0]['status'] == 'processed' and result[0]['ok']
     assert started == [True]
     assert event.event_id
+
+
+def test_intent_clear_serializes_successor_reservation(tmp_path, monkeypatch):
+    import threading
+    from agentbus.runner import loop
+
+    intent = tmp_path / "intent.json"
+    old, new = {"owner": "old"}, {"owner": "new"}
+    loop._reserve_execution_intent(intent, old)
+    entered, release, reserved = threading.Event(), threading.Event(), threading.Event()
+    original_unlink = Path.unlink
+
+    def paused_unlink(path, *args, **kwargs):
+        if path == intent:
+            entered.set()
+            assert release.wait(5)
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", paused_unlink)
+    clear = threading.Thread(target=lambda: loop._clear_execution_intent(intent, expected=old))
+    def reserve():
+        loop._reserve_execution_intent(intent, new)
+        reserved.set()
+    clear.start()
+    assert entered.wait(5)
+    successor = threading.Thread(target=reserve)
+    successor.start()
+    assert not reserved.wait(0.1)
+    release.set()
+    clear.join(5)
+    successor.join(5)
+    assert not clear.is_alive() and not successor.is_alive()
+    assert reserved.is_set()
+    assert json.loads(intent.read_text()) == new

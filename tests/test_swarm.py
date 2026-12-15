@@ -549,7 +549,7 @@ def test_discovery_shebang_without_service_marker(tmp_path, monkeypatch):
 
     if swarm._IS_WINDOWS or not Path("/proc").is_dir():
         pytest.skip("process discovery requires procfs")
-    _write_swarm(tmp_path, {"watcher": "/opt/bin/watch-service --once"})
+    _write_swarm(tmp_path, {"watcher": "watch-service --once"})
     config = load_swarm_config(tmp_path)
     pid = os.getpid()
     monkeypatch.setattr(swarm, "_proc_environment", lambda candidate: {"AGENTBUS_WORKSPACE": str(tmp_path.resolve())} if candidate == pid else {})

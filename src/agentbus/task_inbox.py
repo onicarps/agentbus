@@ -126,9 +126,9 @@ _TASK_COLUMNS = frozenset({
     "task_id", "event_id", "recipient", "envelope_json", "status", "available_ms",
     "owner", "lease_until_ms", "fence", "attempts",
 })
-_CURRENT_TASK_COLUMNS = _TASK_COLUMNS | {"consecutive_crashes", "consecutive_unknown", "delivered", "target_runner", "pending_sla_reconcile"}
+_CURRENT_TASK_COLUMNS = _TASK_COLUMNS | {"consecutive_crashes", "consecutive_unknown", "delivered", "target_runner", "pending_sla_reconcile", "delivery_target_runner"}
 _AUDIT_COLUMNS = frozenset({"audit_id", "task_id", "at_ms", "actor", "operation", "detail_json"})
-_CURRENT_SCHEMA_VERSION = 7
+_CURRENT_SCHEMA_VERSION = 8
 
 
 class _TaskInspection:
@@ -339,7 +339,7 @@ class TaskInbox(_TaskInspection):
         self._conn.execute("PRAGMA synchronous = FULL")
         self._conn.execute("PRAGMA foreign_keys = ON")
         version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, 3, 4, 5, 6, 7):
+        if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8):
             raise ValueError("unsupported inbox schema version")
         if (
             version == 0
@@ -357,34 +357,36 @@ class TaskInbox(_TaskInspection):
 
         def initialize() -> None:
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5, 6, 7):
+            if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8):
                 raise ValueError("unsupported inbox schema version")
-            if version in (1, 2, 3, 4, 5, 6, 7):
+            if version in (1, 2, 3, 4, 5, 6, 7, 8):
                 columns = {
                     row["name"]
                     for row in self._conn.execute("PRAGMA table_info(task_inbox)")
                 }
                 if not _TASK_COLUMNS.issubset(columns):
                     raise ValueError("incompatible inbox schema")
-            if version in (2, 3, 4, 5, 6, 7):
+            if version in (2, 3, 4, 5, 6, 7, 8):
                 audit_columns = {
                     row["name"]
                     for row in self._conn.execute("PRAGMA table_info(task_audit)")
                 }
                 if not _AUDIT_COLUMNS.issubset(audit_columns):
                     raise ValueError("incompatible inbox audit schema")
-                if version in (3, 4, 5, 6, 7):
+                if version in (3, 4, 5, 6, 7, 8):
                     if not {"consecutive_crashes", "consecutive_unknown"}.issubset(
                         columns
                     ):
                         raise ValueError("incompatible inbox schema")
-                    if version in (4, 5, 6, 7):
+                    if version in (4, 5, 6, 7, 8):
                         if version >= 5 and "delivered" not in columns:
                             raise ValueError("incompatible inbox schema")
-                        if version in (6, 7):
+                        if version in (6, 7, 8):
                             if "target_runner" not in columns:
                                 raise ValueError("incompatible inbox schema")
-                            if version == 7:
+                            if version in (7, 8):
+                                if version == 8 and "delivery_target_runner" not in columns:
+                                    raise ValueError("incompatible inbox schema")
                                 if "pending_sla_reconcile" not in columns:
                                     raise ValueError("incompatible inbox schema")
                                 return
@@ -517,10 +519,20 @@ class TaskInbox(_TaskInspection):
             self._protect_audit()
             self._conn.execute("PRAGMA user_version = 7")
 
-        if version == 7:
+        if version in (7, 8):
             initialize()
         else:
             self._write(initialize)
+        if self._conn.execute("PRAGMA user_version").fetchone()[0] == 7:
+            def migrate_delivery_target() -> None:
+                if self._conn.execute("PRAGMA user_version").fetchone()[0] != 7:
+                    return
+                if "delivery_target_runner" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(task_inbox)")}:
+                    self._conn.execute("ALTER TABLE task_inbox ADD COLUMN delivery_target_runner TEXT")
+                    # Preserve the previous conflict behavior where provenance is ambiguous.
+                    self._conn.execute("UPDATE task_inbox SET delivery_target_runner=target_runner")
+                self._conn.execute("PRAGMA user_version = 8")
+            self._write(migrate_delivery_target)
         if not self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_task_audit_task_id'"
         ).fetchone():
@@ -653,7 +665,7 @@ class TaskInbox(_TaskInspection):
             raise ValueError("event_id must be a positive integer")
         if not isinstance(recipient, str) or not recipient or len(recipient) > 128:
             raise ValueError("invalid recipient")
-        if target_runner is not None and (not isinstance(target_runner, str) or not target_runner):
+        if target_runner is not None and (not isinstance(target_runner, str) or not target_runner.strip() or len(target_runner) > 500):
             raise ValueError("invalid target runner")
         if not isinstance(envelope, dict):
             raise TypeError("envelope must be an object")
@@ -685,7 +697,7 @@ class TaskInbox(_TaskInspection):
 
         def operation() -> int | None:
             existing = self._conn.execute(
-                "SELECT task_id,envelope_json,status,target_runner,fence FROM task_inbox WHERE event_id=? AND recipient=?",
+                "SELECT task_id,envelope_json,status,target_runner,delivery_target_runner,fence FROM task_inbox WHERE event_id=? AND recipient=?",
                 (event_id, recipient),
             ).fetchone()
             if existing is not None:
@@ -701,7 +713,7 @@ class TaskInbox(_TaskInspection):
                                  or (expired and existing["envelope_json"] == original)))
                 if binding and target_runner is not None and binding[0] != target_runner:
                     raise InboxConflict("delivery key already has different target")
-                if existing["target_runner"] != target_runner and not legacy_resume and not (target_runner is None and self._checkpoint_retry(existing["task_id"], existing["fence"])):
+                if existing["delivery_target_runner"] != target_runner and not legacy_resume:
                     raise InboxConflict("delivery key already has different target")
                 if existing["envelope_json"] != data and not (
                     expired and existing["envelope_json"] == original
@@ -739,9 +751,9 @@ class TaskInbox(_TaskInspection):
             ).fetchone()[0] >= max_depth:
                 return None
             cursor = self._conn.execute(
-                "INSERT INTO task_inbox(event_id, recipient, envelope_json, status, available_ms, target_runner) "
-                "VALUES(?,?,?,?,?,?) ON CONFLICT(event_id,recipient) DO NOTHING",
-                (event_id, recipient, data, "CANCELLED" if terminal else "READY", available_ms, target_runner),
+                "INSERT INTO task_inbox(event_id, recipient, envelope_json, status, available_ms, target_runner, delivery_target_runner) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id,recipient) DO NOTHING",
+                (event_id, recipient, data, "CANCELLED" if terminal else "READY", available_ms, target_runner, target_runner),
             )
             row = self._conn.execute(
                 "SELECT task_id,envelope_json FROM task_inbox WHERE event_id=? AND recipient=?",
@@ -1066,7 +1078,7 @@ class TaskInbox(_TaskInspection):
             def mark_delivered() -> int | None:
                 current = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
                 marked = self._conn.execute(
-                    "UPDATE task_inbox SET delivered=1, pending_sla_reconcile=0 WHERE task_id=? AND event_id=? AND recipient=? "
+                    "UPDATE task_inbox SET delivered=1 WHERE task_id=? AND event_id=? AND recipient=? "
                     "AND status='CLAIMED' AND owner=? AND fence=? AND lease_until_ms>? RETURNING lease_until_ms",
                     (claim.task_id, claim.event_id, claim.recipient, claim.owner, claim.fence, current),
                 ).fetchone()
@@ -1088,9 +1100,9 @@ class TaskInbox(_TaskInspection):
                     # as a worker crash, while never touching a successor.
                     def undo_delivery_marker() -> None:
                         self._conn.execute(
-                            "UPDATE task_inbox SET delivered=0,pending_sla_reconcile=? WHERE task_id=? "
+                            "UPDATE task_inbox SET delivered=0 WHERE task_id=? "
                             "AND status='CLAIMED' AND owner=? AND fence=?",
-                            (pending_reconcile, claim.task_id, claim.owner, claim.fence),
+                            (claim.task_id, claim.owner, claim.fence),
                         )
                     try:
                         self._write(undo_delivery_marker)
@@ -1394,9 +1406,9 @@ class TaskInbox(_TaskInspection):
                 return False
             changed = (
                 self._conn.execute(
-                    "UPDATE task_inbox SET status=CASE WHEN delivered=1 AND ?=0 AND consecutive_crashes+1>=2 THEN 'POISON_QUARANTINE' ELSE 'READY' END, consecutive_crashes=consecutive_crashes+delivered*(1-?), consecutive_unknown=consecutive_unknown+delivered*(1-?), owner=NULL, lease_until_ms=NULL, pending_sla_reconcile=CASE WHEN delivered=1 THEN 0 ELSE pending_sla_reconcile END, available_ms=? "
+                    "UPDATE task_inbox SET status=CASE WHEN delivered=1 AND ?=0 AND consecutive_crashes+1>=2 THEN 'POISON_QUARANTINE' ELSE 'READY' END, consecutive_crashes=consecutive_crashes+delivered*(1-?), consecutive_unknown=consecutive_unknown+delivered*(1-?), owner=NULL, lease_until_ms=NULL, pending_sla_reconcile=CASE WHEN delivered=1 AND ?=0 AND consecutive_crashes+1>=2 THEN 0 ELSE pending_sla_reconcile END, available_ms=? "
                     "WHERE task_id=? AND status='CLAIMED' AND owner=? AND fence=? AND event_id=? AND recipient=? AND lease_until_ms<=?",
-                    (int(checkpoint or safe), int(checkpoint or safe), int(checkpoint or safe), now, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, now),
+                    (int(checkpoint or safe), int(checkpoint or safe), int(checkpoint or safe), int(checkpoint or safe), now, claim.task_id, claim.owner, claim.fence, claim.event_id, claim.recipient, now),
                 ).rowcount
                 == 1
             )

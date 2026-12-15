@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from agentbus.wake_queue import _resume_lock
+
 import json
 import hashlib
 import logging
@@ -491,43 +493,47 @@ def _clear_execution_intent(intent: Path, *, expected: dict[str, Any] | None = N
     intents are keyed per event, not per claim, so a successor that reclaimed
     the task may have replaced this claim's intent with its own evidence.
     """
-    if expected is not None:
+    if not intent.parent.exists():
+        return False
+    with _resume_lock(intent, suffix=".lock"):
+        if expected is not None:
+            try:
+                current = json.loads(intent.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return False
+            except (OSError, ValueError, UnicodeError):
+                log.warning("unreadable execution intent retained: %s", intent)
+                return False
+            if current != expected:
+                return False
         try:
-            current = json.loads(intent.read_text(encoding="utf-8"))
+            intent.unlink()
         except FileNotFoundError:
             return False
-        except (OSError, ValueError, UnicodeError):
-            log.warning("unreadable execution intent retained: %s", intent)
-            return False
-        if current != expected:
-            return False
-    try:
-        intent.unlink()
-    except FileNotFoundError:
-        return False
-    sync_directory(intent.parent)
-    return True
+        sync_directory(intent.parent)
+        return True
 
 
 def _reserve_execution_intent(intent: Path, body: dict[str, Any]) -> None:
     """Publish a complete intent without replacing an existing reservation."""
-    fd, name = tempfile.mkstemp(prefix=".intent-", dir=intent.parent)
-    stage = Path(name)
-    linked = False
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as reservation:
-            json.dump(body, reservation)
-            reservation.flush()
-            os.fsync(reservation.fileno())
-        os.link(stage, intent)
-        linked = True
-    finally:
+    with _resume_lock(intent, suffix=".lock"):
+        fd, name = tempfile.mkstemp(prefix=".intent-", dir=intent.parent)
+        stage = Path(name)
+        linked = False
         try:
-            stage.unlink()
-        except OSError:
-            if not linked:
-                raise
-            log.warning("could not remove staged execution intent: %s", stage, exc_info=True)
+            with os.fdopen(fd, "w", encoding="utf-8") as reservation:
+                json.dump(body, reservation)
+                reservation.flush()
+                os.fsync(reservation.fileno())
+            os.link(stage, intent)
+            linked = True
+        finally:
+            try:
+                stage.unlink()
+            except OSError:
+                if not linked:
+                    raise
+                log.warning("could not remove staged execution intent: %s", stage, exc_info=True)
 
 
 def _final_start_gate(

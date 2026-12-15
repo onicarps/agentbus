@@ -64,7 +64,7 @@ def test_checkpoint_redrive_allows_terminal_source_and_envelope(tmp_path, monkey
         assert retry is not None and retry.task_id == task
 
 
-def test_old_retry_deferral_does_not_exempt_later_expired_attempt(tmp_path, monkeypatch):
+def test_retry_deferral_remains_pending_after_expired_attempt(tmp_path, monkeypatch):
     with TaskInbox(tmp_path / "inbox.db") as inbox:
         task = inbox.enqueue(1, "codex", {})
         first = inbox.claim("codex", "first", now_ms=100, lease_ms=10, runner_id="runner")
@@ -72,8 +72,8 @@ def test_old_retry_deferral_does_not_exempt_later_expired_attempt(tmp_path, monk
         second = inbox.claim("codex", "second", now_ms=102, lease_ms=10, runner_id="runner")
         assert inbox.requeue_expired(second, now_ms=113, actor="reaper")
         monkeypatch.setattr(inbox, "_source_expiry", lambda *_: (False, 2_440_587.5))
-        assert inbox.claim("codex", "third", now_ms=114, runner_id="runner", reconcile_sla=True) is None
-        assert inbox.task_details(task)["status"] == "CANCELLED"
+        third = inbox.claim("codex", "third", now_ms=114, runner_id="runner", reconcile_sla=True)
+        assert third is not None and third.task_id == task
 
 
 def test_targeted_task_is_invisible_to_other_runners(tmp_path):
@@ -88,6 +88,35 @@ def test_targeted_task_is_invisible_to_other_runners(tmp_path):
     with TaskInbox(path) as inbox:
         claim = inbox.claim("codex", "owner", runner_id="runner-a")
         assert claim.task_id == task
+
+
+def test_v7_delivery_target_migration_conservatively_preserves_binding(tmp_path):
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        task = inbox.enqueue(1, "codex", {}, target_runner="original")
+        inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN delivery_target_runner")
+        inbox._conn.execute("PRAGMA user_version=7")
+    with TaskInbox(path) as inbox:
+        assert inbox.enqueue(1, "codex", {}, target_runner="original") == task
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, "codex", {})
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 8
+
+
+def test_redrive_preserves_original_delivery_target(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        task = inbox.enqueue(1, "codex", {})
+        claim = inbox.claim("codex", "worker", now_ms=100, lease_ms=10)
+        assert inbox.quarantine_expired(claim, now_ms=111, actor="op", reason="expired")
+        assert inbox.redrive_quarantined(task, now_ms=112, actor="op", reason="retry", reconciled_unknown_outcome=True, target_runner="runner")
+        assert inbox.enqueue(1, "codex", {}) == task
+        assert inbox.task_details(task)["target_runner"] == "runner"
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, "codex", {}, target_runner="other")
+        targeted = inbox.enqueue(2, "codex", {}, target_runner="original")
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(2, "codex", {}, target_runner="other")
+        assert targeted != task
 
 
 @pytest.mark.parametrize("code", [13, 95])
@@ -396,6 +425,8 @@ def test_initialized_open_does_not_take_write_lock(tmp_path: Path) -> None:
 
 def test_enqueue_idempotent_and_conflict(tmp_path: Path) -> None:
     with TaskInbox(tmp_path / "inbox.db") as inbox:
+        with pytest.raises(ValueError):
+            inbox.enqueue(2, "codex", {}, target_runner="x" * 501)
         first = inbox.enqueue(1, "codex", {"b": 2, "a": 1})
         assert inbox.enqueue(1, "codex", {"a": 1, "b": 2}) == first
         with pytest.raises(InboxConflict):
@@ -840,7 +871,7 @@ def test_legacy_migration_rolls_back_if_audit_protection_cannot_be_restored(tmp_
         with pytest.raises(sqlite3.IntegrityError, match="immutable"):
             connection.execute("DELETE FROM task_audit WHERE operation='restore'")
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 8
 
 
 def test_task_inspection_filters_and_paginates_without_payload(tmp_path: Path) -> None:
@@ -947,7 +978,7 @@ def test_v2_migration_preserves_tasks_and_audit(tmp_path: Path) -> None:
         """)
     path.chmod(0o600)
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 8
         assert tuple(inbox._conn.execute(
             "SELECT event_id,recipient,envelope_json,status,available_ms,fence,attempts FROM task_inbox"
         ).fetchone()) == (1, "codex", '{"task":1}', "DONE", 23, 7, 4)
@@ -1608,6 +1639,23 @@ def test_delivery_reread_withholds_quarantine_preserves_requeue(tmp_path, monkey
         monkeypatch.setattr(inbox, '_write', write_then_change)
         delivered = inbox._deliver_claim(claim, now_ms=101)
         assert (delivered is not None) == (status == 'READY')
+        if status == 'READY':
+            from agentbus.task_broker import BrokerClaim, TaskBroker
+            assert (delivered.owner, delivered.fence, delivered.lease_until_ms) == (claim.owner, claim.fence, claim.lease_until_ms)
+            monkeypatch.setattr(inbox, '_write', original)
+            assert not inbox.renew(delivered, now_ms=102, lease_ms=100)
+            assert not inbox.complete(delivered, now_ms=102)
+            broker = TaskBroker(inbox)
+            session = broker.open_session('codex')
+            capability = BrokerClaim(delivered, 'token')
+            broker._claims['token'] = (session, delivered)
+            with pytest.raises(PermissionError):
+                broker.renew(session, capability, lease_ms=100)
+            with pytest.raises(PermissionError):
+                broker.complete(session, capability)
+            successor = inbox.claim('codex', 'successor', now_ms=102)
+            assert successor is not None and successor.owner == 'successor' and successor.fence > claim.fence
+
 
 
 def test_legacy_resume_rereads_cleared_source_after_wait(tmp_path, monkeypatch):
