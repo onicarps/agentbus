@@ -90,14 +90,15 @@ def test_horizon_commits_use_extra_synchronous(tmp_path, monkeypatch):
     _database(events)
     _database(inbox)
     original = task_backup._connect
-    settings = []
+    settings = {events: [], inbox: []}
     def connect(*args, **kwargs):
         conn = original(*args, **kwargs)
-        conn.set_trace_callback(lambda sql: settings.append(sql))
+        conn.set_trace_callback(lambda sql: settings[args[0]].append(sql))
         return conn
     monkeypatch.setattr(task_backup, '_connect', connect)
     _advance_prune_horizon(events, inbox, 1, 1)
-    assert sum(sql == 'PRAGMA synchronous=EXTRA' for sql in settings) == 2
+    for statements in settings.values():
+        assert statements.index('PRAGMA synchronous=EXTRA') < statements.index('BEGIN IMMEDIATE')
 
 
 def test_snapshot_with_same_watermark_but_older_generation_rejected(tmp_path):

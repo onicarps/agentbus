@@ -2206,10 +2206,10 @@ def test_reconcile_keeps_queued_resume_after_event_pruned(tmp_path, status):
 
 @pytest.mark.parametrize("status", ["READY", "QUARANTINE", "DONE"])
 @pytest.mark.parametrize("outbox_tables", [False, True])
-@pytest.mark.parametrize("alter", [None, "no_producer", "source", "topic", "to", "wait_id", "chain_key", "origin_event_id", "fulfilled_by", "target_runner", "causation_id"])
+@pytest.mark.parametrize("alter", [None, "no_producer", "source", "topic", "to", "wait_id", "chain_key", "origin_event_id", "fulfilled_by", "target_runner", "causation_missing", "causation_id"])
 def test_reconcile_direct_resume_receipt(tmp_path, status, alter, outbox_tables):
     from agentbus import task_backup
-    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore, build_resume_payload
 
     inbox_path = tmp_path / "inbox.db"
     waits = WaitStore(tmp_path)
@@ -2219,8 +2219,10 @@ def test_reconcile_direct_resume_receipt(tmp_path, status, alter, outbox_tables)
         wait.status, wait.resume_event_id, wait.fulfilled_by = "fulfilled", 50, 7
         waits.save(wait)
         envelope = {"source": "resume", "topic": "okf/handoff", "producer_id": "agentbus",
-                    "payload": {"to": "bob", "resume": {"wait_id": "direct", "chain_key": "chain",
-                                                            "origin_event_id": 1, "fulfilled_by": 7}}}
+                    "causation_id": 1, "payload": build_resume_payload(
+                        wait, fulfilled_by=7, status=wait.claim_resume_status, reason=wait.claim_reason)}
+        if alter == "causation_missing":
+            del envelope["causation_id"]
         if alter == "no_producer":
             del envelope["producer_id"]
         elif alter in ("source", "topic", "causation_id"):
@@ -2235,3 +2237,31 @@ def test_reconcile_direct_resume_receipt(tmp_path, status, alter, outbox_tables)
             store._conn.executescript("CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT, envelope_digest TEXT, envelope_json TEXT); CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);")
         task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"inbox_path": str(inbox_path)})
         assert waits.load("direct").status == ("fulfilled" if alter in (None, "no_producer") else "pending")
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore is disabled')
+def test_restore_checks_staged_horizon_before_swap(tmp_path, monkeypatch):
+    from agentbus import task_backup
+
+    inbox_path = tmp_path / 'inbox.db'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        events = store.db_path
+        with TaskInbox(inbox_path, workspace=tmp_path):
+            pass
+        snapshot = backup_paired_databases(events, inbox_path, tmp_path / 'backup')
+    task_backup._advance_prune_horizon(events, inbox_path, 3, 4)
+    before = [path.read_bytes() for path in (events, inbox_path)]
+    validate = task_backup._validate_prune_horizon
+    checks = []
+
+    def check(events_path, inbox_file, snapshot_path, **kwargs):
+        checks.append(bool(kwargs.get('staged')))
+        if kwargs.get('staged'):
+            validate(events_path, inbox_file, snapshot_path, **kwargs)
+
+    monkeypatch.setattr(task_backup, '_validate_prune_horizon', check)
+    with pytest.raises(ValueError, match='predates task prune horizon'):
+        task_backup.restore_paired_databases(tmp_path, inbox_path, snapshot, actor='op', reason='test')
+    assert checks == [False, True]
+    assert [path.read_bytes() for path in (events, inbox_path)] == before
+    assert task_backup.recover_interrupted_restore(tmp_path, inbox_path)

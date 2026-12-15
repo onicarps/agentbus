@@ -53,12 +53,12 @@ def _prune_horizon(path: Path, *, immutable: bool = False) -> tuple[int, int, in
         return rows[0]
 
 
-def _validate_prune_horizon(events: Path, inbox: Path, snapshot: Path) -> None:
+def _validate_prune_horizon(events: Path, inbox: Path, snapshot: Path, *, staged: tuple[Path, Path] | None = None) -> None:
     """Reject a snapshot behind either live database's pruning watermark."""
     live = [_prune_horizon(events, immutable=True), _prune_horizon(inbox, immutable=True)]
     required = tuple(max(value[i] for value in live) for i in range(3))
-    for name in ("events.db.bak", "inbox.db.bak"):
-        actual = _prune_horizon(snapshot / name, immutable=True)
+    for path in staged or (snapshot / "events.db.bak", snapshot / "inbox.db.bak"):
+        actual = _prune_horizon(path, immutable=True)
         if any(actual[i] < required[i] for i in range(3)):
             raise ValueError("snapshot predates task prune horizon")
 
@@ -1362,10 +1362,16 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
                                 causation = int(current.chain_key)
                             except (TypeError, ValueError):
                                 causation = current.origin_event_id
+                            from agentbus.runner.wait_store import build_resume_payload
+
                             direct = (not source and envelope.get("source") == "resume"
                                       and envelope.get("topic") == "okf/handoff"
                                       and receipt[1] == (current.runner_id or current.producer_id)
-                                      and ("causation_id" not in envelope or envelope["causation_id"] == causation))
+                                      and envelope.get("causation_id") == causation
+                                      and current.fulfilled_by is not None
+                                      and payload == build_resume_payload(
+                                          current, fulfilled_by=current.fulfilled_by,
+                                          status=current.claim_resume_status, reason=current.claim_reason))
                             queued = ((direct or (bool(source) and envelope.get("producer_id") == "agentbus"))
                                       and payload.get("to") == current.producer_id
                                       and resume.get("wait_id") == current.wait_id and resume.get("chain_key") == current.chain_key
@@ -1546,6 +1552,7 @@ def restore_paired_databases(
             _copy_restore_file(snapshot / (name + ".bak"), target)
             if _digest(target) != manifest["checksums"][name]:
                 raise ValueError("snapshot changed during restore")
+        _validate_prune_horizon(events, inbox, snapshot, staged=staged)
         _preserve_live_event_state(events, staged[0])
         _preserve_live_inbox_sequence(
             inbox, staged[1], actor=actor, reason=reason,

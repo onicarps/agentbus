@@ -219,6 +219,7 @@ class TaskInbox(_TaskInspection):
         # and explicit close and collection share the same one-shot owner.
         self._resource_finalizer = weakref.finalize(self, self._resources.close)
         self._initial_horizon = None
+        fd_exclusive = None
         if self.workspace is not None:
             from agentbus.restore_lock import (
                 _is_lock_contention, acquire_exclusive_restore_lock,
@@ -258,11 +259,11 @@ class TaskInbox(_TaskInspection):
                             # SourceLifetime writers also hold this restore lock;
                             # keep exclusive ownership through the immutable read.
                             self._initial_horizon = _prune_horizon(events, immutable=True)
-                        downgrade_exclusive_restore_lock(fd)
                 except BaseException:
                     if fd is not None:
                         release_restore_lock(fd)
                     raise
+            fd_exclusive = fd
             self._restore_lock_fd = fd if fd is not None else acquire_startup_restore_lock(self.workspace, resolved_path)
             self._resources.callback(release_restore_lock, self._restore_lock_fd)
         try:
@@ -301,6 +302,8 @@ class TaskInbox(_TaskInspection):
                             raise TimeoutError("inbox initialization lock deadline exceeded") from None
                         time.sleep(0.02)
                 self._initialize(path)
+                if fd_exclusive is not None:
+                    downgrade_exclusive_restore_lock(fd_exclusive)
             finally:
                 os.close(fd)
         except BaseException:

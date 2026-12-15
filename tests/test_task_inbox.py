@@ -1854,3 +1854,30 @@ def test_legacy_wait_disposition_and_capacity(tmp_path, monkeypatch, case):
         else:
             assert inbox.task_details(task)['status'] == 'READY'
             assert inbox.enqueue(2, 'codex', {}, max_depth=1) is None
+
+
+def test_fresh_inbox_initializes_before_restore_lock_downgrade(tmp_path, monkeypatch):
+    from agentbus import restore_lock
+    from agentbus.source_connection import SourceLifetime
+    from agentbus.store import EventStore
+
+    with EventStore(tmp_path, auto_prune=False):
+        pass
+    original = TaskInbox._initialize
+    initialized = []
+    downgrade = restore_lock.downgrade_exclusive_restore_lock
+
+    def initialize(self, path):
+        with pytest.raises(restore_lock.DatabaseLockedError):
+            SourceLifetime(tmp_path)
+        original(self, path)
+        initialized.append(True)
+
+    def observe(fd):
+        assert initialized
+        downgrade(fd)
+
+    monkeypatch.setattr(TaskInbox, '_initialize', initialize)
+    monkeypatch.setattr(restore_lock, 'downgrade_exclusive_restore_lock', observe)
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path):
+        assert initialized

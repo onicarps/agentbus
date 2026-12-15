@@ -3061,7 +3061,9 @@ def test_resume_inbox_rejects_symlink_loop(tmp_path):
     from types import SimpleNamespace
     from agentbus.task_outbox import _resume_wait_inbox
 
-    (tmp_path / 'loop').symlink_to('loop')
+    from test_runner_task_inbox import _symlink_or_skip
+
+    _symlink_or_skip(tmp_path / 'loop', 'loop', target_is_directory=True)
     wait = SimpleNamespace(intake_hint={'mode': 'task_inbox', 'inbox_path': 'loop/inbox.db'})
     with pytest.raises(ValueError, match='invalid resume inbox'):
         _resume_wait_inbox(wait, tmp_path)

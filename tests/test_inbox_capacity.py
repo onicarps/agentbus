@@ -116,9 +116,13 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
                 "SELECT * FROM task_audit WHERE audit_id=?", (before_row[0],)
             ).fetchone()
             assert after_row is not None and tuple(after_row) == before_row
-        assert inbox._conn.execute("UPDATE task_audit SET actor='changed' WHERE operation='control'").rowcount == 1
-        assert inbox._conn.execute("UPDATE task_audit SET detail_json='{}' WHERE operation='control'").rowcount == 1
-        assert inbox._conn.execute("DELETE FROM task_audit WHERE operation='control'").rowcount == 1
+        audit_id = inbox._conn.execute("SELECT audit_id FROM task_audit WHERE operation='control'").fetchone()[0]
+        assert inbox._conn.execute("UPDATE task_audit SET operation='control_changed' WHERE audit_id=?", (audit_id,)).rowcount == 1
+        assert inbox._conn.execute("SELECT operation FROM task_audit WHERE audit_id=?", (audit_id,)).fetchone()[0] == "control_changed"
+        assert inbox._conn.execute("UPDATE task_audit SET actor='changed' WHERE operation='control_changed'").rowcount == 1
+        assert inbox._conn.execute("UPDATE task_audit SET detail_json='{}' WHERE operation='control_changed'").rowcount == 1
+        assert inbox._conn.execute("DELETE FROM task_audit WHERE audit_id=?", (audit_id,)).rowcount == 1
+        assert inbox._conn.execute("SELECT 1 FROM task_audit WHERE audit_id=?", (audit_id,)).fetchone() is None
         assert inbox.enqueue(3, "codex", {}, max_depth=2) is None
         assert inbox.complete(claim)
         assert inbox.enqueue(3, "codex", {}, max_depth=2) is not None
