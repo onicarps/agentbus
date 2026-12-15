@@ -1684,8 +1684,9 @@ class EventStore:
         # advertise a drainable next page at the barrier; retry on the next poll.
         visibility_barrier = None
         for index, row in enumerate(rows):
-            if row["sla_expired"] and row["event_id"] in visible_ids and (row["event_id"] not in deferred or
-                    (_inbox_eligible is not None and _inbox_eligible(row["event_id"]))):
+            if row["sla_expired"] and row["event_id"] in visible_ids and (
+                    (_inbox_eligible(row["event_id"]) if _inbox_eligible is not None
+                     else row["event_id"] not in deferred)):
                 visibility_barrier = row["event_id"]
                 rows = rows[:index]
                 has_more = False

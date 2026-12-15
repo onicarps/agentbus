@@ -104,6 +104,7 @@ class BrokerTransport:
         }
         budget = min(self.timeout_seconds * 0.25, 1.0)
         deadline = time.monotonic() + budget
+        response_deadline = time.monotonic() + self.timeout_seconds
         retry = False
         retry_error = "broker_busy"
         while True:
@@ -124,8 +125,9 @@ class BrokerTransport:
                             remaining_timeout()
                             return conn.recv(size)
 
+                    if operation == "task_renew":
+                        remaining_timeout()
                     conn.connect(os.fspath(self.socket_path))
-                    response_deadline = time.monotonic() + self.timeout_seconds
                     if operation == "task_renew":
                         remaining_timeout()
                     send_frame(conn, request)

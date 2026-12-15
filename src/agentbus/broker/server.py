@@ -139,7 +139,8 @@ class BrokerApplication:
                     self._require_fields(body, set(), set())
                 from agentbus.runner.wait_tick import tick_waits
 
-                return tick_waits(self.workspace, self.store, producer_id=producer)
+                return tick_waits(self.workspace, self.store, producer_id=producer,
+                                  _inbox_eligible=self._inbox_sla_eligible if self.inbox is not None else None)
             return self._handle_locked(peer, operation, body)
 
     def _handle_locked(self, peer: PeerCredentials, operation: str, body: dict) -> Any:
@@ -468,7 +469,6 @@ class _BrokerHandler(socketserver.BaseRequestHandler):
         request_id = "unknown"
         operation = ""
         result = None
-        store_slot = False
         try:
             self.request.settimeout(self.server.read_timeout_seconds)
             peer = peer_credentials(self.request)
@@ -481,8 +481,10 @@ class _BrokerHandler(socketserver.BaseRequestHandler):
                     raise BrokerProtocolError("broker_store_busy")
                 if not self.server._store_slots.acquire(blocking=False):
                     raise BrokerProtocolError("broker_store_busy")
-                store_slot = True
-                result = self.server.application.handle(peer, operation, body)
+                try:
+                    result = self.server.application.handle(peer, operation, body)
+                finally:
+                    self.server._store_slots.release()
             response = {
                 "protocol_version": PROTOCOL_VERSION,
                 "request_id": request_id,
@@ -517,9 +519,6 @@ class _BrokerHandler(socketserver.BaseRequestHandler):
                     self.server.application.retract_undelivered_grant(Claim(**result["claim"]))
                 except Exception:
                     logging.getLogger(__name__).exception("failed to retract undelivered task claim")
-        finally:
-            if store_slot:
-                self.server._store_slots.release()
 
 
 class BrokerServer(socketserver.ThreadingUnixStreamServer):

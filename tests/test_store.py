@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -23,7 +24,14 @@ def process_timeout(test):
         if os.environ.get("AGENTBUS_LOCK_TEST_CHILD") == test.__name__:
             return test(*args, **kwargs)
         env = os.environ.copy()
-        env.pop("PYTEST_ADDOPTS", None)
+        opts = iter(shlex.split(env.pop("PYTEST_ADDOPTS", "")))
+        policy = []
+        for opt in opts:
+            if opt in ("-W", "--pythonwarnings", "-o", "--override-ini"):
+                policy.extend((opt, next(opts)))
+            elif opt.startswith(("-W", "--pythonwarnings=", "--override-ini=")):
+                policy.append(opt)
+        env["PYTEST_ADDOPTS"] = shlex.join(policy)
         env["AGENTBUS_LOCK_TEST_CHILD"] = test.__name__
         try:
             with tempfile.TemporaryDirectory() as td:
