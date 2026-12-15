@@ -713,7 +713,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
         unreadable = []
         from agentbus.task_inbox import TaskInboxReader
         found_inbox = False
-        for inbox in inboxes:
+        for inbox in sorted(inboxes):
             try:
                 if not inbox.exists() and not inbox.is_symlink():
                     continue

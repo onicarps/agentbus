@@ -348,22 +348,56 @@ def test_prune_holds_source_mutex_during_precheck(store, monkeypatch):
 
 
 def test_approve_serializes_transaction_with_verified_read(store):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
     from agentbus.store import STATUS_PENDING, STATUS_PUBLISHED
 
     event, _ = store.publish(topic='example', producer_id='agy', schema_version='1.0',
                              payload={}, status=STATUS_PENDING, skip_rbac=True)
     original_counter = store._counter
     ownership = []
+    entered, release, read_attempted = threading.Event(), threading.Event(), threading.Event()
+    original_mutex = store._source_lifetime.mutex
+
+    class ObservedMutex:
+        def __enter__(self):
+            if threading.current_thread().name.startswith('verified'):
+                read_attempted.set()
+            return original_mutex.__enter__()
+
+        def __exit__(self, *args):
+            return original_mutex.__exit__(*args)
+
+        def _is_owned(self):
+            return original_mutex._is_owned()
+
+    store._source_lifetime.mutex = ObservedMutex()
 
     def counter(*args):
         ownership.append(store._source_lifetime.mutex._is_owned())
+        entered.set()
+        assert release.wait(3)
         return original_counter(*args)
 
     store._counter = counter
-    store.approve_event(event.event_id, reviewer_id='human')
+    try:
+        with ThreadPoolExecutor(max_workers=1) as approvals, ThreadPoolExecutor(max_workers=1, thread_name_prefix='verified') as reads:
+            approval = approvals.submit(store.approve_event, event.event_id, reviewer_id='human')
+            try:
+                assert entered.wait(2)
+                verified = reads.submit(store.get_verified_event, event.event_id)
+                assert read_attempted.wait(2)
+                assert not verified.done()
+            finally:
+                release.set()
+            approval.result(timeout=2)
+            verified.result(timeout=2)
+    finally:
+        release.set()
+        store._source_lifetime.mutex = original_mutex
     assert ownership and all(ownership)
     assert store.get_event(event.event_id).status == STATUS_PUBLISHED
-    store.get_verified_event(event.event_id)
 
 
 def test_mark_projected_waits_for_source_transaction_mutex(store):

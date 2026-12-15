@@ -407,9 +407,7 @@ def test_unreadable_broker_does_not_hide_other_corrupt_inbox(tmp_path, monkeypat
 
     workspace = initialized_workspace(tmp_path)
     bad = workspace / '.agentbus' / 'task_inbox.db'
-    # The implementation iterates a set; pick a name whose iteration is first.
-    broker = next(candidate for i in range(1000)
-                  if next(iter({candidate := workspace / '.agentbus' / f'broker{i}.db', bad})) == candidate)
+    broker = workspace / '.agentbus' / 'broker.db'
     with TaskInbox(broker, workspace=workspace):
         pass
     bad.write_bytes(b'corrupt')

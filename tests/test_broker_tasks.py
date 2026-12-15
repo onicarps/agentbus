@@ -197,7 +197,7 @@ def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
     peer = _peer(username)
     try:
         app.inbox.enqueue(1, 'codex', {})
-        cap = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w'})
+        cap = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w', 'runner_id': 'runner-a'})
         monkeypatch.setattr(app, '_binding', lambda peer: ('agy', {}))
         extra = {'reason': 'test'} if operation == 'task_quarantine' else {}
         if operation == 'task_renew':
@@ -214,6 +214,9 @@ def test_other_principal_cannot_use_claim(tmp_path, monkeypatch, operation):
         assert app.inbox._conn.execute(
             "SELECT count(*) FROM task_audit WHERE operation='checkpoint_owner'"
         ).fetchone()[0] == audit_before
+        if operation == 'task_record_checkpoint':
+            monkeypatch.undo()
+            assert app.handle(peer, operation, {**cap, **extra}) is True
     finally:
         app.close()
 
@@ -510,9 +513,12 @@ def test_socket_response_keeps_store_slot_and_retracts_failed_claim(tmp_path, mo
     server = BrokerServer(socket_dir / 's', app, max_connections=2)
     entered, release = threading.Event(), threading.Event()
     original = socket.socket.sendall
+    responses = []
 
     def intercept(sock, data, *args):
         if b'"request_id":"held"' in data and b'"ok":' in data:
+            import json
+            responses.append(json.loads(data[4:]))
             entered.set()
             assert release.wait(3)
             raise BrokenPipeError('injected send failure')
@@ -528,6 +534,7 @@ def test_socket_response_keeps_store_slot_and_retracts_failed_claim(tmp_path, mo
             send_frame(client, {'protocol_version': PROTOCOL_VERSION, 'request_id': 'held',
                                 'operation': operation, 'body': body})
             assert entered.wait(3)
+            assert responses[0]['ok'] is True
             assert server._store_slots._value == (1 if operation == 'task_claim' else 0)
             release.set()
             assert client.recv(1) == b''
