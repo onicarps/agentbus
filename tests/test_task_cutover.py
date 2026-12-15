@@ -187,6 +187,10 @@ def test_cutover_invalid_inbox_does_not_install_capture(tmp_path):
 
 def test_cutover_retry_preserves_interrupted_watermark(tmp_path):
     import sqlite3
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, "agy", capabilities=("message",), topics=("okf/handoff",))
 
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
         store.publish(topic="test", producer_id="agy", schema_version="1.0", payload={}, skip_rbac=True)
@@ -201,7 +205,10 @@ def test_cutover_retry_preserves_interrupted_watermark(tmp_path):
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("SELECT count(*) FROM task_cutovers").fetchone()[0] == 0
     with closing(EventStore(tmp_path, auto_prune=False)) as store:
-        store.publish(topic="test", producer_id="agy", schema_version="1.0", payload={}, skip_rbac=True)
+        event, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                                 payload={"from": "agy", "to": "codex", "summary": "captured"}, skip_rbac=True)
+        assert store._conn.execute("SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=?",
+                                   (event.event_id, "codex")).fetchone()
     with closing(sqlite3.connect(path)) as db:
         db.execute("DROP TRIGGER reject_cutover")
     result = _runner().invoke(main, args)

@@ -449,13 +449,13 @@ def test_pruned_direct_resume_requires_matching_wait(tmp_path, tampered):
     assert result[0]['status'] == ('quarantined' if tampered else 'processed')
 
 
-def _symlink_or_skip(link: Path, target: str) -> None:
+def _symlink_or_skip(link: Path, target: str, *, target_is_directory: bool = False) -> None:
     import os
 
     if not hasattr(os, 'symlink'):
         pytest.skip('symlinks unavailable')
     try:
-        link.symlink_to(target)
+        link.symlink_to(target, target_is_directory=target_is_directory)
     except OSError as exc:
         if getattr(exc, 'winerror', None) in (1314,) or isinstance(exc, PermissionError):
             pytest.skip(f'symlink privilege required: {exc}')
@@ -2600,7 +2600,7 @@ def test_successor_recovers_checkpoint_before_owner_record(tmp_path, monkeypatch
 
 @pytest.mark.parametrize('outside', ['../outside', 'symlink'])
 def test_successor_rejects_checkpoint_outside_workspace(tmp_path, monkeypatch, outside):
-    setup_task(tmp_path)
+    event_id = setup_task(tmp_path)
     cfg = config(tmp_path)
     monkeypatch.setattr(TaskInbox, 'record_checkpoint_owner',
                         lambda *args, **kwargs: (_ for _ in ()).throw(SystemExit('crash')))
@@ -2608,9 +2608,16 @@ def test_successor_rejects_checkpoint_outside_workspace(tmp_path, monkeypatch, o
         run_once(tmp_path, cfg)
     [intent] = _intent_files(tmp_path)
     data = json.loads(intent.read_text())
+    checkpoint = tmp_path / cfg.runs_dir / cfg.runner_id / str(event_id) / 'turn.json'
+    outside_dir = tmp_path.parent / f'{tmp_path.name}-outside'
+    external_checkpoint = outside_dir / cfg.runner_id / str(event_id) / 'turn.json'
+    external_checkpoint.parent.mkdir(parents=True)
+    external_checkpoint.write_bytes(checkpoint.read_bytes())
     if outside == 'symlink':
-        (tmp_path / 'escape').symlink_to(tmp_path.parent, target_is_directory=True)
+        _symlink_or_skip(tmp_path / 'escape', str(outside_dir), target_is_directory=True)
         outside = 'escape'
+    else:
+        outside = f'../{outside_dir.name}'
     data['runs_dir'] = outside
     intent.write_text(json.dumps(data))
     _expire_and_requeue(tmp_path, cfg)

@@ -1321,16 +1321,27 @@ def test_legacy_scan_releases_write_lock_between_pages(tmp_path, monkeypatch):
         for event in range(1, 131):
             inbox.enqueue(event, 'codex', {'payload': {'resume': {'wait_id': 'missing'}}})
         eligible = inbox.enqueue(131, 'codex', {})
-        writes = 0
-        original = inbox._write
-        def counted(operation):
-            nonlocal writes
-            writes += 1
-            return original(operation)
-        monkeypatch.setattr(inbox, '_write', counted)
+        from agentbus.runner.wait_store import WaitStore
+
+        lookup_counts = []
+        current_count = 0
+        original_write = inbox._write
+        original_load = WaitStore.load
+        def counted_load(self, *args, **kwargs):
+            nonlocal current_count
+            current_count += 1
+            return original_load(self, *args, **kwargs)
+        def counted_write(operation):
+            nonlocal current_count
+            current_count = 0
+            result = original_write(operation)
+            lookup_counts.append(current_count)
+            return result
+        monkeypatch.setattr(WaitStore, 'load', counted_load)
+        monkeypatch.setattr(inbox, '_write', counted_write)
         claim = inbox.claim('codex', 'worker', runner_id='codex')
         assert claim.task_id == eligible
-        assert writes >= 4
+        assert [count for count in lookup_counts if count] == [64, 64, 2]
 
 
 def test_review_clock_recovery_delivered_requires_reconciliation(tmp_path):

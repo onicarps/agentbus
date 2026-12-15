@@ -2331,8 +2331,7 @@ def test_router_requeues_expired_claim(tmp_path):
         with TaskInbox(path, workspace=tmp_path) as inbox:
             claim = inbox.claim("codex", "worker", lease_ms=1, _deliver=False)
             assert claim is not None
-        import time
-        time.sleep(0.01)
+            inbox._conn.execute("UPDATE task_inbox SET lease_until_ms=0 WHERE task_id=?", (claim.task_id,))
         route_pending(store._conn, path, workspace=tmp_path, reclaim_expired=True)
         with TaskInbox(path, workspace=tmp_path) as inbox:
             assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == "READY"

@@ -236,8 +236,9 @@ def test_task_cli_inspection_and_audited_redrive(tmp_path):
     assert "private-value" not in hidden.stderr
     shown = runner.invoke(main, prefix + ["show", str(task_id), "--show-envelope"])
     assert json.loads(shown.stdout)["envelope"]["secret"] == "private-value"
-    blank = runner.invoke(main, prefix + ["unstick", str(task_id), "--reason", " ", "--actor", "op"])
+    blank = runner.invoke(main, prefix + ["unstick", str(task_id), "--reason", " ", "--actor", "op", "--reconciled-unknown-outcome"])
     assert blank.exit_code != 0
+    assert "reason" in blank.stderr.lower()
     done = runner.invoke(main, prefix + ["unstick", str(task_id), "--reason", "investigated", "--actor", "op", "--reconciled-unknown-outcome"])
     assert done.exit_code == 0, done.output
     with TaskInbox(path) as inbox:
