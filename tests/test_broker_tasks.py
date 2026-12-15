@@ -317,6 +317,7 @@ def test_claim_reserves_quarantine_frame_headroom(tmp_path, monkeypatch):
         with pytest.raises(broker_server.BrokerProtocolError, match='task_claim_frame_too_large'):
             app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w'})
         assert frames[0]['ok'] is True
+        assert len(encode_frame({**frames[0], 'request_id': '😀' * 128})) <= len(encode_frame(frames[0]))
         assert frames[1]['body']['reason'] == '\x00' * 500
         assert app.inbox.list_tasks()[0]['status'] == 'QUARANTINE'
     finally:
@@ -555,6 +556,7 @@ def test_socket_response_keeps_store_slot_and_retracts_failed_claim(tmp_path, mo
         deadline = time.monotonic() + 3
         while server._connection_slots._value < 2 and time.monotonic() < deadline:
             time.sleep(0.01)
+        assert server._connection_slots._value == 2
         assert server._store_slots._value == 1
         if operation == 'task_claim':
             row = app.inbox.task_details(task_id)
@@ -949,8 +951,28 @@ def test_renew_initial_timeout_leaves_retry_budget(tmp_path, monkeypatch):
     assert timeouts == pytest.approx([0.5, 0.48])
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_event_only_server_keeps_full_store_capacity(tmp_path):
     from types import SimpleNamespace
     app = SimpleNamespace(inbox=None)
     server = BrokerServer(tmp_path / 's', app, max_connections=3)
     assert [server._store_slots.acquire(blocking=False) for _ in range(4)] == [True, True, True, False]
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_unscoped_expiry_preserves_finished_inbox_task(tmp_path):
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    try:
+        event, _ = app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                     payload={'from': 'codex', 'to': 'codex', 'summary': 'work'},
+                                     skip_rbac=True, skip_intercept=True)
+        app.inbox.enqueue(event.event_id, 'codex', {})
+        app.inbox._conn.execute("UPDATE task_inbox SET status='DONE' WHERE event_id=?", (event.event_id,))
+        app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
+        app.store._conn.commit()
+        assert app.handle(_peer(username), 'expire_sla_breaches', {}) == []
+        assert app.store.get_event(event.event_id).status == 'PUBLISHED'
+        assert app.store._conn.execute("SELECT count(*) FROM events WHERE topic='okf/dead-letter'").fetchone()[0] == 0
+    finally:
+        app.close()

@@ -274,9 +274,20 @@ class BrokerApplication:
             event_id = body.get("inbox_event_id")
             if event_id is not None and (type(event_id) is not int or event_id <= 0):
                 raise BrokerProtocolError("invalid_broker_operation_fields")
-            if event_id is None:
-                return self.store.expire_sla_breaches(_defer_notice_errors=defer)
             with self._sla_completion_lock:
+                if event_id is None:
+                    def eligible(candidate):
+                        with self._lock:
+                            rows = self.inbox._conn.execute(
+                                "SELECT status FROM task_inbox WHERE event_id=?", (candidate,),
+                            ).fetchall()
+                            return not rows or all(row[0] == "CLAIMED" for row in rows)
+
+                    if self.inbox is None:
+                        return self.store.expire_sla_breaches(_defer_notice_errors=defer)
+                    return self.store.expire_sla_breaches(
+                        _defer_notice_errors=defer, _inbox_eligible=eligible,
+                    )
                 with self._lock:
                     if self._closed:
                         raise BrokerProtocolError("broker_shutdown")
@@ -361,25 +372,25 @@ class BrokerApplication:
             try:
                 encode_frame({
                     "protocol_version": PROTOCOL_VERSION,
-                    "request_id": "x" * 128,
+                    "request_id": "\x00" * 128,
                     "ok": True,
                     "result": payload,
                 })
                 encode_frame({
                     "protocol_version": PROTOCOL_VERSION,
-                    "request_id": "x" * 128,
+                    "request_id": "\x00" * 128,
                     "operation": "task_quarantine",
                     "body": {**payload, "reason": "\x00" * 500, "unknown_outcome": True},
                 })
                 encode_frame({
                     "protocol_version": PROTOCOL_VERSION,
-                    "request_id": "x" * 128,
+                    "request_id": "\x00" * 128,
                     "operation": "task_defer_retry",
                     "body": {**payload, "checkpoint_runner_id": "\x00" * 500},
                 })
                 encode_frame({
                     "protocol_version": PROTOCOL_VERSION,
-                    "request_id": "x" * 128,
+                    "request_id": "\x00" * 128,
                     "operation": "task_record_checkpoint",
                     "body": {**payload, "checkpoint_runner_id": "\x00" * 500},
                 })

@@ -453,10 +453,18 @@ def test_close_waits_for_active_handle_and_rejects_later_requests(tmp_path, monk
     from concurrent.futures import ThreadPoolExecutor
 
     workspace, _, username = _workspace(tmp_path)
-    app = BrokerApplication(workspace)
+    app = BrokerApplication(workspace, inbox_path=workspace / ".agentbus" / "tasks.db")
     entered, release, close_attempted = threading.Event(), threading.Event(), threading.Event()
     app._store_lock = _ContentionLock(app._store_lock, close_attempted)
     cleaned = threading.Event()
+    inbox_cleaned = threading.Event()
+    original_inbox_close = app.inbox.close
+
+    def close_inbox():
+        inbox_cleaned.set()
+        original_inbox_close()
+
+    monkeypatch.setattr(app.inbox, "close", close_inbox)
     original_close = app.store.close
 
     def close_store():
@@ -483,11 +491,13 @@ def test_close_waits_for_active_handle_and_rejects_later_requests(tmp_path, monk
             assert close_attempted.wait(5)
             assert not closing.done()
             assert not cleaned.is_set()
+            assert not inbox_cleaned.is_set()
         finally:
             release.set()
         assert active.result(timeout=5) == 7
         closing.result(timeout=5)
         assert cleaned.is_set()
+        assert inbox_cleaned.is_set()
     with pytest.raises(BrokerProtocolError, match="broker_shutdown"):
         app.handle(peer, "latest_event_id", {})
 
@@ -507,6 +517,14 @@ def test_tick_publication_does_not_block_renew_and_close_waits(tmp_path, monkeyp
     entered, release, close_attempted = threading.Event(), threading.Event(), threading.Event()
     app._store_lock = _ContentionLock(app._store_lock, close_attempted)
     cleaned = threading.Event()
+    inbox_cleaned = threading.Event()
+    original_inbox_close = app.inbox.close
+
+    def close_inbox():
+        inbox_cleaned.set()
+        original_inbox_close()
+
+    monkeypatch.setattr(app.inbox, "close", close_inbox)
     original_close = app.store.close
 
     def close_store():
@@ -541,11 +559,13 @@ def test_tick_publication_does_not_block_renew_and_close_waits(tmp_path, monkeyp
             assert close_attempted.wait(5)
             assert not closing.done()
             assert not cleaned.is_set()
+            assert not inbox_cleaned.is_set()
         finally:
             release.set()
         tick.result(timeout=5)
         closing.result(timeout=5)
         assert cleaned.is_set()
+        assert inbox_cleaned.is_set()
     with pytest.raises(BrokerProtocolError, match='broker_shutdown'):
         app.handle(peer, 'tick_waits', {})
 

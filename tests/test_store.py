@@ -674,3 +674,52 @@ def test_verify_chain_serializes_shared_connection(store, monkeypatch):
             release.set()
         chain.result(timeout=3)
         reader.result(timeout=3)
+
+
+@process_timeout
+def test_expiry_retry_waits_for_verified_event_transaction(store, monkeypatch):
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    event, _ = store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                             payload={'from': 'codex', 'to': 'agy', 'summary': 'work'}, skip_rbac=True)
+    store._conn.execute('CREATE TABLE IF NOT EXISTS hitl_expiry_notices '
+                        '(event_id INTEGER PRIMARY KEY, schema_version TEXT NOT NULL, payload TEXT NOT NULL)')
+    store._conn.execute('INSERT INTO hitl_expiry_notices VALUES (?, ?, ?)', (event.event_id, '1.0', json.dumps({})))
+    store._conn.commit()
+    entered, release, attempted = threading.Event(), threading.Event(), threading.Event()
+    original_verify = store._verify_loaded_event
+    mutex = store._source_lifetime.mutex
+
+    class ObservedMutex:
+        def __enter__(self):
+            if threading.current_thread().name.startswith('retry'):
+                attempted.set()
+            return mutex.__enter__()
+
+        def __exit__(self, *args):
+            return mutex.__exit__(*args)
+
+    def verify(loaded):
+        entered.set()
+        assert release.wait(5)
+        assert store._conn.in_transaction
+        return original_verify(loaded)
+
+    monkeypatch.setattr(store._source_lifetime, 'mutex', ObservedMutex())
+    monkeypatch.setattr(store, '_verify_loaded_event', verify)
+    monkeypatch.setattr(store, 'publish', lambda **kwargs: (SimpleNamespace(event_id=event.event_id), True))
+    with ThreadPoolExecutor(max_workers=1) as reads, ThreadPoolExecutor(max_workers=1, thread_name_prefix='retry') as retries:
+        read = reads.submit(store.get_verified_event, event.event_id)
+        try:
+            assert entered.wait(5)
+            retry = retries.submit(store._retry_expiry_notices)
+            assert attempted.wait(5)
+            assert not retry.done()
+        finally:
+            release.set()
+        assert read.result(timeout=5)[0].event_id == event.event_id
+        retry.result(timeout=5)
+    assert store._conn.execute('SELECT count(*) FROM hitl_expiry_notices').fetchone()[0] == 1

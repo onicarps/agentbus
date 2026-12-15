@@ -866,6 +866,10 @@ class EventStore:
 
     def _retry_expiry_notices(self) -> None:
         """Retry a bounded durable backlog through normal identity validation."""
+        with self._source_lifetime.mutex:
+            self._retry_expiry_notices_locked()
+
+    def _retry_expiry_notices_locked(self) -> None:
         if not self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hitl_expiry_notices'"
         ).fetchone():
@@ -968,7 +972,8 @@ class EventStore:
                     self._conn.rollback()
                 raise
 
-    def expire_sla_breaches(self, *, _defer_notice_errors: bool = False, inbox_event_id: int | None = None) -> list[int]:
+    def expire_sla_breaches(self, *, _defer_notice_errors: bool = False, inbox_event_id: int | None = None,
+                            _inbox_eligible: Callable[[int], bool] | None = None) -> list[int]:
         """Mark SLA-expired events TIMEOUT_FAILED and publish okf/dead-letter escalations."""
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         query = """SELECT * FROM events
@@ -981,6 +986,8 @@ class EventStore:
         rows = self._conn.execute(query + " ORDER BY event_id ASC", params).fetchall()
         timed_out: list[int] = []
         for row in rows:
+            if _inbox_eligible is not None and not _inbox_eligible(row["event_id"]):
+                continue
             events = self._authoritative_events_from_rows(
                 [row], enforce_replay_window=row["event_id"] != inbox_event_id
             )
