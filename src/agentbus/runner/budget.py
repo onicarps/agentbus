@@ -81,7 +81,9 @@ class ChainBudget:
                 if not line:
                     break
                 if not line.endswith(b"\n"):
-                    fd, _name = tempfile.mkstemp(prefix=self._wal_path.name + ".damaged-", dir=self._wal_path.parent)
+                    max_prefix = 255 - len(".damaged-") - 8
+                    prefix = self._wal_path.name.encode("utf-8")[:max_prefix].decode("utf-8", errors="ignore")
+                    fd, _name = tempfile.mkstemp(prefix=f"{prefix}.damaged-", dir=self._wal_path.parent)
                     with os.fdopen(fd, "wb") as damaged:
                         damaged.write(line)
                         damaged.flush()

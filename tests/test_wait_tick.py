@@ -117,6 +117,20 @@ def test_tick_skips_wait_with_non_string_status(tmp_path):
     assert json.loads(path.read_text())['status'] == []
 
 
+@pytest.mark.parametrize('field', ['resume_published', 'intake_delivered'])
+def test_load_strict_rejects_non_bool_progress_flags(tmp_path, field):
+    import json
+    waits = WaitStore(tmp_path)
+    waits.create(runner_id='r', producer_id='r', chain_key='c', origin_event_id=1,
+                 predicate=WaitPredicate(), wait_id='w')
+    path = waits.path_for('w')
+    data = json.loads(path.read_text())
+    data[field] = 'false'
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match=field):
+        waits._load_strict('w')
+
+
 def test_tick_threads_high_water_mark_to_fulfillment(tmp_path, monkeypatch):
     waits = WaitStore(tmp_path)
     waits.create(runner_id='r', producer_id='r', chain_key='c', origin_event_id=0,

@@ -624,15 +624,22 @@ def test_legacy_candidate_transient_sqlite_error_continues_batch(tmp_path, monke
     run_once(tmp_path, cfg)
     assert processed == [2, 1]
 
-@pytest.mark.parametrize('runner_id,valid', [('a' * 224, True), ('a' * 225, False), ('é' * 112, True), ('é' * 112 + 'a', False)])
+@pytest.mark.parametrize('runner_id,valid', [('a' * 208, True), ('a' * 224, True), ('a' * 225, False), ('é' * 112, True), ('é' * 112 + 'a', False)])
 def test_runner_id_state_filename_limit(tmp_path, runner_id, valid):
     from agentbus.runner.config import runner_state_path
     path = _write_runner_yaml(tmp_path / 'runner.yaml', runner_id=runner_id)
     if valid:
         assert load_runner_config(path).runner_id == runner_id
         from agentbus.runner.budget import ChainBudget
-        ChainBudget(runner_state_path(tmp_path, runner_id), 10)
+        state = runner_state_path(tmp_path, runner_id)
+        budget = ChainBudget(state, 10)
+        budget.record('a', event_id=1)
         run_once(tmp_path, load_runner_config(path))
+        wal = state.with_name(state.name + '.events.jsonl')
+        wal.write_text('{"seq":', encoding='utf-8')
+        ChainBudget(state, 10, strict=True)
+        assert wal.read_bytes() == b''
+        assert len(list(state.parent.glob('*.damaged-*'))) == 1
     else:
         with pytest.raises(ValueError, match='255'):
             load_runner_config(path)
@@ -647,7 +654,7 @@ def test_direct_intake_uses_lease_derived_renewal(tmp_path):
     assert direct.renew_interval_ms == loaded.intake.renew_interval_ms == 30
 
 
-@pytest.mark.parametrize("runner_id,valid", [("CON", False), ("nul.txt", False), ("COM¹", False), ("LPT².log", False), ("équipe", True)])
+@pytest.mark.parametrize("runner_id,valid", [("CON", False), ("nul.txt", False), ("COM¹", False), ("LPT².log", False), ("worker.", False), ("worker.v2", True), ("équipe", True)])
 def test_runner_device_names(tmp_path, runner_id, valid):
     from agentbus.runner.artifacts import runner_artifact_dir
     from agentbus.runner.config import validate_runner_id

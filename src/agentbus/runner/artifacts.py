@@ -21,6 +21,15 @@ def is_reserved_runner_id(runner_id: str) -> bool:
     return bool(re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", stem))
 
 
+def is_valid_runner_id(runner_id: str) -> bool:
+    return (
+        isinstance(runner_id, str)
+        and bool(_SAFE_RUNNER_ID.fullmatch(runner_id))
+        and not runner_id.endswith(".")
+        and not is_reserved_runner_id(runner_id)
+    )
+
+
 def runner_artifact_dir(
     workspace: Path,
     options: Mapping[str, Any],
@@ -34,7 +43,7 @@ def runner_artifact_dir(
     adapter-specific fallback.  The runner loop always injects ``_runner_id``.
     """
     runner_id = str(options.get("_runner_id") or fallback_runner_id).strip()
-    if not _SAFE_RUNNER_ID.fullmatch(runner_id) or is_reserved_runner_id(runner_id):
+    if not is_valid_runner_id(runner_id):
         raise ValueError("runner artifact namespace must be a simple runner_id")
 
     runs_dir = Path(str(options.get("runs_dir") or ".agentbus/runs"))

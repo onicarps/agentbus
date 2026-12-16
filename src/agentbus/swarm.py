@@ -419,6 +419,13 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
     return actual[1 : len(expected)] == expected[1:] if prefix else actual[1:] == expected[1:]
 
 
+_SUPERVISOR_PREFIXES = frozenset({
+    "tini", "tini-static", "dumb-init", "catatonit", "docker-init",
+    "setsid", "nohup", "nice", "ionice", "timeout", "stdbuf",
+    "taskset", "chpst", "setpriv", "su-exec", "gosu",
+})
+
+
 def _service_match_score(
     env: dict[str, str], actual: list[str], spec: ServiceSpec
 ) -> int:
@@ -431,11 +438,14 @@ def _service_match_score(
     # Process supervisors can retain their own prefix before the configured argv.
     if "--" in actual and _command_matches(actual[actual.index("--") + 1:], expected):
         return 90
+    leader = ntpath.basename(actual[0]).lower() if actual else ""
+    if leader.endswith(".exe"):
+        leader = leader[:-4]
+    if leader in _SUPERVISOR_PREFIXES and expected and len(actual) > len(expected):
+        if any(_command_matches(actual[index:], expected) for index in range(1, len(actual) - len(expected) + 1)):
+            return 90
     # A kernel shebang inserts its interpreter before the configured script.
-    interpreter = ntpath.basename(actual[0]).lower() if actual else ""
-    if interpreter.endswith(".exe"):
-        interpreter = interpreter[:-4]
-    if expected and re.fullmatch(r"(?:sh|bash|dash|zsh|ksh|python(?:[0-9.]+)?)", interpreter) and any(
+    if expected and re.fullmatch(r"(?:sh|bash|dash|zsh|ksh|python(?:[0-9.]+)?)", leader) and any(
         len(actual) > index and ntpath.basename(actual[index]) == ntpath.basename(expected[0])
         and actual[index + 1:] == expected[1:] for index in (1, 2)
     ):

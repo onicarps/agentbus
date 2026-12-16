@@ -593,3 +593,5 @@ def test_discovery_supervisor_prefix(tmp_path, monkeypatch):
     monkeypatch.setattr(swarm, "_proc_environment", lambda candidate: {"AGENTBUS_WORKSPACE": str(tmp_path.resolve())} if candidate == pid else {})
     monkeypatch.setattr(swarm, "_proc_command", lambda candidate: ["tini", "--", "/venv/bin/agentbus", "run", "--config", "old.yaml"])
     assert swarm.discover_processes(tmp_path, config)["runner"]["pid"] == pid
+    monkeypatch.setattr(swarm, "_proc_command", lambda candidate: ["tini", "-g", "/venv/bin/agentbus", "run", "--config", "old.yaml"])
+    assert swarm.discover_processes(tmp_path, config)["runner"]["pid"] == pid

@@ -487,14 +487,48 @@ def test_cutover_preserves_prior_route_evidence(tmp_path, dry_run):
     assert first.exit_code == 0, first.output
     import sqlite3
     inbox = tmp_path / '.agentbus' / 'task_inbox.db'
+    events_db = tmp_path / '.agentbus' / 'events.db'
     with sqlite3.connect(inbox) as db:
         original = db.execute("SELECT * FROM task_cutovers WHERE recipient='codex'").fetchall()
+    with sqlite3.connect(events_db) as src:
+        orig_routes = src.execute("SELECT recipient, sender FROM inbox_capture_routes ORDER BY recipient, sender").fetchall()
+        orig_pending = src.execute("SELECT * FROM inbox_cutover_pending ORDER BY 1, 2").fetchall()
     second = _runner().invoke(main, [*base, '--recipient', 'factory'] + (['--dry-run'] if dry_run else []))
     assert second.exit_code == 0, second.output
     with sqlite3.connect(inbox) as db:
         assert db.execute("SELECT * FROM task_cutovers WHERE recipient='codex'").fetchall() == original
         if dry_run:
             assert not db.execute("SELECT * FROM task_cutovers WHERE recipient='factory'").fetchall()
+    with sqlite3.connect(events_db) as src:
+        routes_after = src.execute("SELECT recipient, sender FROM inbox_capture_routes ORDER BY recipient, sender").fetchall()
+        pending_after = src.execute("SELECT * FROM inbox_cutover_pending ORDER BY 1, 2").fetchall()
+        if dry_run:
+            assert routes_after == orig_routes
+            assert pending_after == orig_pending
+        else:
+            assert ('factory', 'agy') in routes_after
+
+
+@pytest.mark.parametrize('target', ['state', 'done', 'queue'])
+def test_cutover_rejects_special_evidence_files(tmp_path, target):
+    if os.name == 'nt':
+        pytest.skip('POSIX FIFO test')
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    ab = tmp_path / '.agentbus'
+    ab.mkdir(exist_ok=True)
+    queue_file = ab / 'queue.jsonl'
+    (ab / 'runner.q.yaml').write_text(
+        f'runner_id: q\nproducer_id: codex\naccept_to: [codex]\n'
+        f'intake:\n  mode: webhook_queue\n  queue_path: {queue_file}\n'
+    )
+    special = {'state': ab / 'swarm.state.json', 'done': ab / 'runner.codex.done.ids', 'queue': queue_file}[target]
+    os.mkfifo(special)
+    result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
+    assert result.exit_code != 0
 
 
 @pytest.mark.parametrize('dry_run', [True, False])
