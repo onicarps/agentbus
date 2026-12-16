@@ -466,12 +466,12 @@ def test_inbox_readiness_handles_denied_stat(tmp_path, monkeypatch):
         'runner_id: r\nproducer_id: codex\naccept_to: [codex]\n'
         'intake:\n  mode: task_inbox\n  broker_socket: .agentbus/broker.sock\n'
     )
-    original = Path.exists
-    def exists(path):
+    original = Path.lstat
+    def denied_lstat(path):
         if path == inbox:
             raise PermissionError('denied')
         return original(path)
-    monkeypatch.setattr(Path, 'exists', exists)
+    monkeypatch.setattr(Path, 'lstat', denied_lstat)
     monkeypatch.setattr('agentbus.doctor.os.access', lambda path, mode: False)
     assert check_task_inbox(workspace).status == 'WARN'
     (workspace / '.agentbus' / 'runner.direct.yaml').write_text(
@@ -541,6 +541,24 @@ def test_task_inbox_unreadable_source(tmp_path, monkeypatch, broker, readable, e
     assert result.status == expected
     if expected == "WARN":
         assert "health was not verified" in result.message
+
+
+@pytest.mark.parametrize('broker,wal,expected', [(True, True, 'WARN'), (True, False, 'FAIL'), (False, True, 'FAIL')])
+def test_task_inbox_source_missing_wal_sidecars_without_directory_access(tmp_path, monkeypatch, broker, wal, expected):
+    import sqlite3
+    import agentbus.doctor as doctor
+
+    workspace = initialized_workspace(tmp_path)
+    if broker:
+        (workspace / '.agentbus' / 'runner.broker.yaml').write_text(
+            'runner_id: r\nproducer_id: codex\naccept_to: [codex]\n'
+            'intake:\n  mode: task_inbox\n  broker_socket: .agentbus/broker.sock\n'
+        )
+    source = workspace / '.agentbus' / 'events.db'
+    monkeypatch.setattr(doctor.sqlite3, 'connect', lambda *a, **kw: (_ for _ in ()).throw(sqlite3.OperationalError('cannot open database')))
+    monkeypatch.setattr(doctor.os, 'access', lambda path, mode: Path(path) != source.parent)
+    monkeypatch.setattr(doctor, '_read_database_header', lambda path: (True, b'\x00' * 18 + (b'\x02\x02' if wal else b'\x01\x01')))
+    assert doctor.check_task_inbox(workspace).status == expected
 
 
 @pytest.mark.parametrize("broker,readable,expected", [(True, False, "WARN"), (True, True, "FAIL"), (False, False, "FAIL")])

@@ -1897,6 +1897,8 @@ def test_fresh_inbox_initializes_before_restore_lock_downgrade(tmp_path, monkeyp
     monkeypatch.setattr(restore_lock, 'downgrade_exclusive_restore_lock', observe)
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path):
         assert initialized
+        source = SourceLifetime(tmp_path)
+        source.close()
 
 
 @pytest.mark.parametrize("envelope", [

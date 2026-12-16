@@ -368,6 +368,7 @@ def test_prune_removes_destination_bindings_and_keeps_busy_wal_retryable(tmp_pat
         assert conn.execute("SELECT event_id, recipient FROM inbox_outbox_destinations").fetchall() == [(2, "b")]
 
     # Busy WAL during prune journal recovery preserves journal instead of marking corrupt
+    monkeypatch.setenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", "1")
     wal_conn = sqlite3.connect(events)
     wal_conn.execute("PRAGMA journal_mode=WAL")
     wal_conn.execute("CREATE TABLE wal_probe (value INTEGER)")

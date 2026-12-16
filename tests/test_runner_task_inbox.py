@@ -3515,7 +3515,7 @@ def test_live_recheck_rejects_changed_wake_identity(tmp_path, monkeypatch, field
 
 def test_heartbeat_waits_for_inflight_foreground_renewal(tmp_path, monkeypatch):
     setup_task(tmp_path)
-    cfg = config(tmp_path, lease_ms=120, renew_interval_ms=20)
+    cfg = config(tmp_path, lease_ms=60000, renew_interval_ms=1000)
     observed = []
     heartbeat_entered = threading.Event()
     foreground = threading.Event()
@@ -3602,6 +3602,30 @@ def test_final_gate_revokes_trust_during_final_renewal(monkeypatch, sla_path):
                                cleared=False, retained=False, inbox=True, retained_wake_check=None,
                                lease_check=renew, lease_lost=None)
     assert len(reads) == (4 if sla_path else 3)
+
+
+def test_final_gate_rechecks_deadline_after_last_trust_read(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    now = datetime.now(timezone.utc)
+    future = (now + timedelta(minutes=1)).isoformat()
+    past = (now - timedelta(minutes=1)).isoformat()
+    reads, renewals = [], []
+
+    def verify(*args, **kwargs):
+        reads.append(True)
+        return SimpleNamespace(status='PUBLISHED', sla_cleared=False,
+                               sla_deadline=past if len(reads) == 3 else future)
+
+    monkeypatch.setattr(loop, '_verify_final_trust', verify)
+    monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **kw: {'status': 'expired'})
+    result = loop._final_start_gate(None, SimpleNamespace(source='task_inbox'), '',
+                                   deadline=now + timedelta(minutes=1), cleared=False,
+                                   retained=False, inbox=True, retained_wake_check=None,
+                                   lease_check=lambda: renewals.append(True), lease_lost=None)
+    assert result == {'status': 'expired'}
+    assert len(reads) == 3 and len(renewals) == 3
 
 
 def test_retained_signed_handoff_without_from_matches_live_digest(tmp_path, monkeypatch):

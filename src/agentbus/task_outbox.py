@@ -869,8 +869,14 @@ def _resume_wait_inbox(wait, workspace: Path) -> Path | None:
     from agentbus.restore_lock import require_inbox_workspace
 
     try:
+        # lstat reports ELOOP for an intermediate symlink loop even on Python
+        # versions whose non-strict Path.resolve() silently preserves it.
+        try:
+            info = joined.lstat()
+        except FileNotFoundError:
+            info = None
         configured = joined.parent.resolve() / joined.name
-        if (joined.is_symlink() or (joined.exists() and not joined.is_file())
+        if ((info is not None and not stat.S_ISREG(info.st_mode))
                 or not configured.is_relative_to(workspace.resolve())):
             raise ValueError("invalid resume inbox")
         require_inbox_workspace(configured, workspace)

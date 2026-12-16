@@ -2323,6 +2323,7 @@ def test_restore_checks_staged_horizon_before_swap(tmp_path, monkeypatch):
     assert task_backup.recover_interrupted_restore(tmp_path, inbox_path)
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore is disabled')
 def test_cross_workspace_restore_checks_sqlite_safety_before_retirement_query(tmp_path, monkeypatch):
     from agentbus import task_backup
 
@@ -2351,6 +2352,7 @@ def test_cross_workspace_restore_checks_sqlite_safety_before_retirement_query(tm
     assert queried == []
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore is disabled')
 def test_pruning_one_inbox_keeps_other_inbox_backup_and_restore_compatible(tmp_path):
     from agentbus import task_backup
     from agentbus.identity import bootstrap_workspace_identity, enroll_identity

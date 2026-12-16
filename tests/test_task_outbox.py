@@ -3124,6 +3124,8 @@ def test_resume_inbox_rejects_symlink_loop(tmp_path):
     wait = SimpleNamespace(intake_hint={'mode': 'task_inbox', 'inbox_path': 'loop/inbox.db'})
     with pytest.raises(ValueError, match='invalid resume inbox'):
         _resume_wait_inbox(wait, tmp_path)
+    wait.intake_hint['inbox_path'] = 'missing/parent/inbox.db'
+    assert _resume_wait_inbox(wait, tmp_path) == tmp_path / 'missing/parent/inbox.db'
 
 
 @pytest.mark.parametrize("start_at_bound", [False, True])

@@ -913,11 +913,11 @@ def test_unstick_rejects_unrelated_checkpoint(tmp_path, mismatch):
     (ab / 'runner.one.yaml').write_text('runner_id: one\nproducer_id: worker\naccept_to: [worker]\nintake:\n  mode: task_inbox\nruns_dir: runs-one\n')
     record = {'event_id': 1, 'topic': 'okf/handoff', 'producer_id': 'sender',
               'payload': {'from': 'sender', 'to': 'worker', 'summary': 'work'}}
+    if mismatch == 'recipient':
+        record['payload']['to'] = 'other'
     wake = envelope_from_queue_record(record)
     wake.source = 'task_inbox'
-    if mismatch == 'recipient':
-        wake.to = 'other'
-    else:
+    if mismatch == 'digest':
         wake.summary = 'unrelated'
     checkpoint = tmp_path / 'runs-one' / 'one' / '1' / 'turn.json'
     checkpoint.parent.mkdir(parents=True)

@@ -186,6 +186,7 @@ def _broker_only_source(workspace: Path) -> bool:
 
 
 def _source_unreadable(source: Path) -> bool:
+    missing_sidecar = False
     for index, path in enumerate((source, Path(str(source) + "-wal"), Path(str(source) + "-shm"))):
         try:
             present = index == 0 or path.exists() or path.is_symlink()
@@ -193,6 +194,14 @@ def _source_unreadable(source: Path) -> bool:
             return True
         if present and not os.access(path, os.R_OK):
             return True
+        if index and not present:
+            missing_sidecar = True
+    if missing_sidecar and not os.access(source.parent, os.W_OK | os.X_OK):
+        try:
+            _, header = _read_database_header(source)
+            return header[18:20] == b"\x02\x02"
+        except (OSError, ValueError):
+            return False
     return False
 
 
@@ -772,12 +781,15 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
         found_inbox = False
         for inbox in sorted(inboxes):
             try:
-                if not inbox.exists() and not inbox.is_symlink():
+                try:
+                    info = inbox.lstat()
+                except FileNotFoundError:
                     continue
                 found_inbox = True
-                if inbox.is_symlink() or not inbox.is_file() or inbox.stat().st_nlink != 1:
+                import stat
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ValueError("inbox is not a regular unlinked database")
-                if os.name == "posix" and inbox.stat().st_mode & 0o7777 != 0o600:
+                if os.name == "posix" and info.st_mode & 0o7777 != 0o600:
                     raise ValueError("inbox permissions must be 0600")
                 reader_context = TaskInboxReader(inbox, workspace=workspace)
             except UnsafeSQLiteRuntimeError:
