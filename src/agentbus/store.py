@@ -978,6 +978,7 @@ class EventStore:
 
     def expire_sla_breaches(self, *, _defer_notice_errors: bool = False, inbox_event_id: int | None = None,
                             _inbox_eligible: Callable[[int], bool] | None = None,
+                            _inbox_fence: Callable | None = None,
                             _deferred_out: set[int] | None = None) -> list[int]:
         """Mark SLA-expired events TIMEOUT_FAILED and publish okf/dead-letter escalations."""
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1004,7 +1005,18 @@ class EventStore:
             class _NoLongerExpired(Exception):
                 pass
 
+            held_fence = None
+
             def transition() -> None:
+                nonlocal held_fence
+                if _inbox_fence is not None:
+                    guard = _inbox_fence(event.event_id)
+                    eligible = guard.__enter__()
+                    held_fence = guard
+                    if not eligible:
+                        if _deferred_out is not None:
+                            _deferred_out.add(event.event_id)
+                        raise _NoLongerExpired
                 cur = self._conn.execute(
                     "UPDATE events SET status = ? "
                     "WHERE event_id = ? AND status = ? AND sla_cleared = 0 "
@@ -1014,6 +1026,12 @@ class EventStore:
                 if cur.rowcount != 1:
                     raise _NoLongerExpired
                 self._counter("sla_active", -1)
+
+            def release_fence() -> None:
+                nonlocal held_fence
+                if held_fence is not None:
+                    guard, held_fence = held_fence, None
+                    guard.__exit__(None, None, None)
             dead_letter_payload = validate_payload(
                 DEAD_LETTER_TOPIC,
                 {
@@ -1036,6 +1054,7 @@ class EventStore:
                     skip_intercept=True,
                     skip_rbac=True,
                     _before_insert=transition,
+                    _after_transaction=release_fence,
                 )
             except _NoLongerExpired:
                 continue
@@ -1122,6 +1141,7 @@ class EventStore:
         auto_sign: bool = True,
         signing_key_path: Path | None = None,
         _before_insert: Callable[[], None] | None = None,
+        _after_transaction: Callable[[], None] | None = None,
     ) -> tuple[Event, bool]:
         """Return (event, duplicate)."""
         self._require_durable_capture()
@@ -1455,6 +1475,9 @@ class EventStore:
                     except sqlite3.Error:
                         pass
                 raise
+            finally:
+                if _after_transaction is not None:
+                    _after_transaction()
 
         def _locked_insert_commit() -> int:
             with self._source_lifetime.mutex:
@@ -1651,10 +1674,10 @@ class EventStore:
         events = self._authoritative_events_from_rows([row], enforce_replay_window=enforce_replay_window)
         return events[0] if events else None
 
-    def poll(self, topic: str, since_id: int = 0, limit: int = 50, *, _inbox_eligible=None) -> dict:
+    def poll(self, topic: str, since_id: int = 0, limit: int = 50, *, _inbox_eligible=None, _inbox_fence=None) -> dict:
         self.expire_pending()
         deferred: set[int] = set()
-        self.expire_sla_breaches(_defer_notice_errors=True, _inbox_eligible=_inbox_eligible,
+        self.expire_sla_breaches(_defer_notice_errors=True, _inbox_eligible=_inbox_eligible, _inbox_fence=_inbox_fence,
                                  _deferred_out=deferred)
         ids = [row[0] for row in self._conn.execute(
             "SELECT event_id FROM events WHERE topic = ? AND event_id > ? AND status = ? "

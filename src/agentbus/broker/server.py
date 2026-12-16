@@ -11,6 +11,7 @@ import stat
 import struct
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -141,7 +142,8 @@ class BrokerApplication:
 
                 with self._sla_completion_lock:
                     return tick_waits(self.workspace, self.store, producer_id=producer,
-                                      _inbox_eligible=self._inbox_sla_eligible if self.inbox is not None else None)
+                                      _inbox_eligible=self._inbox_sla_eligible if self.inbox is not None else None,
+                                      _inbox_fence=self._inbox_sla_fence if self.inbox is not None else None)
             return self._handle_locked(peer, operation, body)
 
     def _handle_locked(self, peer: PeerCredentials, operation: str, body: dict) -> Any:
@@ -172,6 +174,18 @@ class BrokerApplication:
                 "SELECT status FROM task_inbox WHERE event_id=?", (candidate,),
             ).fetchall()
             return not rows or all(row[0] == "CLAIMED" for row in rows)
+
+    @contextmanager
+    def _inbox_sla_fence(self, candidate: int):
+        """Fence direct inbox writers until the source timeout commits."""
+        with self._lock:
+            if self._closed or self.inbox is None:
+                raise BrokerProtocolError("broker_shutdown")
+            self.inbox._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._inbox_sla_eligible(candidate)
+            finally:
+                self.inbox._conn.rollback()
 
     def _handle_store(self, producer: str, operation: str, body: dict) -> Any:
         if operation == "publish":
@@ -216,6 +230,7 @@ class BrokerApplication:
                     since_id=int(body.get("since_id", 0)),
                     limit=int(body.get("limit", 50)),
                     _inbox_eligible=self._inbox_sla_eligible if self.inbox is not None else None,
+                    _inbox_fence=self._inbox_sla_fence if self.inbox is not None else None,
                 )
         if operation == "get_event":
             self._require_fields(body, {"event_id", "enforce_replay_window"}, {"event_id"})
@@ -295,6 +310,7 @@ class BrokerApplication:
                         return self.store.expire_sla_breaches(_defer_notice_errors=defer)
                     return self.store.expire_sla_breaches(
                         _defer_notice_errors=defer, _inbox_eligible=self._inbox_sla_eligible,
+                        _inbox_fence=self._inbox_sla_fence,
                     )
                 with self._lock:
                     if self._closed:
@@ -307,7 +323,10 @@ class BrokerApplication:
                     ).fetchone()
                     if claimed is None:
                         raise IdentityError("task_recipient_not_authorized")
-                return self.store.expire_sla_breaches(_defer_notice_errors=defer, inbox_event_id=event_id)
+                return self.store.expire_sla_breaches(
+                    _defer_notice_errors=defer, inbox_event_id=event_id,
+                    _inbox_fence=self._inbox_sla_fence,
+                )
         if operation == "status":
             self._require_fields(body, set(), set())
             return self.store.status(producer_id=producer)

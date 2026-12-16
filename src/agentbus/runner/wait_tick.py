@@ -553,6 +553,7 @@ def tick_waits(
     producer_id: str | None = None,
     high_water_mark: int = 100,
     _inbox_eligible: Callable[[int], bool] | None = None,
+    _inbox_fence: Callable | None = None,
 ) -> list[dict[str, Any]]:
     """Scan pending waits: timeouts + new events from durable cursor.
 
@@ -646,11 +647,12 @@ def tick_waits(
             continue
         since = min(boundaries[w.wait_id] for w in relevant)
         try:
-            polled = (
-                store.poll(topic, since_id=since, limit=500, _inbox_eligible=_inbox_eligible)
-                if _inbox_eligible is not None
-                else store.poll(topic, since_id=since, limit=500)
-            )
+            poll_options = {}
+            if _inbox_eligible is not None:
+                poll_options['_inbox_eligible'] = _inbox_eligible
+            if _inbox_fence is not None:
+                poll_options['_inbox_fence'] = _inbox_fence
+            polled = store.poll(topic, since_id=since, limit=500, **poll_options)
         except Exception as exc:  # noqa: BLE001
             log.warning("poll %s failed during wait tick: %s", topic, exc)
             cursor_blocked = True

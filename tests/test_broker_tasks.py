@@ -996,6 +996,76 @@ def test_sla_excludes_pruned_restore_completions(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+@pytest.mark.parametrize('targeted', [False, True])
+def test_sla_expiry_rechecks_direct_completion_inside_source_transaction(tmp_path, monkeypatch, targeted):
+    from agentbus.task_inbox import TaskInbox
+
+    workspace, _, username = _workspace(tmp_path)
+    path = workspace / '.agentbus' / 'tasks.db'
+    app = BrokerApplication(workspace, inbox_path=path)
+    try:
+        event, _ = app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                     payload={'from': 'codex', 'to': 'codex', 'summary': 'work'},
+                                     skip_rbac=True, skip_intercept=True)
+        app.inbox.enqueue(event.event_id, 'codex', {})
+        claim = app.inbox.claim('codex', 'worker', lease_ms=60000)
+        app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
+        app.store._conn.commit()
+        original = app._inbox_sla_fence
+        with TaskInbox(path, workspace=workspace) as direct:
+            def complete_before_fence(candidate):
+                assert direct.complete(claim)
+                return original(candidate)
+
+            monkeypatch.setattr(app, '_inbox_sla_fence', complete_before_fence)
+            body = {'inbox_event_id': event.event_id} if targeted else {}
+            assert app.handle(_peer(username), 'expire_sla_breaches', body) == []
+        assert app.store.get_event(event.event_id).status == 'PUBLISHED'
+        assert app.store._conn.execute("SELECT count(*) FROM events WHERE topic='okf/dead-letter'").fetchone()[0] == 0
+    finally:
+        app.close()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_sla_fence_blocks_direct_completion_until_source_commit(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from agentbus.task_inbox import TaskInbox
+
+    workspace, _, username = _workspace(tmp_path)
+    path = workspace / '.agentbus' / 'tasks.db'
+    app = BrokerApplication(workspace, inbox_path=path)
+    try:
+        event, _ = app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                     payload={'from': 'codex', 'to': 'codex', 'summary': 'work'},
+                                     skip_rbac=True, skip_intercept=True)
+        app.inbox.enqueue(event.event_id, 'codex', {})
+        claim = app.inbox.claim('codex', 'worker', lease_ms=60000)
+        app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
+        app.store._conn.commit()
+        original = app._inbox_sla_eligible
+        started = threading.Event()
+        with TaskInbox(path, workspace=workspace) as direct, ThreadPoolExecutor(max_workers=1) as pool:
+            future = None
+            def eligible(candidate):
+                nonlocal future
+                def finish():
+                    started.set()
+                    return direct.complete(claim)
+                future = pool.submit(finish)
+                assert started.wait(5)
+                assert not future.done()
+                return original(candidate)
+
+            monkeypatch.setattr(app, '_inbox_sla_eligible', eligible)
+            assert app.handle(_peer(username), 'expire_sla_breaches', {'inbox_event_id': event.event_id}) == [event.event_id]
+            assert future.result(timeout=5)
+        assert app.store.get_event(event.event_id).status == 'TIMEOUT_FAILED'
+    finally:
+        app.close()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_scoped_expiry_serializes_defer_retry(tmp_path, monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
