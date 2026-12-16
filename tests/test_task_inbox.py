@@ -1439,6 +1439,29 @@ def test_automatic_quarantine_rechecks_late_prestart_proof(tmp_path):
         assert inbox.task_details(task)['status'] == 'READY'
 
 
+def test_redrive_samples_sla_clock_after_writer_reservation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import agentbus.task_inbox as inbox_module
+
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker')
+        assert inbox.quarantine_claim(claim, actor='worker', reason='retry')
+        now = [time.time()]
+        deadline = (now[0] + 1) / 86400 + 2440587.5
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *args: (False, deadline))
+        original = inbox._write
+        def delayed(operation):
+            def after_reservation():
+                now[0] += 2
+                return operation()
+            return original(after_reservation)
+        monkeypatch.setattr(inbox, '_write', delayed)
+        monkeypatch.setattr(inbox_module, 'time', SimpleNamespace(time=lambda: now[0], monotonic=time.monotonic, sleep=time.sleep))
+        assert not inbox.redrive_quarantined(task, actor='operator', reason='retry')
+        assert inbox.task_details(task)['status'] == 'QUARANTINE'
+
+
 @pytest.mark.parametrize('quarantine', [False, True])
 def test_review_reclaim_samples_clock_inside_write(tmp_path, monkeypatch, quarantine):
     with TaskInbox(tmp_path / 'inbox.db') as inbox:

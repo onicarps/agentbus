@@ -54,9 +54,44 @@ def test_router_rechecks_snapshot_after_source_changes(tmp_path, monkeypatch):
 
         monkeypatch.setattr(task_outbox, "_artifact_set_matches", change_source)
         assert route_pending(store._conn, path, workspace=tmp_path) == 0
+        assert store._conn.execute('SELECT state FROM inbox_outbox WHERE event_id=?', (event.event_id,)).fetchone()[0] == 'QUARANTINED_DETACHED'
         assert store._conn.execute("SELECT * FROM inbox_outbox_destinations").fetchall() == []
         with TaskInbox(path, workspace=tmp_path) as inbox:
             assert inbox.list_tasks() == []
+
+
+def test_cutover_key_reuses_watermark_without_output_dictionary(tmp_path):
+    with EventStore(tmp_path, auto_prune=False) as store:
+        first = publish(store, 'first')
+        seen = []
+        key = ('codex', 'agy', str(tmp_path / 'inbox.db'))
+        install_capture(store._conn, [('codex', 'agy')], workspace=tmp_path, cutover_key=key,
+                        before_commit=lambda conn, watermark, routes: seen.append(watermark))
+        publish(store, 'second')
+        install_capture(store._conn, [('codex', 'agy')], workspace=tmp_path, cutover_key=key,
+                        before_commit=lambda conn, watermark, routes: seen.append(watermark))
+        assert seen == [first.event_id, first.event_id]
+
+
+def test_round_robin_cursor_is_scoped_to_each_inbox(tmp_path):
+    a, b = tmp_path / 'a.db', tmp_path / 'b.db'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('alpha', 'agy'), ('bravo', 'agy'), ('charlie', 'agy')])
+        events = []
+        for recipient in ('bravo', 'bravo', 'charlie', 'alpha', 'alpha'):
+            event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                     payload={'from': 'agy', 'to': recipient, 'summary': 'work'},
+                                     skip_rbac=True, skip_intercept=True)
+            events.append((event.event_id, recipient))
+        for event_id, recipient in events:
+            store._conn.execute('INSERT INTO inbox_outbox_destinations VALUES (?,?,?)',
+                                (event_id, recipient, str(b if recipient == 'alpha' else a)))
+        store._conn.commit()
+        assert route_pending(store._conn, a, workspace=tmp_path, limit=1) == 1
+        assert route_pending(store._conn, b, workspace=tmp_path, limit=1) == 1
+        assert route_pending(store._conn, a, workspace=tmp_path, limit=1) == 1
+    with TaskInbox(a, workspace=tmp_path) as inbox:
+        assert [row['recipient'] for row in inbox.list_tasks()] == ['bravo', 'charlie']
 
 
 def test_cli_routes_bounded_batches_and_repeated_poll_after_success(tmp_path):
@@ -2702,6 +2737,32 @@ def test_direct_resume_respects_inbox_capacity_and_can_retry(tmp_path):
                           causation_id=1, high_water_mark=1)
     with TaskInbox(path, workspace=tmp_path) as inbox:
         assert {task['event_id'] for task in inbox.list_tasks()} == {1, 2}
+
+
+def test_direct_resume_checks_retirement_after_inbox_lock(tmp_path, monkeypatch):
+    from agentbus.runner.wait_tick import deliver_resume_intake
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    path = tmp_path / 'inbox.db'
+    wait = _save_inbox_wait(tmp_path, 'w_retired', path)
+    workspace_id = ensure_workspace_id(tmp_path)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        db_path = store.db_path
+        store._conn.execute('CREATE TABLE task_resume_retirement (event_id INTEGER, recipient TEXT, wait_id TEXT, workspace_id TEXT)')
+        store._conn.commit()
+    with TaskInbox(path, workspace=tmp_path):
+        pass
+    original = TaskInbox.__init__
+    def initialize(self, *args, **kwargs):
+        with sqlite3.connect(db_path) as conn:
+            conn.execute('INSERT INTO task_resume_retirement VALUES (?,?,?,?)', (9, 'codex', wait.wait_id, workspace_id))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(TaskInbox, '__init__', initialize)
+    deliver_resume_intake(tmp_path, wait, resume_event_id=9, payload=_resume_payload(wait.wait_id), causation_id=1)
+    monkeypatch.setattr(TaskInbox, '__init__', original)
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks() == []
 
 
 def _destination_conflicts(store, event_id):

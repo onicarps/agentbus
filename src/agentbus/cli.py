@@ -1829,13 +1829,13 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
                             raise ValueError("checkpoint holders conflict with target runner; specify --target-runner before unstick")
                         if target_runner is None and holders:
                             target_runner = next(iter(holders))
-                        now_ms = int(time.time() * 1000)
                         changed = inbox.redrive_quarantined(
-                            task_id, now_ms=now_ms, actor=actor, reason=reason,
+                            task_id, actor=actor, reason=reason,
                             reconciled_unknown_outcome=reconciled_unknown_outcome, target_runner=target_runner,
                         )
                         if not changed and not inbox._checkpoint_retry(task_id, row[2]):
                             terminal, deadline = inbox._source_expiry(row[0], row[1])
+                            now_ms = int(time.time() * 1000)
                             sla_expired = terminal or (deadline is not None and deadline <= now_ms / 86400000 + 2440587.5)
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc

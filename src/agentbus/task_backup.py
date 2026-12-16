@@ -167,6 +167,10 @@ def _advance_prune_horizon(
                         "inbox_path TEXT PRIMARY KEY, max_event_id INTEGER NOT NULL, "
                         "cutoff_ms INTEGER NOT NULL, prune_generation INTEGER NOT NULL DEFAULT 0)"
                     )
+                    scoped_columns = {row[1] for row in conn.execute("PRAGMA table_info(task_inbox_prune_horizons)")}
+                    if "prune_generation" not in scoped_columns:
+                        conn.execute("ALTER TABLE task_inbox_prune_horizons ADD COLUMN "
+                                     "prune_generation INTEGER NOT NULL DEFAULT 0")
                     conn.execute(
                         "INSERT INTO task_inbox_prune_horizons (inbox_path, max_event_id, cutoff_ms, prune_generation) "
                         "VALUES(?, ?, ?, ?) "
@@ -572,10 +576,18 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
             finally:
                 inbox_reader.rollback()
                 event_reader.rollback()
-        event_horizon = _inbox_prune_horizon(staging / "events.db.bak", inbox_path, immutable=True)
+        snapshot_events = staging / "events.db.bak"
+        scoped_horizons = _all_inbox_horizons(snapshot_events, immutable=True)
+        inbox_key = str(inbox_path.resolve())
+        event_horizon = (scoped_horizons[inbox_key] if inbox_key in scoped_horizons
+                         else _prune_horizon(snapshot_events, immutable=True))
         inbox_horizon = _prune_horizon(staging / "inbox.db.bak", immutable=True)
-        if any(inbox_value < event_value for inbox_value, event_value in zip(inbox_horizon, event_horizon)):
+        if (not scoped_horizons or inbox_key in scoped_horizons) and any(
+            inbox_value < event_value for inbox_value, event_value in zip(inbox_horizon, event_horizon)
+        ):
             raise ValueError("inbox predates task prune horizon")
+        if any(event_value < inbox_value for inbox_value, event_value in zip(inbox_horizon, event_horizon)):
+            raise ValueError("source predates task prune horizon")
         validate_paired_backup(staging)
         _validate_snapshot_chain(staging / "events.db.bak")
         _validate_snapshot_destinations(staging / "events.db.bak", inbox_path)

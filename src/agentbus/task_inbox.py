@@ -21,7 +21,7 @@ import sys
 import time
 import weakref
 from collections.abc import Callable
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -608,6 +608,23 @@ class TaskInbox(_TaskInspection):
             except FileNotFoundError:
                 # SQLite may unlink a sidecar between inspection and chmod.
                 continue
+
+    def sla_expiry_eligible(self, event_id: int, *, allow_claimed: bool = False) -> bool:
+        """Keep queued or completed inbox work from source SLA expiry."""
+        if (self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_restore_completions'").fetchone()
+                and self._conn.execute("SELECT 1 FROM task_restore_completions WHERE event_id=? LIMIT 1", (event_id,)).fetchone()):
+            return False
+        rows = self._conn.execute("SELECT status FROM task_inbox WHERE event_id=?", (event_id,)).fetchall()
+        return not rows or (allow_claimed and all(row[0] == 'CLAIMED' for row in rows))
+
+    @contextmanager
+    def sla_expiry_fence(self, event_id: int, *, allow_claimed: bool = False):
+        """Recheck inbox eligibility while excluding concurrent inbox writers."""
+        self._conn.execute('BEGIN IMMEDIATE')
+        try:
+            yield self.sla_expiry_eligible(event_id, allow_claimed=allow_claimed)
+        finally:
+            self._conn.rollback()
 
     def _write(self, operation: Callable[[], _T]) -> _T:
         """Retry a complete rolled-back SQLite write within a bounded deadline."""
@@ -1532,7 +1549,7 @@ class TaskInbox(_TaskInspection):
         return self._write(operation)
 
     def redrive_quarantined(
-        self, task_id: int, *, now_ms: int, actor: str, reason: str,
+        self, task_id: int, *, now_ms: int | None = None, actor: str, reason: str,
         reconciled_unknown_outcome: bool = False, target_runner: str | None = None,
     ) -> bool:
         """Explicitly return a quarantined task to READY with an audit record.
@@ -1547,7 +1564,7 @@ class TaskInbox(_TaskInspection):
             raise ValueError("target_runner must be a non-empty string")
 
         def operation() -> bool:
-            now = self._check_clock(now_ms)
+            now = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)
             row = self._conn.execute("SELECT event_id,recipient,fence,status,delivered,target_runner FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
             if row is None or row[3] not in ("QUARANTINE", "POISON_QUARANTINE"):
                 return False

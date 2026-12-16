@@ -951,6 +951,22 @@ def process_envelope(
                         raise _LeaseLostError("inbox lease lost before adapter execution")
                     intent_body = {**intent_body, "stage": "started"}
                     write_synced_json(execution_intent, intent_body)
+                try:
+                    halted = _final_start_gate(
+                        store, wake, wake_digest, deadline=deadline, cleared=cleared,
+                        retained=recheck_retained, inbox=cfg.intake.mode == "task_inbox",
+                        retained_wake_check=retained_wake_check, lease_check=lease_check,
+                        lease_lost=lease_lost,
+                    )
+                except BaseException:
+                    try:
+                        _clear_execution_intent(execution_intent, expected=intent_body)
+                    except OSError:
+                        log.exception("could not clear unused execution intent event_id=%s", wake.event_id)
+                    raise
+                if halted is not None:
+                    _clear_execution_intent(execution_intent, expected=intent_body)
+                    return halted
             phase["adapter_started"] = True
             try:
                 result = adapter.start_turn(wake, budget_remaining=remaining)
@@ -1493,7 +1509,15 @@ def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
         _reconcile_restore_acks(root, cfg, store)
         results = _process_inbox_claim(root, cfg, path, lease, interval, broker, store)
         try:
-            results.extend({"status": "wait_tick", **wr} for wr in (broker.tick_waits() if broker else tick_waits(root, store)))
+            if broker:
+                outcomes = broker.tick_waits()
+            else:
+                from agentbus.task_inbox import TaskInbox
+
+                with TaskInbox(path, workspace=root) as inbox:
+                    outcomes = tick_waits(root, store, _inbox_eligible=inbox.sla_expiry_eligible,
+                                          _inbox_fence=inbox.sla_expiry_fence)
+            results.extend({"status": "wait_tick", **wr} for wr in outcomes)
         except (BrokerTransportError, OSError):
             log.exception("inbox wait tick transport failure")
         return results

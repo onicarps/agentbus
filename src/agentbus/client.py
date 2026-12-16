@@ -128,12 +128,17 @@ class BrokerTransport:
                             remaining_timeout()
                             return conn.recv(size)
 
+                    class DeadlineWriter:
+                        def sendall(self, data):
+                            remaining_timeout()
+                            return conn.sendall(data)
+
                     if operation == "task_renew":
                         remaining_timeout()
                     conn.connect(os.fspath(self.socket_path))
                     if operation == "task_renew":
                         remaining_timeout()
-                    send_frame(conn, request)
+                    send_frame(DeadlineWriter() if operation == "task_renew" else conn, request)
                     response = recv_frame(DeadlineReader() if operation == "task_renew" else conn)
                     if operation == "task_renew" and time.monotonic() >= response_deadline:
                         raise TimeoutError("renewal deadline elapsed")

@@ -2204,6 +2204,24 @@ def test_prune_keeps_completed_task_while_source_sla_is_live(tmp_path):
         assert conn.execute('SELECT status FROM task_inbox').fetchone() == ('DONE',)
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore is disabled')
+def test_backup_rejects_inbox_horizon_ahead_of_scoped_source(tmp_path):
+    from agentbus.task_backup import _advance_prune_horizon
+
+    inbox_path = tmp_path / 'inbox.db'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        events = store.db_path
+        with TaskInbox(inbox_path, workspace=tmp_path):
+            pass
+    _advance_prune_horizon(events, inbox_path, 5, 50, 1)
+    with sqlite3.connect(inbox_path) as conn:
+        conn.execute('UPDATE task_prune_horizon SET max_event_id=6 WHERE singleton=1')
+    destination = tmp_path / 'snapshot'
+    with pytest.raises(ValueError, match='source predates task prune horizon'):
+        backup_paired_databases(events, inbox_path, destination)
+    assert not destination.exists()
+
+
 @pytest.mark.parametrize("status", ["READY", "QUARANTINE", "DONE"])
 def test_reconcile_keeps_queued_resume_after_event_pruned(tmp_path, status):
     from agentbus import task_backup

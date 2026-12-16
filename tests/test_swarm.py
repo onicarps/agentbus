@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import sys
 import time
@@ -580,11 +581,14 @@ def test_service_match_shebang_interpreter_argument():
     'env -- AGENTBUS_SWARM_SERVICE=other agentbus run',
     'env DEBUG=1 env -i agentbus run',
     "env -S 'AGENTBUS_WORKSPACE=/other agentbus run'",
+    'env -- - sleep 60',
+    'env INVALID-NAME=value sleep 60',
+    "env -S '# comment' sleep 60",
 ])
 def test_start_service_rejects_env_launchers_that_drop_identity(tmp_path, command):
     from agentbus.swarm import ServiceSpec, start_service
 
-    with pytest.raises(ValueError, match='swarm identity'):
+    with pytest.raises(ValueError, match='swarm identity|unsupported assignment'):
         start_service(tmp_path, ServiceSpec(name='runner', command=command))
 
 
@@ -598,6 +602,17 @@ def test_env_launcher_allows_unrelated_assignments_and_unsets():
 def test_env_split_unrelated_service_is_allowed(tmp_path):
     _write_swarm(tmp_path, {'x': 'env -S sleep 60'})
     load_swarm_config(tmp_path)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX env launcher')
+def test_env_split_service_starts_and_stops(tmp_path):
+    from agentbus.swarm import ServiceSpec, start_service, stop_pid
+
+    record = start_service(tmp_path, ServiceSpec(name='split', command='env -S "sleep 60"'))
+    try:
+        assert record['pid'] > 0
+    finally:
+        stop_pid(record['pid'])
 
 
 def test_swarm_up_rejects_bad_launcher_before_stopping_services(tmp_path, monkeypatch):

@@ -167,25 +167,16 @@ class BrokerApplication:
 
     def _inbox_sla_eligible(self, candidate: int) -> bool:
         with self._lock:
-            if (self.inbox._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_restore_completions'").fetchone()
-                    and self.inbox._conn.execute("SELECT 1 FROM task_restore_completions WHERE event_id=? LIMIT 1", (candidate,)).fetchone()):
-                return False
-            rows = self.inbox._conn.execute(
-                "SELECT status FROM task_inbox WHERE event_id=?", (candidate,),
-            ).fetchall()
-            return not rows or all(row[0] == "CLAIMED" for row in rows)
+            return self.inbox.sla_expiry_eligible(candidate)
 
     @contextmanager
-    def _inbox_sla_fence(self, candidate: int):
+    def _inbox_sla_fence(self, candidate: int, *, allow_claimed: bool = False):
         """Fence direct inbox writers until the source timeout commits."""
         with self._lock:
             if self._closed or self.inbox is None:
                 raise BrokerProtocolError("broker_shutdown")
-            self.inbox._conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield self._inbox_sla_eligible(candidate)
-            finally:
-                self.inbox._conn.rollback()
+            with self.inbox.sla_expiry_fence(candidate, allow_claimed=allow_claimed) as eligible:
+                yield eligible
 
     def _handle_store(self, producer: str, operation: str, body: dict) -> Any:
         if operation == "publish":
@@ -325,7 +316,7 @@ class BrokerApplication:
                         raise IdentityError("task_recipient_not_authorized")
                 return self.store.expire_sla_breaches(
                     _defer_notice_errors=defer, inbox_event_id=event_id,
-                    _inbox_fence=self._inbox_sla_fence,
+                    _inbox_fence=lambda candidate: self._inbox_sla_fence(candidate, allow_claimed=True),
                 )
         if operation == "status":
             self._require_fields(body, set(), set())
@@ -576,6 +567,7 @@ class BrokerServer(socketserver.ThreadingUnixStreamServer):
             self.max_connections if application.inbox is None else max(1, self.max_connections - 1)
         )
         self._task_slots = threading.BoundedSemaphore(self.max_connections) if application.inbox is not None else None
+        self._renew_slots = threading.BoundedSemaphore(self.max_connections) if application.inbox is not None else None
         self._preflight_slots = threading.BoundedSemaphore(self.max_connections)
 
         # Unix sockets are created from mode 0777. Apply 0117 at bind time so the
@@ -681,6 +673,7 @@ class BrokerServer(socketserver.ThreadingUnixStreamServer):
 
     def _preflight(self, request: socket.socket, client_address: Any) -> None:
         deadline = time.monotonic() + min(0.1, self.read_timeout_seconds)
+        preflight_held = True
         class Reader:
             def recv(self, size):
                 remaining = deadline - time.monotonic()
@@ -694,18 +687,25 @@ class BrokerServer(socketserver.ThreadingUnixStreamServer):
             if not operation.startswith("task_"):
                 send_frame(request, {"protocol_version": PROTOCOL_VERSION, "request_id": request_id,
                                      "ok": False, "error": {"code": "broker_store_busy"}})
-            elif self._task_slots.acquire(blocking=False):
+            else:
+                slots = self._renew_slots if operation == "task_renew" else self._task_slots
+                # Classification capacity is for reading requests, not for
+                # slow response consumers. Renewals have separate dispatch slots.
+                self._preflight_slots.release()
+                preflight_held = False
+                if not slots.acquire(blocking=False):
+                    self._reject_busy(request)
+                    return
                 try:
                     _BrokerHandler(request, client_address, self, task_only=True, frame=frame)
                 finally:
-                    self._task_slots.release()
-            else:
-                self._reject_busy(request)
+                    slots.release()
         except (OSError, ValueError, IdentityError):
             pass
         finally:
             self.shutdown_request(request)
-            self._preflight_slots.release()
+            if preflight_held:
+                self._preflight_slots.release()
 
     def _serve_admitted(self, request: socket.socket, client_address: Any,
                         slots: threading.BoundedSemaphore, task_only: bool) -> None:

@@ -625,19 +625,18 @@ def _install_capture_locked(
                 SELECT 1 FROM inbox_outbox WHERE event_id=OLD.event_id AND state='PENDING')
             BEGIN SELECT RAISE(ABORT,'inbox_outbox_pending'); END""")
         _routing_indexes(connection)
-        if watermark_out is not None:
-            watermark_out["source_event_id"] = connection.execute(
+        if watermark_out is not None or cutover_key is not None or before_commit is not None:
+            current_watermark = connection.execute(
                 "SELECT COALESCE(MAX(event_id),0) FROM events"
             ).fetchone()[0]
             if cutover_key is not None:
                 connection.execute("CREATE TABLE IF NOT EXISTS inbox_cutover_pending (recipient TEXT NOT NULL, sender TEXT NOT NULL, inbox TEXT NOT NULL, source_event_id INTEGER NOT NULL, PRIMARY KEY(recipient, sender, inbox))")
-                connection.execute("INSERT OR IGNORE INTO inbox_cutover_pending VALUES (?,?,?,?)", (*cutover_key, watermark_out["source_event_id"]))
-                watermark_out["source_event_id"] = connection.execute("SELECT source_event_id FROM inbox_cutover_pending WHERE recipient=? AND sender=? AND inbox=?", cutover_key).fetchone()[0]
+                connection.execute("INSERT OR IGNORE INTO inbox_cutover_pending VALUES (?,?,?,?)", (*cutover_key, current_watermark))
+                current_watermark = connection.execute("SELECT source_event_id FROM inbox_cutover_pending WHERE recipient=? AND sender=? AND inbox=?", cutover_key).fetchone()[0]
+        if watermark_out is not None:
+            watermark_out["source_event_id"] = current_watermark
             watermark_out["routes"] = len(items)
         if before_commit is not None:
-            current_watermark = watermark_out["source_event_id"] if watermark_out is not None else connection.execute(
-                "SELECT COALESCE(MAX(event_id),0) FROM events"
-            ).fetchone()[0]
             before_commit(connection, current_watermark, items)
         _commit(connection)
     except BaseException:
@@ -1111,6 +1110,7 @@ def _route_pending_locked(
         raise ValueError("high_water_mark must be a positive integer")
     if connection.in_transaction:
         raise ValueError("router requires no active source transaction")
+    advance_page_cursor = event_id is None and recipient is None
     mode = connection.execute("PRAGMA journal_mode").fetchone()[0].lower()
     require_safe_sqlite(journal_mode=mode)
     if mode in {"memory", "off"}:
@@ -1122,6 +1122,8 @@ def _route_pending_locked(
     # saturated recipient ahead of other paused recipients.
     connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_router_cursor "
                        "(singleton INTEGER PRIMARY KEY CHECK(singleton=1), recipient TEXT NOT NULL)")
+    connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_router_cursor_by_inbox "
+                       "(inbox_path TEXT PRIMARY KEY, recipient TEXT NOT NULL)")
     connection.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_conflict_cursor_by_inbox "
                        "(inbox_path TEXT PRIMARY KEY, event_id INTEGER NOT NULL, recipient TEXT NOT NULL)")
     _routing_indexes(connection)
@@ -1129,7 +1131,8 @@ def _route_pending_locked(
     # Snapshot rows and artifacts together before touching inbox.db.
     connection.execute("BEGIN")
     try:
-        row = connection.execute("SELECT recipient FROM inbox_outbox_router_cursor WHERE singleton=1").fetchone()
+        destination_key = str(inbox_path.parent.resolve() / inbox_path.name)
+        row = connection.execute("SELECT recipient FROM inbox_outbox_router_cursor_by_inbox WHERE inbox_path=?", (destination_key,)).fetchone()
         last_recipient = row[0] if row else ""
         if event_id is None:
             destination = str(inbox_path.parent.resolve() / inbox_path.name)
@@ -1477,7 +1480,10 @@ def _route_pending_locked(
                 raise
     if last_recipient is not None or conflict_cursor is not None:
         try:
-            if last_recipient is not None:
+            if last_recipient is not None and advance_page_cursor:
+                connection.execute("INSERT INTO inbox_outbox_router_cursor_by_inbox VALUES (?,?) "
+                                   "ON CONFLICT(inbox_path) DO UPDATE SET recipient=excluded.recipient",
+                                   (destination_key, last_recipient))
                 connection.execute("INSERT INTO inbox_outbox_router_cursor VALUES (1,?) "
                                    "ON CONFLICT(singleton) DO UPDATE SET recipient=excluded.recipient",
                                    (last_recipient,))

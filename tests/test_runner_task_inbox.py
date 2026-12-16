@@ -114,6 +114,27 @@ def test_inbox_runner_rejects_external_artifact_root_before_claim(tmp_path):
         assert inbox.list_tasks()[0]['status'] == 'READY'
 
 
+@pytest.mark.parametrize('complete', [False, True])
+def test_direct_inbox_wait_tick_preserves_completed_task_sla(tmp_path, complete):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    event_id = setup_task(tmp_path)
+    cfg = config(tmp_path)
+    with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        claim = inbox.claim('hermes', 'worker')
+        if complete:
+            assert inbox.complete(claim)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event_id,))
+        store._conn.commit()
+    WaitStore(tmp_path).create(runner_id='waiter', producer_id='hermes', chain_key='1', origin_event_id=1,
+                               predicate=WaitPredicate(from_any=['agy']), wait_id='pending')
+    run_once(tmp_path, cfg)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        assert store.get_event(event_id).status == 'PUBLISHED'
+        assert store._conn.execute("SELECT count(*) FROM events WHERE topic='okf/dead-letter'").fetchone()[0] == 0
+
+
 def test_direct_and_heartbeat(tmp_path, monkeypatch):
     setup_task(tmp_path)
     cfg = config(tmp_path, lease_ms=1000, renew_interval_ms=30)
@@ -306,7 +327,11 @@ def test_broker_processes_signed_task_with_real_callbacks(tmp_path, broker_start
 def test_wait_tick_on_processing_and_idle(tmp_path, monkeypatch):
     setup_task(tmp_path)
     calls = []
-    monkeypatch.setattr(loop, 'tick_waits', lambda ws, store: calls.append(store) or [{'wait_id': 'w'}])
+    def tick(ws, store, **kwargs):
+        assert callable(kwargs['_inbox_eligible']) and callable(kwargs['_inbox_fence'])
+        calls.append(store)
+        return [{'wait_id': 'w'}]
+    monkeypatch.setattr(loop, 'tick_waits', tick)
     cfg = config(tmp_path)
     assert [r['status'] for r in run_once(tmp_path, cfg)] == ['processed', 'wait_tick']
     assert [r['status'] for r in run_once(tmp_path, cfg)] == ['wait_tick']
@@ -2046,7 +2071,33 @@ def test_lease_lost_during_intent_sync_never_starts_adapter(tmp_path, monkeypatc
         assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 
-def test_sla_deadline_during_intent_sync_never_starts_adapter(tmp_path, monkeypatch):
+def test_lease_loss_during_started_intent_write_never_starts_adapter(tmp_path, monkeypatch):
+    setup_task(tmp_path)
+    cfg = config(tmp_path)
+    started, lost = [], []
+    original_process = loop.process_envelope
+    original_write = loop.write_synced_json
+
+    def capture(*args, **kwargs):
+        lost.append(kwargs['lease_lost'])
+        return original_process(*args, **kwargs)
+
+    def write(path, body):
+        original_write(path, body)
+        if Path(path).parent.name == 'execution-intents' and body.get('stage') == 'started':
+            lost[0].set()
+
+    monkeypatch.setattr(loop, 'process_envelope', capture)
+    monkeypatch.setattr(loop, 'write_synced_json', write)
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *args, **kwargs: started.append(True))
+    with pytest.raises(RuntimeError, match='lease renewal lost'):
+        run_once(tmp_path, cfg)
+    assert started == []
+    assert _intent_files(tmp_path) == []
+
+
+@pytest.mark.parametrize('stage', ['reserved', 'started'])
+def test_sla_deadline_during_intent_sync_never_starts_adapter(tmp_path, monkeypatch, stage):
     from datetime import datetime, timedelta, timezone
     event_id = setup_task(tmp_path)
     clock = [datetime.now(timezone.utc)]
@@ -2070,10 +2121,14 @@ def test_sla_deadline_during_intent_sync_never_starts_adapter(tmp_path, monkeypa
     started = []
     monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
 
-    def expire():
-        clock[0] += timedelta(seconds=2)
-
-    synced = _hook_intent_sync(monkeypatch, expire)
+    synced = []
+    original_write = loop.write_synced_json
+    def write(path, body):
+        original_write(path, body)
+        if Path(path).parent.name == 'execution-intents' and body.get('stage') == stage:
+            synced.append(path)
+            clock[0] += timedelta(seconds=2)
+    monkeypatch.setattr(loop, 'write_synced_json', write)
     result = run_once(tmp_path, config(tmp_path))
     assert len(synced) == 1
     assert result[0]['status'] == 'sla_expired' and not started
@@ -2215,8 +2270,8 @@ def test_retained_wake_still_trusted_runs_after_final_recheck(tmp_path, monkeypa
     res = run_once(tmp_path, config(tmp_path))
     assert res[0]['status'] == 'processed' and res[0]['ok']
     assert started == [(event.event_id, 'task_inbox', True)]
-    # Checked at claim, before/between renewals, and after the final lease renewal.
-    assert receipts == [0, 1, 1, 1]
+    # Checked at claim and again before and after the started-intent write.
+    assert receipts == [0, 1, 1, 1, 1, 1, 1]
     assert _intent_files(tmp_path) == []
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'DONE'
@@ -3204,7 +3259,7 @@ def test_wait_tick_transport_error_keeps_claim_result(tmp_path, monkeypatch, cap
     from agentbus.client import BrokerTransportError
     setup_task(tmp_path)
     cfg = config(tmp_path)
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise BrokerTransportError('broker_unavailable')
     monkeypatch.setattr(loop, 'tick_waits', broken)
     assert run_once(tmp_path, cfg)[0]['status'] == 'processed'

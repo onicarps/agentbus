@@ -216,7 +216,9 @@ def deliver_resume_intake(
                 except BaseException:
                     _rollback(source_conn)
                     raise
-        if db_path.exists():
+        def resume_retired() -> bool:
+            if not db_path.exists():
+                return False
             with contextlib.closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as connection:
                 has_retirements = connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_resume_retirement'"
@@ -226,11 +228,22 @@ def deliver_resume_intake(
                     workspace_id = (workspace / ".agentbus" / "workspace_id").read_text(encoding="utf-8").strip()
                 except OSError:
                     workspace_id = ""
-                if workspace_id and "workspace_id" in columns and connection.execute(
+                return bool(workspace_id and "workspace_id" in columns and connection.execute(
                     "SELECT 1 FROM task_resume_retirement WHERE event_id=? AND recipient=? AND wait_id=? AND workspace_id=?",
                     (resume_event_id, producer, getattr(wait, "wait_id", None), workspace_id),
-                ).fetchone():
-                    return
+                ).fetchone())
+
+        # Avoid creating an inbox when retirement was already durable. The
+        # check is repeated after opening the inbox because initialization may
+        # need the exclusive restore lock between these two shared-lock scopes.
+        from agentbus.restore_lock import acquire_shared_restore_lock, release_restore_lock
+
+        retirement_lock = acquire_shared_restore_lock(workspace)
+        try:
+            if resume_retired():
+                return
+        finally:
+            release_restore_lock(retirement_lock)
         envelope = {
             **headers,
             "event_id": resume_event_id,
@@ -244,6 +257,11 @@ def deliver_resume_intake(
             from agentbus.task_outbox import _require_operational_inbox
 
             _require_operational_inbox(inbox)
+            # TaskInbox holds the shared restore lock through enqueue, so an
+            # exclusive prune cannot retire the resume between this read and
+            # the inbox write.
+            if resume_retired():
+                return
             if not headers:
                 existing = inbox._conn.execute(
                     "SELECT envelope_json, target_runner FROM task_inbox WHERE event_id=? AND recipient=?",

@@ -563,6 +563,8 @@ def _validate_env_launchers(argv: list[str]) -> None:
         options = True
         while args:
             token = args.pop(0)
+            if token == "-":
+                raise ValueError("env launcher cannot clear swarm identity")
             if options and token == "--":
                 options = False
                 continue
@@ -575,7 +577,7 @@ def _validate_env_launchers(argv: list[str]) -> None:
                     value = args.pop(0)
                 else:
                     raise ValueError("env launcher has an incomplete split option")
-                if "$" in value or "\\" in value:
+                if "$" in value or "\\" in value or "#" in value:
                     raise ValueError("env launcher cannot obscure swarm identity")
                 _validate_env_launchers(["env", *shlex.split(value), *args])
                 return
@@ -593,6 +595,8 @@ def _validate_env_launchers(argv: list[str]) -> None:
                 if token.split("=", 1)[0] in markers:
                     raise ValueError("env launcher cannot replace swarm identity")
                 continue
+            if "=" in token:
+                raise ValueError("env launcher has an unsupported assignment")
             if options and token.startswith("-"):
                 raise ValueError("unsupported env launcher option")
             args.insert(0, token)

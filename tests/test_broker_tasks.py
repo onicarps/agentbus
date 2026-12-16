@@ -734,6 +734,68 @@ def test_socket_completion_busy_leaves_capacity_for_renewal(tmp_path, monkeypatc
         thread.join()
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix broker requires POSIX')
+def test_renewal_has_reserved_capacity_when_task_responses_stall(tmp_path, monkeypatch):
+    import socket
+    from agentbus.broker import server as server_module
+    from agentbus.broker.protocol import PROTOCOL_VERSION, send_frame
+
+    workspace, _, _ = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    app.inbox.enqueue(1, 'codex', {})
+    socket_dir = tmp_path / 'socket'
+    socket_dir.mkdir(mode=0o700)
+    server = BrokerServer(socket_dir / 's', app, max_connections=2)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = BrokerTransport(workspace, server.socket_path)
+    release, all_entered = threading.Event(), threading.Event()
+    calls, lock = [], threading.Lock()
+    clients = []
+    held = 0
+    try:
+        cap = client.task_claim('codex', 'worker')
+        original = server_module._BrokerHandler
+        def blocked(request, address, broker, **kwargs):
+            frame = kwargs.get('frame') or {}
+            if frame.get('operation') == 'task_list':
+                with lock:
+                    calls.append(True)
+                    if len(calls) == 2:
+                        all_entered.set()
+                assert release.wait(5)
+                return None
+            return original(request, address, broker, **kwargs)
+
+        monkeypatch.setattr(server_module, '_BrokerHandler', blocked)
+        deadline = time.monotonic() + 5
+        while server._connection_slots._value < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert server._connection_slots._value == 2
+        assert server._connection_slots.acquire(blocking=False)
+        held += 1
+        assert server._connection_slots.acquire(blocking=False)
+        held += 1
+        for index in range(2):
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.connect(str(server.socket_path))
+            send_frame(conn, {'protocol_version': PROTOCOL_VERSION, 'request_id': str(index),
+                              'operation': 'task_list', 'body': {}})
+            clients.append(conn)
+        assert all_entered.wait(5)
+        assert server._task_slots._value == 0
+        assert client.task_renew(cap, lease_ms=30000)
+    finally:
+        release.set()
+        for conn in clients:
+            conn.close()
+        for _ in range(held):
+            server._connection_slots.release()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_renew_retries_only_explicit_busy(tmp_path, monkeypatch):
     from agentbus.broker.protocol import PROTOCOL_VERSION
@@ -983,6 +1045,30 @@ def test_renew_busy_then_stall_is_bounded_by_confirmed_lease(tmp_path, monkeypat
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_renew_checks_lease_deadline_after_encoding(tmp_path, monkeypatch):
+    from agentbus import client as client_module
+    from agentbus.broker import protocol
+
+    now, sent = [0.0], []
+    class Socket:
+        def __enter__(self): return self
+        def __exit__(self, *args): return None
+        def settimeout(self, value): pass
+        def connect(self, path): pass
+        def sendall(self, data): sent.append(data)
+    def encode(request):
+        now[0] = 0.1
+        return b'encoded'
+    monkeypatch.setattr(client_module.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(client_module.socket, 'socket', lambda *args: Socket())
+    monkeypatch.setattr(protocol, 'encode_frame', encode)
+    client = BrokerTransport(tmp_path, tmp_path / 's', timeout_seconds=4)
+    with pytest.raises(BrokerTransportError, match='broker_unavailable'):
+        client.task_renew({}, lease_ms=1000, deadline=0.05)
+    assert sent == []
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_event_only_server_keeps_full_store_capacity(tmp_path):
     from types import SimpleNamespace
     app = SimpleNamespace(inbox=None)
@@ -1042,9 +1128,9 @@ def test_sla_expiry_rechecks_direct_completion_inside_source_transaction(tmp_pat
         app.store._conn.commit()
         original = app._inbox_sla_fence
         with TaskInbox(path, workspace=workspace) as direct:
-            def complete_before_fence(candidate):
+            def complete_before_fence(candidate, **kwargs):
                 assert direct.complete(claim)
-                return original(candidate)
+                return original(candidate, **kwargs)
 
             monkeypatch.setattr(app, '_inbox_sla_fence', complete_before_fence)
             body = {'inbox_event_id': event.event_id} if targeted else {}
@@ -1072,21 +1158,25 @@ def test_sla_fence_blocks_direct_completion_until_source_commit(tmp_path, monkey
         claim = app.inbox.claim('codex', 'worker', lease_ms=60000)
         app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
         app.store._conn.commit()
-        original = app._inbox_sla_eligible
-        started = threading.Event()
+        original = app.inbox.sla_expiry_eligible
+        started, attempted = threading.Event(), threading.Event()
         with TaskInbox(path, workspace=workspace) as direct, ThreadPoolExecutor(max_workers=1) as pool:
+            direct._conn.set_trace_callback(
+                lambda sql: attempted.set() if sql.strip().upper() == 'BEGIN IMMEDIATE' else None
+            )
             future = None
-            def eligible(candidate):
+            def eligible(candidate, **kwargs):
                 nonlocal future
                 def finish():
                     started.set()
                     return direct.complete(claim)
                 future = pool.submit(finish)
                 assert started.wait(5)
+                assert attempted.wait(5)
                 assert not future.done()
-                return original(candidate)
+                return original(candidate, **kwargs)
 
-            monkeypatch.setattr(app, '_inbox_sla_eligible', eligible)
+            monkeypatch.setattr(app.inbox, 'sla_expiry_eligible', eligible)
             assert app.handle(_peer(username), 'expire_sla_breaches', {'inbox_event_id': event.event_id}) == [event.event_id]
             assert future.result(timeout=5)
         assert app.store.get_event(event.event_id).status == 'TIMEOUT_FAILED'
@@ -1387,7 +1477,9 @@ def test_tick_waits_holds_sla_completion_lock(tmp_path, monkeypatch):
                 release.set()
             assert isinstance(future.result(timeout=5), list)
         row = app.store._conn.execute('SELECT status FROM events WHERE event_id=?', (event.event_id,)).fetchone()
-        assert row[0] == 'TIMEOUT_FAILED'
+        assert row[0] == 'PUBLISHED'
+        assert app.inbox.list_tasks()[0]['status'] == 'CLAIMED'
+        assert app.store._conn.execute("SELECT count(*) FROM events WHERE topic='okf/dead-letter'").fetchone()[0] == 0
     finally:
         release.set()
         app.close()

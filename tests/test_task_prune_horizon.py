@@ -16,6 +16,20 @@ def _database(path, horizon=None):
             conn.execute("INSERT INTO task_prune_horizon VALUES (1, ?, ?)", horizon)
 
 
+def test_advance_migrates_scoped_horizon_without_losing_rows(tmp_path):
+    events, inbox, other = tmp_path / 'events', tmp_path / 'inbox', tmp_path / 'other'
+    _database(events)
+    _database(inbox)
+    with sqlite3.connect(events) as conn:
+        conn.execute('CREATE TABLE task_inbox_prune_horizons (inbox_path TEXT PRIMARY KEY, max_event_id INTEGER NOT NULL, cutoff_ms INTEGER NOT NULL)')
+        conn.execute('INSERT INTO task_inbox_prune_horizons VALUES (?, ?, ?)', (str(inbox.resolve()), 9, 90))
+        conn.execute('INSERT INTO task_inbox_prune_horizons VALUES (?, ?, ?)', (str(other.resolve()), 7, 70))
+    assert _advance_prune_horizon(events, inbox, 10, 100, 2) == (10, 100, 2)
+    with sqlite3.connect(events) as conn:
+        assert conn.execute('SELECT max_event_id,cutoff_ms,prune_generation FROM task_inbox_prune_horizons WHERE inbox_path=?', (str(inbox.resolve()),)).fetchone() == (10, 100, 2)
+        assert conn.execute('SELECT max_event_id,cutoff_ms,prune_generation FROM task_inbox_prune_horizons WHERE inbox_path=?', (str(other.resolve()),)).fetchone() == (7, 70, 0)
+
+
 def test_snapshot_must_cover_both_live_watermarks(tmp_path):
     events, inbox = tmp_path / "events", tmp_path / "inbox"
     snapshot = tmp_path / "snapshot"

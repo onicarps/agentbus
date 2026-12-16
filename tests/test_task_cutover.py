@@ -513,6 +513,8 @@ def test_cutover_preserves_prior_route_evidence(tmp_path, dry_run):
 def test_cutover_rejects_special_evidence_files(tmp_path, target):
     if os.name == 'nt':
         pytest.skip('POSIX FIFO test')
+    import subprocess
+    import sys
     from agentbus.identity import bootstrap_workspace_identity, enroll_identity
     bootstrap_workspace_identity(tmp_path)
     enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
@@ -527,13 +529,15 @@ def test_cutover_rejects_special_evidence_files(tmp_path, target):
     )
     special = {'state': ab / 'swarm.state.json', 'done': ab / 'runner.codex.done.ids', 'queue': queue_file}[target]
     os.mkfifo(special)
-    result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
-    assert result.exit_code != 0
+    command = [sys.executable, '-m', 'agentbus.cli', 'task', '--workspace', str(tmp_path),
+               'cutover', '--recipient', 'codex', '--sender', 'agy', '--dry-run']
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert result.returncode != 0
     assert str(special) in result.stderr and 'not a regular file' in result.stderr
     special.unlink()
     special.write_text('{"services": {}}' if target == 'state' else '')
-    result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
-    assert result.exit_code == 0, result.output
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize('dry_run', [True, False])
