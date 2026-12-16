@@ -1268,7 +1268,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
         state_path = workspace / ".agentbus" / "swarm.state.json"
         if state_path.exists() or state_path.is_symlink():
             if state_path.is_symlink() or not state_path.is_file():
-                raise ValueError("invalid swarm state")
+                raise ValueError(f"invalid swarm state: not a regular file: {state_path}")
             state = json.loads(state_path.read_text())
             if not isinstance(state, dict) or not isinstance(state.get("services"), dict):
                 raise ValueError("invalid swarm state")
@@ -1282,7 +1282,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
             if not path.exists() and not path.is_symlink():
                 return done
             if path.is_symlink() or not path.is_file():
-                raise ValueError("invalid done ledger")
+                raise ValueError(f"invalid done ledger: not a regular file: {path}")
             data = path.read_bytes()
             if data and not data.endswith(b"\n"):
                 raise ValueError("incomplete done ledger")
@@ -1301,7 +1301,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
             active_ledgers.append(queue_done)
             queue = _queue_path(workspace, cfg)
             if queue.is_symlink() or (queue.exists() and not queue.is_file()):
-                raise ValueError(f"unreadable webhook queue {queue}")
+                raise ValueError(f"unreadable webhook queue: not a regular file: {queue}")
             try:
                 with queue.open("rb") as stream:
                     for number, line in enumerate(stream, 1):

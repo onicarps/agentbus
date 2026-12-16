@@ -529,6 +529,11 @@ def test_cutover_rejects_special_evidence_files(tmp_path, target):
     os.mkfifo(special)
     result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
     assert result.exit_code != 0
+    assert str(special) in result.stderr and 'not a regular file' in result.stderr
+    special.unlink()
+    special.write_text('{"services": {}}' if target == 'state' else '')
+    result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
+    assert result.exit_code == 0, result.output
 
 
 @pytest.mark.parametrize('dry_run', [True, False])

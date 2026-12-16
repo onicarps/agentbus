@@ -579,6 +579,7 @@ def test_service_match_shebang_interpreter_argument():
     'env AGENTBUS_WORKSPACE=/other agentbus run',
     'env -- AGENTBUS_SWARM_SERVICE=other agentbus run',
     'env DEBUG=1 env -i agentbus run',
+    "env -S 'AGENTBUS_WORKSPACE=/other agentbus run'",
 ])
 def test_start_service_rejects_env_launchers_that_drop_identity(tmp_path, command):
     from agentbus.swarm import ServiceSpec, start_service
@@ -591,6 +592,7 @@ def test_env_launcher_allows_unrelated_assignments_and_unsets():
     from agentbus.swarm import _validate_env_launchers
 
     _validate_env_launchers(['env', '-u', 'DEBUG', 'TRACE=1', 'agentbus', 'run'])
+    _validate_env_launchers(['env', '-S', 'sleep 60'])
 
 
 def test_env_split_unrelated_service_is_allowed(tmp_path):

@@ -566,8 +566,19 @@ def _validate_env_launchers(argv: list[str]) -> None:
             if options and token == "--":
                 options = False
                 continue
-            if options and (token in {"-i", "--ignore-environment", "-S", "--split-string"} or token.startswith("--split-string=")):
+            if options and token in {"-i", "--ignore-environment"}:
                 raise ValueError("env launcher cannot clear or obscure swarm identity")
+            if options and (token in {"-S", "--split-string"} or token.startswith("--split-string=")):
+                if token.startswith("--split-string="):
+                    value = token.split("=", 1)[1]
+                elif args:
+                    value = args.pop(0)
+                else:
+                    raise ValueError("env launcher has an incomplete split option")
+                if "$" in value or "\\" in value:
+                    raise ValueError("env launcher cannot obscure swarm identity")
+                _validate_env_launchers(["env", *shlex.split(value), *args])
+                return
             if options and token in {"-u", "--unset"}:
                 if not args:
                     raise ValueError("env launcher has an incomplete unset option")
