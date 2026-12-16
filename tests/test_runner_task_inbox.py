@@ -128,8 +128,9 @@ def test_direct_inbox_wait_tick_preserves_completed_task_sla(tmp_path, complete)
         store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event_id,))
         store._conn.commit()
     WaitStore(tmp_path).create(runner_id='waiter', producer_id='hermes', chain_key='1', origin_event_id=1,
-                               predicate=WaitPredicate(from_any=['agy']), wait_id='pending')
+                               predicate=WaitPredicate(from_any=['agy']), wait_id='pending', scan_from_event_id=0)
     run_once(tmp_path, cfg)
+    assert WaitStore(tmp_path).load('pending').status == 'pending'
     with EventStore(tmp_path, auto_prune=False) as store:
         assert store.get_event(event_id).status == 'PUBLISHED'
         assert store._conn.execute("SELECT count(*) FROM events WHERE topic='okf/dead-letter'").fetchone()[0] == 0

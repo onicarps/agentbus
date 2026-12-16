@@ -1249,7 +1249,7 @@ def test_scoped_expiry_serializes_defer_retry(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
-def test_poll_skips_ineligible_overdue_inbox_barrier(tmp_path):
+def test_poll_holds_deferred_overdue_event_until_sla_is_cleared(tmp_path):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
     try:
@@ -1262,8 +1262,14 @@ def test_poll_skips_ineligible_overdue_inbox_barrier(tmp_path):
         app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (first.event_id,))
         app.store._conn.commit()
         result = app.handle(_peer(username), 'poll', {'topic': 'okf/handoff'})
-        assert result['visibility_barrier'] is None
-        assert later.event_id in [event['event_id'] for event in result['events']]
+        assert result['visibility_barrier'] == first.event_id
+        assert result['events'] == [] and result['latest_id'] == 0
+        app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                          payload={'from': 'codex', 'to': 'codex', 'summary': 'reply'},
+                          causation_id=first.event_id, skip_rbac=True, skip_intercept=True)
+        resumed = app.handle(_peer(username), 'poll', {'topic': 'okf/handoff'})
+        assert resumed['visibility_barrier'] is None
+        assert [event['event_id'] for event in resumed['events']][:2] == [first.event_id, later.event_id]
     finally:
         app.close()
 
@@ -1384,7 +1390,7 @@ def test_silent_overflow_does_not_take_task_slots(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix broker requires POSIX')
-def test_poll_expiry_between_scans_skips_ineligible_inbox(tmp_path, monkeypatch):
+def test_poll_expiry_between_scans_holds_ineligible_inbox(tmp_path, monkeypatch):
     workspace, _, _ = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
     try:
@@ -1400,8 +1406,8 @@ def test_poll_expiry_between_scans_skips_ineligible_inbox(tmp_path, monkeypatch)
             return result
         monkeypatch.setattr(app.store, 'expire_sla_breaches', expire)
         result = app.store.poll('okf/handoff', _inbox_eligible=app._inbox_sla_eligible)
-        assert result['visibility_barrier'] is None
-        assert events[1].event_id in [event['event_id'] for event in result['events']]
+        assert result['visibility_barrier'] == events[0].event_id
+        assert result['events'] == [] and result['latest_id'] == 0
     finally:
         app.close()
 

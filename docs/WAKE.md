@@ -525,6 +525,10 @@ commit real schema migrations atomically, recording the version last.
 Rejection/SLA timeout status, counters and notice publication share a writer
 transaction; a failed notice leaves the source transition retryable. Parent SLA
 clearance likewise commits only with the response insert.
+Polling holds the ordered topic cursor before an overdue event while its timeout
+is deferred, so that event cannot satisfy a wait and cannot be skipped. A later
+response that clears the SLA lets polling advance; an overdue completed task
+without such a response requires reconciliation before that cursor can advance.
 Automatic approval expiry may instead retain a durable notice intent when
 publication is unavailable. Retrying commits notice insertion and intent
 acknowledgement together, so a crash followed by event retention cannot

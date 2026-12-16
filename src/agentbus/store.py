@@ -1676,9 +1676,8 @@ class EventStore:
 
     def poll(self, topic: str, since_id: int = 0, limit: int = 50, *, _inbox_eligible=None, _inbox_fence=None) -> dict:
         self.expire_pending()
-        deferred: set[int] = set()
-        self.expire_sla_breaches(_defer_notice_errors=True, _inbox_eligible=_inbox_eligible, _inbox_fence=_inbox_fence,
-                                 _deferred_out=deferred)
+        self.expire_sla_breaches(_defer_notice_errors=True, _inbox_eligible=_inbox_eligible,
+                                 _inbox_fence=_inbox_fence)
         ids = [row[0] for row in self._conn.execute(
             "SELECT event_id FROM events WHERE topic = ? AND event_id > ? AND status = ? "
             "ORDER BY event_id ASC LIMIT ?", (topic, since_id, STATUS_PUBLISHED, limit + 1),
@@ -1701,15 +1700,13 @@ class EventStore:
                 ).fetchall())
         authoritative = self._authoritative_events_from_rows(rows)
         visible_ids = {event.event_id for event in authoritative}
-        # A failed timeout publication leaves a reversible visibility decision:
-        # a later reply may clear this SLA. Hold the ordered page at that row,
+        # Deferred or failed timeout publication leaves a reversible visibility
+        # decision: a later reply may clear this SLA. Hold the ordered page at that row,
         # rather than advancing a consumer past work that can reappear. Do not
         # advertise a drainable next page at the barrier; retry on the next poll.
         visibility_barrier = None
         for index, row in enumerate(rows):
-            if row["sla_expired"] and row["event_id"] in visible_ids and (
-                    (_inbox_eligible(row["event_id"]) if _inbox_eligible is not None
-                     else row["event_id"] not in deferred)):
+            if row["sla_expired"] and row["event_id"] in visible_ids:
                 visibility_barrier = row["event_id"]
                 rows = rows[:index]
                 has_more = False
