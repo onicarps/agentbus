@@ -87,7 +87,7 @@ def _payload_fields(payload: dict[str, Any] | None) -> tuple[str, str, str]:
     )
 
 
-def envelope_from_queue_record(rec: dict[str, Any]) -> WakeEnvelope | None:
+def envelope_from_queue_record(rec: dict[str, Any], *, producer_fallback: bool = False) -> WakeEnvelope | None:
     event_id = rec.get("event_id")
     if event_id is None and isinstance(rec.get("raw"), dict):
         event_id = rec["raw"].get("event_id")
@@ -107,7 +107,7 @@ def envelope_from_queue_record(rec: dict[str, Any]) -> WakeEnvelope | None:
 
     frm, to, summary = _payload_fields(payload)
     if not frm:
-        frm = str(rec.get("from") or rec.get("producer_id") or "")
+        frm = str(rec.get("from") or (rec.get("producer_id") if producer_fallback else "") or "")
     if not to:
         to = str(rec.get("to") or "")
     if not summary:

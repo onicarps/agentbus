@@ -600,6 +600,17 @@ def test_env_split_unrelated_service_is_allowed(tmp_path):
     load_swarm_config(tmp_path)
 
 
+def test_swarm_up_rejects_bad_launcher_before_stopping_services(tmp_path, monkeypatch):
+    import agentbus.swarm as swarm
+
+    _write_swarm(tmp_path, {'x': 'env -i sleep 60'})
+    stopped = []
+    monkeypatch.setattr(swarm, 'stop_all', lambda workspace: stopped.append(workspace))
+    with pytest.raises(ValueError, match='swarm identity'):
+        swarm.swarm_up(tmp_path, detach=True)
+    assert stopped == []
+
+
 def test_shell_wrapped_runner_rejected(tmp_path):
     _write_swarm(tmp_path, {"old": "sh -c 'exec agentbus run --config old.yaml'"})
     with pytest.raises(ValueError, match="unsupported agentbus launcher"):

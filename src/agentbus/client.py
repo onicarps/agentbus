@@ -94,7 +94,7 @@ class BrokerTransport:
         self.socket_path = Path(socket_path)
         self.timeout_seconds = float(timeout_seconds)
 
-    def request(self, operation: str, body: dict[str, Any]) -> Any:
+    def request(self, operation: str, body: dict[str, Any], *, _deadline: float | None = None) -> Any:
         request_id = uuid.uuid4().hex
         request = {
             "protocol_version": PROTOCOL_VERSION,
@@ -105,6 +105,9 @@ class BrokerTransport:
         budget = min(self.timeout_seconds * 0.25, 1.0)
         deadline = time.monotonic() + budget
         response_deadline = time.monotonic() + self.timeout_seconds
+        if _deadline is not None:
+            deadline = min(deadline, _deadline)
+            response_deadline = min(response_deadline, _deadline)
         retry = False
         retry_error = "broker_busy"
         while True:
@@ -196,8 +199,10 @@ class BrokerTransport:
             raise BrokerTransportError("invalid_broker_receipt_result")
         return result
 
-    def task_renew(self, capability: dict, *, lease_ms: int) -> bool:
-        return self.request("task_renew", {**capability, "lease_ms": lease_ms})
+    def task_renew(self, capability: dict, *, lease_ms: int, deadline: float | None = None) -> bool:
+        body = {**capability, "lease_ms": lease_ms}
+        return (self.request("task_renew", body, _deadline=deadline) if deadline is not None
+                else self.request("task_renew", body))
 
     def task_defer_retry(self, capability: dict, *, checkpoint_runner_id: str | None = None) -> bool:
         return self.request("task_defer_retry", {**capability, "checkpoint_runner_id": checkpoint_runner_id})

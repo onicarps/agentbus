@@ -537,7 +537,8 @@ def test_cutover_rejects_special_evidence_files(tmp_path, target):
 
 
 @pytest.mark.parametrize('dry_run', [True, False])
-def test_cutover_rejects_outbox_bound_to_other_inbox(tmp_path, dry_run):
+@pytest.mark.parametrize('with_receipt', [False, True])
+def test_cutover_rejects_outbox_bound_to_other_inbox(tmp_path, dry_run, with_receipt):
     from agentbus.identity import bootstrap_workspace_identity, enroll_identity
     from agentbus.task_outbox import install_capture
     bootstrap_workspace_identity(tmp_path)
@@ -550,6 +551,9 @@ def test_cutover_rejects_outbox_bound_to_other_inbox(tmp_path, dry_run):
         store._conn.execute('INSERT INTO inbox_outbox_destinations VALUES (?,?,?)',
                             (event.event_id, 'codex', str(tmp_path / 'other.db')))
         store._conn.commit()
+    if with_receipt:
+        with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+            inbox.enqueue(event.event_id, 'codex', event.to_dict())
     args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy']
     result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
     assert result.exit_code != 0

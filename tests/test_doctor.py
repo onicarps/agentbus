@@ -623,6 +623,17 @@ def test_schema_registry_broker_only_unreadable(tmp_path, monkeypatch):
     assert doctor.check_schema_registry(tmp_path).status == 'FAIL'
 
 
+def test_immutable_doctor_checks_warn_before_reading_unavailable_broker_wal(tmp_path, monkeypatch):
+    import agentbus.doctor as doctor
+
+    workspace = initialized_workspace(tmp_path)
+    monkeypatch.setattr(doctor, '_broker_only_source', lambda workspace: True)
+    monkeypatch.setattr(doctor, '_source_unreadable', lambda path: True)
+    monkeypatch.setattr(doctor.sqlite3, 'connect', lambda *a, **kw: pytest.fail('must not inspect stale immutable snapshot'))
+    assert doctor.check_database(workspace).status == 'WARN'
+    assert doctor.check_schema_registry(workspace).status == 'WARN'
+
+
 @pytest.mark.parametrize('broker,readable,expected', [(True, False, 'WARN'), (True, True, 'FAIL'), (False, False, 'FAIL')])
 def test_capture_sidecar_access_classification(tmp_path, monkeypatch, broker, readable, expected):
     import sqlite3

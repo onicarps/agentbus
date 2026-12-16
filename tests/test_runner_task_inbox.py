@@ -104,6 +104,16 @@ def test_config_and_path(tmp_path):
         config(tmp_path, lease_ms=10, renew_interval_ms=10)
 
 
+def test_inbox_runner_rejects_external_artifact_root_before_claim(tmp_path):
+    setup_task(tmp_path)
+    cfg = config(tmp_path)
+    cfg.runs_dir = str(tmp_path.parent / 'external-runs')
+    with pytest.raises(ValueError, match='runs_dir must be confined'):
+        run_once(tmp_path, cfg)
+    with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'READY'
+
+
 def test_direct_and_heartbeat(tmp_path, monkeypatch):
     setup_task(tmp_path)
     cfg = config(tmp_path, lease_ms=1000, renew_interval_ms=30)
@@ -2585,16 +2595,17 @@ def test_started_intent_sync_failure_releases_claim_without_lease_expiry(tmp_pat
         return original_sync(path)
 
     monkeypatch.setattr(mailbox, 'sync_directory', sync)
+    monkeypatch.setattr(TaskInbox, 'record_prestart_safe',
+                        lambda *a, **kw: (_ for _ in ()).throw(OSError('attestation unavailable')))
     monkeypatch.setattr(EchoAdapter, 'start_turn',
                         lambda self, wake, **kw: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
     try:
         assert run_once(ws, cfg)[0]['status'] == 'retry_deferred'
-        [intent_file] = _intent_files(ws)
-        assert json.loads(intent_file.read_text())['stage'] == 'started'
+        assert not _intent_files(ws)
         with TaskInbox(ws / cfg.intake.inbox_path, workspace=ws) as inbox:
             task = inbox.list_tasks()[0]
             assert task['status'] == 'READY'
-            assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE task_id=? AND operation='prestart_safe'", (task['task_id'],)).fetchone()[0] == 1
+            assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE task_id=? AND operation='prestart_safe'", (task['task_id'],)).fetchone()[0] == 0
         assert started == []
         _make_task_available(ws)
         monkeypatch.setattr(mailbox, 'sync_directory', original_sync)
@@ -3650,7 +3661,7 @@ def test_retained_signed_handoff_without_from_matches_live_digest(tmp_path, monk
         )
         custom, custom_ver = store.get_verified_event(custom.event_id)
         custom_live = rehydrate_wake(tmp_path, store, envelope_from_queue_record(custom.to_dict()), observation=(custom, custom_ver))
-        custom_queue = envelope_from_queue_record(custom.to_dict())
+        custom_queue = envelope_from_queue_record(custom.to_dict(), producer_fallback=True)
         assert custom_live is not None and custom_queue is not None
         custom_queue.source = 'task_inbox'
         assert custom_live.from_agent == custom_queue.from_agent == 'agy'
@@ -3671,7 +3682,7 @@ def test_retained_signed_handoff_without_from_matches_live_digest(tmp_path, monk
         with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
             claim = inbox.claim('hermes', 'w', runner_id='hermes')
             record = json.loads(claim.envelope_json)
-        retained = envelope_from_queue_record(record)
+        retained = envelope_from_queue_record(record, producer_fallback=True)
         assert retained is not None
         retained.source = 'task_inbox'
         assert loop._wake_digest(retained) == loop._wake_digest(live)
@@ -3690,6 +3701,14 @@ def test_retained_signed_handoff_without_from_matches_live_digest(tmp_path, monk
         assert inbox.defer_retry(claim, delay_ms=0)
     monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **kw: TurnResult(ok=True, summary='done'))
     assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'processed'
+
+
+def test_synthetic_queue_sender_compatibility_and_inbox_fallback():
+    from agentbus.runner.intake import envelope_from_queue_record
+
+    record = {'event_id': 1, 'producer_id': 'agy', 'payload': {'to': 'codex', 'summary': 'work'}}
+    assert envelope_from_queue_record(record).from_agent == ''
+    assert envelope_from_queue_record(record, producer_fallback=True).from_agent == 'agy'
 
 
 @pytest.mark.parametrize('sla_path', [False, True])

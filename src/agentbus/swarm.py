@@ -817,6 +817,12 @@ def swarm_up(
     cfg = config or load_swarm_config(workspace)
     if config is not None:
         _validate_inbox_exclusivity(workspace, cfg)
+    for spec in cfg.services.values():
+        if spec.enabled:
+            argv = _parse_command(spec.command)
+            if not argv:
+                raise ValueError(f"empty command for service '{spec.name}'")
+            _validate_env_launchers(argv)
     # Stop any prior managed services for clean restart
     stop_all(workspace)
 

@@ -954,6 +954,35 @@ def test_renew_response_timeout_is_not_retried(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_renew_busy_then_stall_is_bounded_by_confirmed_lease(tmp_path, monkeypatch):
+    from agentbus import client as client_module
+    from agentbus.broker.protocol import PROTOCOL_VERSION
+
+    now, timeouts, requests = [0.0], [], []
+    class Socket:
+        def __enter__(self): return self
+        def __exit__(self, *args): return None
+        def settimeout(self, value): timeouts.append(value)
+        def connect(self, path): pass
+    def receive(_conn):
+        if len(requests) == 1:
+            return {'protocol_version': PROTOCOL_VERSION, 'request_id': 'unknown',
+                    'ok': False, 'error': {'code': 'broker_busy'}}
+        now[0] += timeouts[-1]
+        raise TimeoutError()
+    monkeypatch.setattr(client_module.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(client_module.time, 'sleep', lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(client_module.socket, 'socket', lambda *args: Socket())
+    monkeypatch.setattr(client_module, 'send_frame', lambda _conn, request: requests.append(request))
+    monkeypatch.setattr(client_module, 'recv_frame', receive)
+    client = BrokerTransport(tmp_path, tmp_path / 's', timeout_seconds=4)
+    with pytest.raises(BrokerTransportError, match='broker_unavailable'):
+        client.task_renew({}, lease_ms=1000, deadline=0.05)
+    assert len(requests) == 2 and now[0] == pytest.approx(0.05)
+    assert all(value <= 0.05 for value in timeouts if value != 4)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_event_only_server_keeps_full_store_capacity(tmp_path):
     from types import SimpleNamespace
     app = SimpleNamespace(inbox=None)

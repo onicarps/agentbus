@@ -209,6 +209,8 @@ def check_database(workspace: Path) -> DiagnosticCheck:
     db = workspace / ".agentbus" / "events.db"
     if not db.is_file():
         return DiagnosticCheck("database", "WARN", "events.db is not initialized", {"path": str(db)})
+    if _broker_only_source(workspace) and _source_unreadable(db):
+        return DiagnosticCheck("database", "WARN", "broker source is unreadable; health was not verified")
     try:
         _, header = _read_database_header(db)
         with closing(sqlite3.connect(
@@ -389,6 +391,8 @@ def check_schema_registry(workspace: Path) -> DiagnosticCheck:
     try:
         if not db.is_file():
             return DiagnosticCheck("schema_registry", "WARN", "schema registry is not initialized")
+        if _broker_only_source(workspace) and _source_unreadable(db):
+            return DiagnosticCheck("schema_registry", "WARN", "broker-only schema source is unreadable")
         conn = sqlite3.connect(
             f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=5
         )

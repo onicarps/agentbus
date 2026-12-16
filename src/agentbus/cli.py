@@ -1393,9 +1393,16 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                         continue
                     if any(event_id in ledger for ledger in recipient_ledgers[route_recipient]):
                         continue
-                    if "inbox_outbox" in tables and source.execute(
-                        "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=?", (event_id, route_recipient)
-                    ).fetchone():
+                    outbox = (source.execute(
+                        "SELECT state FROM inbox_outbox WHERE event_id=? AND recipient=?", (event_id, route_recipient)
+                    ).fetchone() if "inbox_outbox" in tables else None)
+                    if outbox:
+                        binding = (source.execute(
+                            "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                            (event_id, route_recipient),
+                        ).fetchone() if "inbox_outbox_destinations" in tables else None)
+                        if outbox[0] == "PENDING" and binding and binding[0] != str(path.resolve()):
+                            raise ValueError(f"unaccounted eligible source event {event_id} for {route_recipient}: bound to another inbox")
                         if "inbox_outbox_destinations" not in tables or not source.execute(
                             "SELECT 1 FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
                             (event_id, route_recipient),
@@ -1738,7 +1745,7 @@ def _unstick_checkpoint_holders(workspace: Path, event_id: int, recipient: str, 
     from agentbus.runner.intake import envelope_from_queue_record
 
     record = json.loads(envelope_json)
-    expected = envelope_from_queue_record(record) if isinstance(record, dict) and record.get("event_id") is not None else None
+    expected = envelope_from_queue_record(record, producer_fallback=True) if isinstance(record, dict) and record.get("event_id") is not None else None
     if expected is not None:
         expected.source = "task_inbox"
     holders = set()

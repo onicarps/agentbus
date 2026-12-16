@@ -274,8 +274,13 @@ Before unstick, stop the runners and publishers while reconciling. The command i
 regular `.agentbus/runner.*.yaml` configs for matching `turn.json` checkpoints
 in each configured `runs_dir` and pins the task to the checkpoint holder. For
 external runner configs, supply `--target-runner` with the checkpoint holder's
-runner ID. If multiple runners hold checkpoints, select the reconciled holder with
-`--target-runner`. Affinity matches only the `runner_id`; it does not check
+runner ID when no local holder is discovered. If any local holder is found,
+an explicit target must be one of the discovered holders. To select an external
+holder in that case, add a regular `.agentbus/runner.*.yaml` config that accepts
+the task recipient and points to that holder's checkpoint before unstick. If
+multiple runners hold checkpoints, select the reconciled holder with
+`--target-runner`. Inbox runner artifact roots must be inside the workspace.
+Affinity matches only the `runner_id`; it does not check
 `runs_dir` or prove that the checkpoint is accessible. Preserve the checkpoint
 holder's effective `runs_dir` when restarting that runner. Independently verify
 the checkpoint and its effects before resuming. If effects

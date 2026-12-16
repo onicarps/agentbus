@@ -8,6 +8,23 @@ from agentbus.runner.wait_store import WaitPredicate, WaitStore
 from agentbus.store import EventStore
 
 
+@pytest.mark.parametrize('value', ['abc', '42', True, 1.5, [], {}])
+def test_await_drop_rejects_noninteger_causation(tmp_path, value):
+    waits = WaitStore(tmp_path)
+    with pytest.raises(ValueError, match='causation_id must be an integer'):
+        wait_tick.register_wait_from_await_drop(
+            tmp_path, runner_id='runner', producer_id='codex', chain_key='1', origin_event_id=1,
+            await_data={'causation_id': value, 'expect_from': ['agy']}, waits=waits,
+        )
+    assert waits.list_waits() == []
+
+
+def test_wait_predicate_accepts_null_and_integer_causation():
+    assert WaitPredicate.from_dict({}).causation_id is None
+    assert WaitPredicate.from_dict({'causation_id': None}).causation_id is None
+    assert WaitPredicate.from_dict({'causation_id': 42}).causation_id == 42
+
+
 def test_producer_tick_preserves_legacy_cursor_for_other_producer(tmp_path, monkeypatch):
     waits = WaitStore(tmp_path)
     for producer in ('a', 'b'):

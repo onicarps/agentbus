@@ -652,6 +652,8 @@ def test_direct_intake_uses_lease_derived_renewal(tmp_path):
     direct = IntakeConfig(mode="task_inbox", lease_ms=90)
     loaded = load_runner_config(_write_runner_yaml(tmp_path / "runner.yaml", intake={"mode": "task_inbox", "lease_ms": 90}))
     assert direct.renew_interval_ms == loaded.intake.renew_interval_ms == 30
+    null_value = load_runner_config(_write_runner_yaml(tmp_path / "runner.yaml", intake={"mode": "task_inbox", "lease_ms": 90, "renew_interval_ms": None}))
+    assert null_value.intake.renew_interval_ms == 30
 
 
 @pytest.mark.parametrize("runner_id,valid", [("CON", False), ("nul.txt", False), ("COM¹", False), ("LPT².log", False), ("worker.", False), ("worker.v2", True), ("équipe", True)])

@@ -1470,6 +1470,9 @@ def _reconcile_restore_acks(workspace: Path, cfg: RunnerConfig, store) -> list[d
 def _run_inbox_once(workspace: Path, cfg: RunnerConfig) -> list[dict[str, Any]]:
     from agentbus.client import BrokerTransport, BrokerTransportError
     root = workspace.resolve()
+    runs_dir = Path(cfg.runs_dir)
+    if not (runs_dir if runs_dir.is_absolute() else root / runs_dir).resolve().is_relative_to(root):
+        raise ValueError("inbox runner runs_dir must be confined to workspace")
     path = root / cfg.intake.inbox_path
     if not path.resolve().is_relative_to(root):
         raise ValueError("intake.inbox_path must be confined to workspace")
@@ -1555,12 +1558,17 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                         if time.monotonic() >= confirmed_deadline:
                             lost.set()
                             return
+                        renewal_deadline = confirmed_deadline
                     try:
                         renewal_started = time.monotonic()
-                        ok = (broker.task_renew(claim, lease_ms=lease) if broker
+                        ok = (broker.task_renew(claim, lease_ms=lease, deadline=renewal_deadline) if broker
                               else other.renew(claim, lease_ms=lease))
                     except (BrokerTransportError, sqlite3.Error, OSError):
                         log.exception("transient inbox lease renewal error")
+                        with deadline_lock:
+                            if time.monotonic() >= confirmed_deadline:
+                                lost.set()
+                                return
                         delay = min(interval / 1000, 0.1)
                         continue
                     if not ok:
@@ -1663,7 +1671,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             record = json.loads(details["envelope_json"])
             if not isinstance(record, dict) or record.get("event_id") != details["event_id"]:
                 raise ValueError("invalid inbox envelope")
-            candidate = envelope_from_queue_record(record)
+            candidate = envelope_from_queue_record(record, producer_fallback=True)
             if candidate is None:
                 raise ValueError("invalid inbox event")
             candidate.source = "task_inbox"
@@ -1688,7 +1696,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                         raise _LeaseLostError("inbox lease lost")
                     try:
                         renewal_started = time.monotonic()
-                        valid = (broker.task_renew(claim, lease_ms=lease) if broker
+                        valid = (broker.task_renew(claim, lease_ms=lease, deadline=confirmed_deadline) if broker
                                  else inbox.renew(claim, lease_ms=lease))
                     except PermissionError as exc:
                         lost.set()
@@ -1861,9 +1869,9 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                 # claim would mistake this safe retry for an unknown outcome.
                 cleanup_failed = False
                 try:
-                    _clear_execution_intent(intent, expected={
-                        "event_id": details["event_id"], "recipient": cfg.producer_id, **intent_owner, "stage": "reserved",
-                    })
+                    own_intent = {"event_id": details["event_id"], "recipient": cfg.producer_id, **intent_owner}
+                    if not _clear_execution_intent(intent, expected={**own_intent, "stage": "reserved"}):
+                        _clear_execution_intent(intent, expected={**own_intent, "stage": "started"})
                 except OSError:
                     log.exception("could not clear unused execution intent event_id=%s", details["event_id"])
                     cleanup_failed = True

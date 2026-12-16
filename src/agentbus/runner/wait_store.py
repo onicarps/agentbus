@@ -147,10 +147,9 @@ class WaitPredicate:
         if isinstance(from_any, str):
             from_any = [from_any]
         cid = d.get("causation_id")
-        try:
-            causation_id = int(cid) if cid is not None else None
-        except (TypeError, ValueError):
-            causation_id = None
+        if cid is not None and type(cid) is not int:
+            raise ValueError("predicate causation_id must be an integer or null")
+        causation_id = cid
         sc = d.get("summary_contains")
         return cls(
             causation_id=causation_id,
