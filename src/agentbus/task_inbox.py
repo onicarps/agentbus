@@ -916,7 +916,7 @@ class TaskInbox(_TaskInspection):
             or not recipient
             or not isinstance(owner, str)
             or not owner
-            or (runner_id is not None and (not isinstance(runner_id, str) or not runner_id or len(runner_id) > 500))
+            or (runner_id is not None and (not isinstance(runner_id, str) or not runner_id.strip() or len(runner_id) > 500))
             or isinstance(lease_ms, bool)
             or not isinstance(lease_ms, int)
             or lease_ms <= 0

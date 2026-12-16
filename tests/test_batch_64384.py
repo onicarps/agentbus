@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 
@@ -51,6 +52,7 @@ def test_signed_payload_numeric_types_differ():
     assert _handoff_payload_matches_signature(envelope)
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
 @pytest.mark.parametrize('suppress,snapshot_after', [(False, False), (False, True), (True, False)])
 def test_restore_done_checkpoint_ack_reconciliation(tmp_path, monkeypatch, suppress, snapshot_after):
     from agentbus import task_backup
@@ -121,6 +123,7 @@ def _restored_suspend(tmp_path, monkeypatch, register):
     return cfg, eid, marker, calls
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
 def test_restored_suspend_ack_waits_for_checkpoint_wait_registration(tmp_path, monkeypatch):
     from agentbus.runner.wait_store import WaitStore
     register = loop.register_wait_from_await_drop
@@ -159,6 +162,7 @@ def test_restored_suspend_ack_waits_for_checkpoint_wait_registration(tmp_path, m
     assert calls == [eid]
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
 @pytest.mark.parametrize('registration', ['matching', 'foreign_origin', 'foreign_runner', 'missing', 'different_wait'])
 def test_restored_suspend_ack_requires_matching_wait_registration(tmp_path, monkeypatch, registration):
     from agentbus.runner.wait_store import WaitStore
@@ -207,6 +211,7 @@ def test_quarantine_rejects_type_coercion_in_signed_payload():
         _validate_quarantine_body(body, hashlib.sha256(body.encode()).hexdigest(), 1, 'codex', body)
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
 def test_restore_ack_after_source_retention_prunes_event(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
     from agentbus import task_backup
@@ -237,6 +242,10 @@ def test_restore_ack_after_source_retention_prunes_event(tmp_path, monkeypatch):
             patch.setattr(store_module, 'datetime', Future)
             assert store.prune_expired() > 0
         assert store.get_verified_event(eid)[0] is None
-        assert len(loop._reconcile_restore_acks(tmp_path, cfg, store)) == 1
+        reconciled = loop._reconcile_restore_acks(tmp_path, cfg, store)
+        assert len(reconciled) == 1
     assert not marker.exists()
-    assert len(_companion_acks(tmp_path, eid)) == 1
+    acks = _companion_acks(tmp_path, eid)
+    assert len(acks) == 1
+    assert reconciled[0]['ack_event_id'] == acks[0][0]
+    assert 'finished' in acks[0][1]

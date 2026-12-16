@@ -589,6 +589,15 @@ def _final_start_gate(
             lease_check()
         if lease_lost is not None and lease_lost.is_set():
             raise _LeaseLostError("inbox lease lost before adapter execution")
+    final_event = _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
+    final_deadline = _parse_iso_utc(str(final_event.sla_deadline or "")) if final_event is not None else deadline
+    final_cleared = final_event.sla_cleared if final_event is not None else cleared
+    if (final_event is not None and final_event.status == "TIMEOUT_FAILED") or (
+        final_deadline is not None and not final_cleared and final_deadline < datetime.now(timezone.utc)
+    ):
+        result = _sla_expiry_result(store, wake, inbox=inbox)
+        if result is not None:
+            return result
     return None
 
 
@@ -1505,6 +1514,10 @@ def _wait_for_heartbeat(stop: threading.Event, interval: float) -> bool:
             return True
 
 
+def _deadline_lock_factory() -> threading.Lock:
+    return threading.Lock()
+
+
 def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
     from agentbus.task_inbox import TaskInbox
     from agentbus.client import BrokerTransportError
@@ -1519,7 +1532,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
         details = claim["claim"] if broker else vars(claim)
         stop = threading.Event()
         lost = threading.Event()
-        deadline_lock = threading.Lock()
+        deadline_lock = _deadline_lock_factory()
         confirmed_deadline = time.monotonic() + max(0, details["lease_until_ms"] / 1000 - time.time())
 
         def extend_deadline(started):
@@ -1724,7 +1737,18 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                                 raise _LeaseLostError("inbox prestart attestation unavailable") from exc
                             if not recorded:
                                 raise _LeaseLostError("inbox prestart fence rejected")
-                            return [{"event_id": details["event_id"], "status": "retry_pending"}]
+                            try:
+                                released = (broker.task_defer_retry(claim, checkpoint_runner_id=None) if broker
+                                            else inbox.defer_retry(claim, checkpoint_runner_id=None))
+                            except BrokerTransportError as exc:
+                                if str(exc) not in {"broker_unavailable", "broker_store_busy"}:
+                                    raise
+                                return [{"event_id": details["event_id"], "status": "retry_pending"}]
+                            except OSError:
+                                return [{"event_id": details["event_id"], "status": "retry_pending"}]
+                            if not released:
+                                raise _LeaseLostError("inbox retry fence rejected")
+                            return [{"event_id": details["event_id"], "status": "retry_deferred"}]
             if not checkpoint.is_file() and intent.exists():
                 # A predecessor may have checkpointed just before its ownership
                 # fence was lost. Preserve the durable outcome across runners.
@@ -1844,11 +1868,23 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                     log.exception("could not clear unused execution intent event_id=%s", details["event_id"])
                     cleanup_failed = True
                 if cleanup_failed or intent.exists():
-                    recorded = (broker.task_record_prestart_safe(claim) if broker
-                                else inbox.record_prestart_safe(claim))
+                    try:
+                        recorded = (broker.task_record_prestart_safe(claim) if broker
+                                    else inbox.record_prestart_safe(claim))
+                    except BrokerTransportError as exc:
+                        if str(exc) not in {"broker_unavailable", "broker_store_busy"}:
+                            raise
+                        return [{"event_id": details["event_id"], "status": "retry_pending"}]
+                    except sqlite3.Error as exc:
+                        from agentbus.retry import is_transient_sqlite_error
+
+                        if broker is not None or not is_transient_sqlite_error(exc):
+                            raise
+                        return [{"event_id": details["event_id"], "status": "retry_pending"}]
+                    except OSError:
+                        return [{"event_id": details["event_id"], "status": "retry_pending"}]
                     if not recorded:
                         raise _LeaseLostError("inbox prestart fence rejected")
-                    return [{"event_id": details["event_id"], "status": "retry_pending"}]
             try:
                 checkpointed = bool(checkpoint is not None and (phase.get("checkpointed") or checkpoint.is_file()))
                 checkpoint_runner_id = cfg.runner_id if checkpointed else None

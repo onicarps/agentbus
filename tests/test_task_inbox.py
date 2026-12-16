@@ -1896,3 +1896,18 @@ def test_ordinary_resume_payload_is_opaque(tmp_path, envelope):
     with TaskInbox(tmp_path / "inbox.db", workspace=tmp_path) as inbox:
         task = inbox.enqueue(1, "codex", envelope)
         assert inbox.claim("codex", "worker", runner_id="codex").task_id == task
+
+
+def test_claim_rejects_whitespace_only_runner_id(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db", workspace=tmp_path) as inbox:
+        t1 = inbox.enqueue(1, "codex", {"from": "agy", "to": "codex", "summary": "a"})
+        t2 = inbox.enqueue(2, "codex", {"from": "agy", "to": "codex", "summary": "b"})
+        for bad in ("", " ", "\t\n"):
+            with pytest.raises(ValueError):
+                inbox.claim("codex", "worker", runner_id=bad)
+        generic = inbox.claim("codex", "worker-1", runner_id=None)
+        assert generic is not None and generic.task_id == t1
+        scoped = inbox.claim("codex", "worker-2", runner_id=" r-1 ")
+        assert scoped is not None and scoped.task_id == t2
+        assert inbox.record_checkpoint_owner(scoped, runner_id=" r-1 ")
+        assert inbox.task_details(t2)["target_runner"] == " r-1 "

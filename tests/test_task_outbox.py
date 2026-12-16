@@ -39,6 +39,26 @@ def publish(store: EventStore, summary: str, *, recipient: str = "codex", **opti
     )[0]
 
 
+def test_router_rechecks_snapshot_after_source_changes(tmp_path, monkeypatch):
+    path = tmp_path / "inbox.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event = publish(store, "changed after snapshot")
+        original = task_outbox._artifact_set_matches
+
+        def change_source(envelope, artifacts):
+            # A second writer must be able to commit while the page is prepared.
+            with sqlite3.connect(store.db_path, timeout=1) as other:
+                other.execute("UPDATE inbox_outbox SET state='QUARANTINED_DETACHED' WHERE event_id=?", (event.event_id,))
+            return original(envelope, artifacts)
+
+        monkeypatch.setattr(task_outbox, "_artifact_set_matches", change_source)
+        assert route_pending(store._conn, path, workspace=tmp_path) == 0
+        assert store._conn.execute("SELECT * FROM inbox_outbox_destinations").fetchall() == []
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            assert inbox.list_tasks() == []
+
+
 def test_cli_routes_bounded_batches_and_repeated_poll_after_success(tmp_path):
     from agentbus.cli import main
     from test_task_cli import _runner

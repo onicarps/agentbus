@@ -107,7 +107,7 @@ def envelope_from_queue_record(rec: dict[str, Any]) -> WakeEnvelope | None:
 
     frm, to, summary = _payload_fields(payload)
     if not frm:
-        frm = str(rec.get("from") or "")
+        frm = str(rec.get("from") or rec.get("producer_id") or "")
     if not to:
         to = str(rec.get("to") or "")
     if not summary:

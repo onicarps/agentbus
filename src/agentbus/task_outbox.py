@@ -1119,7 +1119,7 @@ def _route_pending_locked(
     _routing_indexes(connection)
     _commit(connection)
     # Snapshot rows and artifacts together before touching inbox.db.
-    connection.execute("BEGIN IMMEDIATE")
+    connection.execute("BEGIN")
     try:
         row = connection.execute("SELECT recipient FROM inbox_outbox_router_cursor WHERE singleton=1").fetchone()
         last_recipient = row[0] if row else ""
@@ -1141,36 +1141,39 @@ def _route_pending_locked(
                 "AND d.recipient=o.recipient AND d.inbox_path!=?) LIMIT ?",
                 (event_id, recipient, recipient, str(inbox_path.parent.resolve() / inbox_path.name), limit),
             ).fetchall()
-        prepared = []
+        snapshot = []
         for event_id, recipient, envelope_json, event_status, retained_timeout, paused in rows:
-            envelope = json.loads(envelope_json)
             artifact_rows = connection.execute(
                 "SELECT type,name,content_blob FROM artifacts WHERE event_id=? ORDER BY id",
                 (event_id,),
             ).fetchall()
-            # A detached, pruned event retains its artifacts in the envelope.
-            # While the source exists, even an empty table result is authoritative
-            # so a deleted row cannot hide behind an older embedded copy.
-            payload = envelope.get("payload")
-            artifacts = [
-                {"type": row[0], "name": row[1], "content": row[2]}
-                for row in artifact_rows
-            ] if event_status is not None else (
-                payload.get("artifacts", []) if isinstance(payload, dict) else []
-            )
-            valid_artifacts = _artifact_set_matches(envelope, artifacts)
-            if not isinstance(payload, dict):
-                # A non-object payload has nowhere to carry source artifacts.
-                valid_artifacts = valid_artifacts and not artifacts
-            elif valid_artifacts and artifacts:
-                payload["artifacts"] = artifacts
-            elif valid_artifacts:
-                payload.pop("artifacts", None)
-            prepared.append((event_id, recipient, envelope_json, envelope, event_status, retained_timeout, paused, valid_artifacts))
+            snapshot.append((event_id, recipient, envelope_json, event_status, retained_timeout, paused, artifact_rows))
         _commit(connection)
     except BaseException:
         _rollback(connection)
         raise
+    prepared = []
+    for event_id, recipient, envelope_json, event_status, retained_timeout, paused, artifact_rows in snapshot:
+        envelope = json.loads(envelope_json)
+        # A detached, pruned event retains its artifacts in the envelope.
+        # While the source exists, even an empty table result is authoritative
+        # so a deleted row cannot hide behind an older embedded copy.
+        payload = envelope.get("payload")
+        artifacts = [
+            {"type": row[0], "name": row[1], "content": row[2]}
+            for row in artifact_rows
+        ] if event_status is not None else (
+            payload.get("artifacts", []) if isinstance(payload, dict) else []
+        )
+        valid_artifacts = _artifact_set_matches(envelope, artifacts)
+        if not isinstance(payload, dict):
+            # A non-object payload has nowhere to carry source artifacts.
+            valid_artifacts = valid_artifacts and not artifacts
+        elif valid_artifacts and artifacts:
+            payload["artifacts"] = artifacts
+        elif valid_artifacts:
+            payload.pop("artifacts", None)
+        prepared.append((event_id, recipient, envelope_json, envelope, event_status, retained_timeout, paused, valid_artifacts))
     delivered = 0
     conflicts: list[tuple[int, str]] = []
     blocked_recipients: set[str] = set()
@@ -1368,6 +1371,23 @@ def _route_pending_locked(
                     # Recommit intent before any inbox write, never just insert
                     # it into the still-uncommitted ACK transaction.
                     _rollback(connection)
+                current = connection.execute(
+                    "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=? "
+                    "AND envelope_json=? AND state='PENDING'",
+                    (event_id, recipient, envelope_json),
+                ).fetchone()
+                if current is None:
+                    if created_binding and not inbox._conn.execute(
+                        "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=?",
+                        (event_id, recipient),
+                    ).fetchone():
+                        connection.execute(
+                            "DELETE FROM inbox_outbox_destinations WHERE event_id=? "
+                            "AND recipient=? AND inbox_path=?",
+                            (event_id, recipient, str(destination)),
+                        )
+                    _commit(connection)
+                    continue
                 expired = _source_timed_out(connection, event_id, recipient) and not control
                 exempt = control or expired
                 task_id = inbox.enqueue(

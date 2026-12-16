@@ -2205,8 +2205,8 @@ def test_retained_wake_still_trusted_runs_after_final_recheck(tmp_path, monkeypa
     res = run_once(tmp_path, config(tmp_path))
     assert res[0]['status'] == 'processed' and res[0]['ok']
     assert started == [(event.event_id, 'task_inbox', True)]
-    # Checked at claim and on both sides of the final lease renewal.
-    assert receipts == [0, 1, 1]
+    # Checked at claim, before/between renewals, and after the final lease renewal.
+    assert receipts == [0, 1, 1, 1]
     assert _intent_files(tmp_path) == []
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'DONE'
@@ -2532,8 +2532,10 @@ def test_intent_directory_sync_failure_clears_own_intent_and_retries_once(tmp_pa
         assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 
-def test_failed_unused_intent_cleanup_keeps_claim(tmp_path, monkeypatch):
+def test_failed_unused_intent_cleanup_releases_claim_and_retains_when_defer_fails(tmp_path, monkeypatch):
     import agentbus.wake_mailbox as wake_mailbox
+    from agentbus.task_inbox import TaskInbox
+
     setup_task(tmp_path)
     cfg = config(tmp_path)
     original_sync = wake_mailbox.sync_directory
@@ -2545,12 +2547,66 @@ def test_failed_unused_intent_cleanup_keeps_claim(tmp_path, monkeypatch):
         raise OSError('intent cleanup unavailable')
     monkeypatch.setattr(wake_mailbox, 'sync_directory', failing_sync)
     monkeypatch.setattr(loop, '_clear_execution_intent', failing_clear)
-    assert run_once(tmp_path, cfg)[0]['status'] == 'retry_pending'
+    assert run_once(tmp_path, cfg)[0]['status'] == 'retry_deferred'
     assert len(_intent_files(tmp_path)) == 1
+    with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'READY'
+
+    _make_task_available(tmp_path)
+    monkeypatch.setattr(TaskInbox, 'defer_retry', lambda *a, **kw: (_ for _ in ()).throw(OSError('defer unavailable')))
+    assert run_once(tmp_path, cfg)[0]['status'] == 'retry_pending'
     with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
 
 
+@pytest.mark.parametrize('via_broker', [False, pytest.param(
+    True, marks=pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX'))])
+def test_started_intent_sync_failure_releases_claim_without_lease_expiry(tmp_path, monkeypatch, broker_start, via_broker):
+    import agentbus.wake_mailbox as mailbox
+
+    app = server = thread = None
+    if via_broker:
+        ws, event, app, server, thread, cfg = _broker_signed_inbox(tmp_path, broker_start)
+        event_id = event.event_id
+    else:
+        ws = tmp_path
+        event_id = setup_task(ws)
+        cfg = config(ws)
+    original_sync = mailbox.sync_directory
+    started = []
+    fail_second_sync = {'seen_reserved': False}
+
+    def sync(path):
+        if Path(path).name == 'execution-intents':
+            if not fail_second_sync['seen_reserved']:
+                fail_second_sync['seen_reserved'] = True
+                return original_sync(path)
+            raise OSError('started intent dir sync failed')
+        return original_sync(path)
+
+    monkeypatch.setattr(mailbox, 'sync_directory', sync)
+    monkeypatch.setattr(EchoAdapter, 'start_turn',
+                        lambda self, wake, **kw: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
+    try:
+        assert run_once(ws, cfg)[0]['status'] == 'retry_deferred'
+        [intent_file] = _intent_files(ws)
+        assert json.loads(intent_file.read_text())['stage'] == 'started'
+        with TaskInbox(ws / cfg.intake.inbox_path, workspace=ws) as inbox:
+            task = inbox.list_tasks()[0]
+            assert task['status'] == 'READY'
+            assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE task_id=? AND operation='prestart_safe'", (task['task_id'],)).fetchone()[0] == 1
+        assert started == []
+        _make_task_available(ws)
+        monkeypatch.setattr(mailbox, 'sync_directory', original_sync)
+        assert run_once(ws, cfg)[0]['status'] == 'processed'
+        assert started == [event_id]
+        assert not _intent_files(ws)
+    finally:
+        if server:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            app.close()
 
 
 @pytest.mark.parametrize('via_broker', [False, pytest.param(
@@ -2577,6 +2633,12 @@ def test_prestart_intent_recovery_across_expiry(tmp_path, monkeypatch, broker_st
         raise OSError('cleanup unavailable')
     monkeypatch.setattr(mailbox, 'sync_directory', sync)
     monkeypatch.setattr(loop, '_clear_execution_intent', clear)
+    if via_broker:
+        from agentbus.client import BrokerTransport, BrokerTransportError
+
+        monkeypatch.setattr(BrokerTransport, 'task_defer_retry', lambda *a, **kw: (_ for _ in ()).throw(BrokerTransportError('broker_unavailable')))
+    else:
+        monkeypatch.setattr(TaskInbox, 'defer_retry', lambda *a, **kw: (_ for _ in ()).throw(OSError('defer unavailable')))
     monkeypatch.setattr(EchoAdapter, 'start_turn',
                         lambda self, wake, **kw: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
     try:
@@ -2589,6 +2651,9 @@ def test_prestart_intent_recovery_across_expiry(tmp_path, monkeypatch, broker_st
                 assert inbox.requeue_expired(claim, now_ms=now, actor='router', safe_reclaim=True)
         monkeypatch.setattr(mailbox, 'sync_directory', original_sync)
         monkeypatch.setattr(loop, '_clear_execution_intent', original_clear)
+        monkeypatch.undo()
+        monkeypatch.setattr(EchoAdapter, 'start_turn',
+                            lambda self, wake, **kw: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
         assert run_once(ws, cfg)[0]['status'] == 'processed'
         assert started == [event_id]
         assert not _intent_files(ws)
@@ -3455,33 +3520,152 @@ def test_heartbeat_waits_for_inflight_foreground_renewal(tmp_path, monkeypatch):
     heartbeat_entered = threading.Event()
     foreground = threading.Event()
     heartbeat_ready = threading.Event()
+    contended = threading.Event()
     original_renew = TaskInbox.renew
+    original_lock_factory = loop._deadline_lock_factory
+
+    def observed_lock_factory():
+        raw = original_lock_factory()
+
+        class ObservedDeadlineLock:
+            def __enter__(self):
+                if threading.current_thread() is not threading.main_thread() and foreground.is_set():
+                    acquired = raw.acquire(blocking=False)
+                    if acquired:
+                        raw.release()
+                    else:
+                        contended.set()
+                        heartbeat_ready.set()
+                return raw.__enter__()
+
+            def __exit__(self, *args):
+                return raw.__exit__(*args)
+
+        return ObservedDeadlineLock()
+
     def renew(self, claim, **kwargs):
         if threading.current_thread() is threading.main_thread() and not observed:
             observed.append('started')
             result = original_renew(self, claim, **kwargs)
             foreground.set()
-            assert heartbeat_ready.wait(2)
+            try:
+                assert heartbeat_ready.wait(2)
+            finally:
+                heartbeat_ready.set()
             return result
         return original_renew(self, claim, **kwargs)
+
     def process(*args, **kwargs):
         assert heartbeat_entered.wait(2)
         kwargs['lease_check']()
         observed.append(kwargs['lease_lost'].is_set())
         raise ValueError('stop after lease observation')
+
     def wait_for_heartbeat(stop, delay):
         heartbeat_entered.set()
         if not foreground.wait(2):
             return True
-        heartbeat_ready.set()
         return stop.is_set()
+
+    monkeypatch.setattr(loop, '_deadline_lock_factory', observed_lock_factory)
     monkeypatch.setattr(TaskInbox, 'renew', renew)
     monkeypatch.setattr(loop, '_wait_for_heartbeat', wait_for_heartbeat)
     monkeypatch.setattr(loop, 'process_envelope', process)
     results = run_once(tmp_path, cfg)
     assert results[0]['status'] == 'quarantined'
     assert results[0]['reason'] == 'stop after lease observation'
+    assert contended.is_set()
     assert observed == ['started', False]
+
+
+@pytest.mark.parametrize('sla_path', [False, True])
+def test_final_gate_revokes_trust_during_final_renewal(monkeypatch, sla_path):
+    from types import SimpleNamespace
+    reads = []
+    revoked = threading.Event()
+    event = SimpleNamespace(status='TIMEOUT_FAILED' if sla_path else 'PUBLISHED', sla_deadline=None, sla_cleared=False)
+
+    def verify(*args, **kwargs):
+        reads.append(True)
+        if revoked.is_set():
+            raise ValueError('trust revoked')
+        return event
+
+    def renew():
+        if len(reads) == (3 if sla_path else 2):
+            revoked.set()
+
+    monkeypatch.setattr(loop, '_verify_final_trust', verify)
+    monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: None)
+    with pytest.raises(ValueError, match='trust revoked'):
+        loop._final_start_gate(None, SimpleNamespace(source='task_inbox'), '', deadline=None,
+                               cleared=False, retained=False, inbox=True, retained_wake_check=None,
+                               lease_check=renew, lease_lost=None)
+    assert len(reads) == (4 if sla_path else 3)
+
+
+def test_retained_signed_handoff_without_from_matches_live_digest(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity, set_policy_mode
+    from agentbus.runner.intake import envelope_from_queue_record, rehydrate_wake
+    from agentbus.task_outbox import install_capture, route_pending
+    import agentbus.store as store_module
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff', 'okf/custom'))
+    enroll_identity(tmp_path, 'hermes', capabilities=('message',), topics=('okf/handoff',))
+    set_policy_mode(tmp_path, 'protected')
+    inbox_path = tmp_path / '.agentbus' / 'task_inbox.db'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        # 1) Signed payload without "from" matches producer_id across rehydrate_wake & envelope_from_queue_record.
+        custom, _ = store.publish(
+            topic='okf/custom', producer_id='agy', schema_version='1.0',
+            payload={'to': 'codex', 'summary': 'no-from'},
+            idempotency_key='k-custom', trace_id='tr-custom',
+            skip_rbac=True, skip_intercept=True,
+        )
+        custom, custom_ver = store.get_verified_event(custom.event_id)
+        custom_live = rehydrate_wake(tmp_path, store, envelope_from_queue_record(custom.to_dict()), observation=(custom, custom_ver))
+        custom_queue = envelope_from_queue_record(custom.to_dict())
+        assert custom_live is not None and custom_queue is not None
+        custom_queue.source = 'task_inbox'
+        assert custom_live.from_agent == custom_queue.from_agent == 'agy'
+        assert loop._wake_digest(custom_queue) == loop._wake_digest(custom_live)
+
+        # 2) Captured okf/handoff with scoped idempotency_key and trace_id stays runnable across retention prune.
+        install_capture(store._conn, [('hermes', 'agy')], workspace=tmp_path)
+        ev, _ = store.publish(
+            topic='okf/handoff', producer_id='agy', schema_version='1.0',
+            payload={'from': 'agy', 'to': 'hermes', 'summary': 'scoped'},
+            idempotency_key='k1', trace_id='tr-1',
+            skip_rbac=True, skip_intercept=True,
+        )
+        ev, ver = store.get_verified_event(ev.event_id)
+        live = rehydrate_wake(tmp_path, store, envelope_from_queue_record(ev.to_dict()), observation=(ev, ver))
+        assert live is not None
+        assert route_pending(store._conn, inbox_path, workspace=tmp_path) == 1
+        with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+            claim = inbox.claim('hermes', 'w', runner_id='hermes')
+            record = json.loads(claim.envelope_json)
+        retained = envelope_from_queue_record(record)
+        assert retained is not None
+        retained.source = 'task_inbox'
+        assert loop._wake_digest(retained) == loop._wake_digest(live)
+
+        class Future(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(timezone.utc) + timedelta(days=30)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store_module, 'datetime', Future)
+            assert store.prune_expired() > 0
+        assert store.get_verified_event(ev.event_id)[0] is None
+        assert store.verify_inbox_receipt(ev.event_id, 'hermes', claim.envelope_json)
+    with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+        assert inbox.defer_retry(claim, delay_ms=0)
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **kw: TurnResult(ok=True, summary='done'))
+    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'processed'
 
 
 @pytest.mark.parametrize('sla_path', [False, True])
