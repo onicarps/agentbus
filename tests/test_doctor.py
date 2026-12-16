@@ -648,3 +648,27 @@ def test_mixed_runner_source_access_is_consistent(tmp_path, monkeypatch, include
     expected = 'FAIL' if include_direct else 'WARN'
     assert [check(workspace).status for check in
             (doctor.check_database, doctor.check_schema_registry, doctor.check_task_inbox)] == [expected] * 3
+
+
+@pytest.mark.parametrize('broker,readable,expected', [(True, False, 'WARN'), (True, True, 'FAIL'), (False, False, 'FAIL')])
+def test_inbox_sidecar_access_classification(tmp_path, monkeypatch, broker, readable, expected):
+    import sqlite3
+    from agentbus.task_inbox import TaskInbox
+    workspace = initialized_workspace(tmp_path)
+    inbox_path = workspace / '.agentbus' / 'task_inbox.db'
+    with closing(TaskInbox(inbox_path, workspace=workspace)):
+        pass
+    inbox_path.chmod(0o600)
+    sidecar = Path(str(inbox_path) + '-wal')
+    sidecar.touch()
+    config = workspace / '.agentbus' / 'runner.test.yaml'
+    config.write_text('runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: task_inbox\n' +
+                      ('  broker_socket: .agentbus/broker.sock\n' if broker else ''))
+    def denied(*args, **kwargs):
+        raise sqlite3.OperationalError('cannot open database')
+    monkeypatch.setattr('agentbus.task_inbox.TaskInboxReader', denied)
+    monkeypatch.setattr('agentbus.doctor.os.access', lambda path, mode: readable or Path(path) != sidecar)
+    result = check_task_inbox(workspace)
+    assert result.status == expected
+    if expected == 'WARN':
+        assert 'health was not verified' in result.message

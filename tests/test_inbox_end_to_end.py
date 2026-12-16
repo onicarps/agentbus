@@ -125,7 +125,12 @@ def test_inbox_end_to_end(tmp_path, monkeypatch, broker, request):
         assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='renew'").fetchone()[0] > audit_before_turn[0]
     with closing(EventStore(workspace, auto_prune=False)) as store:
         events = store.poll('okf/handoff', since_id=event.event_id)['events']
-        assert any(e['causation_id'] == event.event_id and 'RUNNER_ACK' in e['payload']['summary'] for e in events)
+        assert any(
+            e['causation_id'] == event.event_id
+            and 'RUNNER_ACK' in e['payload']['summary']
+            and (e['payload'].get('action') or {}).get('type') == 'runner_ack'
+            for e in events
+        )
     status = invoke(task + ['capture-status'])
     assert status['installed'] and status['routes'] == [['codex', 'codex']]
     assert status['pinned_event_id'] is None

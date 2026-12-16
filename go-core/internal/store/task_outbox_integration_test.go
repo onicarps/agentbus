@@ -620,6 +620,10 @@ s.close()`, workspace)
 	if events != 1 || captured != 0 {
 		t.Fatalf("unexpected unsigned publish: events=%d captured=%d", events, captured)
 	}
+	var firstID int64
+	if err := s.db.QueryRow("SELECT event_id FROM events WHERE verification_status='legacy_unverified'").Scan(&firstID); err != nil {
+		t.Fatalf("first unsigned event missing: %v", err)
+	}
 	insert := `INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,verification_status)
 SELECT topic,producer_id,timestamp,schema_version,payload,'verified' FROM events WHERE verification_status='legacy_unverified' LIMIT 1`
 	if _, err := s.db.Exec(insert); err != nil {
@@ -649,16 +653,24 @@ SELECT topic,producer_id,timestamp,schema_version,payload,'verified' FROM events
 	if dup {
 		t.Fatal("second unsigned publish was deduplicated")
 	}
-	if ev.EventID == id {
-		t.Fatalf("second unsigned event reused event id %d", id)
+	if ev.EventID == id || ev.EventID == firstID {
+		t.Fatalf("second unsigned event reused event id %d (verified=%d first=%d)", ev.EventID, id, firstID)
 	}
-	var summary string
-	if err := s.db.QueryRow("SELECT json_extract(payload, '$.summary') FROM events WHERE event_id=?", ev.EventID).Scan(&summary); err != nil || summary != "second unsigned" {
-		t.Fatalf("second unsigned event summary=%q err=%v", summary, err)
+	for _, tc := range []struct {
+		eventID int64
+		summary string
+	}{
+		{firstID, "go event"},
+		{ev.EventID, "second unsigned"},
+	} {
+		var summary, status string
+		if err := s.db.QueryRow("SELECT json_extract(payload, '$.summary'), verification_status FROM events WHERE event_id=?", tc.eventID).Scan(&summary, &status); err != nil || summary != tc.summary || status != "legacy_unverified" {
+			t.Fatalf("unsigned event %d summary=%q status=%q err=%v", tc.eventID, summary, status, err)
+		}
 	}
-	var status string
-	if err := s.db.QueryRow("SELECT verification_status FROM events WHERE event_id=?", ev.EventID).Scan(&status); err != nil || status != "legacy_unverified" {
-		t.Fatalf("second unsigned event status=%q err=%v", status, err)
+	var unsignedCount int
+	if err := s.db.QueryRow("SELECT count(*) FROM events WHERE verification_status='legacy_unverified'").Scan(&unsignedCount); err != nil || unsignedCount != 2 {
+		t.Fatalf("unsigned event count=%d, want 2, err=%v", unsignedCount, err)
 	}
 	if err := s.db.QueryRow("SELECT count(*) FROM inbox_outbox").Scan(&captured); err != nil || captured != 1 {
 		t.Fatalf("unsigned publish changed capture count=%d err=%v", captured, err)
@@ -667,8 +679,8 @@ SELECT topic,producer_id,timestamp,schema_version,payload,'verified' FROM events
 	if err := s.db.QueryRow("SELECT event_id FROM inbox_outbox").Scan(&capturedID); err != nil || capturedID != id {
 		t.Fatalf("captured event id=%d, want %d, err=%v", capturedID, id, err)
 	}
-	if err := s.db.QueryRow("SELECT count(*) FROM events").Scan(&events); err != nil {
-		t.Fatal(err)
+	if err := s.db.QueryRow("SELECT count(*) FROM events").Scan(&events); err != nil || events != 3 {
+		t.Fatalf("expected 3 events after second unsigned publish, got %d err=%v", events, err)
 	}
 	if _, err := s.db.Exec(insert); err == nil || !strings.Contains(err.Error(), "inbox outbox pending limit exceeded") {
 		t.Fatalf("expected pending admission error, got %v", err)

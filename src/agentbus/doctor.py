@@ -186,9 +186,14 @@ def _broker_only_source(workspace: Path) -> bool:
 
 
 def _source_unreadable(source: Path) -> bool:
-    return any(not os.access(path, os.R_OK) for path in
-               (source, Path(str(source) + "-wal"), Path(str(source) + "-shm"))
-               if path.exists())
+    for index, path in enumerate((source, Path(str(source) + "-wal"), Path(str(source) + "-shm"))):
+        try:
+            present = index == 0 or path.exists() or path.is_symlink()
+        except OSError:
+            return True
+        if present and not os.access(path, os.R_OK):
+            return True
+    return False
 
 
 def check_database(workspace: Path) -> DiagnosticCheck:
@@ -781,7 +786,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 unreadable.append(str(inbox))
                 continue
             except (PermissionError, sqlite3.OperationalError):
-                if inbox not in broker_inboxes or inbox in direct_inboxes or os.access(inbox, os.R_OK):
+                if inbox not in broker_inboxes or inbox in direct_inboxes or not _source_unreadable(inbox):
                     raise
                 unreadable.append(str(inbox))
                 continue

@@ -1201,16 +1201,69 @@ def test_tick_waits_preserves_overdue_ineligible_inbox(tmp_path):
         event, _ = app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
                                      payload={'from': 'codex', 'to': 'codex', 'summary': 'done'},
                                      skip_rbac=True, skip_intercept=True)
+        eligible, _ = app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                        payload={'from': 'codex', 'to': 'codex', 'summary': 'eligible'},
+                                        skip_rbac=True, skip_intercept=True)
         app.inbox.enqueue(event.event_id, 'codex', {})
         app.inbox._conn.execute("UPDATE task_inbox SET status='DONE' WHERE event_id=?", (event.event_id,))
         app.inbox._conn.commit()
-        app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
+        app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id IN (?, ?)",
+                                (event.event_id, eligible.event_id))
         app.store._conn.commit()
         WaitStore(workspace).create(runner_id='codex', producer_id='codex', chain_key='test',
                                     origin_event_id=event.event_id, predicate=WaitPredicate(),
                                     wait_id='inbox-tick', timeout_hours=1)
         app.handle(_peer(username), 'tick_waits', {})
-        row = app.store._conn.execute('SELECT status FROM events WHERE event_id=?', (event.event_id,)).fetchone()
-        assert row[0] == 'PUBLISHED'
+        rows = dict(app.store._conn.execute(
+            'SELECT event_id, status FROM events WHERE event_id IN (?, ?)', (event.event_id, eligible.event_id)
+        ).fetchall())
+        assert rows == {event.event_id: 'PUBLISHED', eligible.event_id: 'TIMEOUT_FAILED'}
     finally:
+        app.close()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_tick_waits_holds_sla_completion_lock(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from agentbus.broker.protocol import BrokerProtocolError
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    peer = _peer(username)
+    entered, release = threading.Event(), threading.Event()
+    try:
+        event, _ = app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                     payload={'from': 'codex', 'to': 'codex', 'summary': 'tick-race'},
+                                     skip_rbac=True, skip_intercept=True)
+        app.inbox.enqueue(event.event_id, 'codex', {})
+        claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w', 'runner_id': 'r'})
+        app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
+        app.store._conn.commit()
+        WaitStore(workspace).create(runner_id='codex', producer_id='codex', chain_key='test',
+                                    origin_event_id=event.event_id, predicate=WaitPredicate(),
+                                    wait_id='tick-lock', timeout_hours=1)
+        original = app.store.expire_sla_breaches
+
+        def delayed(**kwargs):
+            entered.set()
+            assert release.wait(5)
+            return original(**kwargs)
+
+        monkeypatch.setattr(app.store, 'expire_sla_breaches', delayed)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(app.handle, peer, 'tick_waits', {})
+            try:
+                assert entered.wait(5)
+                with pytest.raises(BrokerProtocolError, match='broker_store_busy'):
+                    app.handle(peer, 'task_complete', claim)
+                assert app.handle(peer, 'task_renew', {**claim, 'lease_ms': 30000})
+            finally:
+                release.set()
+            assert isinstance(future.result(timeout=5), list)
+        row = app.store._conn.execute('SELECT status FROM events WHERE event_id=?', (event.event_id,)).fetchone()
+        assert row[0] == 'TIMEOUT_FAILED'
+    finally:
+        release.set()
         app.close()

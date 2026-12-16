@@ -644,7 +644,11 @@ def tick_waits(
             continue
         since = min(boundaries[w.wait_id] for w in relevant)
         try:
-            polled = store.poll(topic, since_id=since, limit=500, _inbox_eligible=_inbox_eligible)
+            polled = (
+                store.poll(topic, since_id=since, limit=500, _inbox_eligible=_inbox_eligible)
+                if _inbox_eligible is not None
+                else store.poll(topic, since_id=since, limit=500)
+            )
         except Exception as exc:  # noqa: BLE001
             log.warning("poll %s failed during wait tick: %s", topic, exc)
             cursor_blocked = True

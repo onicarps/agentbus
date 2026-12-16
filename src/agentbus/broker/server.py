@@ -139,8 +139,9 @@ class BrokerApplication:
                     self._require_fields(body, set(), set())
                 from agentbus.runner.wait_tick import tick_waits
 
-                return tick_waits(self.workspace, self.store, producer_id=producer,
-                                  _inbox_eligible=self._inbox_sla_eligible if self.inbox is not None else None)
+                with self._sla_completion_lock:
+                    return tick_waits(self.workspace, self.store, producer_id=producer,
+                                      _inbox_eligible=self._inbox_sla_eligible if self.inbox is not None else None)
             return self._handle_locked(peer, operation, body)
 
     def _handle_locked(self, peer: PeerCredentials, operation: str, body: dict) -> Any:

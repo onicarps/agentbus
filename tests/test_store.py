@@ -449,7 +449,11 @@ def test_approve_serializes_transaction_with_verified_read(store):
     class ObservedMutex:
         def __enter__(self):
             if threading.current_thread().name.startswith('verified'):
-                read_attempted.set()
+                acquired = original_mutex.acquire(blocking=False)
+                if acquired:
+                    original_mutex.release()
+                else:
+                    read_attempted.set()
             return original_mutex.__enter__()
 
         def __exit__(self, *args):
@@ -705,7 +709,11 @@ def test_expiry_retry_waits_for_verified_event_transaction(store, monkeypatch):
     class ObservedMutex:
         def __enter__(self):
             if threading.current_thread().name.startswith('retry'):
-                attempted.set()
+                acquired = mutex.acquire(blocking=False)
+                if acquired:
+                    mutex.release()
+                else:
+                    attempted.set()
             return mutex.__enter__()
 
         def __exit__(self, *args):
