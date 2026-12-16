@@ -117,6 +117,10 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
             ).fetchone()
             assert after_row is not None and tuple(after_row) == before_row
         audit_id = inbox._conn.execute("SELECT audit_id FROM task_audit WHERE operation='control'").fetchone()[0]
+        assert inbox._conn.execute("UPDATE task_audit SET task_id=? WHERE audit_id=?", (second, audit_id)).rowcount == 1
+        assert inbox._conn.execute("SELECT task_id FROM task_audit WHERE audit_id=?", (audit_id,)).fetchone()[0] == second
+        assert inbox._conn.execute("UPDATE task_audit SET at_ms=0 WHERE audit_id=?", (audit_id,)).rowcount == 1
+        assert inbox._conn.execute("SELECT at_ms FROM task_audit WHERE audit_id=?", (audit_id,)).fetchone()[0] == 0
         assert inbox._conn.execute("UPDATE task_audit SET operation='control_changed' WHERE audit_id=?", (audit_id,)).rowcount == 1
         assert inbox._conn.execute("SELECT operation FROM task_audit WHERE audit_id=?", (audit_id,)).fetchone()[0] == "control_changed"
         assert inbox._conn.execute("UPDATE task_audit SET actor='changed' WHERE operation='control_changed'").rowcount == 1

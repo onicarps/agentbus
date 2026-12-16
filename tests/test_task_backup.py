@@ -2265,3 +2265,81 @@ def test_restore_checks_staged_horizon_before_swap(tmp_path, monkeypatch):
     assert checks == [False, True]
     assert [path.read_bytes() for path in (events, inbox_path)] == before
     assert task_backup.recover_interrupted_restore(tmp_path, inbox_path)
+
+
+def test_cross_workspace_restore_checks_sqlite_safety_before_retirement_query(tmp_path, monkeypatch):
+    from agentbus import task_backup
+
+    src_ws = tmp_path / 'src'
+    dst_ws = tmp_path / 'dst'
+    src_inbox = src_ws / 'inbox.db'
+    dst_inbox = dst_ws / 'inbox.db'
+    with EventStore(src_ws, auto_prune=False) as s_store, TaskInbox(src_inbox, workspace=src_ws):
+        snapshot = backup_paired_databases(s_store.db_path, src_inbox, tmp_path / 'snap')
+    with EventStore(dst_ws, auto_prune=False), TaskInbox(dst_inbox, workspace=dst_ws):
+        pass
+    queried = []
+    orig_connect = task_backup._connect
+
+    def guarded_connect(path, *args, **kwargs):
+        if Path(path) == dst_ws / '.agentbus' / 'events.db' and not kwargs.get('readonly'):
+            queried.append(True)
+        return orig_connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(task_backup, '_connect', guarded_connect)
+    monkeypatch.setattr(task_backup, '_checkpoint_live_database', lambda p: (_ for _ in ()).throw(ValueError('unsafe sidecar')))
+    with pytest.raises(ValueError, match='unsafe sidecar'):
+        task_backup.restore_paired_databases(
+            dst_ws, dst_inbox, snapshot, actor='op', reason='test', allow_cross_workspace_restore=True,
+        )
+    assert queried == []
+
+
+def test_pruning_one_inbox_keeps_other_inbox_backup_and_restore_compatible(tmp_path):
+    from agentbus import task_backup
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_outbox import install_capture, route_pending
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    ws = tmp_path / 'ws'
+    bootstrap_workspace_identity(ws)
+    enroll_identity(ws, 'agentbus', capabilities=('message',), topics=('okf/handoff',))
+    ensure_workspace_id(ws)
+    inbox_a = ws / '.agentbus' / 'inbox_a.db'
+    inbox_b = ws / '.agentbus' / 'inbox_b.db'
+    with EventStore(ws, auto_prune=False) as store, \
+         TaskInbox(inbox_a, workspace=ws) as ia, TaskInbox(inbox_b, workspace=ws) as ib:
+        events = store.db_path
+        install_capture(store._conn, [('codex', 'agentbus')])
+        ev1, _ = store.publish(topic='okf/handoff', producer_id='agentbus', schema_version='1.0',
+                               payload={'from': 'agentbus', 'to': 'codex', 'summary': 'task-a'},
+                               skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, inbox_a, workspace=ws) == 1
+        ca = ia.claim('codex', 'w1', now_ms=10)
+        assert ca is not None and ia.complete(ca, now_ms=10)
+        ia._conn.execute('UPDATE task_audit SET at_ms=10 WHERE task_id=?', (ca.task_id,))
+        install_capture(store._conn, [('factory', 'agentbus')], replace_routes=True)
+        ev2, _ = store.publish(topic='okf/handoff', producer_id='agentbus', schema_version='1.0',
+                               payload={'from': 'agentbus', 'to': 'factory', 'summary': 'task-b'},
+                               skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, inbox_b, workspace=ws) == 1
+        assert ev1.event_id < ev2.event_id and ib.list_tasks(recipient='factory')[0]['event_id'] == ev2.event_id
+    assert task_backup.prune_terminal_tasks(ws, inbox_a, 20)['tasks'] == 1
+    post_snap_b = backup_paired_databases(events, inbox_b, tmp_path / 'post_prune_b')
+    stale_snap = tmp_path / 'stale_b'
+    stale_snap.mkdir()
+    for fname in ('events.db.bak', 'inbox.db.bak', 'manifest.json'):
+        (stale_snap / fname).write_bytes((post_snap_b / fname).read_bytes())
+    manifest = json.loads((stale_snap / 'manifest.json').read_text(encoding='utf-8'))
+    with sqlite3.connect(stale_snap / 'events.db.bak') as sconn:
+        sconn.execute('PRAGMA journal_mode=DELETE')
+        sconn.execute('UPDATE task_inbox_prune_horizons SET max_event_id=0, cutoff_ms=0, prune_generation=0')
+        sconn.execute('UPDATE task_prune_horizon SET max_event_id=0, cutoff_ms=0, prune_generation=0')
+        sconn.commit()
+    manifest['checksums']['events.db'] = task_backup._digest(stale_snap / 'events.db.bak')
+    (stale_snap / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='predates task prune horizon'):
+        task_backup.restore_paired_databases(ws, inbox_b, stale_snap, actor='op', reason='rewound')
+    task_backup.restore_paired_databases(ws, inbox_b, post_snap_b, actor='op', reason='valid')
+    with TaskInbox(inbox_b, workspace=ws) as ib:
+        assert ib.list_tasks(recipient='factory')[0]['event_id'] == ev2.event_id

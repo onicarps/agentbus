@@ -53,11 +53,70 @@ def _prune_horizon(path: Path, *, immutable: bool = False) -> tuple[int, int, in
         return rows[0]
 
 
+def _inbox_prune_horizon(path: Path, inbox: Path, *, immutable: bool = False) -> tuple[int, int, int]:
+    """Read the source pruning watermark scoped to ``inbox``, falling back to singleton."""
+    uri = f"{path.as_uri()}?mode=ro" + ("&immutable=1" if immutable else "")
+    with closing(sqlite3.connect(uri, uri=True, timeout=30)) as conn:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_inbox_prune_horizons'"
+        ).fetchone():
+            return _prune_horizon(path, immutable=immutable)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(task_inbox_prune_horizons)")}
+        generation = "prune_generation" if "prune_generation" in columns else "0"
+        rows = conn.execute(
+            f"SELECT max_event_id, cutoff_ms, {generation} FROM task_inbox_prune_horizons WHERE inbox_path=?",
+            (str(inbox.resolve()),),
+        ).fetchall()
+        if not rows:
+            return (0, 0, 0)
+        if any(type(value) is not int or value < 0 for value in rows[0]):
+            raise ValueError("invalid task prune horizon")
+        return rows[0]
+
+
+def _all_inbox_horizons(path: Path, *, immutable: bool = False) -> dict[str, tuple[int, int, int]]:
+    uri = f"{path.as_uri()}?mode=ro" + ("&immutable=1" if immutable else "")
+    with closing(sqlite3.connect(uri, uri=True, timeout=30)) as conn:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_inbox_prune_horizons'"
+        ).fetchone():
+            return {}
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(task_inbox_prune_horizons)")}
+        generation = "prune_generation" if "prune_generation" in columns else "0"
+        result: dict[str, tuple[int, int, int]] = {}
+        for row in conn.execute(
+            f"SELECT inbox_path, max_event_id, cutoff_ms, {generation} FROM task_inbox_prune_horizons"
+        ):
+            if not isinstance(row[0], str) or any(type(v) is not int or v < 0 for v in row[1:]):
+                raise ValueError("invalid task prune horizon")
+            result[row[0]] = (row[1], row[2], row[3])
+        return result
+
+
 def _validate_prune_horizon(events: Path, inbox: Path, snapshot: Path, *, staged: tuple[Path, Path] | None = None) -> None:
-    """Reject a snapshot behind either live database's pruning watermark."""
+    """Reject a snapshot behind the target inbox or global source horizons."""
+    snap_events, snap_inbox = staged or (snapshot / "events.db.bak", snapshot / "inbox.db.bak")
+    event_horizons = _all_inbox_horizons(events, immutable=True)
+    if event_horizons:
+        live = [_inbox_prune_horizon(events, inbox, immutable=True), _prune_horizon(inbox, immutable=True)]
+        required = tuple(max(value[i] for value in live) for i in range(3))
+        actual_inbox = _prune_horizon(snap_inbox, immutable=True)
+        actual_events = (
+            _inbox_prune_horizon(snap_events, inbox, immutable=True)
+            if str(inbox.resolve()) in event_horizons
+            else _prune_horizon(snap_events, immutable=True)
+        )
+        if any(actual_inbox[i] < required[i] or actual_events[i] < required[i] for i in range(3)):
+            raise ValueError("snapshot predates task prune horizon")
+        snap_all = _all_inbox_horizons(snap_events, immutable=True)
+        for key, req in event_horizons.items():
+            snap_h = snap_all.get(key, (0, 0, 0))
+            if any(snap_h[i] < req[i] for i in range(3)):
+                raise ValueError("snapshot predates task prune horizon")
+        return
     live = [_prune_horizon(events, immutable=True), _prune_horizon(inbox, immutable=True)]
     required = tuple(max(value[i] for value in live) for i in range(3))
-    for path in staged or (snapshot / "events.db.bak", snapshot / "inbox.db.bak"):
+    for path in (snap_events, snap_inbox):
         actual = _prune_horizon(path, immutable=True)
         if any(actual[i] < required[i] for i in range(3)):
             raise ValueError("snapshot predates task prune horizon")
@@ -74,10 +133,11 @@ def _advance_prune_horizon(
     """
     if any(type(value) is not int or value < 0 for value in (event_id, cutoff_ms, generation)):
         raise ValueError("invalid task prune horizon")
-    previous = (_prune_horizon(events), _prune_horizon(inbox))
+    previous = (_inbox_prune_horizon(events, inbox), _prune_horizon(inbox))
     horizon = (max(event_id, *(item[0] for item in previous)),
                max(cutoff_ms, *(item[1] for item in previous)),
                max(generation, *(item[2] for item in previous)))
+    inbox_key = str(inbox.resolve())
     for path in (events, inbox):
         with closing(_connect(path)) as conn:
             conn.execute("PRAGMA synchronous=EXTRA")
@@ -101,6 +161,21 @@ def _advance_prune_horizon(
                     "cutoff_ms=max(cutoff_ms, excluded.cutoff_ms), "
                     "prune_generation=max(prune_generation, excluded.prune_generation)", horizon,
                 )
+                if path == events:
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS task_inbox_prune_horizons ("
+                        "inbox_path TEXT PRIMARY KEY, max_event_id INTEGER NOT NULL, "
+                        "cutoff_ms INTEGER NOT NULL, prune_generation INTEGER NOT NULL DEFAULT 0)"
+                    )
+                    conn.execute(
+                        "INSERT INTO task_inbox_prune_horizons (inbox_path, max_event_id, cutoff_ms, prune_generation) "
+                        "VALUES(?, ?, ?, ?) "
+                        "ON CONFLICT(inbox_path) DO UPDATE SET "
+                        "max_event_id=max(max_event_id, excluded.max_event_id), "
+                        "cutoff_ms=max(cutoff_ms, excluded.cutoff_ms), "
+                        "prune_generation=max(prune_generation, excluded.prune_generation)",
+                        (inbox_key, *horizon),
+                    )
     return horizon
 
 
@@ -497,7 +572,7 @@ def backup_paired_databases(events_path: Path, inbox_path: Path, backup_dir: Pat
             finally:
                 inbox_reader.rollback()
                 event_reader.rollback()
-        event_horizon = _prune_horizon(staging / "events.db.bak", immutable=True)
+        event_horizon = _inbox_prune_horizon(staging / "events.db.bak", inbox_path, immutable=True)
         inbox_horizon = _prune_horizon(staging / "inbox.db.bak", immutable=True)
         if any(inbox_value < event_value for inbox_value, event_value in zip(inbox_horizon, event_horizon)):
             raise ValueError("inbox predates task prune horizon")
@@ -1515,11 +1590,6 @@ def restore_paired_databases(
         except OSError:
             live_workspace_id = None
         same_workspace = bool(live_workspace_id and manifest.get("workspace_id") == live_workspace_id)
-        if not same_workspace:
-            with closing(_connect(events)) as live_conn:
-                has_retirements = live_conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_resume_retirement'").fetchone()
-                if has_retirements and live_conn.execute("SELECT 1 FROM task_resume_retirement LIMIT 1").fetchone():
-                    raise ValueError("cross-workspace restore would discard local resume retirements")
         state = workspace / ".agentbus"
         # Install at the canonical name: replacing an accepted in-workspace
         # alias leaves a regular database that EventStore can open.
@@ -1531,6 +1601,11 @@ def restore_paired_databases(
                 raise ValueError(f"restore staging file already exists: {path}")
         for path in (events, inbox):
             _checkpoint_live_database(path)
+        if not same_workspace:
+            with closing(_connect(events)) as live_conn:
+                has_retirements = live_conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_resume_retirement'").fetchone()
+                if has_retirements and live_conn.execute("SELECT 1 FROM task_resume_retirement LIMIT 1").fetchone():
+                    raise ValueError("cross-workspace restore would discard local resume retirements")
         _validate_prune_horizon(events, inbox, Path(snapshot_path).resolve(strict=True))
         _validate_restore_inbox_mode(Path(snapshot_path).resolve(strict=True) / "inbox.db.bak", inbox)
         journal = {"state": "INITIALIZED", "inbox_path": str(inbox),
@@ -1821,7 +1896,7 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
             return result
         with closing(_connect(inbox)) as conn, conn:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_task_audit_task_id ON task_audit(task_id)")
-        live = [_prune_horizon(events), _prune_horizon(inbox)]
+        live = [_inbox_prune_horizon(events, inbox), _prune_horizon(inbox)]
         horizon = [max(max(r[1] for r in selected), *(v[0] for v in live)), max(cutoff_ms, *(v[1] for v in live)), max(v[2] for v in live) + 1]
         journal = {"retired_resumes": retired, "operation": "prune", "inbox_path": str(inbox), "target_horizon": horizon, "task_ids": [r[0] for r in selected], "outbox_keys": [[r[1], r[2]] for r in selected]}
         if has_receipt_digest:

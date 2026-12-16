@@ -695,14 +695,16 @@ def test_replacement_inbox_backup_respects_creation_horizon(tmp_path, monkeypatc
     assert horizon != (0, 0, 0)
     with TaskInbox(replacement, workspace=tmp_path):
         assert _prune_horizon(replacement) == horizon
-    with pytest.raises(ValueError, match="inbox predates task prune horizon"):
-        backup.backup_paired_databases(events, stale, tmp_path / "stale")
-    assert not (tmp_path / "stale").exists()
     fresh = backup.backup_paired_databases(events, replacement, tmp_path / "fresh")
     with pytest.raises(ValueError, match="snapshot predates task prune horizon"):
         backup.restore_paired_databases(tmp_path, original, old, actor="op", reason="old snapshot")
     backup.restore_paired_databases(tmp_path, replacement, fresh, actor="op", reason="fresh snapshot")
     assert _prune_horizon(replacement) == horizon
+    import shutil
+    shutil.copy2(old / "inbox.db.bak", original)
+    with pytest.raises(ValueError, match="inbox predates task prune horizon"):
+        backup.backup_paired_databases(events, original, tmp_path / "stale-orig")
+    assert not (tmp_path / "stale-orig").exists()
 
 @pytest.mark.parametrize('event_id,recipient,status', [(2, 'a', 'DONE'), (1, 'b', 'DONE'), (1, 'a', 'READY')])
 def test_prune_changed_task_cannot_advance_horizon(tmp_path, event_id, recipient, status):
