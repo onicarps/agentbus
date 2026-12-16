@@ -1010,8 +1010,10 @@ def _recipient_candidates(
     paused = connection.execute(
         "SELECT prior.event_id FROM inbox_outbox_backpressure prior "
         "JOIN inbox_outbox o ON o.event_id=prior.event_id AND o.recipient=prior.recipient "
-        "WHERE prior.recipient=? AND o.state='PENDING' ORDER BY prior.event_id LIMIT 1",
-        (recipient,),
+        "LEFT JOIN inbox_outbox_destinations d ON d.event_id=o.event_id AND d.recipient=o.recipient "
+        "WHERE prior.recipient=? AND o.state='PENDING' AND (d.inbox_path IS NULL OR d.inbox_path=?) "
+        "ORDER BY prior.event_id LIMIT 1",
+        (recipient, destination),
     ).fetchone()
     cutoff = paused[0] if paused else None
     columns = "o.event_id,o.recipient,o.envelope_json,e.status,p.is_timeout "
@@ -1321,6 +1323,12 @@ def _route_pending_locked(
                 if wait.producer_id != recipient:
                     _quarantine_delivery(connection, event_id, recipient, envelope_json,
                                          canonical, digest, "resume_wait_recipient_mismatch")
+                    continue
+                if (("origin_event_id" in resume and (type(resume["origin_event_id"]) is not int
+                                                       or resume["origin_event_id"] != wait.origin_event_id))
+                        or ("chain_key" in resume and resume["chain_key"] != wait.chain_key)):
+                    _quarantine_delivery(connection, event_id, recipient, envelope_json,
+                                         canonical, digest, "resume_wait_identity_mismatch")
                     continue
                 try:
                     configured_dest = _resume_wait_inbox(wait, workspace)

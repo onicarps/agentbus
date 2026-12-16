@@ -263,7 +263,9 @@ def deliver_resume_intake(
                         and prior.get("payload") == payload
                     ):
                         return
-            inbox.enqueue(resume_event_id, producer, envelope, target_runner=expected_target)
+            if inbox.enqueue(resume_event_id, producer, envelope, target_runner=expected_target,
+                             max_depth=high_water_mark) is None:
+                raise ValueError("resume inbox delivery pending: inbox is full")
         return
 
     # Resolve every path before writing. An explicit queue is independently

@@ -1816,6 +1816,8 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
                         changed = False
                     else:
                         holders = _unstick_checkpoint_holders(workspace, row[0], row[1], row[3])
+                        if holders and target_runner is not None and target_runner not in holders:
+                            raise ValueError("target runner conflicts with discovered checkpoint holders")
                         if len(holders) > 1 and target_runner is None:
                             raise ValueError("checkpoint holders conflict with target runner; specify --target-runner before unstick")
                         if target_runner is None and holders:

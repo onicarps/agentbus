@@ -1428,6 +1428,17 @@ def test_review_safe_reclaim_is_scoped_to_generation(tmp_path):
         assert inbox.task_details(task)['status'] == 'READY'
 
 
+def test_automatic_quarantine_rechecks_late_prestart_proof(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, lease_ms=10)
+        assert not inbox.requeue_expired(claim, now_ms=111, actor='router', safe_reclaim=True)
+        assert inbox.record_prestart_safe(claim, now_ms=111)
+        assert not inbox.quarantine_expired(claim, now_ms=111, actor='router', reason='unknown', skip_checkpoint=True)
+        assert inbox.requeue_expired(claim, now_ms=111, actor='router', safe_reclaim=True)
+        assert inbox.task_details(task)['status'] == 'READY'
+
+
 @pytest.mark.parametrize('quarantine', [False, True])
 def test_review_reclaim_samples_clock_inside_write(tmp_path, monkeypatch, quarantine):
     with TaskInbox(tmp_path / 'inbox.db') as inbox:

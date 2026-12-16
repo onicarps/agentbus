@@ -1503,8 +1503,11 @@ class TaskInbox(_TaskInspection):
             row = self._conn.execute(
                 "SELECT delivered,target_runner FROM task_inbox WHERE task_id=?", (claim.task_id,)
             ).fetchone()
-            if skip_checkpoint and row and row[1] is not None and self._checkpoint_retry(claim.task_id, claim.fence):
-                return False
+            if skip_checkpoint and row:
+                if self._prestart_safe(claim) or (
+                    row[1] is not None and self._checkpoint_retry(claim.task_id, claim.fence)
+                ):
+                    return False
             changed = (
                 self._conn.execute(
                     "UPDATE task_inbox SET status='QUARANTINE',owner=NULL,lease_until_ms=NULL,pending_sla_reconcile=0 "

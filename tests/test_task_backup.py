@@ -2175,6 +2175,35 @@ def test_prune_sla_marker_only_after_last_delivery(tmp_path, other_recipient, mi
         assert conn.execute('SELECT count(*) FROM inbox_outbox_sla_cleared').fetchone()[0] == int(other_recipient)
 
 
+def test_prune_keeps_completed_task_while_source_sla_is_live(tmp_path):
+    from agentbus.task_backup import prune_terminal_tasks
+
+    state = tmp_path / '.agentbus'
+    state.mkdir()
+    inbox_path, events = state / 'inbox.db', state / 'events.db'
+    with sqlite3.connect(events) as conn:
+        conn.executescript("""
+            CREATE TABLE events(event_id INTEGER PRIMARY KEY, status TEXT, sla_cleared INTEGER, sla_deadline TEXT);
+            INSERT INTO events VALUES(1,'PUBLISHED',0,'2000-01-01T00:00:00Z');
+            CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT, envelope_digest TEXT, envelope_json TEXT);
+            CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);
+            CREATE TABLE inbox_outbox_adoption(event_id INTEGER, recipient TEXT);
+            CREATE TABLE inbox_outbox_timeout_delivered(event_id INTEGER, recipient TEXT);
+        """)
+    with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+        task = inbox.enqueue(1, 'a', {'ok': True})
+        inbox._conn.execute("UPDATE task_inbox SET status='DONE' WHERE task_id=?", (task,))
+        inbox._conn.execute("INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(?,10,'op','complete','{}')", (task,))
+        inbox._conn.execute("UPDATE task_audit SET at_ms=10 WHERE task_id=?", (task,))
+        receipt = inbox._conn.execute('SELECT envelope_json FROM task_inbox WHERE task_id=?', (task,)).fetchone()[0]
+    with sqlite3.connect(events) as conn:
+        conn.execute("INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED',?,?)", (hashlib.sha256(receipt.encode()).hexdigest(), receipt))
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(1,'a',?)", (str(inbox_path),))
+    assert prune_terminal_tasks(tmp_path, inbox_path, 20) == {'tasks': 0, 'outbox': 0}
+    with sqlite3.connect(inbox_path) as conn:
+        assert conn.execute('SELECT status FROM task_inbox').fetchone() == ('DONE',)
+
+
 @pytest.mark.parametrize("status", ["READY", "QUARANTINE", "DONE"])
 def test_reconcile_keeps_queued_resume_after_event_pruned(tmp_path, status):
     from agentbus import task_backup
@@ -2202,6 +2231,33 @@ def test_reconcile_keeps_queued_resume_after_event_pruned(tmp_path, status):
         store._conn.execute("UPDATE inbox_outbox SET envelope_digest='invalid'")
         task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"inbox_path": str(inbox_path)})
         assert waits.load("queued").status == "pending"
+
+
+def test_reconcile_keeps_wait_when_receipt_lookup_is_unavailable(tmp_path, monkeypatch):
+    from agentbus import task_backup
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    inbox_path = tmp_path / "inbox.db"
+    waits = WaitStore(tmp_path)
+    with EventStore(tmp_path, auto_prune=False) as store, TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+        wait = waits.create(runner_id="runner", producer_id="bob", chain_key="chain", origin_event_id=1,
+                            predicate=WaitPredicate(), wait_id="queued")
+        wait.status, wait.resume_event_id, wait.resume_published = "fulfilled", 50, True
+        waits.save(wait)
+        inbox.enqueue(50, "bob", {"producer_id": "agentbus", "payload": {"to": "bob", "resume": {
+            "wait_id": "queued", "chain_key": "chain", "origin_event_id": 1}}})
+        original_connect = task_backup._connect
+
+        def unavailable(path, **kwargs):
+            if path == inbox_path:
+                raise sqlite3.OperationalError("receipt temporarily unavailable")
+            return original_connect(path, **kwargs)
+
+        monkeypatch.setattr(task_backup, "_connect", unavailable)
+        with pytest.raises(sqlite3.OperationalError, match="receipt temporarily unavailable"):
+            task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"inbox_path": str(inbox_path)})
+        assert waits.load("queued").status == "fulfilled"
+        assert inbox.list_tasks()[0]["status"] == "READY"
 
 
 @pytest.mark.parametrize("status", ["READY", "QUARANTINE", "DONE"])

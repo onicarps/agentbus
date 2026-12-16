@@ -867,6 +867,14 @@ def test_unstick_pins_preserved_checkpoint_across_runs_dirs(tmp_path, selected, 
     ambiguous = _runner().invoke(main, args)
     assert ambiguous.exit_code != 0
     assert "--target-runner" in ambiguous.stderr
+    conflict = _runner().invoke(main, args + ['--target-runner', 'unrelated'])
+    assert conflict.exit_code != 0
+    assert 'conflicts with discovered checkpoint holders' in conflict.stderr
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert inbox.task_details(task_id)['status'] == 'QUARANTINE'
+    if selected == 'external':
+        checkpoint.unlink()
+        second.unlink()
     result = _runner().invoke(main, args + ['--target-runner', selected])
     assert result.exit_code == 0, result.output
     with TaskInbox(path, workspace=tmp_path) as inbox:

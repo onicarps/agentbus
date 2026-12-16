@@ -1452,7 +1452,7 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
                                       and resume.get("wait_id") == current.wait_id and resume.get("chain_key") == current.chain_key
                                       and resume.get("origin_event_id") == current.origin_event_id
                                       and ((source and current.fulfilled_by is None) or resume.get("fulfilled_by") == current.fulfilled_by))
-                    except (sqlite3.Error, TypeError, ValueError, AttributeError):
+                    except (TypeError, ValueError, AttributeError):
                         queued = False
                 completed = not exists and (retired or _completed_resume(workspace, current, journal))
                 if completed and current.status == "fulfilling":
@@ -1850,6 +1850,16 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
                 ).fetchone()]
         with closing(_connect(events, readonly=True)) as conn:
             selected = [r for r in rows if conn.execute("SELECT 1 FROM inbox_outbox o JOIN inbox_outbox_destinations d USING(event_id,recipient) WHERE o.event_id=? AND o.recipient=? AND o.state='DELIVERED' AND d.inbox_path=? AND NOT EXISTS (SELECT 1 FROM inbox_outbox_adoption a WHERE a.event_id=o.event_id AND a.recipient=o.recipient) AND NOT EXISTS (SELECT 1 FROM inbox_outbox_timeout_delivered q WHERE q.event_id=o.event_id AND q.recipient=o.recipient)", (r[1], r[2], str(inbox))).fetchone()]
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+                if not {"event_id", "status", "sla_cleared", "sla_deadline"} <= columns:
+                    raise ValueError("events table lacks SLA columns required for safe pruning")
+                # Preserve the DONE receipt until its live source can no longer
+                # be marked late. The broker uses the receipt to exclude it.
+                selected = [r for r in selected if not conn.execute(
+                    "SELECT 1 FROM events WHERE event_id=? AND status='PUBLISHED' "
+                    "AND sla_cleared=0 AND sla_deadline IS NOT NULL", (r[1],),
+                ).fetchone()]
         result = {"tasks": len(selected), "outbox": len(selected)}
         if not selected:
             return result

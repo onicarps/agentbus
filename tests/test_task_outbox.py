@@ -2684,6 +2684,26 @@ def test_resume_committed_receipt_recovers_without_wait_file(tmp_path):
             assert len(inbox.list_tasks()) == 1
 
 
+def test_direct_resume_respects_inbox_capacity_and_can_retry(tmp_path):
+    from agentbus.runner.wait_tick import deliver_resume_intake
+
+    path = tmp_path / 'inbox.db'
+    wait = _save_inbox_wait(tmp_path, 'w_direct_capacity', path)
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        inbox.enqueue(1, 'codex', {'summary': 'existing'})
+    with pytest.raises(ValueError, match='inbox is full'):
+        deliver_resume_intake(tmp_path, wait, resume_event_id=2, payload=_resume_payload(wait.wait_id),
+                              causation_id=1, high_water_mark=1)
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert len(inbox.list_tasks()) == 1
+        claim = inbox.claim('codex', 'worker')
+        assert inbox.complete(claim)
+    deliver_resume_intake(tmp_path, wait, resume_event_id=2, payload=_resume_payload(wait.wait_id),
+                          causation_id=1, high_water_mark=1)
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert {task['event_id'] for task in inbox.list_tasks()} == {1, 2}
+
+
 def _destination_conflicts(store, event_id):
     return [tuple(row) for row in store._conn.execute(
         "SELECT actor,operation,reason FROM inbox_outbox_audit "
@@ -2978,6 +2998,23 @@ def test_targeted_route_leaves_other_pending_events_unbound(tmp_path):
         assert [task["event_id"] for task in inbox.list_tasks()] == [target.event_id]
 
 
+def test_foreign_inbox_pause_does_not_prioritize_target_timeout(tmp_path):
+    from agentbus.task_outbox import _pending_page
+
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'agy')])
+        conn = store._conn
+        envelope = json.dumps({'topic': 'test/queue', 'payload': {}})
+        conn.executemany("INSERT INTO inbox_outbox(event_id,recipient,envelope_json) VALUES(?,'codex',?)",
+                         [(1, envelope), (2, envelope), (3, envelope)])
+        foreign, target = str(tmp_path / 'a.db'), str(tmp_path / 'b.db')
+        conn.executemany("INSERT INTO inbox_outbox_destinations VALUES(?,'codex',?)",
+                         [(1, foreign), (2, target), (3, target)])
+        conn.execute("INSERT INTO inbox_outbox_backpressure VALUES(1,'codex','BACKPRESSURE_PAUSED')")
+        conn.execute("INSERT INTO inbox_outbox_timeout_pending VALUES('codex',3)")
+        assert [row[0] for row in _pending_page(conn, '', 2, target)] == [2, 3]
+
+
 def test_destination_pending_pages_skip_foreign_backlog_with_paused_timeout(tmp_path):
     from agentbus.task_outbox import _pending_page
 
@@ -3248,6 +3285,22 @@ def test_oversized_resume_runner_quarantines_and_advances(tmp_path):
         rows = dict(store._conn.execute('SELECT event_id,state FROM inbox_outbox').fetchall())
         assert rows[bad.event_id] == 'QUARANTINED_DETACHED'
         assert rows[good.event_id] == 'DELIVERED'
+
+
+@pytest.mark.parametrize('field,value', [('origin_event_id', 999), ('origin_event_id', True), ('chain_key', 'wrong')])
+def test_resume_wait_identity_mismatch_is_not_delivered(tmp_path, field, value):
+    path = tmp_path / 'resume.db'
+    _save_inbox_wait(tmp_path, 'requested', path)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'agy')])
+        payload = _resume_payload('requested')
+        payload['resume'][field] = value
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload=payload, skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, path, workspace=tmp_path) == 0
+        assert store._conn.execute('SELECT state FROM inbox_outbox WHERE event_id=?', (event.event_id,)).fetchone()[0] == 'QUARANTINED_DETACHED'
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks() == []
 
 
 def test_resume_wait_id_mismatch_is_not_delivered(tmp_path):

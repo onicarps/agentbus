@@ -435,21 +435,23 @@ def _service_match_score(
     expected = _parse_command(spec.command)
     if _command_matches(actual, expected):
         return 90
-    # Process supervisors can retain their own prefix before the configured argv.
-    if "--" in actual and _command_matches(actual[actual.index("--") + 1:], expected):
-        return 90
     leader = ntpath.basename(actual[0]).lower() if actual else ""
     if leader.endswith(".exe"):
         leader = leader[:-4]
+    # Only a known supervisor can make the suffix after -- its executable.
+    if leader in _SUPERVISOR_PREFIXES and "--" in actual and _command_matches(actual[actual.index("--") + 1:], expected):
+        return 90
     if leader in _SUPERVISOR_PREFIXES and expected and len(actual) > len(expected):
         if any(_command_matches(actual[index:], expected) for index in range(1, len(actual) - len(expected) + 1)):
             return 90
     # A kernel shebang inserts its interpreter before the configured script.
-    if expected and re.fullmatch(r"(?:sh|bash|dash|zsh|ksh|python(?:[0-9.]+)?)", leader) and any(
-        len(actual) > index and ntpath.basename(actual[index]) == ntpath.basename(expected[0])
-        and actual[index + 1:] == expected[1:] for index in (1, 2)
-    ):
-        return 90
+    if expected and re.fullmatch(r"(?:sh|bash|dash|zsh|ksh|python(?:[0-9.]+)?)", leader):
+        index = 1
+        while index < len(actual) and re.fullmatch(r"-[diuBbEOsSIqvPR]+", actual[index]):
+            index += 1
+        if (index < len(actual) and ntpath.basename(actual[index]) == ntpath.basename(expected[0])
+                and actual[index + 1:] == expected[1:]):
+            return 90
     # Older launchers did not set AGENTBUS_SWARM_SERVICE and the Go worker
     # replaces `agentbus worker up` in argv.  Its workspace-scoped config path
     # plus producer identity is still a strong, unambiguous service key.
@@ -552,6 +554,40 @@ def _service_log_paths(workspace: Path, name: str) -> tuple[Path, Path]:
     return d / f"{name}.stdout.log", d / f"{name}.stderr.log"
 
 
+def _validate_env_launchers(argv: list[str]) -> None:
+    """Keep service discovery markers intact through env wrappers."""
+    markers = {"AGENTBUS_WORKSPACE", "AGENTBUS_SWARM_SERVICE"}
+    args = list(argv)
+    while args and ntpath.basename(args[0]).lower().removesuffix(".exe") == "env":
+        args.pop(0)
+        options = True
+        while args:
+            token = args.pop(0)
+            if options and token == "--":
+                options = False
+                continue
+            if options and (token in {"-i", "--ignore-environment", "-S", "--split-string"} or token.startswith("--split-string=")):
+                raise ValueError("env launcher cannot clear or obscure swarm identity")
+            if options and token in {"-u", "--unset"}:
+                if not args:
+                    raise ValueError("env launcher has an incomplete unset option")
+                if args.pop(0) in markers:
+                    raise ValueError("env launcher cannot unset swarm identity")
+                continue
+            if options and token.startswith("--unset="):
+                if token.split("=", 1)[1] in markers:
+                    raise ValueError("env launcher cannot unset swarm identity")
+                continue
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token):
+                if token.split("=", 1)[0] in markers:
+                    raise ValueError("env launcher cannot replace swarm identity")
+                continue
+            if options and token.startswith("-"):
+                raise ValueError("unsupported env launcher option")
+            args.insert(0, token)
+            break
+
+
 def start_service(
     workspace: Path,
     spec: ServiceSpec,
@@ -562,6 +598,7 @@ def start_service(
     argv = _parse_command(spec.command)
     if not argv:
         raise ValueError(f"empty command for service '{spec.name}'")
+    _validate_env_launchers(argv)
 
     env = os.environ.copy()
     env["AGENTBUS_WORKSPACE"] = str(workspace.resolve())

@@ -567,6 +567,30 @@ def test_service_match_shebang_interpreter_argument():
     assert _service_match_score({}, ["/usr/bin/python", "-u", "/opt/bin/runner", "--other"], spec) == 0
     assert _service_match_score({}, ["echo", "/opt/bin/runner", "--once"], spec) == 0
     assert _service_match_score({}, ["/bin/sh", "/opt/bin/runner", "--once"], spec) == 90
+    assert _service_match_score({}, ["/bin/sh", "/opt/bin/unrelated", "/opt/bin/runner", "--once"], spec) == 0
+    assert _service_match_score({}, ["tool", "--", "/opt/bin/runner", "--once"], spec) == 0
+    assert _service_match_score({}, ["tini", "--", "/opt/bin/runner", "--once"], spec) == 90
+
+
+@pytest.mark.parametrize('command', [
+    'env -i agentbus run',
+    'env -u AGENTBUS_WORKSPACE agentbus run',
+    'env --unset=AGENTBUS_SWARM_SERVICE agentbus run',
+    'env AGENTBUS_WORKSPACE=/other agentbus run',
+    'env -- AGENTBUS_SWARM_SERVICE=other agentbus run',
+    'env DEBUG=1 env -i agentbus run',
+])
+def test_start_service_rejects_env_launchers_that_drop_identity(tmp_path, command):
+    from agentbus.swarm import ServiceSpec, start_service
+
+    with pytest.raises(ValueError, match='swarm identity'):
+        start_service(tmp_path, ServiceSpec(name='runner', command=command))
+
+
+def test_env_launcher_allows_unrelated_assignments_and_unsets():
+    from agentbus.swarm import _validate_env_launchers
+
+    _validate_env_launchers(['env', '-u', 'DEBUG', 'TRACE=1', 'agentbus', 'run'])
 
 
 def test_env_split_unrelated_service_is_allowed(tmp_path):
