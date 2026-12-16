@@ -1066,6 +1066,31 @@ def test_sla_fence_blocks_direct_completion_until_source_commit(tmp_path, monkey
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_sla_fence_releases_inbox_after_source_rollback(tmp_path, monkeypatch):
+    from agentbus.task_inbox import TaskInbox
+
+    workspace, _, username = _workspace(tmp_path)
+    path = workspace / '.agentbus' / 'tasks.db'
+    app = BrokerApplication(workspace, inbox_path=path)
+    try:
+        event, _ = app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                     payload={'from': 'codex', 'to': 'codex', 'summary': 'work'},
+                                     skip_rbac=True, skip_intercept=True)
+        app.inbox.enqueue(event.event_id, 'codex', {})
+        claim = app.inbox.claim('codex', 'worker', lease_ms=60000)
+        app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
+        app.store._conn.commit()
+        monkeypatch.setattr(app.store, '_counter', lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('injected source error')))
+        with pytest.raises(RuntimeError, match='injected source error'):
+            app.handle(_peer(username), 'expire_sla_breaches', {'inbox_event_id': event.event_id})
+        with TaskInbox(path, workspace=workspace) as direct:
+            assert direct.complete(claim)
+        assert app.store.get_event(event.event_id).status == 'PUBLISHED'
+    finally:
+        app.close()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_scoped_expiry_serializes_defer_retry(tmp_path, monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
