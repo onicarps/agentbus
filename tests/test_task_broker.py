@@ -521,7 +521,7 @@ def test_broker_race_before_delivery_does_not_count_crashes(tmp_path, monkeypatc
         assert not broker._claims
 
 
-def test_broker_returns_committed_delivery_even_after_concurrent_requeue(tmp_path, monkeypatch):
+def test_broker_withholds_delivery_after_concurrent_requeue(tmp_path, monkeypatch):
     from agentbus import task_inbox
 
     wall, continuity = [1000.0], [500.0]
@@ -548,9 +548,7 @@ def test_broker_returns_committed_delivery_even_after_concurrent_requeue(tmp_pat
 
         monkeypatch.setattr(inbox, "_write", race_after_mark)
         capability = broker.claim(session, "alice", "worker", lease_ms=10)
-        assert capability is not None
-        assert capability.claim.lease_until_ms == 1000010
+        assert capability is None
         assert calls == 2
-        with pytest.raises(PermissionError):
-            broker.complete(session, capability)
+        assert not broker._claims
         assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == "READY"
