@@ -371,6 +371,11 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
 
     def unwrap(argv: list[str]) -> list[str]:
         argv = list(argv)
+        # This unambiguous timeout form has no launcher options to mistake for
+        # runner arguments. More complex wrappers remain fail-closed.
+        if (len(argv) >= 3 and executable(argv[0]) == "timeout"
+                and re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?)(?:[smhd])?", argv[1])):
+            argv = argv[2:]
         while argv and Path(argv[0]).name == "env":
             argv.pop(0)
             while argv:

@@ -251,7 +251,7 @@ def test_inbox_exclusivity_skips_database_without_legacy(tmp_path: Path, monkeyp
     load_swarm_config(tmp_path)
 
 
-@pytest.mark.parametrize('prefix', ['env X=1 env Y=2', 'env -u DEBUG', 'env -i --unset=DEBUG -- X=1', 'env', 'python -P -m', 'python -i -m'])
+@pytest.mark.parametrize('prefix', ['env X=1 env Y=2', 'env -u DEBUG', 'env -i --unset=DEBUG -- X=1', 'env', 'python -P -m', 'python -i -m', 'timeout 0'])
 def test_inbox_exclusivity_env_and_last_config(tmp_path, prefix):
     ab = tmp_path / '.agentbus'
     ab.mkdir()
