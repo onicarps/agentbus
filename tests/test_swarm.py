@@ -580,6 +580,8 @@ def test_service_match_shebang_interpreter_argument():
     'env AGENTBUS_WORKSPACE=/other agentbus run',
     'env -- AGENTBUS_SWARM_SERVICE=other agentbus run',
     'env DEBUG=1 env -i agentbus run',
+    'timeout 0 env -u AGENTBUS_WORKSPACE agentbus run',
+    'env DEBUG=1 timeout 1s env AGENTBUS_SWARM_SERVICE=other agentbus run',
     "env -S 'AGENTBUS_WORKSPACE=/other agentbus run'",
     'env -- - sleep 60',
     'env INVALID-NAME=value sleep 60',
@@ -597,6 +599,7 @@ def test_env_launcher_allows_unrelated_assignments_and_unsets():
 
     _validate_env_launchers(['env', '-u', 'DEBUG', 'TRACE=1', 'agentbus', 'run'])
     _validate_env_launchers(['env', '-S', 'sleep 60'])
+    _validate_env_launchers(['timeout', '0', 'env', 'TRACE=1', 'agentbus', 'run'])
 
 
 def test_env_split_unrelated_service_is_allowed(tmp_path):

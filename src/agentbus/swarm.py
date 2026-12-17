@@ -572,7 +572,14 @@ def _validate_env_launchers(argv: list[str]) -> None:
     """Keep service discovery markers intact through env wrappers."""
     markers = {"AGENTBUS_WORKSPACE", "AGENTBUS_SWARM_SERVICE"}
     args = list(argv)
-    while args and ntpath.basename(args[0]).lower().removesuffix(".exe") == "env":
+    while args:
+        launcher = ntpath.basename(args[0]).lower().removesuffix(".exe")
+        if (launcher == "timeout" and len(args) >= 3
+                and re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?)(?:[smhd])?", args[1])):
+            del args[:2]
+            continue
+        if launcher != "env":
+            break
         args.pop(0)
         options = True
         while args:
