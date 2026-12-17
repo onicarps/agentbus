@@ -780,6 +780,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 source_unreadable = True
         shadow = False
         unreadable = []
+        inaccessible_lock = []
         unsafe_runtime = []
         from agentbus.task_inbox import TaskInboxReader
         from agentbus.sqlite_safety import UnsafeSQLiteRuntimeError
@@ -802,10 +803,16 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                     raise
                 unsafe_runtime.append(str(inbox))
                 continue
-            except (PermissionError, sqlite3.OperationalError):
-                if inbox not in broker_inboxes or inbox in direct_inboxes or not _source_unreadable(inbox):
+            except (PermissionError, sqlite3.OperationalError) as exc:
+                if inbox not in broker_inboxes or inbox in direct_inboxes:
                     raise
-                unreadable.append(str(inbox))
+                lock_path = workspace.resolve() / ".agentbus" / "restore.lock"
+                if isinstance(exc, PermissionError) and exc.filename and Path(exc.filename) == lock_path:
+                    inaccessible_lock.append(str(inbox))
+                elif _source_unreadable(inbox):
+                    unreadable.append(str(inbox))
+                else:
+                    raise
                 continue
             with reader_context as reader:
                 conn = reader._conn
@@ -817,12 +824,16 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 if integrity != ["ok"]:
                     raise ValueError("inbox integrity check failed")
         details["inbox"] = found_inbox
+        if inaccessible_lock:
+            details["inaccessible_restore_lock_inboxes"] = sorted(inaccessible_lock)
         if unsafe_runtime:
             details["unsafe_runtime_inboxes"] = sorted(unsafe_runtime)
         if unreadable:
             details["unreadable_inboxes"] = sorted(unreadable)
         if source_unreadable:
             return DiagnosticCheck("task_inbox", "WARN", "broker source is unreadable; health was not verified", details)
+        if inaccessible_lock:
+            return DiagnosticCheck("task_inbox", "WARN", "restore lock is unreadable; broker inbox health was not verified", details)
         if unsafe_runtime:
             return DiagnosticCheck("task_inbox", "WARN", "local SQLite runtime prevented broker inbox verification", details)
         if unreadable:

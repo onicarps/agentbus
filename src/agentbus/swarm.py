@@ -382,6 +382,8 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
                 option = argv[0]
                 if option == "--":
                     argv.pop(0)
+                    while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
+                        argv.pop(0)
                     break
                 if option in {"-i", "-0", "--ignore-environment", "--null"} or option.startswith("--unset="):
                     argv.pop(0)

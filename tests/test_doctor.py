@@ -727,3 +727,25 @@ def test_broker_source_becomes_unreadable_during_inspection(tmp_path, monkeypatc
     result = getattr(doctor, check_name)(tmp_path)
     assert attempted == [True]
     assert result.status == 'WARN' and 'unreadable' in result.message
+
+
+def test_broker_inbox_warns_when_restore_lock_open_denied(tmp_path, monkeypatch):
+    import errno
+    from agentbus import restore_lock
+    from agentbus.task_inbox import TaskInbox
+
+    workspace = initialized_workspace(tmp_path)
+    inbox = workspace / '.agentbus' / 'task_inbox.db'
+    with TaskInbox(inbox, workspace=workspace):
+        pass
+    config = workspace / '.agentbus' / 'runner.broker.yaml'
+    config.write_text('runner_id: r\nproducer_id: codex\naccept_to: [codex]\n'
+                      'intake:\n  mode: task_inbox\n  broker_socket: .agentbus/broker.sock\n')
+    def denied(path, *, create):
+        raise PermissionError(errno.EACCES, 'denied', str(path))
+    monkeypatch.setattr(restore_lock, '_open_restore_mutex', denied)
+    result = check_task_inbox(workspace)
+    assert result.status == 'WARN' and 'restore lock' in result.message
+    assert result.details['inaccessible_restore_lock_inboxes'] == [str(inbox)]
+    config.write_text('runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: task_inbox\n')
+    assert check_task_inbox(workspace).status == 'FAIL'
