@@ -472,7 +472,9 @@ def _service_match_score(
     expected_config = _config_argument(expected)
     actual_config = _config_argument(actual)
     if (
-        expected_config
+        leader == "agentbus-go-worker"
+        and _command_matches(expected, ["agentbus", "worker", "up"], prefix=True)
+        and expected_config
         and expected_config == actual_config
         and spec.env
         and all(env.get(key) == value for key, value in spec.env.items())

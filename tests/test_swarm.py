@@ -573,6 +573,17 @@ def test_service_match_shebang_interpreter_argument():
     assert _service_match_score({}, ["tini", "--", "/opt/bin/runner", "--once"], spec) == 90
 
 
+def test_legacy_worker_config_fallback_requires_worker_executable():
+    from agentbus.swarm import ServiceSpec, _service_match_score
+
+    spec = ServiceSpec(name="worker", command="agentbus worker up --config worker.yaml", env={"PRODUCER": "codex"})
+    env = {"PRODUCER": "codex"}
+    assert _service_match_score(env, ["/opt/agentbus-go-worker", "--config", "worker.yaml"], spec) == 80
+    assert _service_match_score(env, ["/opt/unrelated", "--config", "worker.yaml"], spec) == 0
+    runner = ServiceSpec(name="runner", command="agentbus run --config worker.yaml", env=env)
+    assert _service_match_score(env, ["/opt/agentbus-go-worker", "--config", "worker.yaml"], runner) == 0
+
+
 @pytest.mark.parametrize('command', [
     'env -i agentbus run',
     'env -u AGENTBUS_WORKSPACE agentbus run',
