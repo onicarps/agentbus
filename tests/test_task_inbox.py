@@ -1272,10 +1272,27 @@ def test_legacy_resume_claim_uses_durable_binding_after_wait_changes(tmp_path, m
         envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'legacy'}}}
         task = inbox.enqueue(1, 'codex', envelope)
         inbox.enqueue(1, 'codex', envelope, target_runner='runner-a')
-        monkeypatch.setattr(WaitStore, 'load_checked', lambda *_: pytest.fail('bound receipt reread changed wait'))
+        monkeypatch.setattr(WaitStore, '_load_strict', lambda *_: pytest.fail('bound receipt reread changed wait'))
         assert inbox.claim('codex', 'runner-b:1', runner_id='runner-b') is None
         claim = inbox.claim('codex', 'runner-a:1', runner_id='runner-a')
         assert claim is not None and claim.task_id == task
+
+
+@pytest.mark.parametrize('field,value', [('status', 'unknown'), ('origin_event_id', '1')])
+def test_legacy_resume_claim_rejects_malformed_wait(tmp_path, field, value):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    waits = WaitStore(tmp_path)
+    waits.create(runner_id='runner', producer_id='codex', chain_key='1', origin_event_id=1,
+                 predicate=WaitPredicate(), wait_id='legacy', timeout_hours=1)
+    path = waits.path_for('legacy')
+    record = json.loads(path.read_text())
+    record[field] = value
+    path.write_text(json.dumps(record))
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'legacy'}}})
+        assert inbox.claim('codex', 'runner:1', runner_id='runner') is None
+        assert inbox.task_details(task)['status'] == 'QUARANTINE'
 
 
 @pytest.mark.parametrize("payload", [None, ["resume"], "resume", 7])
@@ -1389,7 +1406,7 @@ def test_legacy_scan_releases_write_lock_between_pages(tmp_path, monkeypatch):
         lookup_counts = []
         current_count = 0
         original_write = inbox._write
-        original_load = WaitStore.load
+        original_load = WaitStore._load_strict
         def counted_load(self, *args, **kwargs):
             nonlocal current_count
             current_count += 1
@@ -1400,7 +1417,7 @@ def test_legacy_scan_releases_write_lock_between_pages(tmp_path, monkeypatch):
             result = original_write(operation)
             lookup_counts.append(current_count)
             return result
-        monkeypatch.setattr(WaitStore, 'load', counted_load)
+        monkeypatch.setattr(WaitStore, '_load_strict', counted_load)
         monkeypatch.setattr(inbox, '_write', counted_write)
         claim = inbox.claim('codex', 'worker', runner_id='codex')
         assert claim.task_id == eligible
@@ -1525,7 +1542,7 @@ def test_legacy_resume_rejects_other_inbox(tmp_path, monkeypatch):
     from agentbus.runner.wait_store import WaitStore
     wait = SimpleNamespace(wait_id='w', producer_id='codex', runner_id='runner',
                            intake_hint={'mode': 'task_inbox', 'inbox_path': 'other.db'})
-    monkeypatch.setattr(WaitStore, 'load', lambda *_: wait)
+    monkeypatch.setattr(WaitStore, '_load_strict', lambda *_: wait)
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
         task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}}})
         assert inbox.claim('codex', 'worker', runner_id='runner') is None
@@ -1592,7 +1609,7 @@ def test_legacy_resume_rechecks_expiry_after_wait_load(tmp_path, monkeypatch):
     def load(*args):
         current[0] += 2
         return wait
-    monkeypatch.setattr(WaitStore, 'load', load)
+    monkeypatch.setattr(WaitStore, '_load_strict', load)
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
         task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}},
                                           'expires_at_ms': int((current[0] + 1) * 1000)})
@@ -1664,7 +1681,7 @@ def test_legacy_resume_source_deadline_crosses_during_read(tmp_path, monkeypatch
 
     current = [time.time()]
     deadline = (current[0] + 1) / 86400 + 2440587.5
-    monkeypatch.setattr(WaitStore, 'load', lambda *_: SimpleNamespace(
+    monkeypatch.setattr(WaitStore, '_load_strict', lambda *_: SimpleNamespace(
         wait_id='w', producer_id='codex', runner_id='runner', intake_hint=None))
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
         task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}}})
@@ -1715,7 +1732,7 @@ def test_legacy_resume_rereads_cleared_source_after_wait(tmp_path, monkeypatch):
 
     current = [time.time()]
     deadline = (current[0] + 1) / 86400 + 2440587.5
-    monkeypatch.setattr(WaitStore, 'load', lambda *_: SimpleNamespace(wait_id='w', producer_id='codex', runner_id='runner', intake_hint=None))
+    monkeypatch.setattr(WaitStore, '_load_strict', lambda *_: SimpleNamespace(wait_id='w', producer_id='codex', runner_id='runner', intake_hint=None))
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
         inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}}})
         monkeypatch.setattr(inbox, '_check_clock', lambda now: now)
@@ -1886,7 +1903,7 @@ def test_legacy_wait_disposition_and_capacity(tmp_path, monkeypatch, case):
     if case == 'transient':
         def unavailable(*args):
             raise OSError('temporarily unavailable')
-        monkeypatch.setattr(WaitStore, 'load', unavailable)
+        monkeypatch.setattr(WaitStore, '_load_strict', unavailable)
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
         wait_id = '../invalid' if case == 'invalid' else 'legacy'
         task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': wait_id}}})

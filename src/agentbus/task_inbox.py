@@ -1040,10 +1040,8 @@ class TaskInbox(_TaskInspection):
                         missing_wait = self.workspace is None
                         try:
                             store = WaitStore(self.workspace) if self.workspace else None
-                            wait = store.load_checked(resume.get("wait_id")) if store else None
-                            if store and wait is None:
-                                wait = store._load_strict(resume.get("wait_id"))
-                                missing_wait = wait is None
+                            wait = store._load_strict(resume.get("wait_id")) if store else None
+                            missing_wait = wait is None
                         except OSError:
                             wait = None
                         except (ValueError, TypeError, OverflowError, UnicodeDecodeError, RecursionError):
