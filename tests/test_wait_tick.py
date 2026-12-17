@@ -121,14 +121,20 @@ def test_corrupt_wait_is_not_overwritten(tmp_path, data, expected):
 def test_tick_skips_wait_with_non_string_status(tmp_path):
     import json
     waits = WaitStore(tmp_path)
-    waits.create(runner_id='r', producer_id='r', chain_key='c', origin_event_id=1,
-                 predicate=WaitPredicate(), wait_id='w')
+    for wait_id in ('w', 'control'):
+        waits.create(runner_id='r', producer_id='r', chain_key='c', origin_event_id=0,
+                     predicate=WaitPredicate(from_any=['sender']), wait_id=wait_id, timeout_hours=1)
     path = waits.path_for('w')
     data = json.loads(path.read_text())
     data['status'] = []
     path.write_text(json.dumps(data))
     with EventStore(tmp_path) as store:
-        assert wait_tick.tick_waits(tmp_path, store, waits=waits, producer_id='r') == []
+        event, _ = store.publish(topic='okf/handoff', producer_id='sender', schema_version='1.0',
+                                 payload={'from': 'sender', 'to': 'r', 'summary': 'reply'},
+                                 skip_rbac=True, skip_intercept=True)
+        result = wait_tick.tick_waits(tmp_path, store, waits=waits, producer_id='r')
+    assert len(result) == 1 and result[0]['fulfilled_by'] == event.event_id
+    assert waits.load('control').status == 'fulfilled'
     with pytest.raises(ValueError, match='invalid wait status'):
         waits._load_strict('w')
     assert json.loads(path.read_text())['status'] == []

@@ -2271,8 +2271,9 @@ def test_retained_wake_still_trusted_runs_after_final_recheck(tmp_path, monkeypa
     res = run_once(tmp_path, config(tmp_path))
     assert res[0]['status'] == 'processed' and res[0]['ok']
     assert started == [(event.event_id, 'task_inbox', True)]
-    # Checked at claim and again before and after the started-intent write.
-    assert receipts == [0, 1, 1, 1, 1, 1, 1]
+    # Checked at claim and repeatedly before and after the started-intent write.
+    assert len(receipts) >= 7
+    assert receipts[0] == 0 and all(count == 1 for count in receipts[1:])
     assert _intent_files(tmp_path) == []
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'DONE'
@@ -3808,3 +3809,37 @@ def test_reserved_intent_survives_lost_lease_and_successor_retries(tmp_path, mon
     assert run_once(tmp_path, cfg)[0]['status'] == 'processed'
     assert started == [event_id]
     assert not intent.exists()
+
+
+@pytest.mark.parametrize('failure', ['revoked_on_final_renewal', 'lease_expires_during_trust'])
+def test_final_gate_checks_trust_then_confirmed_lease_without_renewing(monkeypatch, failure):
+    from types import SimpleNamespace
+
+    reads = []
+    revoked = []
+    expired = []
+    event = SimpleNamespace(status='PUBLISHED', sla_deadline=None, sla_cleared=False)
+
+    def verify(*args, **kwargs):
+        reads.append(True)
+        if revoked:
+            raise ValueError('trust revoked')
+        if len(reads) == 4 and failure == 'lease_expires_during_trust':
+            expired.append(True)
+        return event
+
+    def renew():
+        if len(reads) == 3 and failure == 'revoked_on_final_renewal':
+            revoked.append(True)
+
+    def assert_lease():
+        if expired:
+            raise loop._LeaseLostError('confirmed lease expired')
+
+    monkeypatch.setattr(loop, '_verify_final_trust', verify)
+    error = ValueError if failure == 'revoked_on_final_renewal' else loop._LeaseLostError
+    with pytest.raises(error):
+        loop._final_start_gate(None, SimpleNamespace(source='task_inbox'), '', deadline=None,
+                               cleared=False, retained=False, inbox=True, retained_wake_check=None,
+                               lease_check=renew, lease_lost=None, lease_assert=assert_lease)
+    assert len(reads) == 4

@@ -119,8 +119,13 @@ def test_snapshot_with_same_watermark_but_older_generation_rejected(tmp_path):
     events, inbox = tmp_path / "events", tmp_path / "inbox"
     snapshot = tmp_path / "snapshot"
     snapshot.mkdir()
-    for path in (events, inbox, snapshot / "events.db.bak", snapshot / "inbox.db.bak"):
+    for path in (events, inbox):
         _database(path, (20, 200))
+    _advance_prune_horizon(events, inbox, 20, 200, 0)
+    for source, destination in ((events, snapshot / "events.db.bak"), (inbox, snapshot / "inbox.db.bak")):
+        with closing(sqlite3.connect(source)) as live, closing(sqlite3.connect(destination)) as saved:
+            live.backup(saved)
+    _validate_prune_horizon(events, inbox, snapshot)
     _advance_prune_horizon(events, inbox, 20, 200, 1)
     with pytest.raises(ValueError, match="predates task prune horizon"):
         _validate_prune_horizon(events, inbox, snapshot)

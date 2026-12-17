@@ -608,9 +608,16 @@ def test_env_split_unrelated_service_is_allowed(tmp_path):
 def test_env_split_service_starts_and_stops(tmp_path):
     from agentbus.swarm import ServiceSpec, start_service, stop_pid
 
-    record = start_service(tmp_path, ServiceSpec(name='split', command='env -S "sleep 60"'))
+    marker = tmp_path / 'ready'
+    script = tmp_path / 'service.sh'
+    script.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nexec sleep 60\n")
+    script.chmod(0o700)
+    record = start_service(tmp_path, ServiceSpec(name='split', command=f'env -S {shlex.quote(str(script))}'))
     try:
-        assert record['pid'] > 0
+        deadline = time.monotonic() + 5
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert marker.exists()
     finally:
         stop_pid(record['pid'])
 

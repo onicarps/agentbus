@@ -548,6 +548,7 @@ def _final_start_gate(
     retained_wake_check: Callable[[], WakeEnvelope] | None,
     lease_check: Callable[[], None] | None,
     lease_lost: threading.Event | None,
+    lease_assert: Callable[[], None] | None = None,
 ) -> dict[str, Any] | None:
     """Recheck trust, lease and SLA immediately before the adapter starts.
 
@@ -602,6 +603,21 @@ def _final_start_gate(
         lease_check()
     if lease_lost is not None and lease_lost.is_set():
         raise _LeaseLostError("inbox lease lost before adapter execution")
+    if lease_assert is not None:
+        # Renewal may itself block long enough for retained trust or the SLA
+        # to change. Re-read both, then check the confirmed lease locally so
+        # that no further network or database renewal follows the trust read.
+        final_event = _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
+        final_deadline = _parse_iso_utc(str(final_event.sla_deadline or "")) if final_event is not None else deadline
+        final_cleared = final_event.sla_cleared if final_event is not None else cleared
+        if (final_event is not None and final_event.status == "TIMEOUT_FAILED") or (
+            final_deadline is not None and not final_cleared and final_deadline < datetime.now(timezone.utc)
+        ):
+            result = _sla_expiry_result(store, wake, inbox=inbox)
+            if result is not None:
+                return result
+            _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
+        lease_assert()
     return None
 
 
@@ -684,6 +700,7 @@ def process_envelope(
     resume_only: bool = False,
     lease_lost: threading.Event | None = None,
     lease_check: Callable[[], None] | None = None,
+    lease_assert: Callable[[], None] | None = None,
     phase: dict[str, bool] | None = None,
     retained_wake_check: Callable[[], WakeEnvelope] | None = None,
     execution_intent: Path | None = None,
@@ -931,7 +948,7 @@ def process_envelope(
                 halted = _final_start_gate(
                     store, wake, wake_digest, deadline=deadline, cleared=cleared,
                     retained=recheck_retained, inbox=cfg.intake.mode == "task_inbox", retained_wake_check=retained_wake_check,
-                    lease_check=lease_check, lease_lost=lease_lost,
+                    lease_check=lease_check, lease_lost=lease_lost, lease_assert=lease_assert,
                 )
             except BaseException:
                 if execution_intent is not None and reserved:
@@ -960,7 +977,7 @@ def process_envelope(
                         store, wake, wake_digest, deadline=deadline, cleared=cleared,
                         retained=recheck_retained, inbox=cfg.intake.mode == "task_inbox",
                         retained_wake_check=retained_wake_check, lease_check=lease_check,
-                        lease_lost=lease_lost,
+                        lease_lost=lease_lost, lease_assert=lease_assert,
                     )
                 except BaseException:
                     try:
@@ -1745,6 +1762,12 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                         raise _LeaseLostError("inbox lease lost")
                     confirmed_deadline = max(confirmed_deadline, renewal_started + lease / 1000)
 
+            def assert_lease():
+                with deadline_lock:
+                    if lost.is_set() or time.monotonic() >= confirmed_deadline:
+                        lost.set()
+                        raise _LeaseLostError("inbox lease lost before adapter execution")
+
             intent_key = hashlib.sha256(
                 f"{path.resolve()}\0{cfg.producer_id}\0{details['event_id']}".encode()
             ).hexdigest()
@@ -1831,7 +1854,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
 
             result = process_envelope(root, cfg, wake, store=store, budget=budget,
                                       done_path=Path(), done=set(), resume_only=checkpoint.is_file(),
-                                      lease_lost=lost, lease_check=check_lease, phase=phase,
+                                      lease_lost=lost, lease_check=check_lease, lease_assert=assert_lease, phase=phase,
                                       retained_wake_check=retained_wake_check, execution_intent=intent,
                                       execution_intent_owner=intent_owner,
                                       record_checkpoint_owner=record_checkpoint_owner,
