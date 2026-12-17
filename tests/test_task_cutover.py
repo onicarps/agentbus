@@ -660,3 +660,62 @@ def test_cutover_refuses_history_pruned_before_capture(tmp_path, dry_run, stale_
     args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy']
     result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
     assert result.exit_code != 0 and 'missing event history' in result.stderr
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_cutover_uses_explicit_done_ledger_for_selected_wake(tmp_path, dry_run):
+    with closing(EventStore(tmp_path, auto_prune=False)):
+        pass
+    state = tmp_path / '.agentbus'
+    wake = state / 'WAKE.codex.json'
+    wake.write_text(json.dumps({'event_id': 42, 'to': 'codex'}))
+    (state / 'runner.old.yaml').write_text(
+        'runner_id: old\nproducer_id: codex\naccept_to: [codex]\n'
+        'intake:\n  mode: wake_file\n  wake_file: .agentbus/WAKE.codex.json\n  done_path: .agentbus/old.done\n')
+    (state / 'old.done').write_text('41\n')
+    explicit = state / 'reconciled.done'
+    explicit.write_text('42\n')
+    args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy',
+            '--wake-file', str(wake), '--done-file', str(explicit)]
+    result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)['done_max'] == 42
+
+
+@pytest.mark.parametrize('status,allowed', [('READY', False), ('CLAIMED', False), ('QUARANTINE', False), ('DONE', True), ('CANCELLED', True)])
+@pytest.mark.parametrize('dry_run', [True, False])
+def test_cutover_checks_inbox_copy_for_legacy_completed_event(tmp_path, status, allowed, dry_run):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_outbox import install_capture
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    path = tmp_path / '.agentbus' / 'task_inbox.db'
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [('codex', 'agy')], workspace=tmp_path)
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'codex', 'summary': 'work'},
+                                 skip_rbac=True, skip_intercept=True)
+        import hashlib
+        body = store._conn.execute('SELECT envelope_json FROM inbox_outbox WHERE event_id=?', (event.event_id,)).fetchone()[0]
+        digest = hashlib.sha256(body.encode('utf-8')).hexdigest()
+        store._conn.execute("UPDATE inbox_outbox SET state='DELIVERED', envelope_digest=? WHERE event_id=?", (digest, event.event_id))
+        store._conn.execute('INSERT INTO inbox_outbox_destinations VALUES (?,?,?)', (event.event_id, 'codex', str(path)))
+        store._conn.commit()
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        inbox.enqueue(event.event_id, 'codex', event.to_dict())
+        if status in {'CLAIMED', 'QUARANTINE', 'DONE'}:
+            claim = inbox.claim('codex', 'worker', lease_ms=60000)
+            assert claim is not None
+            if status == 'QUARANTINE':
+                assert inbox.quarantine_claim(claim, actor='worker', reason='review')
+            elif status == 'DONE':
+                assert inbox.complete(claim)
+        elif status == 'CANCELLED':
+            inbox._conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE event_id=?", (event.event_id,))
+    (tmp_path / '.agentbus' / 'runner.codex.done.ids').write_text(f'{event.event_id}\n')
+    args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy']
+    result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
+    assert (result.exit_code == 0) == allowed, result.output
+    if not allowed:
+        assert 'legacy-completed source event' in result.stderr and 'inbox copy' in result.stderr

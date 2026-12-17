@@ -306,8 +306,13 @@ done ledger and worker cursor. It does **not** reset cursors or scan historical
 bus ranges: eligibility and prior completion cannot safely be reconstructed.
 Already overwritten historical wakes need explicit reconciliation and a bounded
 operator redrive policy, not an automatic replay. Cutover refuses a source event
-that is both in a legacy done ledger and still pending in the inbox outbox;
-reconcile that pending delivery before retrying so the event cannot execute twice.
+that is both in a legacy done ledger and still pending in the inbox outbox, or
+has a runnable or quarantined inbox copy. Reconcile the conflicting delivery
+before retrying so the event cannot execute twice.
+When a cutover specifies a wake or done-file override, the selected done ledger
+is authoritative for every discovered runner using that wake path. Verify that
+it covers all of those runners before applying the override; other wake paths
+still use their discovered ledgers.
 Cutover also refuses gaps below the SQLite event sequence boundary because it cannot
 determine which missing events were eligible. This includes gaps caused by pruning
 or skipped IDs; restore and reconcile the source history first.

@@ -962,8 +962,8 @@ def test_unstick_accepts_config_symlink_and_rejects_invalid_targets(tmp_path):
         _unstick_checkpoint_holders(tmp_path, 1, 'worker', '{}')
 
 
-@pytest.mark.parametrize('mode,producer,other_inbox', [('wake_file', 'worker', False), ('task_inbox', 'other', False), ('task_inbox', 'worker', True)])
-def test_unstick_refuses_checkpoint_holder_that_cannot_claim(tmp_path, mode, producer, other_inbox):
+@pytest.mark.parametrize('mode,producer,other_inbox,accepts', [('wake_file', 'worker', False, True), ('task_inbox', 'other', False, True), ('task_inbox', 'worker', True, True), ('task_inbox', 'worker', False, False)])
+def test_unstick_refuses_checkpoint_holder_that_cannot_claim(tmp_path, mode, producer, other_inbox, accepts):
     from dataclasses import asdict
     from agentbus.runner.intake import envelope_from_queue_record
     from agentbus.runner.loop import _wake_digest
@@ -972,7 +972,7 @@ def test_unstick_refuses_checkpoint_holder_that_cannot_claim(tmp_path, mode, pro
     ab = tmp_path / '.agentbus'
     ab.mkdir()
     (ab / 'runner.one.yaml').write_text(
-        f'runner_id: one\nproducer_id: {producer}\naccept_to: [worker]\nintake:\n  mode: {mode}\n'
+        f'runner_id: one\nproducer_id: {producer}\naccept_to: [{"worker" if accepts else "other"}]\nintake:\n  mode: {mode}\n'
         f'  inbox_path: {".agentbus/other.db" if other_inbox else ".agentbus/task_inbox.db"}\nruns_dir: runs-one\n')
     record = {'event_id': 1, 'topic': 'okf/handoff', 'producer_id': 'sender',
               'payload': {'from': 'sender', 'to': 'worker', 'summary': 'work'}}

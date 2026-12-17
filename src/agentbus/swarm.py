@@ -369,8 +369,9 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
             return (name[:-4] if name.lower().endswith(".exe") else name).lower()
         return name
 
-    def unwrap(argv: list[str]) -> list[str]:
+    def unwrap(argv: list[str]) -> tuple[list[str], str | None]:
         argv = list(argv)
+        module = None
         # This unambiguous timeout form has no launcher options to mistake for
         # runner arguments. More complex wrappers remain fail-closed.
         if (len(argv) >= 3 and executable(argv[0]) == "timeout"
@@ -394,7 +395,7 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
                 elif option.startswith("-"):
                     if strict and any(re.search(r"(?:^|[ /=])agentbus(?:\.__main__)?(?:$|[ /])", token) for token in argv):
                         raise ValueError(f"unsupported env launcher option: {option}")
-                    return []
+                    return [], None
                 else:
                     break
         while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
@@ -415,12 +416,17 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
                 else:
                     break
             if index + 1 < len(argv) and argv[index] == "-m":
+                module = argv[index + 1]
                 argv = argv[index + 1:]
             elif index < len(argv) and not argv[index].startswith("-"):
                 argv = argv[index:]
-        return argv
+        return argv, module
 
-    actual, expected = unwrap(actual), unwrap(expected)
+    (actual, actual_module), (expected, expected_module) = unwrap(actual), unwrap(expected)
+    if ((actual_module is not None and actual_module != "agentbus")
+            or (expected_module is not None and expected_module != "agentbus")):
+        if actual_module != expected_module:
+            return False
     if not actual or not expected or executable(actual[0]) != executable(expected[0]):
         return False
     return actual[1 : len(expected)] == expected[1:] if prefix else actual[1:] == expected[1:]

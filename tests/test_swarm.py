@@ -665,3 +665,14 @@ def test_service_marker_prevents_matching_another_services_command():
     assert _service_match_score({'AGENTBUS_SWARM_SERVICE': 'second'}, actual, first) == 0
     assert _service_match_score({'AGENTBUS_SWARM_SERVICE': 'second'}, actual, second) == 100
     assert _service_match_score({}, actual, first) == 90
+
+
+def test_module_service_does_not_adopt_same_named_script():
+    from agentbus.swarm import _service_match_score
+
+    module = ServiceSpec(name='module', command='python -m worker')
+    script = ServiceSpec(name='script', command='python /opt/tools/worker')
+    assert _service_match_score({}, ['python', '/opt/tools/worker'], module) == 0
+    assert _service_match_score({}, ['python', '-m', 'worker'], module) == 90
+    assert _service_match_score({}, ['python', '-m', 'worker'], script) == 0
+    assert _service_match_score({}, ['python', '/opt/tools/worker'], script) == 90

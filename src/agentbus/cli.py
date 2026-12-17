@@ -1334,9 +1334,14 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
 
         wake_sources = [(_wake_file_path(workspace, cfg), read_done(_done_path(workspace, cfg)))
                         for cfg in wake_runners]
-        if wake_file is not None or done_file is not None or not any(
-            candidate.resolve() == wake.resolve() for candidate, _ in wake_sources
-        ):
+        # Retain discovered ledgers for historical event accounting even when
+        # the operator supplies the authoritative ledger for a selected wake.
+        active_ledgers.extend(ledger for _, ledger in wake_sources)
+        if wake_file is not None or done_file is not None:
+            selected = wake.resolve()
+            wake_sources = [(candidate, done if candidate.resolve() == selected else ledger)
+                            for candidate, ledger in wake_sources]
+        if not any(candidate.resolve() == wake.resolve() for candidate, _ in wake_sources):
             wake_sources.append((wake, done))
         active_ledgers.extend(ledger for _, ledger in wake_sources)
         done_max = max((event_id for ledger in active_ledgers for event_id in ledger), default=0)
@@ -1403,6 +1408,16 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                         (event_id, route_recipient),
                     ).fetchone():
                         raise ValueError(f"legacy-completed source event {event_id} for {route_recipient} has a pending delivery; reconcile before cutover")
+                    if completed_in_legacy and inbox_connection is not None and "task_inbox" in inbox_tables and inbox_connection.execute(
+                        "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=? AND status NOT IN ('DONE','CANCELLED')",
+                        (event_id, route_recipient),
+                    ).fetchone():
+                        raise ValueError(f"legacy-completed source event {event_id} for {route_recipient} has a runnable or quarantined inbox copy; reconcile before cutover")
+                    if completed_in_legacy and "inbox_outbox_destinations" in tables and source.execute(
+                        "SELECT 1 FROM inbox_outbox_destinations WHERE event_id=? AND recipient=? AND inbox_path<>?",
+                        (event_id, route_recipient, str(path.resolve())),
+                    ).fetchone():
+                        raise ValueError(f"legacy-completed source event {event_id} for {route_recipient} is bound to another inbox; reconcile before cutover")
                     if {"inbox_outbox", "inbox_outbox_destinations"} <= tables and source.execute(
                         "SELECT 1 FROM inbox_outbox o JOIN inbox_outbox_destinations d USING(event_id,recipient) "
                         "WHERE o.event_id=? AND o.recipient=? AND o.state='PENDING' AND d.inbox_path<>?",
@@ -1776,8 +1791,6 @@ def _unstick_checkpoint_holders(workspace: Path, event_id: int, recipient: str, 
             cfg = load_runner_config(path)
         except (TypeError, yaml.YAMLError) as exc:
             raise ValueError(f"invalid runner config {path}: {exc}") from exc
-        if recipient not in cfg.accept_to:
-            continue
         checkpoint = runner_artifact_dir(workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id}, event_id, fallback_runner_id=cfg.runner_id) / "turn.json"
         try:
             checkpoint_mode = checkpoint.lstat().st_mode
@@ -1802,7 +1815,7 @@ def _unstick_checkpoint_holders(workspace: Path, event_id: int, recipient: str, 
             continue
         configured_inbox = workspace / cfg.intake.inbox_path
         configured_inbox = configured_inbox.parent.resolve() / configured_inbox.name
-        if (cfg.intake.mode != "task_inbox" or cfg.producer_id != recipient
+        if (cfg.intake.mode != "task_inbox" or cfg.producer_id != recipient or recipient not in cfg.accept_to
                 or (inbox_path is not None and configured_inbox != inbox_path)):
             raise ValueError(f"checkpoint holder {cfg.runner_id} cannot claim this inbox task; configure a task-inbox runner for {recipient} that can use the preserved checkpoint")
         holders.add(cfg.runner_id)
