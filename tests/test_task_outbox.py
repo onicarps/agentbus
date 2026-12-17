@@ -3262,6 +3262,31 @@ def test_resume_keeps_binding_when_previous_inbox_is_missing(tmp_path):
             assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
 
 
+def test_targeted_resume_does_not_overtake_paused_recipient(tmp_path):
+    path = tmp_path / 'inbox.db'
+    _save_inbox_wait(tmp_path, 'ordered', path)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'agy')])
+        first = publish(store, 'first')
+        older = publish(store, 'older paused')
+        assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1) == 1
+        resume, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                  payload=_resume_payload('ordered'), skip_rbac=True, skip_intercept=True)
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            claim = inbox.claim('codex', 'worker')
+            assert claim and claim.event_id == first.event_id
+            assert inbox.complete(claim)
+        assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1,
+                             event_id=resume.event_id, recipient='codex') == 0
+        assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1) == 1
+        with TaskInbox(path, workspace=tmp_path) as inbox:
+            claim = inbox.claim('codex', 'worker')
+            assert claim and claim.event_id == older.event_id
+            assert inbox.complete(claim)
+        assert route_pending(store._conn, path, workspace=tmp_path, high_water_mark=1,
+                             event_id=resume.event_id, recipient='codex') == 1
+
+
 def test_receipt_probe_finds_restore_completion_without_inbox_table(tmp_path):
     path = tmp_path / 'completion.db'
     with sqlite3.connect(path) as conn:

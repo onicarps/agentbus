@@ -1123,6 +1123,7 @@ def _route_pending_locked(
         raise ValueError("high_water_mark must be a positive integer")
     if connection.in_transaction:
         raise ValueError("router requires no active source transaction")
+    targeted_event = event_id is not None
     advance_page_cursor = event_id is None and recipient is None
     mode = connection.execute("PRAGMA journal_mode").fetchone()[0].lower()
     require_safe_sqlite(journal_mode=mode)
@@ -1227,6 +1228,15 @@ def _route_pending_locked(
             )) or envelope.get("status") == "TIMEOUT_FAILED"
             exempt = control or retained_timeout or event_status == "TIMEOUT_FAILED"
             if recipient in blocked_recipients and not exempt:
+                continue
+            if targeted_event and not exempt and connection.execute(
+                "SELECT 1 FROM inbox_outbox_backpressure p "
+                "JOIN inbox_outbox o ON o.event_id=p.event_id AND o.recipient=p.recipient "
+                "LEFT JOIN inbox_outbox_destinations d ON d.event_id=o.event_id AND d.recipient=o.recipient "
+                "WHERE p.recipient=? AND p.event_id<? AND o.state='PENDING' "
+                "AND (d.inbox_path IS NULL OR d.inbox_path=?) LIMIT 1",
+                (recipient, event_id, str(destination)),
+            ).fetchone():
                 continue
             canonical = json.dumps(
                 envelope,
