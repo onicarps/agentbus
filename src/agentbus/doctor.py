@@ -717,10 +717,9 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
 
         for config_path in (workspace / ".agentbus").glob("runner.*.yaml"):
             _require_regular_runner_config(config_path)
-            raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or not isinstance(raw.get("intake"), dict) or str(raw["intake"].get("mode", "")).strip() != "task_inbox":
-                continue
             cfg = load_runner_config(config_path)
+            if cfg.intake.mode != "task_inbox":
+                continue
             runner_configured = True
             raw_inbox = cfg.intake.inbox_path
             if not raw_inbox:

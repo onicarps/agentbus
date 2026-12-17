@@ -781,3 +781,23 @@ def test_cutover_accepts_matching_retained_completion_evidence(tmp_path):
     result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover',
                                     '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
     assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize('dry_run', [True, False])
+def test_cutover_rejects_delivered_event_bound_to_another_inbox(tmp_path, dry_run):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_outbox import install_capture, route_pending
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    other = tmp_path / 'other.db'
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [('codex', 'agy')], workspace=tmp_path)
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'codex', 'summary': 'work'},
+                                 skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, other, workspace=tmp_path) == 1
+    args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy']
+    result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
+    assert result.exit_code != 0
+    assert f'delivered source event {event.event_id}' in result.stderr and 'bound to another inbox' in result.stderr

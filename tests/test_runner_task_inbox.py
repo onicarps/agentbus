@@ -3843,3 +3843,23 @@ def test_final_gate_checks_trust_then_confirmed_lease_without_renewing(monkeypat
                                cleared=False, retained=False, inbox=True, retained_wake_check=None,
                                lease_check=renew, lease_lost=None, lease_assert=assert_lease)
     assert len(reads) == 4
+
+
+def test_final_gate_finishes_with_local_lease_check_after_trust(monkeypatch):
+    from types import SimpleNamespace
+
+    order = []
+    event = SimpleNamespace(status='PUBLISHED', sla_deadline=None, sla_cleared=False)
+    def verify(*args, **kwargs):
+        order.append('trust')
+        return event
+    def renew():
+        assert 'local' not in order
+        order.append('renew')
+    def assert_lease():
+        order.append('local')
+    monkeypatch.setattr(loop, '_verify_final_trust', verify)
+    assert loop._final_start_gate(None, SimpleNamespace(source='task_inbox'), '', deadline=None,
+                                  cleared=False, retained=False, inbox=True, retained_wake_check=None,
+                                  lease_check=renew, lease_lost=None, lease_assert=assert_lease) is None
+    assert order[-3:] == ['renew', 'trust', 'local']

@@ -321,8 +321,10 @@ is authoritative for every discovered runner using that wake path. Verify that
 it covers all of those runners before applying the override; other wake paths
 still use their discovered ledgers.
 Cutover also refuses gaps below the SQLite event sequence boundary because it cannot
-determine which missing events were eligible. This includes gaps caused by pruning
-or skipped IDs; restore and reconcile the source history first.
+determine which missing events were eligible. For pruned events, restore and
+reconcile source history if an earlier backup contains them. A verified skipped
+ID that never held a committed event also blocks cutover; restoring an intact
+backup cannot fill that gap, and this cutover path has no reconciliation override.
 Standalone audit-mode
 synthetic legacy wakes retain their compatibility in a separate
 `<wake-path>.legacy.d` lane when preserved across snapshot replacement.

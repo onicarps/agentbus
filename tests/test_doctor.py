@@ -133,6 +133,20 @@ def test_inbox_readiness_rejects_non_string_path(tmp_path: Path) -> None:
     assert "inbox_path must be a string" in result.message
 
 
+def test_inbox_readiness_reports_malformed_intake(tmp_path: Path) -> None:
+    workspace = initialized_workspace(tmp_path)
+    config = workspace / ".agentbus" / "runner.bad.yaml"
+    config.write_text("runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake: task_inbox\n")
+    assert check_task_inbox(workspace).status == "FAIL"
+
+
+def test_inbox_readiness_skips_valid_non_inbox_runner(tmp_path: Path) -> None:
+    workspace = initialized_workspace(tmp_path)
+    config = workspace / ".agentbus" / "runner.legacy.yaml"
+    config.write_text("runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake: {mode: wake_file}\n")
+    assert check_task_inbox(workspace).status == "OK"
+
+
 def test_inbox_readiness_warns_for_missing_configured_default(tmp_path: Path) -> None:
     workspace = initialized_workspace(tmp_path)
     (workspace / ".agentbus" / "runner.default.yaml").write_text(
