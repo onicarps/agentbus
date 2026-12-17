@@ -3454,3 +3454,19 @@ def test_invalid_resume_hint_without_receipt_is_quarantined(tmp_path):
         assert row[0] == 'QUARANTINED_DETACHED'
         with TaskInbox(first, workspace=tmp_path) as inbox:
             assert inbox.list_tasks() == []
+
+
+def test_install_capture_validates_missing_inbox_workspace_before_routes(tmp_path):
+    nested = tmp_path / 'nested'
+    (nested / '.agentbus').mkdir(parents=True)
+    outside = tmp_path.parent / (tmp_path.name + '-outside') / 'inbox.db'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        for invalid in (outside, nested / 'missing' / 'inbox.db'):
+            with pytest.raises(ValueError, match='workspace|restore lock domain'):
+                install_capture(store._conn, [('codex', 'agy')], workspace=tmp_path, inbox_path=invalid)
+            assert not store._conn.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_capture_routes'").fetchone()
+            assert not invalid.exists()
+        local = tmp_path / 'missing' / 'inbox.db'
+        install_capture(store._conn, [('codex', 'agy')], workspace=tmp_path, inbox_path=local)
+        assert not local.exists()
+        assert store._conn.execute('SELECT recipient,sender FROM inbox_capture_routes').fetchall()

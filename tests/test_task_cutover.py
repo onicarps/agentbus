@@ -713,9 +713,71 @@ def test_cutover_checks_inbox_copy_for_legacy_completed_event(tmp_path, status, 
                 assert inbox.complete(claim)
         elif status == 'CANCELLED':
             inbox._conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE event_id=?", (event.event_id,))
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        receipt = inbox._conn.execute('SELECT envelope_json FROM task_inbox WHERE event_id=?', (event.event_id,)).fetchone()[0]
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        store._conn.execute('UPDATE inbox_outbox SET envelope_json=?,envelope_digest=? WHERE event_id=?',
+                            (receipt, hashlib.sha256(receipt.encode('utf-8')).hexdigest(), event.event_id))
+        store._conn.commit()
     (tmp_path / '.agentbus' / 'runner.codex.done.ids').write_text(f'{event.event_id}\n')
     args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy']
     result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
     assert (result.exit_code == 0) == allowed, result.output
     if not allowed:
         assert 'legacy-completed source event' in result.stderr and 'inbox copy' in result.stderr
+
+
+@pytest.mark.parametrize('case', ['matching', 'missing', 'mismatch'])
+@pytest.mark.parametrize('dry_run', [True, False])
+@pytest.mark.parametrize('previous_cutover', [True, False])
+def test_cutover_requires_evidence_for_delivered_outbox(tmp_path, case, dry_run, previous_cutover):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_outbox import install_capture, route_pending
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    path = tmp_path / '.agentbus' / 'task_inbox.db'
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [('codex', 'agy')], workspace=tmp_path)
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'codex', 'summary': 'work'},
+                                 skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+    args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy']
+    if previous_cutover:
+        initial = _runner().invoke(main, args)
+        assert initial.exit_code == 0, initial.output
+    if case == 'mismatch':
+        with closing(EventStore(tmp_path, auto_prune=False)) as store:
+            store._conn.execute("UPDATE inbox_outbox SET envelope_digest=? WHERE event_id=?", ('0' * 64, event.event_id))
+            store._conn.commit()
+    if case == 'missing':
+        path.unlink()
+    result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
+    assert (result.exit_code == 0) == (case == 'matching'), result.output
+    if case != 'matching':
+        assert 'no matching inbox evidence' in result.stderr
+
+
+def test_cutover_accepts_matching_retained_completion_evidence(tmp_path):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_outbox import install_capture, route_pending
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    path = tmp_path / '.agentbus' / 'task_inbox.db'
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [('codex', 'agy')], workspace=tmp_path)
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'codex', 'summary': 'work'},
+                                 skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, path, workspace=tmp_path) == 1
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        row = inbox._conn.execute('SELECT task_id,event_id,recipient,envelope_json FROM task_inbox').fetchone()
+        inbox._conn.execute('CREATE TABLE task_restore_completions(evidence_digest TEXT PRIMARY KEY, task_id INTEGER, event_id INTEGER, recipient TEXT, envelope_json TEXT, detail_json TEXT)')
+        inbox._conn.execute("INSERT INTO task_restore_completions VALUES('evidence',?,?,?,?, '{}')", tuple(row))
+        inbox._conn.execute('DELETE FROM task_audit WHERE task_id=?', (row[0],))
+        inbox._conn.execute('DELETE FROM task_inbox WHERE task_id=?', (row[0],))
+    result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), 'cutover',
+                                    '--recipient', 'codex', '--sender', 'agy', '--dry-run'])
+    assert result.exit_code == 0, result.output

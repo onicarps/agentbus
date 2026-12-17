@@ -249,7 +249,7 @@ class TaskInbox(_TaskInspection):
                         release_restore_lock(fd)
                         fd = None
                     else:
-                        from agentbus.task_backup import _fsync_directory, _prune_horizon, _validate_live_database_paths
+                        from agentbus.task_backup import _fsync_directory, _inbox_prune_horizon, _validate_live_database_paths
 
                         _fsync_directory(state)
                         if fresh_inbox() and events.is_file() and not any(
@@ -258,7 +258,7 @@ class TaskInbox(_TaskInspection):
                             _validate_live_database_paths(events)
                             # SourceLifetime writers also hold this restore lock;
                             # keep exclusive ownership through the immutable read.
-                            self._initial_horizon = _prune_horizon(events, immutable=True)
+                            self._initial_horizon = _inbox_prune_horizon(events, resolved_path, immutable=True, fallback_if_unscoped=True)
                 except BaseException:
                     if fd is not None:
                         release_restore_lock(fd)
@@ -465,10 +465,10 @@ class TaskInbox(_TaskInspection):
                 if self.workspace is not None:
                     events = self.workspace / ".agentbus" / "events.db"
                     if events.is_file():
-                        from agentbus.task_backup import _prune_horizon, _validate_live_database_paths
+                        from agentbus.task_backup import _inbox_prune_horizon, _validate_live_database_paths
 
                         _validate_live_database_paths(events)
-                        horizon = self._initial_horizon if self._initial_horizon is not None else _prune_horizon(events, immutable=False)
+                        horizon = self._initial_horizon if self._initial_horizon is not None else _inbox_prune_horizon(events, self.path, immutable=False, fallback_if_unscoped=True)
                         if horizon != (0, 0, 0):
                             self._conn.execute(
                                 "CREATE TABLE task_prune_horizon ("
@@ -782,6 +782,10 @@ class TaskInbox(_TaskInspection):
                 # its PENDING source intent. Do not give completed work a new
                 # task ID on redelivery; keep the source conflict quarantined.
                 raise InboxConflict("delivery has retained completion evidence; explicit reconciliation required")
+            resume = envelope.get("payload", {}).get("resume") if isinstance(envelope.get("payload"), dict) else None
+            if (self.workspace is None and target_runner is None and envelope.get("topic") == "okf/handoff"
+                    and isinstance(resume, dict) and isinstance(resume.get("wait_id"), str) and resume["wait_id"]):
+                raise ValueError("untargeted resume requires a workspace")
             if not terminal and max_depth is not None and self._conn.execute(
                 "SELECT count(*) FROM (SELECT 1 FROM task_inbox "
                 "WHERE recipient=? AND status IN ('READY','CLAIMED') LIMIT ?)",
@@ -1030,7 +1034,7 @@ class TaskInbox(_TaskInspection):
                         from agentbus.runner.wait_store import WaitStore
 
                         wait_loaded = True
-                        missing_wait = False
+                        missing_wait = self.workspace is None
                         try:
                             store = WaitStore(self.workspace) if self.workspace else None
                             wait = store.load_checked(resume.get("wait_id")) if store else None
@@ -1045,7 +1049,7 @@ class TaskInbox(_TaskInspection):
                         if missing_wait:
                             self._conn.execute("UPDATE task_inbox SET status='QUARANTINE' WHERE task_id=?", (candidate["task_id"],))
                             self._audit(candidate["task_id"], now, owner, "quarantine",
-                                        {"reason": "missing_wait", "adapter_outcome": "safe"})
+                                        {"reason": "missing_workspace" if self.workspace is None else "missing_wait", "adapter_outcome": "safe"})
                             cancelled += 1
                             if cancelled >= 64:
                                 return (batch_limit, local_cursor)

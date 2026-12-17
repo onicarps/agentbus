@@ -764,3 +764,53 @@ def test_prune_recovery_marks_corrupt_in_checkpoint_named_directory(tmp_path, mo
     with pytest.raises(DatabaseInconsistentError, match="database corruption"):
         backup.recover_interrupted_restore(workspace, inbox)
     assert (state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").exists()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
+@pytest.mark.parametrize('source_open', [False, True])
+def test_recreated_inbox_uses_its_own_scoped_horizon(tmp_path, source_open):
+    from contextlib import ExitStack
+    from agentbus.store import EventStore
+    from agentbus.task_backup import backup_paired_databases
+    from agentbus.task_inbox import TaskInbox
+
+    first, second = tmp_path / 'first.db', tmp_path / 'second.db'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        events = store.db_path
+        with TaskInbox(first, workspace=tmp_path), TaskInbox(second, workspace=tmp_path):
+            pass
+    assert _advance_prune_horizon(events, first, 10, 100, 1) == (10, 100, 1)
+    assert _advance_prune_horizon(events, second, 20, 200, 2) == (20, 200, 2)
+    first.unlink()
+    with ExitStack() as stack:
+        if source_open:
+            stack.enter_context(EventStore(tmp_path, auto_prune=False))
+        with TaskInbox(first, workspace=tmp_path):
+            pass
+        assert _prune_horizon(first) == (10, 100, 1)
+    backup_paired_databases(events, first, tmp_path / 'snapshot')
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
+@pytest.mark.parametrize('code', [sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY | (4 << 8)])
+def test_prune_recovery_access_error_preserves_journal(tmp_path, monkeypatch, code):
+    from agentbus import task_backup as backup
+    from agentbus.store import EventStore
+    from agentbus.task_inbox import TaskInbox
+
+    inbox = tmp_path / 'inbox.db'
+    with EventStore(tmp_path, auto_prune=False), TaskInbox(inbox, workspace=tmp_path):
+        pass
+    state = tmp_path / '.agentbus'
+    journal = state / 'restore_journal.json'
+    journal.write_text(json.dumps({'operation': 'prune', 'inbox_path': str(inbox), 'target_horizon': [1, 20, 0], 'task_ids': [], 'outbox_keys': []}))
+    original = journal.read_bytes()
+    def denied(path):
+        error = sqlite3.OperationalError('temporary access error')
+        error.sqlite_errorcode = code
+        raise error
+    monkeypatch.setattr(backup, '_checkpoint_prune_database', denied)
+    with pytest.raises(sqlite3.OperationalError, match='temporary access error'):
+        backup.recover_interrupted_restore(tmp_path, inbox)
+    assert journal.read_bytes() == original
+    assert not (state / 'RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION').exists()

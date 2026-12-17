@@ -1216,6 +1216,7 @@ def _task_child_workspace(ctx: click.Context, workspace: str | None, path: Path 
 @click.pass_context
 def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runner_configs, dry_run):
     """Prepare a cutover while all publishers and workers are stopped."""
+    import hashlib
     import re
     import stat
     from datetime import datetime, timezone
@@ -1381,6 +1382,8 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
             eligibility = CAPTURE_ELIGIBILITY.replace("NEW.", "e.")
             inbox_tables = ({row[0] for row in inbox_connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")} if inbox_connection is not None else set())
+            outbox_columns = ({row[1] for row in source.execute("PRAGMA table_info(inbox_outbox)")}
+                              if "inbox_outbox" in tables else set())
             recipient_ledgers = {recipient: active_ledgers}
             for route_recipient, _ in selected_routes:
                 if route_recipient not in recipient_ledgers:
@@ -1402,6 +1405,35 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                     (route_recipient, route_sender, watermark),
                 )
                 for (event_id,) in events:
+                    if "inbox_outbox" in tables:
+                        digest_col = "envelope_digest" if "envelope_digest" in outbox_columns else "NULL"
+                        body_col = "envelope_json" if "envelope_json" in outbox_columns else "NULL"
+                        delivery = source.execute(
+                            f"SELECT state,{digest_col},{body_col} FROM inbox_outbox WHERE event_id=? AND recipient=?",
+                            (event_id, route_recipient),
+                        ).fetchone()
+                        if delivery and delivery[0] == "DELIVERED":
+                            binding = (source.execute(
+                                "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                                (event_id, route_recipient),
+                            ).fetchone() if "inbox_outbox_destinations" in tables else None)
+                            if binding and binding[0] != str(path.resolve()):
+                                raise ValueError(f"delivered source event {event_id} for {route_recipient} is bound to another inbox; reconcile before cutover")
+                            receipts = []
+                            if inbox_connection is not None:
+                                for table in ("task_inbox", "task_restore_completions"):
+                                    if table in inbox_tables:
+                                        receipts.extend(row[0] for row in inbox_connection.execute(
+                                            f"SELECT envelope_json FROM {table} WHERE event_id=? AND recipient=?",
+                                            (event_id, route_recipient),
+                                        ).fetchall())
+                            if (not receipts or not isinstance(delivery[1], str) or any(
+                                not isinstance(receipt, str)
+                                or hashlib.sha256(receipt.encode("utf-8")).hexdigest() != delivery[1]
+                                or (delivery[2] is not None and receipt != delivery[2])
+                                for receipt in receipts
+                            )):
+                                raise ValueError(f"delivered source event {event_id} for {route_recipient} has no matching inbox evidence; reconcile before cutover")
                     completed_in_legacy = any(event_id in ledger for ledger in recipient_ledgers[route_recipient])
                     if completed_in_legacy and "inbox_outbox" in tables and source.execute(
                         "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='PENDING'",

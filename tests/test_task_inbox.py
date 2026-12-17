@@ -1246,13 +1246,13 @@ def test_sla_retry_can_move_to_another_runner(tmp_path, monkeypatch):
 
 def test_upgrade_reinstalls_missing_legacy_resume_triggers(tmp_path):
     path = tmp_path / 'inbox.db'
-    with TaskInbox(path) as inbox:
+    with TaskInbox(path, workspace=tmp_path) as inbox:
         envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'legacy'}}}
         task = inbox.enqueue(1, 'codex', envelope)
         inbox.enqueue(1, 'codex', envelope, target_runner='runner-a')
         inbox._conn.execute('DROP TRIGGER task_legacy_resume_audit_no_update')
         inbox._conn.execute('DROP TRIGGER task_legacy_resume_audit_no_delete')
-    with TaskInbox(path) as inbox:
+    with TaskInbox(path, workspace=tmp_path) as inbox:
         names = {row[0] for row in inbox._conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         assert {'task_legacy_resume_audit_no_update', 'task_legacy_resume_audit_no_delete'} <= names
         assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE task_id=? AND operation='legacy_resume_target'", (task,)).fetchone()[0] == 1
@@ -1267,7 +1267,10 @@ def test_upgrade_reinstalls_missing_legacy_resume_triggers(tmp_path):
 
 @pytest.mark.parametrize("payload", [None, ["resume"], "resume", 7])
 def test_non_object_payload_does_not_block_claims(tmp_path, payload):
-    with TaskInbox(tmp_path / "inbox.db") as inbox:
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+    WaitStore(tmp_path).create(runner_id='other', producer_id='codex', chain_key='1', origin_event_id=1,
+                               predicate=WaitPredicate(), wait_id='missing', timeout_hours=1)
+    with TaskInbox(tmp_path / "inbox.db", workspace=tmp_path) as inbox:
         gated = inbox.enqueue(1, "codex", {"topic": "okf/handoff", "payload": {"resume": {"wait_id": "missing"}}})
         odd = inbox.enqueue(2, "codex", {"payload": payload})
         ordinary = inbox.enqueue(3, "codex", {"payload": {"task": "example"}})
@@ -1790,7 +1793,7 @@ def test_claim_rejects_oversized_runner(tmp_path):
 
 
 def test_redrive_preserves_legacy_resume_binding(tmp_path):
-    with TaskInbox(tmp_path / "inbox.db") as inbox:
+    with TaskInbox(tmp_path / "inbox.db", workspace=tmp_path) as inbox:
         envelope = {"topic": "okf/handoff", "payload": {"resume": {"wait_id": "legacy"}}}
         task = inbox.enqueue(1, "codex", envelope)
         inbox.enqueue(1, "codex", envelope, target_runner="one")
@@ -1943,7 +1946,7 @@ def test_claim_rejects_whitespace_only_runner_id(tmp_path):
 
 
 def test_claim_timeout_remains_expiry_eligible_after_legacy_binding(tmp_path):
-    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
         envelope = {'topic': 'okf/handoff', 'expires_at_ms': 1, 'payload': {'resume': {'wait_id': 'w'}}}
         task = inbox.enqueue(1, 'codex', envelope)
         assert inbox.claim('codex', 'worker', now_ms=1000) is None
@@ -1977,3 +1980,23 @@ def test_ordinary_resume_shaped_delivery_cannot_gain_legacy_target(tmp_path):
             inbox.enqueue(1, 'codex', envelope, target_runner='runner')
         assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='legacy_resume_target'").fetchone()[0] == 0
         assert inbox.claim('codex', 'worker', runner_id='runner').task_id == task
+
+
+def test_standalone_untargeted_resume_is_rejected_and_existing_row_quarantined(tmp_path):
+    path = tmp_path / 'unmanaged' / 'inbox.db'
+    with TaskInbox(path) as inbox:
+        assert inbox.workspace is None
+        envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}}}
+        with pytest.raises(ValueError, match='requires a workspace'):
+            inbox.enqueue(1, 'codex', envelope)
+        inbox._conn.execute("INSERT INTO task_inbox(event_id,recipient,envelope_json,status,available_ms) VALUES(1,'codex',?,'READY',0)",
+                            (json.dumps(envelope, sort_keys=True, separators=(',', ':')),))
+        ordinary = inbox.enqueue(2, 'codex', {'topic': 'other', 'payload': {'resume': {'wait_id': 'w'}}})
+        targeted = inbox.enqueue(3, 'codex', envelope, target_runner='runner')
+        claim = inbox.claim('codex', 'worker', runner_id='runner')
+        assert claim is not None and claim.task_id == ordinary
+        targeted_claim = inbox.claim('codex', 'worker', runner_id='runner')
+        assert targeted_claim is not None and targeted_claim.task_id == targeted
+        assert inbox._conn.execute('SELECT status FROM task_inbox WHERE event_id=1').fetchone()[0] == 'QUARANTINE'
+        audit = inbox._conn.execute("SELECT detail_json FROM task_audit WHERE operation='quarantine'").fetchone()
+        assert json.loads(audit[0])['reason'] == 'missing_workspace'

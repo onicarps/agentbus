@@ -361,7 +361,10 @@ def install_capture(
     from agentbus.restore_lock import event_store_initialization_lock
 
     with source_operation(connection, workspace) as selected, event_store_initialization_lock(selected):
-        path = inbox_path or selected / ".agentbus" / "task_inbox.db"
+        path = Path(inbox_path) if inbox_path is not None else selected / ".agentbus" / "task_inbox.db"
+        from agentbus.restore_lock import require_inbox_workspace
+
+        require_inbox_workspace(path.parent.resolve() / path.name, selected)
         if path.exists() or path.is_symlink():
             with TaskInbox(path, workspace=selected) as inbox:
                 _require_operational_inbox(inbox)

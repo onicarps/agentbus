@@ -245,6 +245,11 @@ or its effects. This is **at-least-once delivery, not
 exactly-once execution**; implementations must make their effects idempotent.
 Do not run multiple independent consumers against one runner state/done ledger.
 
+An untargeted legacy resume requires a workspace so its wait and intended runner
+can be checked. A standalone inbox rejects new untargeted resumes; an older
+unsupported row is quarantined on claim. Ordinary standalone tasks and explicitly
+targeted resumes remain supported.
+
 Task-inbox runners sync an execution intent before the adapter starts. Once the
 turn checkpoint is durable, the runner binds the task to itself (`target_runner`)
 before removing that intent. The broker authenticates the producer and passes the
@@ -308,7 +313,9 @@ Already overwritten historical wakes need explicit reconciliation and a bounded
 operator redrive policy, not an automatic replay. Cutover refuses a source event
 that is both in a legacy done ledger and still pending in the inbox outbox, or
 has a runnable or quarantined inbox copy. Reconcile the conflicting delivery
-before retrying so the event cannot execute twice.
+before retrying so the event cannot execute twice. A delivered outbox entry also
+requires matching inbox or retained completion evidence; an empty replacement
+inbox is not proof that the earlier delivery survived.
 When a cutover specifies a wake or done-file override, the selected done ledger
 is authoritative for every discovered runner using that wake path. Verify that
 it covers all of those runners before applying the override; other wake paths

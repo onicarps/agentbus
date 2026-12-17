@@ -53,8 +53,9 @@ def _prune_horizon(path: Path, *, immutable: bool = False) -> tuple[int, int, in
         return rows[0]
 
 
-def _inbox_prune_horizon(path: Path, inbox: Path, *, immutable: bool = False) -> tuple[int, int, int]:
-    """Read the source pruning watermark scoped to ``inbox``, falling back to singleton."""
+def _inbox_prune_horizon(path: Path, inbox: Path, *, immutable: bool = False,
+                         fallback_if_unscoped: bool = False) -> tuple[int, int, int]:
+    """Read the scoped watermark; optionally seed unscoped inboxes from the singleton."""
     uri = f"{path.as_uri()}?mode=ro" + ("&immutable=1" if immutable else "")
     with closing(sqlite3.connect(uri, uri=True, timeout=30)) as conn:
         if not conn.execute(
@@ -68,7 +69,7 @@ def _inbox_prune_horizon(path: Path, inbox: Path, *, immutable: bool = False) ->
             (str(inbox.resolve()),),
         ).fetchall()
         if not rows:
-            return (0, 0, 0)
+            return _prune_horizon(path, immutable=immutable) if fallback_if_unscoped else (0, 0, 0)
         if any(type(value) is not int or value < 0 for value in rows[0]):
             raise ValueError("invalid task prune horizon")
         return rows[0]
@@ -2002,8 +2003,8 @@ def recover_interrupted_restore(
                     code = getattr(exc, "sqlite_errorcode", None)
                     name = getattr(exc, "sqlite_errorname", "") or ""
                     if (isinstance(exc, _BusyCheckpointError)
-                            or (isinstance(code, int) and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR))
-                            or name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_IOERR"))):
+                            or (isinstance(code, int) and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN))
+                            or name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_IOERR", "SQLITE_READONLY", "SQLITE_CANTOPEN"))):
                         raise
                     _mark_restore_corrupt(state, "invalid prune journal", journal, [str(exc)])
             try:
