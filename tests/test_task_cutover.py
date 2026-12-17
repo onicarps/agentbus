@@ -640,3 +640,23 @@ def test_cutover_rejects_pending_delivery_already_completed_by_legacy(tmp_path, 
     result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
     assert result.exit_code != 0
     assert 'legacy-completed source event' in result.stderr and 'pending delivery' in result.stderr
+
+
+@pytest.mark.parametrize('dry_run', [True, False])
+@pytest.mark.parametrize('stale_watermark', [False, True])
+def test_cutover_refuses_history_pruned_before_capture(tmp_path, dry_run, stale_watermark):
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'codex', 'summary': 'pruned'},
+                                 skip_rbac=True, skip_intercept=True)
+        store._conn.execute('DELETE FROM events WHERE event_id=?', (event.event_id,))
+        store._conn.commit()
+        assert store._conn.execute("SELECT seq FROM sqlite_sequence WHERE name='events'").fetchone()[0] == event.event_id
+        if stale_watermark:
+            store._conn.execute("CREATE TABLE inbox_cutover_pending (recipient TEXT, sender TEXT, inbox TEXT, source_event_id INTEGER, PRIMARY KEY(recipient,sender,inbox))")
+            store._conn.execute("INSERT INTO inbox_cutover_pending VALUES (?,?,?,0)",
+                                ('codex', 'agy', str(tmp_path / '.agentbus' / 'task_inbox.db')))
+            store._conn.commit()
+    args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy']
+    result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
+    assert result.exit_code != 0 and 'missing event history' in result.stderr

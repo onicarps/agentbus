@@ -307,7 +307,11 @@ bus ranges: eligibility and prior completion cannot safely be reconstructed.
 Already overwritten historical wakes need explicit reconciliation and a bounded
 operator redrive policy, not an automatic replay. Cutover refuses a source event
 that is both in a legacy done ledger and still pending in the inbox outbox;
-reconcile that pending delivery before retrying so the event cannot execute twice. Standalone audit-mode
+reconcile that pending delivery before retrying so the event cannot execute twice.
+Cutover also refuses gaps below the SQLite event sequence boundary because it cannot
+determine which missing events were eligible. This includes gaps caused by pruning
+or skipped IDs; restore and reconcile the source history first.
+Standalone audit-mode
 synthetic legacy wakes retain their compatibility in a separate
 `<wake-path>.legacy.d` lane when preserved across snapshot replacement.
 Only that migration lane and the original slot retain the audit-mode exception.

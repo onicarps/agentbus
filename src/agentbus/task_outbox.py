@@ -38,6 +38,16 @@ class DeliveryDestinationConflict(ValueError):
     """An existing delivery receipt may belong to another inbox."""
 
 
+def _issued_event_watermark(connection: sqlite3.Connection) -> int:
+    """Return the event ID boundary, including retained SQLite sequence state."""
+    latest = int(connection.execute("SELECT COALESCE(MAX(event_id),0) FROM events").fetchone()[0])
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'").fetchone():
+        row = connection.execute("SELECT seq FROM sqlite_sequence WHERE name='events'").fetchone()
+        if row is not None:
+            latest = max(latest, int(row[0]))
+    return latest
+
+
 def _commit(connection: sqlite3.Connection) -> None:
     # Connection.commit/rollback are no-ops with Python 3.12 autocommit=True,
     # even after explicit BEGIN. SQL finalizes both native and legacy modes.
@@ -626,9 +636,7 @@ def _install_capture_locked(
             BEGIN SELECT RAISE(ABORT,'inbox_outbox_pending'); END""")
         _routing_indexes(connection)
         if watermark_out is not None or cutover_key is not None or before_commit is not None:
-            current_watermark = connection.execute(
-                "SELECT COALESCE(MAX(event_id),0) FROM events"
-            ).fetchone()[0]
+            current_watermark = _issued_event_watermark(connection)
             if cutover_key is not None:
                 connection.execute("CREATE TABLE IF NOT EXISTS inbox_cutover_pending (recipient TEXT NOT NULL, sender TEXT NOT NULL, inbox TEXT NOT NULL, source_event_id INTEGER NOT NULL, PRIMARY KEY(recipient, sender, inbox))")
                 connection.execute("INSERT OR IGNORE INTO inbox_cutover_pending VALUES (?,?,?,?)", (*cutover_key, current_watermark))

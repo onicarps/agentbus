@@ -1226,7 +1226,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
     from agentbus.source_connection import open_source_connection
     from agentbus.swarm import _pid_alive
     from agentbus.task_inbox import TaskInbox, TaskInboxReader
-    from agentbus.task_outbox import CAPTURE_ELIGIBILITY, _require_operational_inbox, install_capture
+    from agentbus.task_outbox import CAPTURE_ELIGIBILITY, _issued_event_watermark, _require_operational_inbox, install_capture
 
     try:
         workspace = _task_child_workspace(ctx, None, inbox_path or ctx.obj["inbox_path"])
@@ -1364,6 +1364,14 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
         timestamp = datetime.now(timezone.utc).isoformat()
         routes = {(recipient, sender)}
         def check_accounted(source, watermark, selected_routes, inbox_connection):
+            # Once an ID is missing its former recipient and eligibility are
+            # unknowable here. Refuse cutover rather than certify the gap.
+            issued = _issued_event_watermark(source)
+            present = source.execute(
+                "SELECT COUNT(*) FROM events WHERE event_id > 0 AND event_id <= ?", (issued,),
+            ).fetchone()[0]
+            if present != issued:
+                raise ValueError("cutover cannot account for missing event history; restore and reconcile source history before retrying")
             tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             eligibility = CAPTURE_ELIGIBILITY.replace("NEW.", "e.")
             inbox_tables = ({row[0] for row in inbox_connection.execute(
@@ -1435,7 +1443,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
 
             with contextlib.closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as source:
                 require_safe_sqlite(journal_mode=source.execute("PRAGMA journal_mode").fetchone()[0])
-                latest = source.execute("SELECT COALESCE(MAX(event_id),0) FROM events").fetchone()[0]
+                latest = _issued_event_watermark(source)
                 exists = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone()
                 if exists:
                     routes |= {tuple(row) for row in source.execute("SELECT recipient,sender FROM inbox_capture_routes")}
