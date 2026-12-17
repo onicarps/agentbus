@@ -547,7 +547,7 @@ def test_duplicate_stored_ack_ignores_expired_replay_window(store, monkeypatch, 
     payload = companion_ack_payload(producer_id='codex', reply_to='agy', summary=summary, wake=wake)
     args = dict(topic='okf/handoff', producer_id='codex', schema_version='1.0',
                 payload=payload,
-                idempotency_key='ack-key', skip_rbac=True)
+                idempotency_key='runner-ack:codex:1', causation_id=1, skip_rbac=True)
     event, _ = store.publish(**args)
     ordinary_args = {**args, 'payload': {'from': 'codex', 'to': 'agy', 'summary': 'ordinary'},
                      'idempotency_key': 'ordinary-key'}
@@ -594,7 +594,7 @@ def test_concurrent_duplicate_lookup_ignores_replay_window(store, monkeypatch, a
         payload = {'from': 'codex', 'to': 'agy', 'summary': 'ordinary'}
     args = dict(topic='okf/handoff', producer_id='codex', schema_version='1.0',
                 payload=payload,
-                idempotency_key='race-key', skip_rbac=True)
+                idempotency_key='runner-ack:codex:1', causation_id=1, skip_rbac=True)
     winner, _ = store.publish(**args)
     from types import SimpleNamespace
     from agentbus.identity import VerificationResult
@@ -786,3 +786,53 @@ def test_deferred_rejection_hides_uncommitted_state(store, monkeypatch):
             release.set()
         assert expiry.result(timeout=5)
         assert reader.result(timeout=5)[0].status == 'REJECTED'
+
+
+@pytest.mark.parametrize('key,source,causation,producer,expected', [
+    ('runner-ack:runner:7', '7', 7, 'codex', True),
+    ('suspend-ack:runner:7', '7', 7, 'codex', True),
+    ('ordinary-key', '7', 7, 'codex', False),
+    ('runner-ack:runner:8', '7', 7, 'codex', False),
+    ('runner-ack:runner:7', '7', 8, 'codex', False),
+    ('runner-ack:runner:7', '7', 7, 'other', False),
+    ('runner-ack:runner:07', '07', 7, 'codex', False),
+    ('runner-ack:runner:7', '9' * 5000, 7, 'codex', False),
+])
+def test_companion_ack_replay_exception_requires_bound_identity(key, source, causation, producer, expected):
+    import json
+    row = {'topic': 'okf/handoff', 'idempotency_key': None, 'scoped_idempotency_key': key,
+           'causation_id': causation, 'producer_id': producer,
+           'payload': json.dumps({'from': 'codex', 'to': 'agy', 'summary': 'ack',
+                                  'action': {'type': 'runner_ack', 'status': 'ops_only', 'source_event_id': source}})}
+    assert EventStore._is_companion_ack_row(row) is expected
+
+
+def test_stale_ack_shaped_event_with_ordinary_key_is_rejected(store, monkeypatch):
+    from types import SimpleNamespace
+    from agentbus.identity import IdentityError, VerificationResult
+    from agentbus.runner.loop import companion_ack_payload
+    from agentbus.runner.types import WakeEnvelope
+
+    wake = WakeEnvelope(1, 'okf/handoff', 'agy', 'codex', 'work', {}, 'wake_file')
+    payload = companion_ack_payload(producer_id='codex', reply_to='agy', summary='ordinary', wake=wake)
+    args = dict(topic='okf/handoff', producer_id='codex', schema_version='1.0', payload=payload,
+                causation_id=1, idempotency_key='ordinary-key', skip_rbac=True)
+    event, _ = store.publish(**args)
+    store._conn.execute("UPDATE events SET identity_envelope='{}' WHERE event_id=?", (event.event_id,))
+    store._conn.commit()
+    monkeypatch.setattr('agentbus.store.load_trust_state', lambda *a, **k: SimpleNamespace(mode='protected'))
+    monkeypatch.setattr('agentbus.store.topic_restricted', lambda *a: True)
+    checks = []
+    def verify(*args, **kwargs):
+        checks.append(kwargs['enforce_replay_window'])
+        return VerificationResult(not checks[-1], 'codex', 'key', 1, 'envelope_stale' if checks[-1] else None)
+    monkeypatch.setattr('agentbus.store.verify_envelope', verify)
+    original = store._authoritative_event_from_row
+    def stored(row, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr('agentbus.store.identity_configured', lambda *_: True)
+            return original(row, **kwargs)
+    monkeypatch.setattr(store, '_authoritative_event_from_row', stored)
+    with pytest.raises(IdentityError, match='unverified_duplicate_record'):
+        store.publish(**args)
+    assert checks == [True]

@@ -1614,7 +1614,22 @@ class EventStore:
         except (TypeError, ValueError):
             return False
         action = payload.get("action") if isinstance(payload, dict) else None
-        return isinstance(action, dict) and action.get("type") == "runner_ack" and action.get("status") == "ops_only"
+        if not isinstance(action, dict) or action.get("type") != "runner_ack" or action.get("status") != "ops_only":
+            return False
+        source_id = action.get("source_event_id")
+        if (not isinstance(source_id, str) or not source_id.isascii() or not source_id.isdecimal()
+                or not source_id or len(source_id) > 19 or source_id[0] == "0"
+                or type(row["causation_id"]) is not int or str(row["causation_id"]) != source_id
+                or payload.get("from") != row["producer_id"]):
+            return False
+        key = row["scoped_idempotency_key"] or row["idempotency_key"]
+        if not isinstance(key, str):
+            return False
+        for prefix in ("runner-ack:", "suspend-ack:"):
+            if key.startswith(prefix):
+                runner, separator, suffix = key[len(prefix):].rpartition(":")
+                return bool(runner and separator and suffix == source_id and ":" not in runner)
+        return False
 
     def _authoritative_events_from_rows(
         self, rows: list[sqlite3.Row], *, verdicts: dict[int, VerificationResult] | None = None,

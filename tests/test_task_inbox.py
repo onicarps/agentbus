@@ -1944,7 +1944,7 @@ def test_claim_rejects_whitespace_only_runner_id(tmp_path):
 
 def test_claim_timeout_remains_expiry_eligible_after_legacy_binding(tmp_path):
     with TaskInbox(tmp_path / 'inbox.db') as inbox:
-        envelope = {'expires_at_ms': 1, 'payload': {'resume': {'wait_id': 'w'}}}
+        envelope = {'topic': 'okf/handoff', 'expires_at_ms': 1, 'payload': {'resume': {'wait_id': 'w'}}}
         task = inbox.enqueue(1, 'codex', envelope)
         assert inbox.claim('codex', 'worker', now_ms=1000) is None
         assert inbox.task_details(task)['status'] == 'CANCELLED'
@@ -1966,3 +1966,14 @@ def test_delivery_reread_returns_latest_owned_lease(tmp_path, monkeypatch):
         monkeypatch.setattr(inbox, '_write', write_then_extend)
         delivered = inbox._deliver_claim(claim, now_ms=101)
         assert delivered is not None and delivered.lease_until_ms == 90000
+
+
+def test_ordinary_resume_shaped_delivery_cannot_gain_legacy_target(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        envelope = {'topic': 'other', 'payload': {'resume': {'wait_id': 'w'}}}
+        task = inbox.enqueue(1, 'codex', envelope)
+        assert inbox.enqueue(1, 'codex', envelope) == task
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', envelope, target_runner='runner')
+        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='legacy_resume_target'").fetchone()[0] == 0
+        assert inbox.claim('codex', 'worker', runner_id='runner').task_id == task

@@ -743,6 +743,7 @@ class TaskInbox(_TaskInspection):
                 legacy_resume = ((existing["target_runner"] is None or
                                   (existing["delivery_target_runner"] is None and checkpoint_binding
                                    and existing["target_runner"] == target_runner)) and target_runner is not None
+                                 and envelope.get("topic") == "okf/handoff"
                                  and isinstance(resume, dict) and isinstance(resume.get("wait_id"), str)
                                  and bool(resume["wait_id"]) and (existing["envelope_json"] == data
                                  or (expired and existing["envelope_json"] == original)))
