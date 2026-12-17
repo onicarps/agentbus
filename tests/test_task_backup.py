@@ -2279,7 +2279,7 @@ def test_reconcile_keeps_wait_when_receipt_lookup_is_unavailable(tmp_path, monke
         assert inbox.list_tasks()[0]["status"] == "READY"
 
 
-@pytest.mark.parametrize("status", ["READY", "QUARANTINE", "DONE"])
+@pytest.mark.parametrize("status", ["READY", "QUARANTINE", "POISON_QUARANTINE", "DONE"])
 @pytest.mark.parametrize("outbox_tables", [False, True])
 @pytest.mark.parametrize("alter", [None, "no_producer", "source", "topic", "to", "wait_id", "chain_key", "origin_event_id", "fulfilled_by", "target_runner", "causation_missing", "causation_id"])
 def test_reconcile_direct_resume_receipt(tmp_path, status, alter, outbox_tables):

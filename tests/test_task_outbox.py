@@ -2719,6 +2719,27 @@ def test_resume_committed_receipt_recovers_without_wait_file(tmp_path):
             assert len(inbox.list_tasks()) == 1
 
 
+def test_resume_committed_receipt_recovers_after_wait_destination_changes(tmp_path):
+    from agentbus.runner.wait_store import WaitStore
+
+    first, second = tmp_path / 'first.db', tmp_path / 'second.db'
+    wait = _save_inbox_wait(tmp_path, 'w_changed', first)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'agy')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload=_resume_payload(wait.wait_id), skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, first, workspace=tmp_path) == 1
+        store._conn.execute("UPDATE inbox_outbox SET state='PENDING',envelope_digest=NULL WHERE event_id=?", (event.event_id,))
+        store._conn.commit()
+        wait.intake_hint['inbox_path'] = str(second)
+        WaitStore(tmp_path).save(wait)
+        assert route_pending(store._conn, first, workspace=tmp_path) == 1
+        assert store._conn.execute('SELECT state FROM inbox_outbox WHERE event_id=?', (event.event_id,)).fetchone()[0] == 'DELIVERED'
+        assert route_pending(store._conn, second, workspace=tmp_path) == 0
+        with TaskInbox(first, workspace=tmp_path) as inbox:
+            assert len(inbox.list_tasks()) == 1
+
+
 def test_direct_resume_respects_inbox_capacity_and_can_retry(tmp_path):
     from agentbus.runner.wait_tick import deliver_resume_intake
 

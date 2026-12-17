@@ -1389,6 +1389,12 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                     (route_recipient, route_sender, watermark),
                 )
                 for (event_id,) in events:
+                    if {"inbox_outbox", "inbox_outbox_destinations"} <= tables and source.execute(
+                        "SELECT 1 FROM inbox_outbox o JOIN inbox_outbox_destinations d USING(event_id,recipient) "
+                        "WHERE o.event_id=? AND o.recipient=? AND o.state='PENDING' AND d.inbox_path<>?",
+                        (event_id, route_recipient, str(path.resolve())),
+                    ).fetchone():
+                        raise ValueError(f"unaccounted eligible source event {event_id} for {route_recipient}: bound to another inbox")
                     if event_id <= prior_watermark:
                         continue
                     if any(event_id in ledger for ledger in recipient_ledgers[route_recipient]):
@@ -1732,7 +1738,7 @@ def task_show(ctx: click.Context, task_id: int, show_envelope: bool) -> None:
     click.echo(json.dumps(row))
 
 
-def _unstick_checkpoint_holders(workspace: Path, event_id: int, recipient: str, envelope_json: str) -> set[str]:
+def _unstick_checkpoint_holders(workspace: Path, event_id: int, recipient: str, envelope_json: str, *, inbox_path: Path | None = None) -> set[str]:
     """Find preserved checkpoints; malformed discovery evidence stops recovery."""
     import stat
     import yaml
@@ -1780,6 +1786,11 @@ def _unstick_checkpoint_holders(workspace: Path, event_id: int, recipient: str, 
             raise ValueError(f"invalid checkpoint {checkpoint}: {exc}") from exc
         if wake.to != recipient or (expected is not None and _wake_digest(wake) != _wake_digest(expected)):
             continue
+        configured_inbox = workspace / cfg.intake.inbox_path
+        configured_inbox = configured_inbox.parent.resolve() / configured_inbox.name
+        if (cfg.intake.mode != "task_inbox" or cfg.producer_id != recipient
+                or (inbox_path is not None and configured_inbox != inbox_path)):
+            raise ValueError(f"checkpoint holder {cfg.runner_id} cannot claim this inbox task; configure a task-inbox runner for {recipient} that can use the preserved checkpoint")
         holders.add(cfg.runner_id)
     return holders
 
@@ -1822,7 +1833,7 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
                     if row is None:
                         changed = False
                     else:
-                        holders = _unstick_checkpoint_holders(workspace, row[0], row[1], row[3])
+                        holders = _unstick_checkpoint_holders(workspace, row[0], row[1], row[3], inbox_path=inbox.path)
                         if holders and target_runner is not None and target_runner not in holders:
                             raise ValueError("target runner conflicts with discovered checkpoint holders")
                         if len(holders) > 1 and target_runner is None:

@@ -960,3 +960,38 @@ def test_unstick_accepts_config_symlink_and_rejects_invalid_targets(tmp_path):
     _symlink_or_skip(link, str(directory), target_is_directory=True)
     with pytest.raises(ValueError):
         _unstick_checkpoint_holders(tmp_path, 1, 'worker', '{}')
+
+
+@pytest.mark.parametrize('mode,producer,other_inbox', [('wake_file', 'worker', False), ('task_inbox', 'other', False), ('task_inbox', 'worker', True)])
+def test_unstick_refuses_checkpoint_holder_that_cannot_claim(tmp_path, mode, producer, other_inbox):
+    from dataclasses import asdict
+    from agentbus.runner.intake import envelope_from_queue_record
+    from agentbus.runner.loop import _wake_digest
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    ab = tmp_path / '.agentbus'
+    ab.mkdir()
+    (ab / 'runner.one.yaml').write_text(
+        f'runner_id: one\nproducer_id: {producer}\naccept_to: [worker]\nintake:\n  mode: {mode}\n'
+        f'  inbox_path: {".agentbus/other.db" if other_inbox else ".agentbus/task_inbox.db"}\nruns_dir: runs-one\n')
+    record = {'event_id': 1, 'topic': 'okf/handoff', 'producer_id': 'sender',
+              'payload': {'from': 'sender', 'to': 'worker', 'summary': 'work'}}
+    wake = envelope_from_queue_record(record)
+    wake.source = 'task_inbox'
+    checkpoint = tmp_path / 'runs-one' / 'one' / '1' / 'turn.json'
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text(json.dumps({'runner_id': 'one', 'workspace_id': ensure_workspace_id(tmp_path),
+        'wake': asdict(wake), 'wake_digest': _wake_digest(wake),
+        'result': {'status': 'ok', 'summary': 'done'}, 'scan_from_event_id': 0}))
+    path = ab / 'task_inbox.db'
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        task_id = inbox.enqueue(1, 'worker', record)
+        claim = inbox.claim('worker', 'owner', lease_ms=60000, runner_id='one')
+        assert inbox.quarantine_claim(claim, actor='owner', reason='unknown', unknown_outcome=True)
+    result = _runner().invoke(main, ['task', '--workspace', str(tmp_path), '--inbox', str(path),
+                                    'unstick', str(task_id), '--reason', 'reconciled', '--actor', 'op',
+                                    '--reconciled-unknown-outcome'])
+    assert result.exit_code != 0 and 'cannot claim this inbox task' in result.stderr
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert inbox.task_details(task_id)['status'] == 'QUARANTINE'
+    assert checkpoint.exists()
