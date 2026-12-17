@@ -3225,6 +3225,8 @@ def test_resume_inbox_rejects_symlink_loop(tmp_path):
 @pytest.mark.parametrize("start_at_bound", [False, True])
 def test_resume_stale_receipt_free_binding_recovers_when_only_destination_runs(tmp_path, start_at_bound):
     a, b = tmp_path / "a.db", tmp_path / "b.db"
+    with TaskInbox(a, workspace=tmp_path):
+        pass
     _save_inbox_wait(tmp_path, "recover", b)
     with EventStore(tmp_path, auto_prune=False) as store:
         install_capture(store._conn, [("codex", "agy")])
@@ -3243,6 +3245,21 @@ def test_resume_stale_receipt_free_binding_recovers_when_only_destination_runs(t
                     (event.event_id, "codex"),
                 ).fetchone()[0]
                 assert receipts == expected
+
+
+def test_resume_keeps_binding_when_previous_inbox_is_missing(tmp_path):
+    a, b = tmp_path / "missing.db", tmp_path / "replacement.db"
+    _save_inbox_wait(tmp_path, "recover-missing", b)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy")])
+        event, _ = store.publish(topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                                 payload=_resume_payload("recover-missing"), skip_rbac=True, skip_intercept=True)
+        store._conn.execute("INSERT INTO inbox_outbox_destinations VALUES(?,?,?)", (event.event_id, "codex", str(a)))
+        store._conn.commit()
+        assert route_pending(store._conn, b, workspace=tmp_path) == 0
+        assert _bindings(store, event.event_id) == [str(a)]
+        with TaskInbox(b, workspace=tmp_path) as inbox:
+            assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
 
 
 def test_receipt_probe_finds_restore_completion_without_inbox_table(tmp_path):

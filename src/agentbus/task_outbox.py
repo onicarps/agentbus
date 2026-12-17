@@ -980,7 +980,9 @@ def _inbox_may_hold_receipt(inbox_path: Path, event_id: int, recipient: str) -> 
     try:
         os.lstat(inbox_path)
     except (FileNotFoundError, NotADirectoryError):
-        return False
+        # A previously committed receipt may be temporarily unavailable along
+        # with its database. Absence is not evidence that enqueue never ran.
+        return True
     except (OSError, ValueError):
         return True
     try:
