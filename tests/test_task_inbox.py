@@ -1947,3 +1947,15 @@ def test_claim_rejects_whitespace_only_runner_id(tmp_path):
         assert scoped is not None and scoped.task_id == t2
         assert inbox.record_checkpoint_owner(scoped, runner_id=" r-1 ")
         assert inbox.task_details(t2)["target_runner"] == " r-1 "
+
+
+def test_claim_timeout_remains_expiry_eligible_after_legacy_binding(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        envelope = {'expires_at_ms': 1, 'payload': {'resume': {'wait_id': 'w'}}}
+        task = inbox.enqueue(1, 'codex', envelope)
+        assert inbox.claim('codex', 'worker', now_ms=1000) is None
+        assert inbox.task_details(task)['status'] == 'CANCELLED'
+        assert inbox.sla_expiry_eligible(1)
+        assert inbox.enqueue(1, 'codex', envelope, target_runner='runner') == task
+        assert inbox._conn.execute('SELECT operation FROM task_audit WHERE task_id=? ORDER BY audit_id DESC', (task,)).fetchone()[0] == 'legacy_resume_target'
+        assert inbox.sla_expiry_eligible(1)

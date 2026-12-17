@@ -495,7 +495,10 @@ class WaitStore:
         status = data.get("status", "pending")
         if not isinstance(status, str) or status not in ({"pending", CLAIMING_STATUS} | TERMINAL_STATUSES):
             raise ValueError(f"invalid wait status: {path}")
-        wait = WaitRegistration.from_dict(data)
+        try:
+            wait = WaitRegistration.from_dict(data)
+        except (TypeError, OverflowError, RecursionError) as exc:
+            raise ValueError(f"invalid wait file: {path}") from exc
         if wait.wait_id != wait_id:
             raise ValueError(f"wait ID mismatch: {path}")
         return wait

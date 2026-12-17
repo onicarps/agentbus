@@ -1389,6 +1389,12 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                     (route_recipient, route_sender, watermark),
                 )
                 for (event_id,) in events:
+                    completed_in_legacy = any(event_id in ledger for ledger in recipient_ledgers[route_recipient])
+                    if completed_in_legacy and "inbox_outbox" in tables and source.execute(
+                        "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='PENDING'",
+                        (event_id, route_recipient),
+                    ).fetchone():
+                        raise ValueError(f"legacy-completed source event {event_id} for {route_recipient} has a pending delivery; reconcile before cutover")
                     if {"inbox_outbox", "inbox_outbox_destinations"} <= tables and source.execute(
                         "SELECT 1 FROM inbox_outbox o JOIN inbox_outbox_destinations d USING(event_id,recipient) "
                         "WHERE o.event_id=? AND o.recipient=? AND o.state='PENDING' AND d.inbox_path<>?",
@@ -1397,7 +1403,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                         raise ValueError(f"unaccounted eligible source event {event_id} for {route_recipient}: bound to another inbox")
                     if event_id <= prior_watermark:
                         continue
-                    if any(event_id in ledger for ledger in recipient_ledgers[route_recipient]):
+                    if completed_in_legacy:
                         continue
                     outbox = (source.execute(
                         "SELECT state FROM inbox_outbox WHERE event_id=? AND recipient=?", (event_id, route_recipient)

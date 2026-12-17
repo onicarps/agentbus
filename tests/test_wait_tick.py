@@ -171,12 +171,18 @@ def test_tick_threads_high_water_mark_to_fulfillment(tmp_path, monkeypatch):
     assert seen == [7]
 
 
-def test_tick_skips_wait_corrupted_during_scan(tmp_path, monkeypatch):
+@pytest.mark.parametrize('corruption', ['deep', 'predicate_type'])
+def test_tick_skips_wait_corrupted_during_scan(tmp_path, monkeypatch, corruption):
     waits = WaitStore(tmp_path)
     waits.create(runner_id='r', producer_id='r', chain_key='c', origin_event_id=0,
                  predicate=WaitPredicate(from_any=['other']), wait_id='w', timeout_hours=1)
     path = waits.path_for('w')
-    corrupted = '[' * 10000 + ']' * 10000
+    if corruption == 'deep':
+        corrupted = '[' * 10000 + ']' * 10000
+    else:
+        data = json.loads(path.read_text())
+        data['predicate']['from_any'] = 7
+        corrupted = json.dumps(data)
     original = waits.advance_scan_cursor
     def corrupt_before_advance(wait_id, cursor):
         path.write_text(corrupted)

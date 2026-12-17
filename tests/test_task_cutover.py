@@ -617,3 +617,26 @@ def test_repeated_cutover_rejects_foreign_binding_below_watermark(tmp_path, dry_
     result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
     assert result.exit_code != 0
     assert f'unaccounted eligible source event {event.event_id}' in result.stderr
+
+
+@pytest.mark.parametrize('previous_cutover', [False, True])
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_cutover_rejects_pending_delivery_already_completed_by_legacy(tmp_path, previous_cutover, dry_run):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_outbox import install_capture
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [('codex', 'agy')], workspace=tmp_path)
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'codex', 'summary': 'work'},
+                                 skip_rbac=True, skip_intercept=True)
+    args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy']
+    if previous_cutover:
+        first = _runner().invoke(main, args)
+        assert first.exit_code == 0, first.output
+    (tmp_path / '.agentbus' / 'runner.codex.done.ids').write_text(f'{event.event_id}\n')
+    result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
+    assert result.exit_code != 0
+    assert 'legacy-completed source event' in result.stderr and 'pending delivery' in result.stderr

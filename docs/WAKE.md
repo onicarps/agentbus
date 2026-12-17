@@ -305,7 +305,9 @@ Migration preserves the current legacy wake and existing runner ID, budget,
 done ledger and worker cursor. It does **not** reset cursors or scan historical
 bus ranges: eligibility and prior completion cannot safely be reconstructed.
 Already overwritten historical wakes need explicit reconciliation and a bounded
-operator redrive policy, not an automatic replay. Standalone audit-mode
+operator redrive policy, not an automatic replay. Cutover refuses a source event
+that is both in a legacy done ledger and still pending in the inbox outbox;
+reconcile that pending delivery before retrying so the event cannot execute twice. Standalone audit-mode
 synthetic legacy wakes retain their compatibility in a separate
 `<wake-path>.legacy.d` lane when preserved across snapshot replacement.
 Only that migration lane and the original slot retain the audit-mode exception.

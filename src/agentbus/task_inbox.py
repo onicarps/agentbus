@@ -616,7 +616,7 @@ class TaskInbox(_TaskInspection):
             return False
         rows = self._conn.execute(
             "SELECT status, (SELECT a.operation FROM task_audit a WHERE a.task_id=t.task_id "
-            "ORDER BY a.audit_id DESC LIMIT 1)='claim_timeout_cancelled' AS claim_timeout "
+            "AND a.operation<>'legacy_resume_target' ORDER BY a.audit_id DESC LIMIT 1)='claim_timeout_cancelled' AS claim_timeout "
             "FROM task_inbox t WHERE event_id=?", (event_id,),
         ).fetchall()
         return all((row[0] == 'CANCELLED' and row[1]) or
