@@ -421,7 +421,9 @@ def test_inbox_readiness_warns_on_unsafe_broker_sqlite(tmp_path, monkeypatch):
     monkeypatch.setattr(TaskInboxReader, '__init__', unsafe)
     result = check_task_inbox(workspace)
     assert result.status == 'WARN'
-    assert 'health was not verified' in result.message
+    assert 'SQLite runtime prevented' in result.message
+    assert result.details['unsafe_runtime_inboxes'] == [str(inbox)]
+    assert 'unreadable_inboxes' not in result.details
     config.write_text('runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: task_inbox\n')
     assert check_task_inbox(workspace).status == 'FAIL'
 

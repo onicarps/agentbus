@@ -506,7 +506,7 @@ def test_cutover_preserves_prior_route_evidence(tmp_path, dry_run):
             assert routes_after == orig_routes
             assert pending_after == orig_pending
         else:
-            assert ('factory', 'agy') in routes_after
+            assert routes_after == sorted(set(orig_routes) | {('factory', 'agy')})
 
 
 @pytest.mark.parametrize('target', ['state', 'done', 'queue'])

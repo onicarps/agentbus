@@ -780,6 +780,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 source_unreadable = True
         shadow = False
         unreadable = []
+        unsafe_runtime = []
         from agentbus.task_inbox import TaskInboxReader
         from agentbus.sqlite_safety import UnsafeSQLiteRuntimeError
         found_inbox = False
@@ -799,7 +800,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
             except UnsafeSQLiteRuntimeError:
                 if inbox not in broker_inboxes or inbox in direct_inboxes:
                     raise
-                unreadable.append(str(inbox))
+                unsafe_runtime.append(str(inbox))
                 continue
             except (PermissionError, sqlite3.OperationalError):
                 if inbox not in broker_inboxes or inbox in direct_inboxes or not _source_unreadable(inbox):
@@ -816,10 +817,15 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 if integrity != ["ok"]:
                     raise ValueError("inbox integrity check failed")
         details["inbox"] = found_inbox
-        if source_unreadable:
-            return DiagnosticCheck("task_inbox", "WARN", "broker source is unreadable; health was not verified", details)
+        if unsafe_runtime:
+            details["unsafe_runtime_inboxes"] = sorted(unsafe_runtime)
         if unreadable:
             details["unreadable_inboxes"] = sorted(unreadable)
+        if source_unreadable:
+            return DiagnosticCheck("task_inbox", "WARN", "broker source is unreadable; health was not verified", details)
+        if unsafe_runtime:
+            return DiagnosticCheck("task_inbox", "WARN", "local SQLite runtime prevented broker inbox verification", details)
+        if unreadable:
             return DiagnosticCheck("task_inbox", "WARN", "broker-configured inbox is unreadable; health was not verified", details)
         if shadow:
             return DiagnosticCheck("task_inbox", "WARN", "shadow inbox available for inspection only; unavailable for live routing", details)

@@ -430,8 +430,9 @@ def _service_match_score(
     env: dict[str, str], actual: list[str], spec: ServiceSpec
 ) -> int:
     """Return a confidence score for assigning a process to a service."""
-    if env.get("AGENTBUS_SWARM_SERVICE") == spec.name:
-        return 100
+    marker = env.get("AGENTBUS_SWARM_SERVICE")
+    if marker is not None:
+        return 100 if marker == spec.name else 0
     expected = _parse_command(spec.command)
     if _command_matches(actual, expected):
         return 90

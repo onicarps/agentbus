@@ -3510,7 +3510,10 @@ def test_intent_clear_serializes_successor_reservation(tmp_path, monkeypatch):
         return original_unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", paused_unlink)
-    clear = threading.Thread(target=lambda: loop._clear_execution_intent(intent, expected=old))
+    clear_results = []
+    def clear_old():
+        clear_results.append(loop._clear_execution_intent(intent, expected=old))
+    clear = threading.Thread(target=clear_old)
     def reserve():
         loop._reserve_execution_intent(intent, new)
         reserved.set()
@@ -3524,6 +3527,7 @@ def test_intent_clear_serializes_successor_reservation(tmp_path, monkeypatch):
     clear.join(5)
     successor.join(5)
     assert not clear.is_alive() and not successor.is_alive()
+    assert clear_results == [True]
     assert reserved.is_set()
     assert json.loads(intent.read_text()) == new
 
@@ -3538,7 +3542,7 @@ def test_final_gate_renews_after_last_trust_read(monkeypatch, sla_path, renewal_
         reads.append(True)
         return event
     def renew():
-        if len(reads) == (3 if sla_path else 2) and not renewal_ok:
+        if len(reads) == (4 if sla_path else 3) and not renewal_ok:
             raise loop._LeaseLostError('lease no longer owned')
     monkeypatch.setattr(loop, '_verify_final_trust', verify)
     monkeypatch.setattr(loop, '_sla_expiry_result', lambda *a, **k: None)

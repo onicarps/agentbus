@@ -2175,6 +2175,7 @@ def test_prune_sla_marker_only_after_last_delivery(tmp_path, other_recipient, mi
         assert conn.execute('SELECT count(*) FROM inbox_outbox_sla_cleared').fetchone()[0] == int(other_recipient)
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
 def test_prune_keeps_completed_task_while_source_sla_is_live(tmp_path):
     from agentbus.task_backup import prune_terminal_tasks
 

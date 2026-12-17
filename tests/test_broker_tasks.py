@@ -1071,9 +1071,12 @@ def test_renew_checks_lease_deadline_after_encoding(tmp_path, monkeypatch):
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 def test_event_only_server_keeps_full_store_capacity(tmp_path):
     from types import SimpleNamespace
-    app = SimpleNamespace(inbox=None)
+    app = SimpleNamespace(inbox=None, close=lambda: None)
     server = BrokerServer(tmp_path / 's', app, max_connections=3)
-    assert [server._store_slots.acquire(blocking=False) for _ in range(4)] == [True, True, True, False]
+    try:
+        assert [server._store_slots.acquire(blocking=False) for _ in range(4)] == [True, True, True, False]
+    finally:
+        server.server_close()
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
@@ -1122,19 +1125,28 @@ def test_sla_expiry_rechecks_direct_completion_inside_source_transaction(tmp_pat
         event, _ = app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
                                      payload={'from': 'codex', 'to': 'codex', 'summary': 'work'},
                                      skip_rbac=True, skip_intercept=True)
-        app.inbox.enqueue(event.event_id, 'codex', {})
-        claim = app.inbox.claim('codex', 'worker', lease_ms=60000)
+        claim = None
+        if targeted:
+            app.inbox.enqueue(event.event_id, 'codex', {})
+            claim = app.inbox.claim('codex', 'worker', lease_ms=60000)
         app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
         app.store._conn.commit()
         original = app._inbox_sla_fence
         with TaskInbox(path, workspace=workspace) as direct:
+            injected = []
             def complete_before_fence(candidate, **kwargs):
-                assert direct.complete(claim)
+                current = claim
+                if not targeted:
+                    direct.enqueue(event.event_id, 'codex', {})
+                    current = direct.claim('codex', 'worker', lease_ms=60000)
+                assert direct.complete(current)
+                injected.append(True)
                 return original(candidate, **kwargs)
 
             monkeypatch.setattr(app, '_inbox_sla_fence', complete_before_fence)
             body = {'inbox_event_id': event.event_id} if targeted else {}
             assert app.handle(_peer(username), 'expire_sla_breaches', body) == []
+            assert injected == [True]
         assert app.store.get_event(event.event_id).status == 'PUBLISHED'
         assert app.store._conn.execute("SELECT count(*) FROM events WHERE topic='okf/dead-letter'").fetchone()[0] == 0
     finally:
@@ -1488,4 +1500,23 @@ def test_tick_waits_holds_sla_completion_lock(tmp_path, monkeypatch):
         assert app.store._conn.execute("SELECT count(*) FROM events WHERE topic='okf/dead-letter'").fetchone()[0] == 0
     finally:
         release.set()
+        app.close()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
+def test_claim_timeout_releases_overdue_source_barrier(tmp_path):
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    try:
+        event, _ = app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
+                                     payload={'from': 'codex', 'to': 'codex', 'summary': 'work'},
+                                     skip_rbac=True, skip_intercept=True)
+        app.inbox.enqueue(event.event_id, 'codex', {'expires_at_ms': 1})
+        app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
+        app.store._conn.commit()
+        assert app.inbox.claim('codex', 'worker') is None
+        assert app.inbox.list_tasks()[0]['status'] == 'CANCELLED'
+        app.handle(_peer(username), 'poll', {'topic': 'okf/handoff'})
+        assert app.store.get_event(event.event_id).status == 'TIMEOUT_FAILED'
+    finally:
         app.close()

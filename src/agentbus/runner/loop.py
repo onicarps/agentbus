@@ -598,6 +598,10 @@ def _final_start_gate(
         result = _sla_expiry_result(store, wake, inbox=inbox)
         if result is not None:
             return result
+    if lease_check is not None:
+        lease_check()
+    if lease_lost is not None and lease_lost.is_set():
+        raise _LeaseLostError("inbox lease lost before adapter execution")
     return None
 
 

@@ -614,8 +614,13 @@ class TaskInbox(_TaskInspection):
         if (self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_restore_completions'").fetchone()
                 and self._conn.execute("SELECT 1 FROM task_restore_completions WHERE event_id=? LIMIT 1", (event_id,)).fetchone()):
             return False
-        rows = self._conn.execute("SELECT status FROM task_inbox WHERE event_id=?", (event_id,)).fetchall()
-        return not rows or (allow_claimed and all(row[0] == 'CLAIMED' for row in rows))
+        rows = self._conn.execute(
+            "SELECT status, (SELECT a.operation FROM task_audit a WHERE a.task_id=t.task_id "
+            "ORDER BY a.audit_id DESC LIMIT 1)='claim_timeout_cancelled' AS claim_timeout "
+            "FROM task_inbox t WHERE event_id=?", (event_id,),
+        ).fetchall()
+        return all((row[0] == 'CANCELLED' and row[1]) or
+                   (allow_claimed and row[0] == 'CLAIMED') for row in rows)
 
     @contextmanager
     def sla_expiry_fence(self, event_id: int, *, allow_claimed: bool = False):

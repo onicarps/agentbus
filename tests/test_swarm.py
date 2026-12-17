@@ -647,3 +647,14 @@ def test_discovery_supervisor_prefix(tmp_path, monkeypatch):
     assert swarm.discover_processes(tmp_path, config)["runner"]["pid"] == pid
     monkeypatch.setattr(swarm, "_proc_command", lambda candidate: ["tini", "-g", "/venv/bin/agentbus", "run", "--config", "old.yaml"])
     assert swarm.discover_processes(tmp_path, config)["runner"]["pid"] == pid
+
+
+def test_service_marker_prevents_matching_another_services_command():
+    from agentbus.swarm import _service_match_score
+
+    first = ServiceSpec(name='first', command='env MODE=a agentbus watch')
+    second = ServiceSpec(name='second', command='env MODE=b agentbus watch')
+    actual = ['agentbus', 'watch']
+    assert _service_match_score({'AGENTBUS_SWARM_SERVICE': 'second'}, actual, first) == 0
+    assert _service_match_score({'AGENTBUS_SWARM_SERVICE': 'second'}, actual, second) == 100
+    assert _service_match_score({}, actual, first) == 90
