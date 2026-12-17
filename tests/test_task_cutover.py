@@ -801,3 +801,27 @@ def test_cutover_rejects_delivered_event_bound_to_another_inbox(tmp_path, dry_ru
     result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
     assert result.exit_code != 0
     assert f'delivered source event {event.event_id}' in result.stderr and 'bound to another inbox' in result.stderr
+
+
+@pytest.mark.parametrize('dry_run', [True, False])
+@pytest.mark.parametrize('matching', [True, False])
+def test_cutover_checks_unbound_receipt_against_source(tmp_path, dry_run, matching):
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agy', capabilities=('message',), topics=('okf/handoff',))
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'codex', 'summary': 'work'},
+                                 skip_rbac=True, skip_intercept=True)
+    envelope = event.to_dict()
+    if not matching:
+        envelope['payload'] = {'from': 'agy', 'to': 'codex', 'summary': 'different work'}
+    with TaskInbox(tmp_path / '.agentbus' / 'task_inbox.db', workspace=tmp_path) as inbox:
+        inbox.enqueue(event.event_id, 'codex', envelope)
+    args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy']
+    result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
+    if matching:
+        assert result.exit_code == 0, result.output
+    else:
+        assert result.exit_code != 0 and 'mismatched inbox evidence' in result.stderr

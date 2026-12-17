@@ -1479,9 +1479,32 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                         ).fetchone():
                             continue
                     if inbox_connection is not None:
-                        if any(inbox_connection.execute(
-                            f"SELECT 1 FROM {table} WHERE event_id=? AND recipient=?", (event_id, route_recipient)
-                        ).fetchone() for table in ("task_inbox", "task_restore_completions") if table in inbox_tables):
+                        receipts = []
+                        for table in ("task_inbox", "task_restore_completions"):
+                            if table in inbox_tables:
+                                receipts.extend(row[0] for row in inbox_connection.execute(
+                                    f"SELECT envelope_json FROM {table} WHERE event_id=? AND recipient=?",
+                                    (event_id, route_recipient),
+                                ))
+                        if receipts:
+                            source_event = source.execute(
+                                "SELECT topic,producer_id,timestamp,schema_version,payload,causation_id "
+                                "FROM events WHERE event_id=?", (event_id,),
+                            ).fetchone()
+                            fields = ("topic", "producer_id", "timestamp", "schema_version", "payload", "causation_id")
+                            try:
+                                expected = dict(zip(fields, source_event, strict=True))
+                                expected["payload"] = json.loads(expected["payload"])
+                                matching = all(
+                                    isinstance(envelope := json.loads(receipt), dict)
+                                    and envelope.get("event_id") == event_id
+                                    and all(envelope.get(key) == value for key, value in expected.items())
+                                    for receipt in receipts
+                                )
+                            except (TypeError, ValueError, RecursionError):
+                                matching = False
+                            if not matching:
+                                raise ValueError(f"source event {event_id} for {route_recipient} has mismatched inbox evidence; reconcile before cutover")
                             continue
                     raise ValueError(f"unaccounted eligible source event {event_id} for {route_recipient}")
 
