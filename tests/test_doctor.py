@@ -441,6 +441,38 @@ def test_inbox_readiness_warns_on_unsafe_broker_sqlite(tmp_path, monkeypatch):
     config.write_text('runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: task_inbox\n')
     assert check_task_inbox(workspace).status == 'FAIL'
 
+
+@pytest.mark.parametrize('broker', [False, True])
+def test_inbox_readiness_never_opens_unsafe_wal_source(tmp_path, monkeypatch, broker):
+    import agentbus.doctor as doctor
+    import agentbus.sqlite_safety as safety
+
+    workspace = initialized_workspace(tmp_path)
+    source = workspace / '.agentbus' / 'events.db'
+    monkeypatch.delenv('AGENTBUS_ALLOW_UNSAFE_SQLITE', raising=False)
+    monkeypatch.setattr(safety, 'sqlite_runtime_safe', lambda: False)
+    monkeypatch.setattr(doctor, '_read_database_header', lambda path: (False, b'\0' * 18 + b'\x02\x02'))
+    monkeypatch.setattr(doctor, '_broker_only_source', lambda path: broker)
+    original = doctor.sqlite3.connect
+    def connect(database, *args, **kwargs):
+        assert str(source) not in str(database), 'unsafe source was opened'
+        return original(database, *args, **kwargs)
+    monkeypatch.setattr(doctor.sqlite3, 'connect', connect)
+    result = check_task_inbox(workspace)
+    assert result.status == ('WARN' if broker else 'FAIL')
+    assert 'SQLite' in result.message
+
+
+def test_inbox_readiness_honors_explicit_unsafe_sqlite_override(tmp_path, monkeypatch):
+    import agentbus.doctor as doctor
+    import agentbus.sqlite_safety as safety
+
+    workspace = initialized_workspace(tmp_path)
+    monkeypatch.setenv('AGENTBUS_ALLOW_UNSAFE_SQLITE', '1')
+    monkeypatch.setattr(safety, 'sqlite_runtime_safe', lambda: False)
+    monkeypatch.setattr(doctor, '_read_database_header', lambda path: (False, b'\0' * 18 + b'\x02\x02'))
+    assert check_task_inbox(workspace).status == 'OK'
+
 def test_unreadable_broker_does_not_hide_other_corrupt_inbox(tmp_path, monkeypatch):
     import sqlite3
     from agentbus.task_inbox import TaskInbox, TaskInboxReader

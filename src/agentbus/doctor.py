@@ -745,6 +745,17 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
         source_unreadable = False
         if source.exists():
             try:
+                from agentbus.sqlite_safety import UnsafeSQLiteRuntimeError, require_safe_sqlite
+
+                _, header = _read_database_header(source)
+                if len(header) != 20:
+                    raise ValueError("cannot determine events database journal mode")
+                try:
+                    require_safe_sqlite(journal_mode="WAL" if header[18:20] == b"\x02\x02" else "DELETE")
+                except UnsafeSQLiteRuntimeError:
+                    if not _broker_only_source(workspace):
+                        raise
+                    return DiagnosticCheck("task_inbox", "WARN", "local SQLite runtime prevented broker source verification", details)
                 with closing(sqlite3.connect(f"{source.absolute().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
                     objects = {(row[0], row[1]) for row in conn.execute(
                         "SELECT type,name FROM sqlite_master WHERE type IN ('table','trigger')"
