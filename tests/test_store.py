@@ -583,8 +583,8 @@ def test_duplicate_stored_ack_ignores_expired_replay_window(store, monkeypatch, 
     assert replay_checks[-1] is True
 
 
-@pytest.mark.parametrize('ack,revoked', [(True, False), (True, True), (False, False)])
-def test_concurrent_duplicate_lookup_ignores_replay_window(store, monkeypatch, ack, revoked):
+@pytest.mark.parametrize('ack,revoked,ordinary_valid', [(True, False, False), (True, True, False), (False, False, False), (False, False, True)])
+def test_concurrent_duplicate_lookup_ignores_replay_window(store, monkeypatch, ack, revoked, ordinary_valid):
     from agentbus.runner.loop import companion_ack_payload
     from agentbus.runner.types import WakeEnvelope
 
@@ -596,16 +596,16 @@ def test_concurrent_duplicate_lookup_ignores_replay_window(store, monkeypatch, a
                 payload=payload,
                 idempotency_key='race-key', skip_rbac=True)
     winner, _ = store.publish(**args)
-    if revoked:
-        from types import SimpleNamespace
-        from agentbus.identity import VerificationResult
-        store._conn.execute("UPDATE events SET identity_envelope='{}' WHERE event_id=?", (winner.event_id,))
-        store._conn.commit()
-        monkeypatch.setattr('agentbus.store.load_trust_state', lambda *a, **k: SimpleNamespace(mode='protected'))
-        monkeypatch.setattr('agentbus.store.topic_restricted', lambda *a: True)
-        monkeypatch.setattr('agentbus.store.verify_envelope', lambda *a, **k: VerificationResult(
-            False, 'codex', 'key', 1, 'key_revoked'
-        ))
+    from types import SimpleNamespace
+    from agentbus.identity import VerificationResult
+    store._conn.execute("UPDATE events SET identity_envelope='{}' WHERE event_id=?", (winner.event_id,))
+    store._conn.commit()
+    monkeypatch.setattr('agentbus.store.load_trust_state', lambda *a, **k: SimpleNamespace(mode='protected'))
+    monkeypatch.setattr('agentbus.store.topic_restricted', lambda *a: True)
+    valid = not revoked and (ack or ordinary_valid)
+    monkeypatch.setattr('agentbus.store.verify_envelope', lambda *a, **k: VerificationResult(
+        valid, 'codex', 'key', 1, None if valid else ('key_revoked' if revoked else 'expired')
+    ))
     conn = store._conn
     class Empty:
         def fetchone(self):
@@ -633,14 +633,11 @@ def test_concurrent_duplicate_lookup_ignores_replay_window(store, monkeypatch, a
     calls = []
     def verify(row, **kwargs):
         calls.append(kwargs)
-        if kwargs.get('enforce_replay_window') is not False:
-            return None
         with monkeypatch.context() as patch:
-            if revoked:
-                patch.setattr('agentbus.store.identity_configured', lambda *a: True)
+            patch.setattr('agentbus.store.identity_configured', lambda *a: True)
             return original(row, **kwargs)
     monkeypatch.setattr(store, '_authoritative_event_from_row', verify)
-    if ack and not revoked:
+    if valid:
         duplicate, repeated = store.publish(**args)
         assert repeated and duplicate.event_id == winner.event_id
     else:

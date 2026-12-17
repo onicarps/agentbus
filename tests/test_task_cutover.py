@@ -499,6 +499,10 @@ def test_cutover_preserves_prior_route_evidence(tmp_path, dry_run):
         assert db.execute("SELECT * FROM task_cutovers WHERE recipient='codex'").fetchall() == original
         if dry_run:
             assert not db.execute("SELECT * FROM task_cutovers WHERE recipient='factory'").fetchall()
+        else:
+            assert db.execute("SELECT sender,source_event_id FROM task_cutovers WHERE recipient='factory'").fetchall() == [
+                ('agy', json.loads(second.output)['source_event_id'])
+            ]
     with sqlite3.connect(events_db) as src:
         routes_after = src.execute("SELECT recipient, sender FROM inbox_capture_routes ORDER BY recipient, sender").fetchall()
         pending_after = src.execute("SELECT * FROM inbox_cutover_pending ORDER BY 1, 2").fetchall()
