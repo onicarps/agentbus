@@ -1665,37 +1665,30 @@ def test_legacy_resume_source_deadline_crosses_during_read(tmp_path, monkeypatch
         assert inbox.task_details(task)['status'] == 'CANCELLED'
 
 
-@pytest.mark.parametrize('status', ['QUARANTINE', 'POISON_QUARANTINE', 'READY'])
-def test_delivery_reread_withholds_quarantine_preserves_requeue(tmp_path, monkeypatch, status):
+@pytest.mark.parametrize('status', ['QUARANTINE', 'POISON_QUARANTINE', 'READY', 'SUCCESSOR'])
+def test_delivery_reread_withholds_lost_ownership(tmp_path, monkeypatch, status):
     with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
         inbox.enqueue(1, 'codex', {})
         claim = inbox.claim('codex', 'worker', now_ms=100, _deliver=False)
         original = inbox._write
         def write_then_change(operation):
             result = original(operation)
-            inbox._conn.execute('UPDATE task_inbox SET status=?,owner=NULL,lease_until_ms=NULL WHERE task_id=?', (status, claim.task_id))
+            if status == 'SUCCESSOR':
+                inbox._conn.execute("UPDATE task_inbox SET owner='successor',fence=fence+1 WHERE task_id=?", (claim.task_id,))
+            else:
+                inbox._conn.execute('UPDATE task_inbox SET status=?,owner=NULL,lease_until_ms=NULL WHERE task_id=?', (status, claim.task_id))
             return result
         monkeypatch.setattr(inbox, '_write', write_then_change)
-        delivered = inbox._deliver_claim(claim, now_ms=101)
-        assert (delivered is not None) == (status == 'READY')
-        if status == 'READY':
-            from agentbus.task_broker import BrokerClaim, TaskBroker
-            assert (delivered.owner, delivered.fence, delivered.lease_until_ms) == (claim.owner, claim.fence, claim.lease_until_ms)
-            monkeypatch.setattr(inbox, '_write', original)
-            assert not inbox.renew(delivered, now_ms=102, lease_ms=100)
-            assert not inbox.complete(delivered, now_ms=102)
-            broker = TaskBroker(inbox)
-            session = broker.open_session('codex')
-            capability = BrokerClaim(delivered, 'token')
-            broker._claims['token'] = (session, delivered)
-            with pytest.raises(PermissionError):
-                broker.renew(session, capability, lease_ms=100)
-            capability = BrokerClaim(delivered, 'token2')
-            broker._claims['token2'] = (session, delivered)
-            with pytest.raises(PermissionError):
-                broker.complete(session, capability)
-            successor = inbox.claim('codex', 'successor', now_ms=102)
-            assert successor is not None and successor.owner == 'successor' and successor.fence > claim.fence
+        assert inbox._deliver_claim(claim, now_ms=101) is None
+        row = inbox._conn.execute('SELECT status,owner,fence FROM task_inbox WHERE task_id=?', (claim.task_id,)).fetchone()
+        if status == 'SUCCESSOR':
+            assert tuple(row) == ('CLAIMED', 'successor', claim.fence + 1)
+        else:
+            assert row[0] == status
+            if status == 'READY':
+                monkeypatch.setattr(inbox, '_write', original)
+                successor = inbox.claim('codex', 'successor', now_ms=102)
+                assert successor is not None and successor.owner == 'successor' and successor.fence > claim.fence
 
 
 
@@ -1959,3 +1952,17 @@ def test_claim_timeout_remains_expiry_eligible_after_legacy_binding(tmp_path):
         assert inbox.enqueue(1, 'codex', envelope, target_runner='runner') == task
         assert inbox._conn.execute('SELECT operation FROM task_audit WHERE task_id=? ORDER BY audit_id DESC', (task,)).fetchone()[0] == 'legacy_resume_target'
         assert inbox.sla_expiry_eligible(1)
+
+
+def test_delivery_reread_returns_latest_owned_lease(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, _deliver=False)
+        original = inbox._write
+        def write_then_extend(operation):
+            result = original(operation)
+            inbox._conn.execute('UPDATE task_inbox SET lease_until_ms=90000 WHERE task_id=?', (claim.task_id,))
+            return result
+        monkeypatch.setattr(inbox, '_write', write_then_extend)
+        delivered = inbox._deliver_claim(claim, now_ms=101)
+        assert delivered is not None and delivered.lease_until_ms == 90000

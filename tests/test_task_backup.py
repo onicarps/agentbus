@@ -2420,3 +2420,57 @@ def test_pruning_one_inbox_keeps_other_inbox_backup_and_restore_compatible(tmp_p
     task_backup.restore_paired_databases(ws, inbox_b, post_snap_b, actor='op', reason='valid')
     with TaskInbox(inbox_b, workspace=ws) as ib:
         assert ib.list_tasks(recipient='factory')[0]['event_id'] == ev2.event_id
+
+
+def test_reconcile_wait_handles_legacy_inbox_without_target_runner(tmp_path):
+    from agentbus import task_backup
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    inbox_path = tmp_path / 'legacy.db'
+    with closing(sqlite3.connect(inbox_path)) as inbox, inbox:
+        inbox.execute('CREATE TABLE task_inbox(event_id INTEGER, recipient TEXT, envelope_json TEXT, status TEXT)')
+        inbox.execute('PRAGMA user_version=5')
+    waits = WaitStore(tmp_path)
+    wait = waits.create(runner_id='runner', producer_id='bob', chain_key='1', origin_event_id=1,
+                        predicate=WaitPredicate(), wait_id='legacy')
+    wait.status, wait.resume_event_id, wait.resume_published = 'fulfilled', 50, True
+    waits.save(wait)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={'inbox_path': str(inbox_path)})
+    restored = waits.load('legacy')
+    assert restored.status == 'pending' and restored.resume_event_id is None
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
+def test_restore_legacy_inbox_reconciles_erased_resume(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+    from agentbus.task_backup import restore_paired_databases
+
+    inbox_path = tmp_path / 'legacy.db'
+    with closing(sqlite3.connect(inbox_path)) as inbox, inbox:
+        assert inbox.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+        inbox.executescript('''
+            CREATE TABLE task_inbox (
+                task_id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL,
+                recipient TEXT NOT NULL, envelope_json TEXT NOT NULL, status TEXT NOT NULL,
+                available_ms INTEGER NOT NULL, owner TEXT, lease_until_ms INTEGER,
+                fence INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+                consecutive_crashes INTEGER NOT NULL DEFAULT 0, consecutive_unknown INTEGER NOT NULL DEFAULT 0,
+                delivered INTEGER NOT NULL DEFAULT 0, UNIQUE(event_id,recipient));
+            CREATE TABLE task_audit (
+                audit_id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER REFERENCES task_inbox(task_id),
+                at_ms INTEGER NOT NULL, actor TEXT NOT NULL, operation TEXT NOT NULL, detail_json TEXT NOT NULL);
+            PRAGMA user_version=5;
+        ''')
+    inbox_path.chmod(0o600)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        snapshot = backup_paired_databases(store.db_path, inbox_path, tmp_path / 'backup')
+    waits = WaitStore(tmp_path)
+    wait = waits.create(runner_id='runner', producer_id='bob', chain_key='1', origin_event_id=1,
+                        predicate=WaitPredicate(), wait_id='legacy-restore')
+    wait.status, wait.resume_event_id, wait.resume_published = 'fulfilled', 50, True
+    waits.save(wait)
+    restore_paired_databases(tmp_path, inbox_path, snapshot, actor='operator', reason='test legacy recovery')
+    recovered = waits.load('legacy-restore')
+    assert recovered.status == 'pending' and recovered.resume_event_id is None
+    assert not (tmp_path / '.agentbus' / 'restore_journal.json').exists()

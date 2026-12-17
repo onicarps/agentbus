@@ -2720,7 +2720,8 @@ def test_resume_committed_receipt_recovers_without_wait_file(tmp_path):
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_resume_committed_receipt_recovers_after_wait_destination_changes(tmp_path, monkeypatch, legacy):
+@pytest.mark.parametrize("invalid_hint", [False, True])
+def test_resume_committed_receipt_recovers_after_wait_destination_changes(tmp_path, monkeypatch, legacy, invalid_hint):
     from agentbus.runner.wait_store import WaitStore
 
     first, second = tmp_path / 'first.db', tmp_path / 'second.db'
@@ -2739,7 +2740,7 @@ def test_resume_committed_receipt_recovers_after_wait_destination_changes(tmp_pa
             assert route_pending(store._conn, first, workspace=tmp_path) == 1
         store._conn.execute("UPDATE inbox_outbox SET state='PENDING',envelope_digest=NULL WHERE event_id=?", (event.event_id,))
         store._conn.commit()
-        wait.intake_hint['inbox_path'] = str(second)
+        wait.intake_hint['inbox_path'] = '../outside.db' if invalid_hint else str(second)
         WaitStore(tmp_path).save(wait)
         assert route_pending(store._conn, first, workspace=tmp_path) == 1
         assert store._conn.execute('SELECT state FROM inbox_outbox WHERE event_id=?', (event.event_id,)).fetchone()[0] == 'DELIVERED'
@@ -3439,3 +3440,17 @@ def test_resume_inbox_rejects_existing_directory(tmp_path):
     (tmp_path / "directory").mkdir()
     with pytest.raises(ValueError, match="invalid resume inbox"):
         _resume_wait_inbox(wait, tmp_path)
+
+
+def test_invalid_resume_hint_without_receipt_is_quarantined(tmp_path):
+    first = tmp_path / 'first.db'
+    wait = _save_inbox_wait(tmp_path, 'w_invalid_uncommitted', '../outside.db')
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('codex', 'agy')])
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload=_resume_payload(wait.wait_id), skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, first, workspace=tmp_path) == 0
+        row = store._conn.execute('SELECT state FROM inbox_outbox WHERE event_id=?', (event.event_id,)).fetchone()
+        assert row[0] == 'QUARANTINED_DETACHED'
+        with TaskInbox(first, workspace=tmp_path) as inbox:
+            assert inbox.list_tasks() == []

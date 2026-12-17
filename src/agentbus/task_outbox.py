@@ -1273,12 +1273,14 @@ def _route_pending_locked(
                     wait = None
                 recover_receipt = wait is None
                 if wait is not None:
+                    invalid_hint = False
                     try:
                         hinted_inbox = _resume_wait_inbox(wait, workspace)
                     except ValueError:
                         hinted_inbox = None
+                        invalid_hint = True
                     recover_receipt = (
-                        hinted_inbox is not None and hinted_inbox != destination
+                        (invalid_hint or (hinted_inbox is not None and hinted_inbox != destination))
                         and wait.producer_id == recipient
                         and ("origin_event_id" not in resume or (
                             type(resume["origin_event_id"]) is int and resume["origin_event_id"] == wait.origin_event_id))

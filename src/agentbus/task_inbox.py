@@ -1141,8 +1141,8 @@ class TaskInbox(_TaskInspection):
             lease = self._write(mark_delivered)
             if lease is not None:
                 # The marker's FULL commit can itself consume the lease.
-                # Only an expired, still-owned grant is ours to retire. A peer
-                # requeue after commit must still return the committed capability.
+                # Only an expired, still-owned grant is ours to retire. Never
+                # hand out a capability after another generation takes ownership.
                 try:
                     row = self._conn.execute(
                         "SELECT status,owner,fence,lease_until_ms,"
@@ -1167,11 +1167,10 @@ class TaskInbox(_TaskInspection):
                         )
                     raise
                 now = int(time.time() * 1000) if now_ms is None else now_ms
-                if row is not None and row[0] in ("QUARANTINE", "POISON_QUARANTINE"):
+                if row is None or tuple(row[:3]) != ("CLAIMED", claim.owner, claim.fence):
                     return None
-                if (row is None or tuple(row[:3]) != ("CLAIMED", claim.owner, claim.fence)
-                        or row[3] > max(now, row[4])):
-                    return replace(claim, lease_until_ms=lease)
+                if row[3] > max(now, row[4]):
+                    return replace(claim, lease_until_ms=row[3])
 
         def retire_undelivered() -> None:
             current = self._check_clock(int(time.time() * 1000) if now_ms is None else now_ms)

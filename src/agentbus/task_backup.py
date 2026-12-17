@@ -1437,8 +1437,10 @@ def _reconcile_restored_waits(workspace: Path, connection: sqlite3.Connection, *
                             (current.resume_event_id, current.producer_id),
                         ).fetchone() if 'inbox_outbox' in tables else None)
                         with closing(_connect(Path(journal["inbox_path"]), readonly=True)) as inbox:
+                            columns = {row[1] for row in inbox.execute("PRAGMA table_info(task_inbox)")}
+                            target = "target_runner" if "target_runner" in columns else "NULL"
                             receipt = inbox.execute(
-                                "SELECT envelope_json,target_runner FROM task_inbox WHERE event_id=? AND recipient=? AND status IN ('READY','QUARANTINE','POISON_QUARANTINE','DONE')",
+                                f"SELECT envelope_json,{target} FROM task_inbox WHERE event_id=? AND recipient=? AND status IN ('READY','QUARANTINE','POISON_QUARANTINE','DONE')",
                                 (current.resume_event_id, current.producer_id),
                             ).fetchone()
                         if receipt and ((not delivered) or (source and source[0] == hashlib.sha256(receipt[0].encode("utf-8")).hexdigest() and (source[1] is None or source[1] == receipt[0]))):
