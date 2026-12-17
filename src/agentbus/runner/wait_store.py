@@ -495,6 +495,11 @@ class WaitStore:
         status = data.get("status", "pending")
         if not isinstance(status, str) or status not in ({"pending", CLAIMING_STATUS} | TERMINAL_STATUSES):
             raise ValueError(f"invalid wait status: {path}")
+        if status == CLAIMING_STATUS:
+            if data.get("resume_published") and (type(data.get("resume_event_id")) is not int or data["resume_event_id"] <= 0):
+                raise ValueError(f"published resume has no valid event ID: {path}")
+            if data.get("intake_delivered") and not data.get("resume_published"):
+                raise ValueError(f"delivered intake has no published resume: {path}")
         try:
             wait = WaitRegistration.from_dict(data)
         except (TypeError, OverflowError, RecursionError) as exc:

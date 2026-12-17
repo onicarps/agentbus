@@ -309,3 +309,22 @@ def test_protected_aged_resume_recovers_after_progress_write_failure(tmp_path, m
             with TaskInbox(tmp_path / '.agentbus' / 'task_inbox.db', workspace=tmp_path) as inbox:
                 assert [task['event_id'] for task in inbox.list_tasks()] == [original_id]
         assert store._conn.execute("SELECT count(*) FROM events WHERE producer_id='agentbus'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('published,delivered,event_id', [(False, True, None), (True, False, None), (True, True, 0)])
+def test_corrupt_fulfillment_progress_never_drops_wake(tmp_path, published, delivered, event_id):
+    waits = WaitStore(tmp_path)
+    waits.create(runner_id='r', producer_id='r', chain_key='1', origin_event_id=1,
+                 predicate=WaitPredicate(from_any=['sender']), wait_id='corrupt', timeout_hours=1)
+    path = waits.path_for('corrupt')
+    data = json.loads(path.read_text())
+    data.update(status='fulfilling', fulfilled_by=7, resume_published=published,
+                intake_delivered=delivered, resume_event_id=event_id)
+    raw = json.dumps(data)
+    path.write_text(raw)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        assert wait_tick.tick_waits(tmp_path, store, waits=waits) == []
+        assert store._conn.execute('SELECT count(*) FROM events').fetchone()[0] == 0
+    assert path.read_text() == raw
+    with pytest.raises(ValueError):
+        waits._load_strict('corrupt')
