@@ -394,17 +394,45 @@ def _publish_resume(
         chain_causation = int(wait.chain_key)
     except (TypeError, ValueError):
         chain_causation = wait.origin_event_id
-    event, duplicate = store.publish(
-        topic="okf/handoff",
-        producer_id="agentbus",
-        schema_version="1.0",
-        payload=payload,
-        causation_id=chain_causation,
-        idempotency_key=resume_idempotency_key(wait.wait_id, fulfilled_by),
-        skip_rbac=True,
-        skip_intercept=True,
-    )
-    return event, duplicate
+    from agentbus.identity import IdentityError
+
+    key = resume_idempotency_key(wait.wait_id, fulfilled_by)
+    try:
+        return store.publish(
+            topic="okf/handoff",
+            producer_id="agentbus",
+            schema_version="1.0",
+            payload=payload,
+            causation_id=chain_causation,
+            idempotency_key=key,
+            skip_rbac=True,
+            skip_intercept=True,
+        )
+    except IdentityError as exc:
+        if str(exc) != "403 Forbidden: unverified_duplicate_record" or not isinstance(store, EventStore):
+            raise
+        # The publish may have committed before wait progress was persisted.
+        # Only the exact internally generated resume may bypass the age window;
+        # the stored signature, key revocation and other trust checks still run.
+        with store._source_lifetime.mutex:
+            row = store._conn.execute(
+                "SELECT * FROM events WHERE producer_id='agentbus' AND "
+                "(scoped_idempotency_key=? OR (scoped_idempotency_key IS NULL AND idempotency_key=?)) "
+                "ORDER BY event_id DESC LIMIT 1", (key, key),
+            ).fetchone()
+            if (row is None or row["topic"] != "okf/handoff" or row["schema_version"] != "1.0"
+                    or row["status"] != "PUBLISHED" or row["causation_id"] != chain_causation):
+                raise
+            try:
+                same_payload = json.loads(row["payload"]) == payload
+            except (TypeError, ValueError, RecursionError):
+                same_payload = False
+            if not same_payload or store._fetch_artifacts([row["event_id"]]).get(row["event_id"]):
+                raise
+            event = store._authoritative_event_from_row(row, enforce_replay_window=False)
+            if event is None or event.verification_status != "verified":
+                raise
+            return event, True
 
 
 def _publish_wait_timeout_dead_letter(

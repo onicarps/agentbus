@@ -210,3 +210,102 @@ def test_blank_legacy_runner_claims_producer_delivery(tmp_path):
         result = wait_tick.tick_waits(tmp_path, store, waits=waits, producer_id="r")
     assert result and result[0]["fulfilled_by"] == event.event_id
     assert waits.load("legacy").status == "fulfilled"
+
+
+@pytest.mark.parametrize('case', ['valid', 'revoked', 'payload', 'causation'])
+def test_aged_resume_retry_requires_exact_currently_trusted_event(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace
+    from agentbus.identity import IdentityError, VerificationResult
+    from agentbus.runner.wait_store import build_resume_payload, resume_idempotency_key
+
+    waits = WaitStore(tmp_path)
+    wait = waits.create(runner_id='r', producer_id='r', chain_key='1', origin_event_id=1,
+                        predicate=WaitPredicate(from_any=['sender']), wait_id='w', timeout_hours=1)
+    payload = build_resume_payload(wait, fulfilled_by=7, status='ok', reason='reply')
+    with EventStore(tmp_path, auto_prune=False) as store:
+        event, _ = store.publish(topic='okf/handoff', producer_id='agentbus', schema_version='1.0',
+                                 payload=payload, causation_id=1,
+                                 idempotency_key=resume_idempotency_key(wait.wait_id, 7),
+                                 skip_rbac=True, skip_intercept=True)
+        store._conn.execute("UPDATE events SET identity_envelope='{}' WHERE event_id=?", (event.event_id,))
+        if case == 'payload':
+            store._conn.execute("UPDATE events SET payload='{}' WHERE event_id=?", (event.event_id,))
+        elif case == 'causation':
+            store._conn.execute('UPDATE events SET causation_id=2 WHERE event_id=?', (event.event_id,))
+        store._conn.commit()
+        def stale(*args, **kwargs):
+            raise IdentityError('403 Forbidden: unverified_duplicate_record')
+        monkeypatch.setattr(store, 'publish', stale)
+        monkeypatch.setattr('agentbus.store.identity_configured', lambda *_: True)
+        monkeypatch.setattr('agentbus.store.load_trust_state', lambda *a, **k: SimpleNamespace(mode='protected'))
+        monkeypatch.setattr('agentbus.store.topic_restricted', lambda *a: True)
+        checks = []
+        def verify(*args, **kwargs):
+            checks.append(kwargs['enforce_replay_window'])
+            valid = case != 'revoked'
+            return VerificationResult(valid, 'agentbus', 'key', 1, None if valid else 'key_revoked')
+        monkeypatch.setattr('agentbus.store.verify_envelope', verify)
+        if case == 'valid':
+            recovered, duplicate = wait_tick._publish_resume(store, wait, fulfilled_by=7, status='ok', reason='reply')
+            assert duplicate and recovered.event_id == event.event_id
+        else:
+            with pytest.raises(IdentityError, match='unverified_duplicate_record'):
+                wait_tick._publish_resume(store, wait, fulfilled_by=7, status='ok', reason='reply')
+        assert checks == ([] if case in ('payload', 'causation') else [False])
+
+
+@pytest.mark.parametrize('case', ['valid', 'revoked', 'tampered'])
+def test_protected_aged_resume_recovers_after_progress_write_failure(tmp_path, monkeypatch, case):
+    from datetime import datetime, timedelta
+    import agentbus.identity as identity
+    from agentbus.identity import IdentityError, bootstrap_workspace_identity, enroll_identity, revoke_identity_key, set_policy_mode
+    from agentbus.task_inbox import TaskInbox
+    from agentbus.task_outbox import install_capture
+
+    bootstrap_workspace_identity(tmp_path)
+    enroll_identity(tmp_path, 'agentbus', capabilities=('message',), topics=('okf/handoff',))
+    set_policy_mode(tmp_path, 'protected')
+    waits = WaitStore(tmp_path)
+    wait = waits.create(runner_id='r', producer_id='r', chain_key='1', origin_event_id=1,
+                        predicate=WaitPredicate(from_any=['sender']), wait_id='aged', timeout_hours=1,
+                        intake_hint={'mode': 'task_inbox', 'inbox_path': '.agentbus/task_inbox.db'})
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [('r', 'agentbus')], workspace=tmp_path)
+        original_save = waits.save_progress
+        def fail_save(current):
+            raise OSError('progress unavailable')
+        monkeypatch.setattr(waits, 'save_progress', fail_save)
+        with pytest.raises(OSError, match='progress unavailable'):
+            wait_tick.fulfill_wait(tmp_path, store, waits, wait, fulfilled_by=7, status='ok', reason='reply')
+        row = store._conn.execute("SELECT event_id,identity_envelope FROM events WHERE producer_id='agentbus'").fetchone()
+        assert row is not None
+        original_id = row[0]
+        key_id = json.loads(row[1])['signed']['key_id']
+        assert waits.load('aged').status == 'fulfilling' and not waits.load('aged').resume_published
+        monkeypatch.setattr(waits, 'save_progress', original_save)
+        class FutureDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(hours=2)
+        monkeypatch.setattr(identity, 'datetime', FutureDateTime)
+        assert store.get_verified_event(original_id)[1].reason == 'envelope_stale'
+        if case != 'valid':
+            if case == 'revoked':
+                revoke_identity_key(tmp_path, key_id)
+            else:
+                envelope = json.loads(row[1])
+                envelope['signed']['nonce'] = 'tampered'
+                store._conn.execute('UPDATE events SET identity_envelope=? WHERE event_id=?', (json.dumps(envelope), original_id))
+                store._conn.commit()
+            with pytest.raises(IdentityError):
+                wait_tick.fulfill_wait(tmp_path, store, waits, waits.load('aged'),
+                                       fulfilled_by=7, status='ok', reason='reply')
+            assert waits.load('aged').status == 'fulfilling'
+        else:
+            result = wait_tick.fulfill_wait(tmp_path, store, waits, waits.load('aged'),
+                                            fulfilled_by=7, status='ok', reason='reply')
+            assert result is not None and result['resume_event_id'] == original_id
+            assert waits.load('aged').status == 'fulfilled'
+            with TaskInbox(tmp_path / '.agentbus' / 'task_inbox.db', workspace=tmp_path) as inbox:
+                assert [task['event_id'] for task in inbox.list_tasks()] == [original_id]
+        assert store._conn.execute("SELECT count(*) FROM events WHERE producer_id='agentbus'").fetchone()[0] == 1
