@@ -1759,6 +1759,24 @@ def test_legacy_delivered_quarantine_requires_reconciliation(tmp_path):
         assert inbox.redrive_quarantined(task, now_ms=112, actor='op', reason='reviewed', reconciled_unknown_outcome=True)
 
 
+def test_restore_redrive_cannot_reuse_older_claims_safe_audit(tmp_path):
+    from agentbus.task_backup import _prepare_restored_inbox
+
+    path = tmp_path / 'staged.db'
+    with TaskInbox(path) as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        first = inbox.claim('codex', 'first')
+        assert first is not None
+        assert inbox.quarantine_claim(first, actor='first', reason='safe', unknown_outcome=False)
+        assert inbox.redrive_quarantined(task, actor='op', reason='retry')
+        second = inbox.claim('codex', 'second')
+        assert second is not None and second.fence != first.fence
+    _prepare_restored_inbox(path, actor='op', reason='restore', snapshot_timestamp='now', quarantine_active=True)
+    with TaskInbox(path) as inbox:
+        assert not inbox.redrive_quarantined(task, actor='op', reason='retry')
+        assert inbox.redrive_quarantined(task, actor='op', reason='reviewed', reconciled_unknown_outcome=True)
+
+
 def test_retract_rejects_foreign_inbox_claim(tmp_path):
     with TaskInbox(tmp_path / 'a.db') as first, TaskInbox(tmp_path / 'b.db') as second:
         first.enqueue(1, 'codex', {})

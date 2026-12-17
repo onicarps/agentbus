@@ -1601,11 +1601,11 @@ class TaskInbox(_TaskInspection):
                 # reconciliation, even when the numeric task ID matches.
                 return False
             last_quarantine = self._conn.execute(
-                "SELECT json_extract(detail_json,'$.adapter_outcome') FROM task_audit "
+                "SELECT json_extract(detail_json,'$.adapter_outcome'), json_extract(detail_json,'$.fence') FROM task_audit "
                 "WHERE task_id=? AND operation='quarantine' ORDER BY audit_id DESC LIMIT 1",
                 (task_id,),
             ).fetchone()
-            if not reconciled_unknown_outcome and ((last_quarantine is not None and last_quarantine[0] == "unknown") or (row[3] in ("QUARANTINE", "POISON_QUARANTINE") and row[4] and (last_quarantine is None or last_quarantine[0] not in ("safe", "reconciled")))):
+            if not reconciled_unknown_outcome and ((last_quarantine is not None and last_quarantine[0] == "unknown") or (row[4] and (last_quarantine is None or last_quarantine[0] not in ("safe", "reconciled") or last_quarantine[1] != row[2]))):
                 return False
             changed = (
                 self._conn.execute(
