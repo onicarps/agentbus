@@ -496,6 +496,8 @@ class WaitStore:
         if not isinstance(status, str) or status not in ({"pending", CLAIMING_STATUS} | TERMINAL_STATUSES):
             raise ValueError(f"invalid wait status: {path}")
         if status == CLAIMING_STATUS:
+            if type(data.get("fulfilled_by")) is not int:
+                raise ValueError(f"fulfilling wait has no valid fulfillment ID: {path}")
             if data.get("resume_published") and (type(data.get("resume_event_id")) is not int or data["resume_event_id"] <= 0):
                 raise ValueError(f"published resume has no valid event ID: {path}")
             if data.get("intake_delivered") and not data.get("resume_published"):
@@ -552,6 +554,9 @@ class WaitStore:
                 log.warning("skip invalid wait %s: %s", path.name, exc)
                 continue
             if not wait.wait_id:
+                continue
+            if path.name != f"{wait.wait_id}.json":
+                log.warning("skip wait with mismatched filename %s", path.name)
                 continue
             if status is not None and wait.status != status:
                 continue

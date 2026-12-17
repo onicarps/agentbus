@@ -328,3 +328,28 @@ def test_corrupt_fulfillment_progress_never_drops_wake(tmp_path, published, deli
     assert path.read_text() == raw
     with pytest.raises(ValueError):
         waits._load_strict('corrupt')
+
+
+def test_recovery_rejects_fulfilling_wait_without_fulfillment_id(tmp_path):
+    waits = WaitStore(tmp_path)
+    waits.create(runner_id='r', producer_id='r', chain_key='1', origin_event_id=1,
+                 predicate=WaitPredicate(), wait_id='corrupt', timeout_hours=1)
+    path = waits.path_for('corrupt')
+    data = json.loads(path.read_text())
+    data.update(status='fulfilling', fulfilled_by=None)
+    raw = json.dumps(data)
+    path.write_text(raw)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        assert wait_tick.tick_waits(tmp_path, store, waits=waits) == []
+        assert store._conn.execute('SELECT count(*) FROM events').fetchone()[0] == 0
+    assert path.read_text() == raw
+
+
+def test_wait_listing_rejects_filename_identity_mismatch(tmp_path):
+    waits = WaitStore(tmp_path)
+    waits.create(runner_id='b', producer_id='b', chain_key='b', origin_event_id=1,
+                 predicate=WaitPredicate(), wait_id='b', timeout_hours=1)
+    record = json.loads(waits.path_for('b').read_text())
+    record['producer_id'] = 'a'
+    waits.path_for('a').write_text(json.dumps(record))
+    assert [(wait.wait_id, wait.producer_id) for wait in waits.list_waits()] == [('b', 'b')]
