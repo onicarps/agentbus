@@ -2217,6 +2217,18 @@ def test_retained_wake_revoked_during_adapter_setup_fails_closed(tmp_path, monke
         assert inbox.list_tasks()[0]['status'] == 'QUARANTINE'
 
 
+@pytest.mark.parametrize('missing', ['trust-root.json', 'policy.json', 'registry.json'])
+def test_retained_wake_rejects_incomplete_identity_set(tmp_path, monkeypatch, missing):
+    _retained_signed_task(tmp_path, 'protected')
+    (tmp_path / '.agentbus' / 'identity' / missing).unlink()
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *args, **kwargs: started.append(True))
+    result = run_once(tmp_path, config(tmp_path))
+    assert not started
+    assert result[0]['status'] == 'quarantined'
+    assert 'incomplete workspace identity' in result[0]['reason']
+
+
 def test_retained_wake_policy_tightened_during_intent_sync_fails_closed(tmp_path, monkeypatch):
     import hashlib
     from datetime import datetime, timezone

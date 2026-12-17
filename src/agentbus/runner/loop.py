@@ -1676,11 +1676,16 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             has_receipt = store.verify_inbox_receipt(candidate.event_id, cfg.producer_id, details["envelope_json"])
             if not has_receipt and not direct_resume:
                 raise ValueError("inbox delivery receipt unavailable")
-            from agentbus.identity import configured as identity_configured, verify_envelope
+            from agentbus.identity import IDENTITY_DIR, configured as identity_configured, verify_envelope
+            configured_identity = identity_configured(root)
+            identity_files = (root / IDENTITY_DIR / name for name in
+                              ("trust-root.json", "policy.json", "registry.json"))
+            if not configured_identity and any(path.exists() or path.is_symlink() for path in identity_files):
+                raise ValueError("incomplete workspace identity configuration")
             if not direct_resume:
                 candidate.identity_verified = False
                 candidate.verification_reason = "legacy_unverified"
-            if identity_configured(root) and not direct_resume:
+            if configured_identity and not direct_resume:
                 protected = protected_trust(root)
                 payload = record.get("payload")
                 if not isinstance(payload, dict):
