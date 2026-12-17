@@ -703,3 +703,27 @@ def test_inbox_sidecar_access_classification(tmp_path, monkeypatch, broker, read
     assert result.status == expected
     if expected == 'WARN':
         assert 'health was not verified' in result.message
+
+
+@pytest.mark.parametrize('check_name,operation', [
+    ('check_database', '_read_database_header'),
+    ('check_schema_registry', 'connect'),
+])
+def test_broker_source_becomes_unreadable_during_inspection(tmp_path, monkeypatch, check_name, operation):
+    import agentbus.doctor as doctor
+
+    db = tmp_path / '.agentbus' / 'events.db'
+    db.parent.mkdir()
+    db.touch()
+    checks = iter([False, True])
+    attempted = []
+    monkeypatch.setattr(doctor, '_broker_only_source', lambda workspace: True)
+    monkeypatch.setattr(doctor, '_source_unreadable', lambda path: next(checks))
+    def denied(*args, **kwargs):
+        attempted.append(True)
+        raise PermissionError('access changed')
+    target = doctor.sqlite3 if operation == 'connect' else doctor
+    monkeypatch.setattr(target, operation, denied)
+    result = getattr(doctor, check_name)(tmp_path)
+    assert attempted == [True]
+    assert result.status == 'WARN' and 'unreadable' in result.message
