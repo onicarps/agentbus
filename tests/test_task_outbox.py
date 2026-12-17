@@ -2719,7 +2719,8 @@ def test_resume_committed_receipt_recovers_without_wait_file(tmp_path):
             assert len(inbox.list_tasks()) == 1
 
 
-def test_resume_committed_receipt_recovers_after_wait_destination_changes(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_resume_committed_receipt_recovers_after_wait_destination_changes(tmp_path, monkeypatch, legacy):
     from agentbus.runner.wait_store import WaitStore
 
     first, second = tmp_path / 'first.db', tmp_path / 'second.db'
@@ -2728,7 +2729,14 @@ def test_resume_committed_receipt_recovers_after_wait_destination_changes(tmp_pa
         install_capture(store._conn, [('codex', 'agy')])
         event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
                                  payload=_resume_payload(wait.wait_id), skip_rbac=True, skip_intercept=True)
-        assert route_pending(store._conn, first, workspace=tmp_path) == 1
+        original = TaskInbox.enqueue
+        def enqueue_without_target(self, *args, **kwargs):
+            kwargs['target_runner'] = None
+            return original(self, *args, **kwargs)
+        with monkeypatch.context() as patch:
+            if legacy:
+                patch.setattr(TaskInbox, 'enqueue', enqueue_without_target)
+            assert route_pending(store._conn, first, workspace=tmp_path) == 1
         store._conn.execute("UPDATE inbox_outbox SET state='PENDING',envelope_digest=NULL WHERE event_id=?", (event.event_id,))
         store._conn.commit()
         wait.intake_hint['inbox_path'] = str(second)
@@ -2738,6 +2746,9 @@ def test_resume_committed_receipt_recovers_after_wait_destination_changes(tmp_pa
         assert route_pending(store._conn, second, workspace=tmp_path) == 0
         with TaskInbox(first, workspace=tmp_path) as inbox:
             assert len(inbox.list_tasks()) == 1
+            row = inbox._conn.execute('SELECT envelope_json FROM task_inbox WHERE event_id=?', (event.event_id,)).fetchone()
+            with pytest.raises(InboxConflict):
+                inbox.enqueue(event.event_id, 'codex', json.loads(row[0]), target_runner='other')
 
 
 def test_direct_resume_respects_inbox_capacity_and_can_retry(tmp_path):

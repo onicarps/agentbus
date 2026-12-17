@@ -1263,43 +1263,65 @@ def _route_pending_locked(
                     wait = wait_store.load_checked(wait_id)
                 except (OSError, ValueError, OverflowError, UnicodeDecodeError):
                     wait = None
-                # A committed inbox write can outlive its source ACK. Recover
-                # it before applying a changed destination or missing-wait retry.
-                connection.execute("BEGIN IMMEDIATE")
-                try:
-                    bound = connection.execute(
-                        "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
-                        (event_id, recipient),
-                    ).fetchone()
-                    receipt = inbox._conn.execute(
-                        "SELECT envelope_json FROM task_inbox WHERE event_id=? AND recipient=?",
-                        (event_id, recipient),
-                    ).fetchone() if bound and bound[0] == str(destination) else None
-                    timed_out = _source_timed_out(connection, event_id, recipient) and not control
-                    expired_canonical = json.dumps(
-                        {**envelope, "status": "TIMEOUT_FAILED", "sla_status": "TIMEOUT_FAILED"},
-                        sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
-                    ) if timed_out else None
-                    if receipt is not None and receipt[0] in (canonical, expired_canonical):
-                        if timed_out:
-                            inbox.cancel_source_timeout(event_id, recipient)
-                        receipt_digest = hashlib.sha256(receipt[0].encode("utf-8")).hexdigest()
-                        cursor = connection.execute(
-                            "UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? "
-                            "WHERE event_id=? AND recipient=? AND envelope_json=? AND state='PENDING'",
-                            (receipt[0], receipt_digest, event_id, recipient, envelope_json),
-                        )
-                        if cursor.rowcount:
-                            _clear_wait_retry(connection, event_id, recipient)
-                            connection.execute("DELETE FROM inbox_outbox_backpressure WHERE event_id=? AND recipient=?",
-                                               (event_id, recipient))
-                        _commit(connection)
-                        delivered += cursor.rowcount
-                        continue
-                    _rollback(connection)
-                except BaseException:
-                    _rollback(connection)
-                    raise
+                recover_receipt = wait is None
+                if wait is not None:
+                    try:
+                        hinted_inbox = _resume_wait_inbox(wait, workspace)
+                    except ValueError:
+                        hinted_inbox = None
+                    recover_receipt = (
+                        hinted_inbox is not None and hinted_inbox != destination
+                        and wait.producer_id == recipient
+                        and ("origin_event_id" not in resume or (
+                            type(resume["origin_event_id"]) is int and resume["origin_event_id"] == wait.origin_event_id))
+                        and ("chain_key" not in resume or resume["chain_key"] == wait.chain_key)
+                        and isinstance(wait.runner_id or recipient, str)
+                        and bool((wait.runner_id or recipient).strip())
+                        and len(wait.runner_id or recipient) <= 500
+                    )
+                if recover_receipt:
+                    # A committed inbox write can outlive its source ACK. Recover
+                    # it before applying a changed destination or missing-wait retry.
+                    connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        bound = connection.execute(
+                            "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                            (event_id, recipient),
+                        ).fetchone()
+                        receipt = inbox._conn.execute(
+                            "SELECT envelope_json,target_runner,delivery_target_runner FROM task_inbox WHERE event_id=? AND recipient=?",
+                            (event_id, recipient),
+                        ).fetchone() if bound and bound[0] == str(destination) else None
+                        timed_out = _source_timed_out(connection, event_id, recipient) and not control
+                        expired_canonical = json.dumps(
+                            {**envelope, "status": "TIMEOUT_FAILED", "sla_status": "TIMEOUT_FAILED"},
+                            sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+                        ) if timed_out else None
+                        if receipt is not None and receipt[0] in (canonical, expired_canonical):
+                            if wait is not None and receipt[1] is None and receipt[2] is None:
+                                # Replays of legacy untargeted resume receipts must
+                                # retain the original wait runner binding.
+                                inbox.enqueue(event_id, recipient, json.loads(receipt[0]),
+                                              target_runner=wait.runner_id or recipient)
+                            if timed_out:
+                                inbox.cancel_source_timeout(event_id, recipient)
+                            receipt_digest = hashlib.sha256(receipt[0].encode("utf-8")).hexdigest()
+                            cursor = connection.execute(
+                                "UPDATE inbox_outbox SET state='DELIVERED',envelope_json=?,envelope_digest=? "
+                                "WHERE event_id=? AND recipient=? AND envelope_json=? AND state='PENDING'",
+                                (receipt[0], receipt_digest, event_id, recipient, envelope_json),
+                            )
+                            if cursor.rowcount:
+                                _clear_wait_retry(connection, event_id, recipient)
+                                connection.execute("DELETE FROM inbox_outbox_backpressure WHERE event_id=? AND recipient=?",
+                                                   (event_id, recipient))
+                            _commit(connection)
+                            delivered += cursor.rowcount
+                            continue
+                        _rollback(connection)
+                    except BaseException:
+                        _rollback(connection)
+                        raise
                 if wait is None:
                     # Bounded wait-lookup retry budget (MAX=3 router passes) so temporary wait
                     # write/load failures can recover without permanently starving recipient rows.
