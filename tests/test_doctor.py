@@ -749,3 +749,32 @@ def test_broker_inbox_warns_when_restore_lock_open_denied(tmp_path, monkeypatch)
     assert result.details['inaccessible_restore_lock_inboxes'] == [str(inbox)]
     config.write_text('runner_id: r\nproducer_id: codex\naccept_to: [codex]\nintake:\n  mode: task_inbox\n')
     assert check_task_inbox(workspace).status == 'FAIL'
+
+
+@pytest.mark.parametrize('readable,broker,expected', [(False, True, 'WARN'), (True, True, 'FAIL'), (False, False, 'FAIL')])
+def test_broker_inbox_loses_access_after_open(tmp_path, monkeypatch, readable, broker, expected):
+    import sqlite3
+    from types import SimpleNamespace
+    from agentbus import doctor, task_inbox
+
+    workspace = initialized_workspace(tmp_path)
+    inbox = workspace / '.agentbus' / 'task_inbox.db'
+    with task_inbox.TaskInbox(inbox, workspace=workspace):
+        pass
+    config = workspace / '.agentbus' / 'runner.broker.yaml'
+    config.write_text('runner_id: r\nproducer_id: codex\naccept_to: [codex]\n'
+                      'intake:\n  mode: task_inbox\n' + ('  broker_socket: .agentbus/broker.sock\n' if broker else ''))
+    attempted = []
+    class Reader:
+        def __init__(self, *args, **kwargs):
+            self._conn = SimpleNamespace(execute=self.execute)
+        def __enter__(self): return self
+        def __exit__(self, *args): return None
+        def execute(self, *args):
+            attempted.append(True)
+            raise sqlite3.OperationalError('access lost')
+    monkeypatch.setattr(task_inbox, 'TaskInboxReader', Reader)
+    monkeypatch.setattr(doctor, '_source_unreadable', lambda path: not readable)
+    result = check_task_inbox(workspace)
+    assert attempted == [True]
+    assert result.status == expected

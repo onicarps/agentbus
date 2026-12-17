@@ -669,3 +669,33 @@ def test_runner_device_names(tmp_path, runner_id, valid):
             validate_runner_id(runner_id)
         with pytest.raises(ValueError):
             runner_artifact_dir(tmp_path, {"_runner_id": runner_id}, 1, fallback_runner_id="r")
+
+
+@pytest.mark.parametrize('revoked', [False, True])
+def test_legacy_final_gate_rechecks_trust_after_sla_clears(monkeypatch, revoked):
+    from types import SimpleNamespace
+    from agentbus.runner import loop
+
+    reads = []
+    reconciled = []
+    def verify(*args, **kwargs):
+        reads.append(True)
+        if reconciled and revoked:
+            raise ValueError('trust revoked')
+        return SimpleNamespace(status='TIMEOUT_FAILED' if len(reads) == 3 else 'PUBLISHED',
+                               sla_deadline=None, sla_cleared=bool(reconciled))
+    def reconcile(*args, **kwargs):
+        reconciled.append(True)
+        return None
+    monkeypatch.setattr(loop, '_verify_final_trust', verify)
+    monkeypatch.setattr(loop, '_sla_expiry_result', reconcile)
+    def run():
+        return loop._final_start_gate(None, SimpleNamespace(source='wake:store'), '',
+            deadline=None, cleared=False, retained=False, inbox=False, retained_wake_check=None,
+            lease_check=None, lease_lost=None)
+    if revoked:
+        with pytest.raises(ValueError, match='trust revoked'):
+            run()
+    else:
+        assert run() is None
+    assert len(reads) == 4 and reconciled == [True]

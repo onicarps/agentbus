@@ -599,6 +599,8 @@ def _final_start_gate(
         result = _sla_expiry_result(store, wake, inbox=inbox)
         if result is not None:
             return result
+        if lease_assert is None and lease_check is None:
+            _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
     if lease_check is not None:
         lease_check()
     if lease_lost is not None and lease_lost.is_set():

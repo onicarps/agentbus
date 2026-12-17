@@ -814,15 +814,21 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                 else:
                     raise
                 continue
-            with reader_context as reader:
-                conn = reader._conn
-                integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
-                version = conn.execute("PRAGMA user_version").fetchone()[0]
-                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                shadow = shadow or "task_shadow_mode" in tables
-                details.update(integrity=integrity, inbox_version=version)
-                if integrity != ["ok"]:
-                    raise ValueError("inbox integrity check failed")
+            try:
+                with reader_context as reader:
+                    conn = reader._conn
+                    integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
+                    version = conn.execute("PRAGMA user_version").fetchone()[0]
+                    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    shadow = shadow or "task_shadow_mode" in tables
+                    details.update(integrity=integrity, inbox_version=version)
+                    if integrity != ["ok"]:
+                        raise ValueError("inbox integrity check failed")
+            except (PermissionError, sqlite3.OperationalError):
+                if inbox not in broker_inboxes or inbox in direct_inboxes or not _source_unreadable(inbox):
+                    raise
+                unreadable.append(str(inbox))
+                continue
         details["inbox"] = found_inbox
         if inaccessible_lock:
             details["inaccessible_restore_lock_inboxes"] = sorted(inaccessible_lock)
