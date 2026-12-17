@@ -271,8 +271,11 @@ The operator must verify `turn.json` and the adapter's effects, preserve the
 checkpoint for replay or reconciliation, and reconcile using
 `task unstick --reconciled-unknown-outcome` and the evidence cleanup above.
 Before unstick, stop the runners and publishers while reconciling. The command inspects
-regular `.agentbus/runner.*.yaml` configs for matching `turn.json` checkpoints
-in each configured `runs_dir` and pins the task to the checkpoint holder. For
+`.agentbus/runner.*.yaml` configs, including symlinks to regular config files,
+for matching `turn.json` checkpoints in each configured `runs_dir`. A discovered
+holder must use task-inbox intake, claim the task recipient, and select the same
+inbox; otherwise unstick preserves the checkpoint and refuses redrive. It pins
+the task to a matching checkpoint holder. For
 external runner configs, supply `--target-runner` with the checkpoint holder's
 runner ID when no local holder is discovered. If any local holder is found,
 an explicit target must be one of the discovered holders. To select an external
