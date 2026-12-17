@@ -974,7 +974,9 @@ class TaskInbox(_TaskInspection):
             # after this read sees already-active work and must not preempt it.
             while True:
                 candidate = self._conn.execute(
-                    "SELECT task_id,event_id,envelope_json,fence,target_runner,available_ms,pending_sla_reconcile FROM task_inbox "
+                    "SELECT task_id,event_id,envelope_json,fence,target_runner,available_ms,pending_sla_reconcile, "
+                    "EXISTS(SELECT 1 FROM task_audit b WHERE b.task_id=task_inbox.task_id "
+                    "AND b.operation='legacy_resume_target') AS legacy_resume_bound FROM task_inbox "
                     "WHERE recipient=? AND status='READY' AND available_ms<=? "
                     "AND (target_runner IS NULL OR target_runner=?) "
                     "AND NOT EXISTS (SELECT 1 FROM task_audit a WHERE a.task_id=task_inbox.task_id "
@@ -1028,7 +1030,8 @@ class TaskInbox(_TaskInspection):
                 expired = (expired or deadline_elapsed) and not checkpointed_retry
                 if not expired:
                     wait_loaded = False
-                    if (candidate["target_runner"] is None and envelope.get("topic") == "okf/handoff"
+                    if (candidate["target_runner"] is None and not candidate["legacy_resume_bound"]
+                            and envelope.get("topic") == "okf/handoff"
                             and isinstance(resume, dict) and isinstance(resume.get("wait_id"), str)
                             and resume["wait_id"]):
                         from agentbus.runner.wait_store import WaitStore

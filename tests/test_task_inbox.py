@@ -1265,6 +1265,19 @@ def test_upgrade_reinstalls_missing_legacy_resume_triggers(tmp_path):
         assert inbox.enqueue(1, 'codex', envelope, target_runner='runner-a') == task
 
 
+def test_legacy_resume_claim_uses_durable_binding_after_wait_changes(tmp_path, monkeypatch):
+    from agentbus.runner.wait_store import WaitStore
+
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'legacy'}}}
+        task = inbox.enqueue(1, 'codex', envelope)
+        inbox.enqueue(1, 'codex', envelope, target_runner='runner-a')
+        monkeypatch.setattr(WaitStore, 'load_checked', lambda *_: pytest.fail('bound receipt reread changed wait'))
+        assert inbox.claim('codex', 'runner-b:1', runner_id='runner-b') is None
+        claim = inbox.claim('codex', 'runner-a:1', runner_id='runner-a')
+        assert claim is not None and claim.task_id == task
+
+
 @pytest.mark.parametrize("payload", [None, ["resume"], "resume", 7])
 def test_non_object_payload_does_not_block_claims(tmp_path, payload):
     from agentbus.runner.wait_store import WaitPredicate, WaitStore
