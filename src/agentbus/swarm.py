@@ -374,10 +374,13 @@ def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = F
         module = None
         # This unambiguous timeout form has no launcher options to mistake for
         # runner arguments. More complex wrappers remain fail-closed.
-        if (len(argv) >= 3 and executable(argv[0]) == "timeout"
-                and re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?)(?:[smhd])?", argv[1])):
-            argv = argv[2:]
-        while argv and Path(argv[0]).name == "env":
+        while argv:
+            if (len(argv) >= 3 and executable(argv[0]) == "timeout"
+                    and re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?)(?:[smhd])?", argv[1])):
+                argv = argv[2:]
+                continue
+            if Path(argv[0]).name != "env":
+                break
             argv.pop(0)
             while argv:
                 option = argv[0]
