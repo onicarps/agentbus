@@ -1335,9 +1335,6 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
 
         wake_sources = [(_wake_file_path(workspace, cfg), read_done(_done_path(workspace, cfg)))
                         for cfg in wake_runners]
-        # Retain discovered ledgers for historical event accounting even when
-        # the operator supplies the authoritative ledger for a selected wake.
-        active_ledgers.extend(ledger for _, ledger in wake_sources)
         if wake_file is not None or done_file is not None:
             selected = wake.resolve()
             wake_sources = [(candidate, done if candidate.resolve() == selected else ledger)

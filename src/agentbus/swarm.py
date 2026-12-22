@@ -131,7 +131,10 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
             continue
         configured_argv = _parse_command(service.command)
         args, module = _command_target(configured_argv, strict=True)
-        is_agentbus = bool(args) and _executable(args[0]) == "agentbus" and module in (None, "agentbus")
+        is_agentbus = bool(args) and (
+            (_executable(args[0]) == "agentbus" and module in (None, "agentbus"))
+            or module == "agentbus.cli"
+        )
         if is_agentbus:
             index = 1
             while index < len(args) and args[index] in {"-q", "--quiet"}:

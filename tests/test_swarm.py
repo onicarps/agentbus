@@ -387,6 +387,25 @@ def test_worker_default_config_uses_workspace_root_when_cwd_set(tmp_path: Path):
     load_swarm_config(tmp_path)
 
 
+def test_module_cli_runner_participates_in_inbox_exclusivity(tmp_path: Path):
+    ab = tmp_path / ".agentbus"
+    ab.mkdir()
+    (ab / "new.yaml").write_text(yaml.safe_dump({
+        "runner_id": "new", "producer_id": "codex", "accept_to": ["codex"],
+        "intake": {"mode": "task_inbox"},
+    }))
+    (ab / "old.yaml").write_text(yaml.safe_dump({
+        "runner_id": "old", "producer_id": "old", "accept_to": ["codex"],
+        "intake": {"mode": "wake_file"},
+    }))
+    _write_swarm(tmp_path, {
+        "new": "agentbus run --config .agentbus/new.yaml",
+        "old": "python -m agentbus.cli run --config .agentbus/old.yaml",
+    })
+    with pytest.raises(ValueError, match="overlap.*codex"):
+        load_swarm_config(tmp_path)
+
+
 @pytest.mark.parametrize("subscription,overlap", [
     ({"topic": "okf/handoff"}, True),
     ({"topic": "okf/handoff", "to": []}, True),

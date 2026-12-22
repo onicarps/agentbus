@@ -682,6 +682,33 @@ def test_cutover_uses_explicit_done_ledger_for_selected_wake(tmp_path, dry_run):
     assert json.loads(result.output)['done_max'] == 42
 
 
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_cutover_does_not_credit_replaced_wake_ledger(tmp_path, dry_run):
+    from agentbus.task_outbox import install_capture
+
+    with closing(EventStore(tmp_path, auto_prune=False)) as store:
+        install_capture(store._conn, [('codex', 'agy')], workspace=tmp_path)
+        event, _ = store.publish(topic='okf/handoff', producer_id='agy', schema_version='1.0',
+                                 payload={'from': 'agy', 'to': 'codex', 'summary': 'not completed'},
+                                 skip_rbac=True, skip_intercept=True)
+        store._conn.execute("UPDATE events SET verification_status='verified' WHERE event_id=?", (event.event_id,))
+        store._conn.commit()
+    state = tmp_path / '.agentbus'
+    wake = state / 'WAKE.codex.json'
+    wake.write_text(json.dumps({'event_id': 42, 'to': 'codex'}))
+    (state / 'runner.old.yaml').write_text(
+        'runner_id: old\nproducer_id: codex\naccept_to: [codex]\n'
+        'intake:\n  mode: wake_file\n  wake_file: .agentbus/WAKE.codex.json\n  done_path: .agentbus/old.done\n')
+    (state / 'old.done').write_text(f'{event.event_id}\n42\n')
+    explicit = state / 'reconciled.done'
+    explicit.write_text('42\n')
+    args = ['task', '--workspace', str(tmp_path), 'cutover', '--recipient', 'codex', '--sender', 'agy',
+            '--wake-file', str(wake), '--done-file', str(explicit)]
+    result = _runner().invoke(main, args + (['--dry-run'] if dry_run else []))
+    assert result.exit_code != 0
+    assert f'unaccounted eligible source event {event.event_id}' in result.stderr
+
+
 @pytest.mark.parametrize('status,allowed', [('READY', False), ('CLAIMED', False), ('QUARANTINE', False), ('DONE', True), ('CANCELLED', True)])
 @pytest.mark.parametrize('dry_run', [True, False])
 def test_cutover_checks_inbox_copy_for_legacy_completed_event(tmp_path, status, allowed, dry_run):
