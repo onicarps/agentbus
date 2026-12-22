@@ -1763,12 +1763,15 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
     ):
         raise ValueError("invalid prune journal retired resumes")
     # Validate all journal targets before either durable horizon is advanced.
+    missing_tasks = set()
     with closing(_connect(inbox, readonly=True)) as conn:
         for task_id, (event_id, recipient), digest in zip(
             ids, keys, digests if digests is not None else [None] * len(ids), strict=True
         ):
             row = conn.execute("SELECT event_id,recipient,status FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()
-            if row is not None and (row[:2] != (event_id, recipient) or row[2] not in ("DONE", "CANCELLED")):
+            if row is None:
+                missing_tasks.add(task_id)
+            elif row[:2] != (event_id, recipient) or row[2] not in ("DONE", "CANCELLED"):
                 raise ValueError("prune journal task changed")
             if row is not None and digests is not None:
                 envelope = conn.execute("SELECT envelope_json FROM task_inbox WHERE task_id=?", (task_id,)).fetchone()[0]
@@ -1776,6 +1779,27 @@ def _finish_prune(state: Path, events: Path, inbox: Path, journal: dict) -> None
                     raise ValueError("prune journal receipt changed")
             if conn.execute("SELECT 1 FROM task_audit WHERE task_id=? AND (operation IN ('clock_recover','restore','redrive','legacy_resume_target') OR operation LIKE 'restore_%')", (task_id,)).fetchone():
                 raise ValueError("prune journal task has protected audit")
+    if missing_tasks and any(
+        actual < target
+        for saved in (_inbox_prune_horizon(events, inbox), _prune_horizon(inbox))
+        for actual, target in zip(saved, horizon, strict=True)
+    ):
+        raise ValueError("prune journal task missing without committed horizons")
+    if keys:
+        # Bind recovery to its durable delivery destination, not the inbox
+        # that happened to start. Both source rows disappear in one commit.
+        with closing(_connect(events, readonly=True)) as conn:
+            for task_id, key in zip(ids, keys, strict=True):
+                outbox = conn.execute(
+                    "SELECT state FROM inbox_outbox WHERE event_id=? AND recipient=?", key,
+                ).fetchall()
+                destinations = conn.execute(
+                    "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?", key,
+                ).fetchall()
+                if not outbox and not destinations and task_id in missing_tasks:
+                    continue
+                if outbox != [("DELIVERED",)] or destinations != [(str(inbox),)]:
+                    raise ValueError("prune journal delivery does not match its inbox destination")
     if retired:
         from agentbus.workspace_identity import ensure_workspace_id
 
@@ -1936,7 +1960,11 @@ def prune_terminal_tasks(workspace: Path, inbox_path: Path, cutoff_ms: int, *, d
 def recover_interrupted_restore(
     workspace: Path, inbox_path: Path | None = None, *, lock_fd: int | None = None,
 ) -> bool:
-    """Recover an interrupted installation; return whether a journal was found."""
+    """Recover an interrupted restore or prune; return whether a journal was found.
+
+    The caller's inbox path constrains paired restores. Prune recovery uses
+    the journal's validated target before any inbox in the workspace opens.
+    """
     _require_restore_durability()
     from agentbus.restore_lock import (
         UnsafeRestoreLockError, acquire_exclusive_restore_lock, release_restore_lock,
@@ -1988,8 +2016,6 @@ def recover_interrupted_restore(
             _reject_restore_lock_target(workspace, events, inbox)
         except ValueError as exc:
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, [str(exc)])
-        if inbox_path is not None and Path(inbox_path).resolve() != inbox:
-            raise ValueError("inbox path mismatch with restore journal")
         if events == inbox:
             _mark_restore_corrupt(state, "invalid restore journal paths", journal, ["events and inbox paths coincide"])
         if journal.get("operation") == "prune":
@@ -2012,6 +2038,8 @@ def recover_interrupted_restore(
             except (ValueError, TypeError) as exc:
                 _mark_restore_corrupt(state, "invalid prune journal", journal, [str(exc)])
             return True
+        if inbox_path is not None and Path(inbox_path).resolve() != inbox:
+            raise ValueError("inbox path mismatch with restore journal")
         try:
             staged = _validated_restore_staging(state, journal)
         except OSError:

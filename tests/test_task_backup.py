@@ -1574,10 +1574,17 @@ def test_recovery_infers_external_inbox_and_preserves_caller_lock(tmp_path):
             pass
     state = tmp_path / ".agentbus"
     _write_restore_journal(state, {"state": "INITIALIZED", "inbox_path": str(inbox_path), "keep_previous": False})
+    journal = state / "restore_journal.json"
+    original = journal.read_bytes()
+    wrong_inbox = tmp_path / "wrong.db"
+    with pytest.raises(ValueError, match="inbox path mismatch with restore journal"):
+        TaskInbox(wrong_inbox, workspace=tmp_path)
+    assert not wrong_inbox.exists()
+    assert journal.read_bytes() == original
     fd = acquire_exclusive_restore_lock(tmp_path)
     try:
         with pytest.raises(ValueError, match="inbox path mismatch"):
-            recover_interrupted_restore(tmp_path, tmp_path / "wrong.db", lock_fd=fd)
+            recover_interrupted_restore(tmp_path, wrong_inbox, lock_fd=fd)
         assert recover_interrupted_restore(tmp_path, lock_fd=fd)
         os.fstat(fd)
     finally:

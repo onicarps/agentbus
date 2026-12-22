@@ -222,6 +222,204 @@ def test_prune_recovery_and_protected_records(tmp_path, monkeypatch, timeout):
         assert conn.execute("SELECT event_id, recipient, wait_id, prune_generation, workspace_id FROM task_resume_retirement").fetchall() == [(1, "a", "wait-1", 1, (state / "workspace_id").read_text().strip())]
 
 
+@pytest.fixture
+def two_prune_inboxes(tmp_path, signed_handoff):
+    from agentbus.store import EventStore
+    from agentbus.task_inbox import TaskInbox
+    from agentbus.task_outbox import install_capture, route_pending
+
+    state = tmp_path / ".agentbus"
+    inbox_a, inbox_b = state / "inbox-a.db", state / "inbox-b.db"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        install_capture(store._conn, [("codex", "agy"), ("factory", "agy")])
+        ids = []
+        for path, recipient in ((inbox_a, "codex"), (inbox_b, "factory")):
+            payload = {"from": "agy", "to": recipient, "summary": "test task"}
+            event, _ = store.publish(
+                topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                payload=payload, skip_rbac=True, skip_intercept=True,
+            )
+            assert route_pending(store._conn, path, workspace=tmp_path, event_id=event.event_id) == 1
+            ids.append(event.event_id)
+        with TaskInbox(inbox_a, workspace=tmp_path) as inbox:
+            claim = inbox.claim("codex", "runner-a", runner_id="runner-a")
+            assert claim is not None and inbox.complete(claim)
+            inbox._conn.execute("UPDATE task_audit SET at_ms=10 WHERE task_id=?", (claim.task_id,))
+    return inbox_a, inbox_b, ids
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
+@pytest.mark.parametrize("boundary", ["journal", "inbox_commit", "outbox_commit"])
+def test_other_inbox_startup_recovers_prune(tmp_path, monkeypatch, two_prune_inboxes, boundary):
+    from agentbus import task_backup as backup
+    from agentbus.restore_lock import (
+        DatabaseLockedError, acquire_exclusive_restore_lock, acquire_shared_restore_lock, release_restore_lock,
+    )
+    from agentbus.task_inbox import TaskInbox
+
+    inbox_a, inbox_b, (event_a, event_b) = two_prune_inboxes
+    events = inbox_a.parent / "events.db"
+    journal = inbox_a.parent / "restore_journal.json"
+
+    def interrupted(*args):
+        raise OSError("simulated interruption")
+
+    connect, unlink = backup._connect, type(journal).unlink
+
+    def stop_after_inbox(path, *, readonly=False):
+        if path == events and not readonly:
+            with closing(connect(inbox_a, readonly=True)) as conn:
+                if not conn.execute("SELECT 1 FROM task_inbox").fetchone():
+                    interrupted()
+        return connect(path, readonly=readonly)
+
+    def stop_after_outbox(path, *args, **kwargs):
+        if path == journal:
+            interrupted()
+        return unlink(path, *args, **kwargs)
+
+    def outbox_rows():
+        with closing(sqlite3.connect(events)) as conn:
+            return (
+                conn.execute("SELECT event_id, state FROM inbox_outbox ORDER BY event_id").fetchall(),
+                conn.execute("SELECT event_id, inbox_path FROM inbox_outbox_destinations ORDER BY event_id").fetchall(),
+            )
+
+    with monkeypatch.context() as patch:
+        if boundary == "journal":
+            patch.setattr(backup, "_finish_prune", interrupted)
+        elif boundary == "inbox_commit":
+            patch.setattr(backup, "_connect", stop_after_inbox)
+        else:
+            patch.setattr(type(journal), "unlink", stop_after_outbox)
+        with pytest.raises(OSError, match="simulated interruption"):
+            backup.prune_terminal_tasks(tmp_path, inbox_a, 20)
+    assert json.loads(journal.read_text())["inbox_path"] == str(inbox_a)
+    with closing(sqlite3.connect(inbox_a)) as conn:
+        assert conn.execute("SELECT event_id FROM task_inbox").fetchall() == (
+            [(event_a,)] if boundary == "journal" else []
+        )
+    tasks, destinations = outbox_rows()
+    assert ((event_a, "DELIVERED") in tasks) == (boundary != "outbox_commit")
+    assert ((event_a, str(inbox_a)) in destinations) == (boundary != "outbox_commit")
+
+    fd = acquire_exclusive_restore_lock(tmp_path)
+    try:
+        with pytest.raises(DatabaseLockedError, match="restore in progress"):
+            TaskInbox(inbox_b, workspace=tmp_path)
+        assert journal.exists()
+        assert outbox_rows() == (tasks, destinations)
+    finally:
+        release_restore_lock(fd)
+
+    finish = backup._finish_prune
+    initialize = TaskInbox._initialize
+
+    def finish_exclusively(state, source, inbox, data):
+        assert inbox == inbox_a
+        # A second descriptor must be blocked by the OS lock, not by the
+        # unresolved-journal check that runs after shared lock acquisition.
+        with pytest.raises(BlockingIOError):
+            acquire_shared_restore_lock(tmp_path)
+        return finish(state, source, inbox, data)
+
+    def initialize_after_recovery(self, path):
+        assert path == inbox_b
+        assert not journal.exists()
+        assert outbox_rows() == ([(event_b, "DELIVERED")], [(event_b, str(inbox_b))])
+        return initialize(self, path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backup, "_finish_prune", finish_exclusively)
+        patch.setattr(TaskInbox, "_initialize", initialize_after_recovery)
+        for _ in range(2):
+            with TaskInbox(inbox_b, workspace=tmp_path) as inbox:
+                assert [row["event_id"] for row in inbox.list_tasks(status="READY")] == [event_b]
+                assert not journal.exists()
+            assert outbox_rows() == ([(event_b, "DELIVERED")], [(event_b, str(inbox_b))])
+            assert backup._inbox_prune_horizon(events, inbox_a) == _prune_horizon(inbox_a) == (event_a, 20, 1)
+            assert backup._inbox_prune_horizon(events, inbox_b) == _prune_horizon(inbox_b) == (0, 0, 0)
+    with TaskInbox(inbox_a, workspace=tmp_path) as inbox:
+        assert not inbox.list_tasks()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
+@pytest.mark.parametrize(("invalid", "diagnostic"), [
+    ("foreign", "inbox path is outside locked workspace"),
+    ("nested", "conflicts with selected restore lock domain"),
+    ("symlink", "inbox path is outside locked workspace"),
+    ("lock", "must not alias the restore lock"),
+    ("local_copy", "delivery does not match its inbox destination"),
+    ("missing", None),
+    ("unbound", "delivery does not match its inbox destination"),
+    ("missing_task", "task missing without committed horizons"),
+])
+def test_other_inbox_startup_rejects_invalid_prune_evidence(tmp_path, monkeypatch, two_prune_inboxes, invalid, diagnostic):
+    from shutil import copyfile
+
+    from agentbus import task_backup as backup
+    from agentbus.restore_lock import DatabaseInconsistentError
+    from agentbus.task_inbox import TaskInbox
+
+    inbox_a, inbox_b, (event_a, event_b) = two_prune_inboxes
+    state, events = inbox_a.parent, inbox_a.parent / "events.db"
+    journal = state / "restore_journal.json"
+
+    def interrupted(*args):
+        raise OSError("simulated interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backup, "_finish_prune", interrupted)
+        with pytest.raises(OSError, match="simulated interruption"):
+            backup.prune_terminal_tasks(tmp_path, inbox_a, 20)
+
+    target = inbox_a
+    if invalid in {"foreign", "symlink"}:
+        foreign = tmp_path.with_name(tmp_path.name + "-foreign")
+        foreign.mkdir()
+        copyfile(inbox_a, foreign / inbox_a.name)
+        if invalid == "symlink":
+            link = tmp_path / "foreign-link"
+            link.symlink_to(foreign, target_is_directory=True)
+            target = link / inbox_a.name
+        else:
+            target = foreign / inbox_a.name
+    elif invalid == "nested":
+        child = tmp_path / "child" / ".agentbus"
+        child.mkdir(parents=True)
+        target = child / inbox_a.name
+        copyfile(inbox_a, target)
+    elif invalid == "lock":
+        target = state / "restore.lock"
+    elif invalid == "local_copy":
+        target = state / "copy.db"
+        copyfile(inbox_a, target)
+    elif invalid == "missing":
+        inbox_a.unlink()
+    elif invalid == "unbound":
+        with closing(sqlite3.connect(events)) as conn, conn:
+            conn.execute("DELETE FROM inbox_outbox_destinations WHERE event_id=?", (event_a,))
+    else:
+        with closing(sqlite3.connect(inbox_a)) as conn, conn:
+            conn.execute("DELETE FROM task_audit")
+            conn.execute("DELETE FROM task_inbox")
+    if target != inbox_a:
+        journal.write_text(json.dumps({**json.loads(journal.read_text()), "inbox_path": str(target)}))
+
+    before = journal.read_bytes()
+    databases = [path for path in {events, inbox_a, inbox_b, target} if path.is_file()]
+    contents = {path: path.read_bytes() for path in databases}
+    with pytest.raises(FileNotFoundError if invalid == "missing" else DatabaseInconsistentError):
+        TaskInbox(inbox_b, workspace=tmp_path)
+    if diagnostic is not None:
+        marker = json.loads((state / "RESTORE_CORRUPT_REQUIRES_MANUAL_INTERVENTION").read_text())
+        assert diagnostic in marker["errors"][0]
+    assert journal.read_bytes() == before
+    assert {path: path.read_bytes() for path in databases} == contents
+    with closing(sqlite3.connect(events)) as conn:
+        assert conn.execute("SELECT event_id FROM inbox_outbox ORDER BY event_id").fetchall() == [(event_a,), (event_b,)]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 def test_cli_prune_dry_run_and_live(tmp_path):
     import json
