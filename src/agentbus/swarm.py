@@ -464,7 +464,8 @@ def _service_match_score(
     # A kernel shebang inserts its interpreter before the configured script.
     if expected and re.fullmatch(r"(?:sh|bash|dash|zsh|ksh|python(?:[0-9.]+)?)", leader):
         index = 1
-        while index < len(actual) and re.fullmatch(r"-[diuBbEOsSIqvPR]+", actual[index]):
+        interpreter_flags = r"-[diuBbEOsSIqvPR]+" if leader.startswith("python") else r"-[eufvx]+"
+        while index < len(actual) and re.fullmatch(interpreter_flags, actual[index]):
             index += 1
         if (index < len(actual) and ntpath.basename(actual[index]) == ntpath.basename(expected[0])
                 and actual[index + 1:] == expected[1:]):
