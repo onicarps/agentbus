@@ -642,36 +642,40 @@ class TaskInbox(_TaskInspection):
             raise ValueError("AGENTBUS_INBOX_WRITE_TIMEOUT must be a positive finite number")
         deadline = time.monotonic() + timeout
         attempt = 0
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("inbox write contention deadline exceeded")
-            self._conn.execute(
-                f"PRAGMA busy_timeout = {max(1, min(100, int(remaining * 1000)))}"
-            )
-            try:
-                self._conn.execute("BEGIN IMMEDIATE")
-                result = operation()
-                self._conn.commit()
-                return result
-            except sqlite3.OperationalError as exc:
-                self._conn.rollback()
-                code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
-                if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                    raise
+        configured_busy_timeout = self._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError(
-                        "inbox write contention deadline exceeded"
-                    ) from exc
-                delay = random.uniform(
-                    0, min(0.25, 0.01 * (2 ** min(attempt, 5)), remaining)
+                    raise TimeoutError("inbox write contention deadline exceeded")
+                self._conn.execute(
+                    f"PRAGMA busy_timeout = {max(1, min(100, int(remaining * 1000)))}"
                 )
-                time.sleep(delay)
-                attempt += 1
-            except BaseException:
-                self._conn.rollback()
-                raise
+                try:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    result = operation()
+                    self._conn.commit()
+                    return result
+                except sqlite3.OperationalError as exc:
+                    self._conn.rollback()
+                    code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                    if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            "inbox write contention deadline exceeded"
+                        ) from exc
+                    delay = random.uniform(
+                        0, min(0.25, 0.01 * (2 ** min(attempt, 5)), remaining)
+                    )
+                    time.sleep(delay)
+                    attempt += 1
+                except BaseException:
+                    self._conn.rollback()
+                    raise
+        finally:
+            self._conn.execute(f"PRAGMA busy_timeout = {configured_busy_timeout}")
 
     def close(self) -> None:
         try:

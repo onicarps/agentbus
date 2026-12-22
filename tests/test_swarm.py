@@ -252,6 +252,19 @@ def test_inbox_exclusivity_skips_database_without_legacy(tmp_path: Path, monkeyp
     load_swarm_config(tmp_path)
 
 
+def test_inbox_exclusivity_reports_unreadable_source_database(tmp_path: Path):
+    ab = tmp_path / ".agentbus"
+    ab.mkdir()
+    (ab / "events.db").write_text("not a database")
+    (ab / "old.yaml").write_text(yaml.safe_dump({
+        "runner_id": "old", "producer_id": "old", "accept_to": ["codex"],
+        "intake": {"mode": "wake_file"},
+    }))
+    _write_swarm(tmp_path, {"old": "agentbus run --config .agentbus/old.yaml"})
+    with pytest.raises(ValueError, match="unreadable events database"):
+        load_swarm_config(tmp_path)
+
+
 @pytest.mark.parametrize('prefix', [
     'env X=1 env Y=2', 'env -- X=1 env Y=2', 'env -u DEBUG',
     'env -i --unset=DEBUG -- X=1', 'env', 'python -P -m', 'python -i -m',
@@ -387,7 +400,12 @@ def test_worker_default_config_uses_workspace_root_when_cwd_set(tmp_path: Path):
     load_swarm_config(tmp_path)
 
 
-def test_module_cli_runner_participates_in_inbox_exclusivity(tmp_path: Path):
+@pytest.mark.parametrize("command", [
+    "python -m agentbus.cli run --config .agentbus/old.yaml",
+    'sh -c "agentbus --quiet run --config .agentbus/old.yaml"',
+    'bash -c "python -m agentbus.cli run --config .agentbus/old.yaml"',
+])
+def test_shell_and_module_cli_runners_participate_in_inbox_exclusivity(tmp_path: Path, command):
     ab = tmp_path / ".agentbus"
     ab.mkdir()
     (ab / "new.yaml").write_text(yaml.safe_dump({
@@ -400,9 +418,9 @@ def test_module_cli_runner_participates_in_inbox_exclusivity(tmp_path: Path):
     }))
     _write_swarm(tmp_path, {
         "new": "agentbus run --config .agentbus/new.yaml",
-        "old": "python -m agentbus.cli run --config .agentbus/old.yaml",
+        "old": command,
     })
-    with pytest.raises(ValueError, match="overlap.*codex"):
+    with pytest.raises(ValueError, match="overlap.*codex|unsupported agentbus launcher"):
         load_swarm_config(tmp_path)
 
 

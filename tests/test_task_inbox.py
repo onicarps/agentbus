@@ -12,6 +12,20 @@ import pytest
 from agentbus.task_inbox import InboxConflict, TaskInbox
 
 
+def test_write_restores_connection_busy_timeout_after_success_and_error(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        assert inbox._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        inbox.enqueue(1, "codex", {})
+        assert inbox._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+        def raise_error():
+            raise RuntimeError("write failed")
+
+        with pytest.raises(RuntimeError, match="write failed"):
+            inbox._write(raise_error)
+        assert inbox._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+
 def test_expired_list_samples_clock_after_writer_acquired(tmp_path, monkeypatch):
     with TaskInbox(tmp_path / 'inbox.db') as inbox:
         inbox.enqueue(1, 'codex', {})

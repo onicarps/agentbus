@@ -149,8 +149,12 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
         is_runner = is_agentbus and args[1:2] == ["run"]
         is_worker = is_agentbus and args[1:3] in (["worker", "up"], ["worker", "once"])
         if not (is_runner or is_worker):
-            if not is_agentbus and re.search(
-                r"(?:^|[ /])agentbus(?:\s+run\b|\s+worker\s+(?:up|once)\b)", " ".join(configured_argv)
+            if not is_agentbus and (
+                _shell_wraps_agentbus_consumer(configured_argv)
+                or re.search(
+                    r"(?:^|[ /])agentbus(?:\s+run\b|\s+worker\s+(?:up|once)\b)",
+                    " ".join(configured_argv),
+                )
             ):
                 raise ValueError(f"service {service.name} has an unsupported agentbus launcher")
             continue
@@ -206,11 +210,14 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
         return
     db = workspace / ".agentbus" / "events.db"
     if db.exists():
-        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone():
-                inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_capture_routes"))
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'").fetchone():
-                inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_outbox"))
+        try:
+            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone():
+                    inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_capture_routes"))
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'").fetchone():
+                    inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_outbox"))
+        except sqlite3.Error as exc:
+            raise ValueError(f"unreadable events database {db}: {exc}") from exc
     conflict = {recipient for recipient in inbox if wildcard or recipient in legacy or recipient.strip().lower() in go_recipients}
     if conflict:
         raise ValueError("inbox and legacy services overlap for recipient(s): " + ", ".join(sorted(conflict)))
@@ -414,6 +421,33 @@ def _command_target(argv: list[str], *, strict: bool = False) -> tuple[list[str]
             raise ValueError("unsupported env split-string launcher for agentbus")
         return [], None
     return argv, module
+
+
+def _is_agentbus_consumer(argv: list[str]) -> bool:
+    args, module = _command_target(argv, strict=True)
+    if not args or not (
+        (_executable(args[0]) == "agentbus" and module in (None, "agentbus"))
+        or module == "agentbus.cli"
+    ):
+        return False
+    index = 1
+    while index < len(args) and args[index] in {"-q", "--quiet"}:
+        index += 1
+    if index < len(args) and args[index] == "--":
+        index += 1
+    return (index < len(args) and args[index] in {"run", "worker"}) or any(
+        token in {"run", "worker"} for token in args[index + 1 :]
+    )
+
+
+def _shell_wraps_agentbus_consumer(argv: list[str]) -> bool:
+    args, _ = _command_target(argv, strict=True)
+    if not args or _executable(args[0]) not in {"sh", "bash", "dash", "zsh", "ash", "ksh"}:
+        return False
+    for index, token in enumerate(args[1:-1], start=1):
+        if token == "-c":
+            return _is_agentbus_consumer(_parse_command(args[index + 1]))
+    return False
 
 
 def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = False, strict: bool = False) -> bool:

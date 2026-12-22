@@ -300,7 +300,10 @@ def test_protected_aged_resume_recovers_after_progress_write_failure(tmp_path, m
             with pytest.raises(IdentityError):
                 wait_tick.fulfill_wait(tmp_path, store, waits, waits.load('aged'),
                                        fulfilled_by=7, status='ok', reason='reply')
-            assert waits.load('aged').status == 'fulfilling'
+            recovered = waits.load('aged')
+            assert recovered.status == 'fulfilling' and not recovered.intake_delivered
+            with TaskInbox(tmp_path / '.agentbus' / 'task_inbox.db', workspace=tmp_path) as inbox:
+                assert inbox.list_tasks() == []
         else:
             result = wait_tick.fulfill_wait(tmp_path, store, waits, waits.load('aged'),
                                             fulfilled_by=7, status='ok', reason='reply')
