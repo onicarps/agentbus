@@ -2340,9 +2340,16 @@ def test_budget_exceeded_without_intent_dir_does_not_sync_missing_dir(tmp_path, 
     assert len(acks) == 1 and 'budget exceeded' in acks[0][0]
 
 
-def test_task_inbox_rejects_symlinked_execution_intent_dir(tmp_path, monkeypatch):
-    setup_task(tmp_path)
+def test_task_inbox_rejects_symlinked_execution_intent_dir_preserving_unknown_marker(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
     cfg = load_runner_config(_write_runner_yaml(tmp_path / 'runner.yaml', intake={'mode': 'task_inbox'}))
+    checkpoint = loop.runner_artifact_dir(
+        tmp_path, {'runs_dir': cfg.runs_dir, '_runner_id': cfg.runner_id}, event_id,
+        fallback_runner_id=cfg.runner_id,
+    ) / 'turn.json'
+    unknown_marker = checkpoint.with_name(loop._UNKNOWN_OUTCOME)
+    unknown_marker.parent.mkdir(parents=True, exist_ok=True)
+    unknown_marker.write_text('{"event_id": 1}', encoding='utf-8')
     outside = tmp_path.parent / f'{tmp_path.name}-intent-outside'
     outside.mkdir()
     intents = tmp_path / '.agentbus' / 'execution-intents'
@@ -2353,6 +2360,8 @@ def test_task_inbox_rejects_symlinked_execution_intent_dir(tmp_path, monkeypatch
     result = run_once(tmp_path, cfg)
     assert started == []
     assert result[0]['status'] == 'quarantined'
+    assert str(result[0]['reason']).startswith(loop._UNKNOWN_OUTCOME_REASON)
+    assert unknown_marker.is_file()
     assert list(outside.iterdir()) == []
 
 
