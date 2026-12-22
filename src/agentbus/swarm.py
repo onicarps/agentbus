@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Collection
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -128,14 +129,15 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
     for service in config.services.values():
         if not service.enabled:
             continue
-        args = _parse_command(service.command)
-        is_runner = _command_matches(args, ["agentbus", "run"], prefix=True, strict=True)
-        is_worker = any(
-            _command_matches(args, ["agentbus", "worker", command], prefix=True, strict=True)
-            for command in ("up", "once")
-        )
+        configured_argv = _parse_command(service.command)
+        args, module = _command_target(configured_argv, strict=True)
+        is_agentbus = bool(args) and _executable(args[0]) == "agentbus" and module in (None, "agentbus")
+        is_runner = is_agentbus and args[1:2] == ["run"]
+        is_worker = is_agentbus and args[1:3] in (["worker", "up"], ["worker", "once"])
         if not (is_runner or is_worker):
-            if re.search(r"(?:^|[ /])agentbus(?:\s+run\b|\s+worker\s+(?:up|once)\b)", " ".join(args)):
+            if not is_agentbus and re.search(
+                r"(?:^|[ /])agentbus(?:\s+run\b|\s+worker\s+(?:up|once)\b)", " ".join(configured_argv)
+            ):
                 raise ValueError(f"service {service.name} has an unsupported agentbus launcher")
             continue
         cwd = workspace.resolve()
@@ -361,76 +363,54 @@ def _config_argument(argv: list[str]) -> str | None:
     return result
 
 
+def _executable(token: str) -> str:
+    name = ntpath.basename(token)
+    if os.name == "nt" or sys.platform == "win32":
+        return name.lower().removesuffix(".exe")
+    return name
+
+
+def _command_target(argv: list[str], *, strict: bool = False) -> tuple[list[str], str | None]:
+    argv, split = _unwrap_launchers(argv, strict=strict)
+    module = None
+    if len(argv) >= 2 and re.fullmatch(r"python(?:[0-9.]+)?", _executable(argv[0])):
+        index = 1
+        options = True
+        while index < len(argv):
+            flag = argv[index]
+            if flag == "--":
+                index += 1
+                options = False
+                break
+            if re.fullmatch(r"-[diuBbEOsSIqvPR]+", flag):
+                index += 1
+            elif flag in {"-W", "-X"} and index + 1 < len(argv):
+                index += 2
+            elif (flag.startswith("-W") or flag.startswith("-X")) and len(flag) > 2:
+                index += 1
+            else:
+                break
+        if options and index + 1 < len(argv) and argv[index] == "-m":
+            module = argv[index + 1]
+            argv = argv[index + 1:]
+        elif index < len(argv) and not argv[index].startswith("-"):
+            argv = argv[index:]
+    if split and argv and _executable(argv[0]) in {"agentbus", "agentbus.__main__"}:
+        if strict:
+            raise ValueError("unsupported env split-string launcher for agentbus")
+        return [], None
+    return argv, module
+
+
 def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = False, strict: bool = False) -> bool:
     """Match executable and arguments after supported launcher prefixes."""
-    def executable(token: str) -> str:
-        name = ntpath.basename(token)
-        if os.name == "nt" or sys.platform == "win32":
-            return (name[:-4] if name.lower().endswith(".exe") else name).lower()
-        return name
-
-    def unwrap(argv: list[str]) -> tuple[list[str], str | None]:
-        argv = list(argv)
-        module = None
-        # This unambiguous timeout form has no launcher options to mistake for
-        # runner arguments. More complex wrappers remain fail-closed.
-        while argv:
-            if (len(argv) >= 3 and executable(argv[0]) == "timeout"
-                    and re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?)(?:[smhd])?", argv[1])):
-                argv = argv[2:]
-                continue
-            if Path(argv[0]).name != "env":
-                break
-            argv.pop(0)
-            while argv:
-                option = argv[0]
-                if option == "--":
-                    argv.pop(0)
-                    while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
-                        argv.pop(0)
-                    break
-                if option in {"-i", "-0", "--ignore-environment", "--null"} or option.startswith("--unset="):
-                    argv.pop(0)
-                elif option in {"-u", "--unset"} and len(argv) > 1:
-                    del argv[:2]
-                elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", option):
-                    argv.pop(0)
-                elif option.startswith("-"):
-                    if strict and any(re.search(r"(?:^|[ /=])agentbus(?:\.__main__)?(?:$|[ /])", token) for token in argv):
-                        raise ValueError(f"unsupported env launcher option: {option}")
-                    return [], None
-                else:
-                    break
-        while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
-            argv.pop(0)
-        if len(argv) >= 2 and re.fullmatch(r"python(?:[0-9.]+)?", executable(argv[0])):
-            index = 1
-            while index < len(argv):
-                flag = argv[index]
-                if flag == "--":
-                    index += 1
-                    break
-                if re.fullmatch(r"-[diuBbEOsSIqvPR]+", flag):
-                    index += 1
-                elif flag in {"-W", "-X"} and index + 1 < len(argv):
-                    index += 2
-                elif (flag.startswith("-W") or flag.startswith("-X")) and len(flag) > 2:
-                    index += 1
-                else:
-                    break
-            if index + 1 < len(argv) and argv[index] == "-m":
-                module = argv[index + 1]
-                argv = argv[index + 1:]
-            elif index < len(argv) and not argv[index].startswith("-"):
-                argv = argv[index:]
-        return argv, module
-
-    (actual, actual_module), (expected, expected_module) = unwrap(actual), unwrap(expected)
+    actual, actual_module = _command_target(actual, strict=strict)
+    expected, expected_module = _command_target(expected, strict=strict)
     if ((actual_module is not None and actual_module != "agentbus")
             or (expected_module is not None and expected_module != "agentbus")):
         if actual_module != expected_module:
             return False
-    if not actual or not expected or executable(actual[0]) != executable(expected[0]):
+    if not actual or not expected or _executable(actual[0]) != _executable(expected[0]):
         return False
     return actual[1 : len(expected)] == expected[1:] if prefix else actual[1:] == expected[1:]
 
@@ -440,6 +420,199 @@ _SUPERVISOR_PREFIXES = frozenset({
     "setsid", "nohup", "nice", "ionice", "timeout", "stdbuf",
     "taskset", "chpst", "setpriv", "su-exec", "gosu",
 })
+_TINI_LAUNCHERS = frozenset({"tini", "tini-static", "docker-init"})
+# Only allow options with known arity and no identity-changing behavior.
+_SUPERVISOR_FLAGS = {
+    "tini": {"-g", "-s", "-v", "-w"},
+    "dumb-init": {"-c", "--single-child", "-v", "--verbose"},
+    "catatonit": {"-g"},
+    "setsid": {"-c", "--ctty", "-f", "--fork", "-w", "--wait"},
+    "ionice": {"-t", "--ignore"},
+    "timeout": {"--foreground", "--preserve-status", "-v", "--verbose"},
+    "taskset": {"-c", "--cpu-list"},
+    "setpriv": {"--no-new-privs", "--nnp"},
+}
+_DURATION = r"[0-9]+(?:\.[0-9]+)?[smhd]?"
+_SIGNAL = r"[A-Z][A-Z0-9]*|[0-9]+"
+_INTEGER = r"[+-]?[0-9]+"
+_IO_CLASS = r"[0-3]|none|realtime|best-effort|idle"
+_SUPERVISOR_VALUES = {
+    "tini": {"-p": r"SIG[A-Z][A-Z0-9]*"},
+    "nice": {"-n": _INTEGER, "--adjustment": _INTEGER},
+    "ionice": {"-c": _IO_CLASS, "--class": _IO_CLASS, "-n": r"[0-7]", "--classdata": r"[0-7]"},
+    "timeout": {"-k": _DURATION, "--kill-after": _DURATION, "-s": _SIGNAL, "--signal": _SIGNAL},
+    "stdbuf": dict.fromkeys(
+        ("-i", "-o", "-e", "--input", "--output", "--error"),
+        r"L|[0-9]+(?:[kKMGTPEZYRQ](?:i?B)?)?",
+    ),
+}
+
+
+def _launcher_option(token: str, short_values: Collection[str]) -> tuple[str, str | None]:
+    """Split a long option or a short option with a known value operand."""
+    if token.startswith("--"):
+        option, separator, value = token.partition("=")
+        return option, value if separator else None
+    if len(token) > 2 and token[:2] in short_values:
+        return token[:2], token[2:]
+    return token, None
+
+
+def _require_child(launcher: str, args: list[str]) -> list[str]:
+    if not args or not args[0]:
+        raise ValueError(f"{launcher} launcher requires a child command")
+    return args
+
+
+def _supervisor_child(launcher: str, args: list[str], *, discovery: bool) -> list[str]:
+    if launcher in {"su-exec", "gosu"}:
+        if not args or not re.fullmatch(r"[\w.][\w.-]*(?::[\w.][\w.-]*)?", args[0]):
+            raise ValueError(f"{launcher} launcher requires a user or user:group")
+        return _require_child(launcher, args[1:])
+
+    kind = "tini" if launcher in _TINI_LAUNCHERS else launcher
+    flags = _SUPERVISOR_FLAGS.get(kind, set())
+    values = _SUPERVISOR_VALUES.get(kind, {})
+    index = 0
+    delimited = False
+    seen_flags = set()
+    while index < len(args) and args[index].startswith("-"):
+        token = args[index]
+        index += 1
+        if token == "--":
+            delimited = True
+            break
+        if token in flags:
+            seen_flags.add(token)
+            continue
+        if kind == "nice" and re.fullmatch(r"-[+-]?[0-9]+", token):
+            continue
+        option, value = _launcher_option(token, values)
+        if option not in values:
+            raise ValueError(f"unsupported {launcher} launcher option: {option}")
+        if value is None:
+            if index == len(args):
+                raise ValueError(f"incomplete {launcher} launcher option: {option}")
+            value = args[index]
+            index += 1
+        if not re.fullmatch(values[option], value) or (option in {"-i", "--input"} and value == "L"):
+            raise ValueError(f"invalid value for {launcher} launcher option: {option}")
+
+    if kind in {"timeout", "taskset"}:
+        if kind == "timeout":
+            pattern, operand = _DURATION, "a duration"
+        elif seen_flags & {"-c", "--cpu-list"}:
+            cpu_range = r"[0-9]+(?:-[0-9]+(?::[0-9]+)?)?"
+            pattern, operand = rf"{cpu_range}(?:,{cpu_range})*", "a CPU list"
+        else:
+            pattern, operand = r"(?:0[xX])?[a-fA-F0-9]+", "a CPU mask"
+        if index == len(args) or not re.fullmatch(pattern, args[index]):
+            raise ValueError(f"{launcher} launcher requires {operand} before its child command")
+        index += 1
+    if kind == "stdbuf" and index == int(delimited):
+        raise ValueError("stdbuf launcher requires a buffering option")
+    child = _require_child(launcher, args[index:])
+    if kind in {"tini", "catatonit", "chpst"} and not delimited:
+        # getopt may permute options past the child on some builds. Don't rely
+        # on that at launch. For legacy Tini discovery a long first child
+        # option indicates stop-at-child parsing: Tini uses short getopt.
+        first_option = next((arg for arg in child if arg.startswith("-") and arg != "-"), None)
+        if first_option is not None and not (
+            discovery and kind == "tini" and first_option.startswith("--") and first_option != "--"
+        ):
+            raise ValueError(f"{launcher} launcher requires -- before a child with options")
+    return child
+
+
+_SWARM_MARKERS = frozenset({"AGENTBUS_WORKSPACE", "AGENTBUS_SWARM_SERVICE"})
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class _UnsupportedEnvOption(ValueError):
+    pass
+
+
+def _env_child(args: list[str], *, protect_identity: bool) -> tuple[list[str], bool]:
+    index = 0
+    split = False
+    # GNU env stops processing options at the first assignment or command.
+    while index < len(args) and args[index].startswith("-") and args[index] != "-":
+        token = args[index]
+        index += 1
+        if token == "--":
+            break
+        if token in {"-i", "--ignore-environment"}:
+            if protect_identity:
+                raise ValueError("env launcher cannot clear or obscure swarm identity")
+            continue
+        option, value = _launcher_option(token, {"-u", "-S"})
+        if option not in {"-u", "--unset", "-S", "--split-string"}:
+            raise _UnsupportedEnvOption(f"unsupported env launcher option: {option}")
+        if value is None:
+            if index == len(args):
+                raise ValueError(f"incomplete env launcher option: {option}")
+            value = args[index]
+            index += 1
+        if option in {"-u", "--unset"}:
+            if not _ENV_NAME.fullmatch(value):
+                raise ValueError("env launcher has an unsupported unset name")
+            if protect_identity and value in _SWARM_MARKERS:
+                raise ValueError("env launcher cannot unset swarm identity")
+        else:
+            # Accept only literal quoting, not GNU env -S expansion, escapes
+            # or comments, which shlex would interpret differently.
+            if any(ch in value for ch in "$\\#\r\n\v\f\0"):
+                raise ValueError("env launcher cannot obscure swarm identity")
+            words = shlex.split(value)
+            if not words:
+                raise ValueError("env launcher cannot resolve an empty split string")
+            args = words + args[index:]
+            index = 0
+            split = True
+    if index < len(args) and args[index] == "-":
+        if protect_identity:
+            raise ValueError("env launcher cannot clear swarm identity")
+        index += 1
+    while index < len(args) and "=" in args[index]:
+        key = args[index].split("=", 1)[0]
+        if not _ENV_NAME.fullmatch(key):
+            raise ValueError("env launcher has an unsupported assignment")
+        if protect_identity and key in _SWARM_MARKERS:
+            raise ValueError("env launcher cannot replace swarm identity")
+        index += 1
+    child = _require_child("env", args[index:])
+    if child[0].startswith("-"):
+        raise ValueError("env launcher requires an unambiguous child command")
+    return child, split
+
+
+def _unwrap_launchers(
+    argv: list[str], *, strict: bool = False, protect_identity: bool = False
+) -> tuple[list[str], bool]:
+    split = False
+    try:
+        while argv:
+            launcher = _executable(argv[0])
+            if launcher == "env":
+                argv, used_split = _env_child(argv[1:], protect_identity=protect_identity)
+                split |= used_split
+            elif launcher in _SUPERVISOR_PREFIXES:
+                argv = _supervisor_child(launcher, argv[1:], discovery=not (strict or protect_identity))
+            else:
+                break
+    except _UnsupportedEnvOption:
+        # Preserve config loading for unrelated services with unknown env
+        # options. Launch preflight still rejects them before any service runs.
+        if protect_identity or (strict and any(
+            re.search(r"(?:^|[ /=])agentbus(?:\.__main__)?(?:$|[ /])", token) for token in argv
+        )):
+            raise
+        return [], False
+    except ValueError:
+        if strict or protect_identity:
+            raise
+        return [], False
+    return argv, split
 
 
 def _service_match_score(
@@ -452,15 +625,9 @@ def _service_match_score(
     expected = _parse_command(spec.command)
     if _command_matches(actual, expected):
         return 90
-    leader = ntpath.basename(actual[0]).lower() if actual else ""
-    if leader.endswith(".exe"):
-        leader = leader[:-4]
-    # Only a known supervisor can make the suffix after -- its executable.
-    if leader in _SUPERVISOR_PREFIXES and "--" in actual and _command_matches(actual[actual.index("--") + 1:], expected):
-        return 90
-    if leader in _SUPERVISOR_PREFIXES and expected and len(actual) > len(expected):
-        if any(_command_matches(actual[index:], expected) for index in range(1, len(actual) - len(expected) + 1)):
-            return 90
+    actual, _ = _unwrap_launchers(actual)
+    expected, _ = _unwrap_launchers(expected)
+    leader = _executable(actual[0]) if actual else ""
     # A kernel shebang inserts its interpreter before the configured script.
     if expected and re.fullmatch(r"(?:sh|bash|dash|zsh|ksh|python(?:[0-9.]+)?)", leader):
         index = 1
@@ -575,59 +742,8 @@ def _service_log_paths(workspace: Path, name: str) -> tuple[Path, Path]:
 
 
 def _validate_env_launchers(argv: list[str]) -> None:
-    """Keep service discovery markers intact through env wrappers."""
-    markers = {"AGENTBUS_WORKSPACE", "AGENTBUS_SWARM_SERVICE"}
-    args = list(argv)
-    while args:
-        launcher = ntpath.basename(args[0]).lower().removesuffix(".exe")
-        if (launcher == "timeout" and len(args) >= 3
-                and re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?)(?:[smhd])?", args[1])):
-            del args[:2]
-            continue
-        if launcher != "env":
-            break
-        args.pop(0)
-        options = True
-        while args:
-            token = args.pop(0)
-            if token == "-":
-                raise ValueError("env launcher cannot clear swarm identity")
-            if options and token == "--":
-                options = False
-                continue
-            if options and token in {"-i", "--ignore-environment"}:
-                raise ValueError("env launcher cannot clear or obscure swarm identity")
-            if options and (token in {"-S", "--split-string"} or token.startswith("--split-string=")):
-                if token.startswith("--split-string="):
-                    value = token.split("=", 1)[1]
-                elif args:
-                    value = args.pop(0)
-                else:
-                    raise ValueError("env launcher has an incomplete split option")
-                if "$" in value or "\\" in value or "#" in value:
-                    raise ValueError("env launcher cannot obscure swarm identity")
-                _validate_env_launchers(["env", *shlex.split(value), *args])
-                return
-            if options and token in {"-u", "--unset"}:
-                if not args:
-                    raise ValueError("env launcher has an incomplete unset option")
-                if args.pop(0) in markers:
-                    raise ValueError("env launcher cannot unset swarm identity")
-                continue
-            if options and token.startswith("--unset="):
-                if token.split("=", 1)[1] in markers:
-                    raise ValueError("env launcher cannot unset swarm identity")
-                continue
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token):
-                if token.split("=", 1)[0] in markers:
-                    raise ValueError("env launcher cannot replace swarm identity")
-                continue
-            if "=" in token:
-                raise ValueError("env launcher has an unsupported assignment")
-            if options and token.startswith("-"):
-                raise ValueError("unsupported env launcher option")
-            args.insert(0, token)
-            break
+    """Keep service discovery markers intact through supported launchers."""
+    _unwrap_launchers(argv, protect_identity=True)
 
 
 def start_service(

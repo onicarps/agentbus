@@ -57,6 +57,19 @@ Swarm multi-agent:
 agentbus up -d   # watch + grok-wake + agy-wake + hermes-wake per swarm.yaml
 ```
 
+Swarm preflight checks recognized launchers before stopping or starting any
+service. For example, `nice -n 5 env TRACE=1 ...` is supported, but a nested
+`env` cannot clear, unset, or replace `AGENTBUS_WORKSPACE` or
+`AGENTBUS_SWARM_SERVICE`. Use `--` before a child with options when using
+`tini` (including `tini-static` and `docker-init`), `catatonit`, or `chpst`,
+such as `tini -g -- agentbus run --config runner.yaml`.
+
+Launcher options are allowlisted, not guessed. In particular, combined short
+flags and environment-changing options such as `setpriv --reset-env` and
+`chpst -e` are rejected. Literal `env -S` strings are supported for unrelated
+services, but not for AgentBus consumers. These checks cover recognized launcher
+commands, not environment changes inside arbitrary scripts or custom binaries.
+
 ## Webhook wake (v0.13 — Hermes / Factory first)
 
 Programmatic runtimes get push via HTTP. File wake remains the local durable signal when `on_task.write` is set.

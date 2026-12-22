@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -251,7 +252,13 @@ def test_inbox_exclusivity_skips_database_without_legacy(tmp_path: Path, monkeyp
     load_swarm_config(tmp_path)
 
 
-@pytest.mark.parametrize('prefix', ['env X=1 env Y=2', 'env -- X=1 env Y=2', 'env -u DEBUG', 'env -i --unset=DEBUG -- X=1', 'env', 'python -P -m', 'python -i -m', 'timeout 0', 'env TRACE=1 timeout 0', 'timeout 0 env TRACE=1 timeout 0'])
+@pytest.mark.parametrize('prefix', [
+    'env X=1 env Y=2', 'env -- X=1 env Y=2', 'env -u DEBUG',
+    'env -i --unset=DEBUG -- X=1', 'env', 'python -P -m', 'python -i -m',
+    'timeout 0', 'env TRACE=1 timeout 0', 'timeout 0 env TRACE=1 timeout 0',
+    'nice -n 5 env TRACE=1', 'timeout --foreground -k 1s 0 nice -- env TRACE=1',
+    'tini -g -- env TRACE=1', 'stdbuf -oL env TRACE=1',
+])
 def test_inbox_exclusivity_env_and_last_config(tmp_path, prefix):
     ab = tmp_path / '.agentbus'
     ab.mkdir()
@@ -274,9 +281,10 @@ def test_env_unclassifiable_option_rejected(tmp_path):
         load_swarm_config(tmp_path)
 
 
+@pytest.mark.parametrize("prefix", ["", "nice -n 5 env DEBUG=1 "])
 @pytest.mark.parametrize("command", ["status", "sleep", "wake", "init"])
-def test_non_consuming_worker_commands_do_not_require_worker_config(tmp_path: Path, command: str):
-    _write_swarm(tmp_path, {"worker": f"agentbus worker {command}"})
+def test_non_consuming_worker_commands_do_not_require_worker_config(tmp_path: Path, prefix: str, command: str):
+    _write_swarm(tmp_path, {"worker": f"{prefix}agentbus worker {command}"})
     load_swarm_config(tmp_path)
 
 
@@ -621,32 +629,106 @@ def test_env_split_unrelated_service_is_allowed(tmp_path):
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX env launcher')
-def test_env_split_service_starts_and_stops(tmp_path):
+@pytest.mark.parametrize("prefix", ["", "nice -n 5 env TRACE=1"])
+def test_env_split_service_starts_and_stops(tmp_path, prefix):
     from agentbus.swarm import ServiceSpec, start_service, stop_pid
 
+    if prefix and not shutil.which("nice"):
+        pytest.skip("nice is not installed")
     marker = tmp_path / 'ready'
-    script = tmp_path / 'service.sh'
-    script.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nexec sleep 60\n")
+    script = tmp_path / 'service with spaces.sh'
+    script.write_text(
+        '#!/bin/sh\n'
+        f'printf "%s\\n" "$AGENTBUS_WORKSPACE" "$AGENTBUS_SWARM_SERVICE" > {shlex.quote(str(marker))}\n'
+        'exec sleep 60\n'
+    )
     script.chmod(0o700)
-    record = start_service(tmp_path, ServiceSpec(name='split', command=f'env -S {shlex.quote(str(script))}'))
+    split = shlex.quote(f"{prefix} {shlex.quote(str(script))}".strip())
+    record = start_service(tmp_path, ServiceSpec(name='split', command=f'env -S {split}'))
     try:
         deadline = time.monotonic() + 5
-        while not marker.exists() and time.monotonic() < deadline:
+        expected = f"{tmp_path.resolve()}\nsplit\n"
+        contents = ""
+        while time.monotonic() < deadline:
+            if marker.exists():
+                contents = marker.read_text()
+                if contents == expected:
+                    break
             time.sleep(0.01)
-        assert marker.exists()
+        assert contents == expected
     finally:
         stop_pid(record['pid'])
 
 
-def test_swarm_up_rejects_bad_launcher_before_stopping_services(tmp_path, monkeypatch):
+@pytest.mark.parametrize("prefix", [
+    "/usr/bin/nice", "nice -n -1", "nice --adjustment=5", "nohup --",
+    "ionice -c2 -n 7", "setsid --wait", "timeout -k1s --signal=TERM 0",
+    "stdbuf --output=L", "taskset --cpu-list 0-3", "setpriv --no-new-privs",
+    "tini -g -p SIGTERM --", "tini-static --", "docker-init --", "dumb-init -c",
+    "catatonit --", "chpst --", "su-exec nobody", "gosu nobody:nogroup",
+])
+def test_supervisor_reaches_env_identity_validation(tmp_path, monkeypatch, prefix):
     import agentbus.swarm as swarm
 
-    _write_swarm(tmp_path, {'x': 'env -i sleep 60'})
-    stopped = []
-    monkeypatch.setattr(swarm, 'stop_all', lambda workspace: stopped.append(workspace))
-    with pytest.raises(ValueError, match='swarm identity'):
-        swarm.swarm_up(tmp_path, detach=True)
-    assert stopped == []
+    monkeypatch.setattr(swarm.subprocess, "Popen", lambda *a, **kw: pytest.fail("spawned invalid service"))
+    for env in (
+        "env -i", "env -uAGENTBUS_WORKSPACE", "env --unset AGENTBUS_SWARM_SERVICE",
+        "env -- AGENTBUS_WORKSPACE=/other", "env DEBUG=1 env AGENTBUS_SWARM_SERVICE=other",
+    ):
+        with pytest.raises(ValueError, match="swarm identity"):
+            start_service(tmp_path, ServiceSpec(name="runner", command=f"{prefix} {env} sleep 60"))
+
+
+@pytest.mark.parametrize(("command", "message"), [
+    ("env -i sleep 60", "swarm identity"),
+    ("nice env -u AGENTBUS_WORKSPACE sleep 60", "swarm identity"),
+    ("env -S 'nice env AGENTBUS_SWARM_SERVICE=other sleep 60'", "swarm identity"),
+    ("nice env -S 'timeout 0 env --unset=AGENTBUS_WORKSPACE sleep 60'", "swarm identity"),
+    ("nice --unknown env DEBUG=1 sleep 60", "unsupported nice launcher option"),
+    ("nice -n", "incomplete nice launcher option"),
+    ("nice -n -- env DEBUG=1 sleep 60", "invalid value for nice launcher option"),
+    ("timeout sometime sleep 60", "timeout launcher requires a duration"),
+    ("taskset -p 123", "unsupported taskset launcher option"),
+    ("ionice --pid=123", "unsupported ionice launcher option"),
+    ("setpriv --reset-env sleep 60", "unsupported setpriv launcher option"),
+    ("chpst -e /tmp sleep 60", "unsupported chpst launcher option"),
+    ("tini -g env -u DEBUG sleep 60", "tini launcher requires --"),
+    ("catatonit sleep 60 --help", "catatonit launcher requires --"),
+    ("gosu nobody", "gosu launcher requires a child"),
+    ("env DEBUG=1", "env launcher requires a child"),
+    ("env DEBUG=1 -u DEBUG sleep 60", "env launcher requires an unambiguous child"),
+])
+@pytest.mark.parametrize("use_explicit_config", [False, True])
+def test_swarm_up_rejects_bad_launcher_before_stopping_services(tmp_path, monkeypatch, command, message, use_explicit_config):
+    import agentbus.swarm as swarm
+
+    _write_swarm(tmp_path, {"other": "sleep 60", "invalid": command})
+    config = load_swarm_config(tmp_path, validate_inbox=False) if use_explicit_config else None
+    monkeypatch.setattr(swarm, "stop_all", lambda *a: pytest.fail("stopped services before preflight"))
+    monkeypatch.setattr(swarm, "start_service", lambda *a: pytest.fail("started services before preflight"))
+    with pytest.raises(ValueError, match=message):
+        swarm.swarm_up(tmp_path, detach=True, config=config)
+
+
+@pytest.mark.parametrize("command", [
+    "nice -n 5 env --unset=DEBUG TRACE=1 sleep 60",
+    "env TRACE=1 timeout --preserve-status 0 nice -- env -u DEBUG sleep 60",
+    "tini -g -- env -S 'nice env TRACE=1 sleep 60'",
+    "gosu nobody:nogroup stdbuf -o L env -- TRACE=1 sleep 60",
+    "taskset 0x1 env TRACE=1 sleep 60",
+    "nohup env TRACE=1 printf %s --unset=AGENTBUS_WORKSPACE",
+])
+def test_safe_supervisor_chain_preserves_spawn_argv_and_markers(tmp_path, monkeypatch, command):
+    import agentbus.swarm as swarm
+
+    def popen(argv, *, env, **kwargs):
+        assert argv == shlex.split(command)
+        assert env["AGENTBUS_WORKSPACE"] == str(tmp_path.resolve())
+        assert env["AGENTBUS_SWARM_SERVICE"] == "safe"
+        return type("Process", (), {"pid": 123})()
+
+    monkeypatch.setattr(swarm.subprocess, "Popen", popen)
+    assert start_service(tmp_path, ServiceSpec(name="safe", command=command))["pid"] == 123
 
 
 def test_shell_wrapped_runner_rejected(tmp_path):
@@ -681,6 +763,21 @@ def test_service_marker_prevents_matching_another_services_command():
     assert _service_match_score({'AGENTBUS_SWARM_SERVICE': 'second'}, actual, first) == 0
     assert _service_match_score({'AGENTBUS_SWARM_SERVICE': 'second'}, actual, second) == 100
     assert _service_match_score({}, actual, first) == 90
+
+
+def test_legacy_discovery_matches_supervisor_children_not_option_operands():
+    from agentbus.swarm import _service_match_score
+
+    spec = ServiceSpec(name="legacy", command="nice env TRACE=1 /opt/watch-service --once")
+    assert _service_match_score({}, ["/opt/watch-service", "--once"], spec) == 90
+    assert _service_match_score({}, ["/bin/bash", "-e", "/opt/watch-service", "--once"], spec) == 90
+    assert _service_match_score({}, ["tini", "-g", "--", "env", "-u", "DEBUG", "/opt/watch-service", "--once"], spec) == 90
+    assert _service_match_score({}, ["nice", "other", "/opt/watch-service", "--once"], spec) == 0
+    assert _service_match_score({}, ["nice", "other", "--", "/opt/watch-service", "--once"], spec) == 0
+    assert _service_match_score({}, ["nice", "--unknown", "/opt/watch-service", "--once"], spec) == 0
+    assert _service_match_score({}, ["nice", "/opt/watch-service", "--once-more"], spec) == 0
+    other = ServiceSpec(name="other", command="nobody sleep 60")
+    assert _service_match_score({}, ["gosu", "nobody", "sleep", "60"], other) == 0
 
 
 def test_module_service_does_not_adopt_same_named_script():
