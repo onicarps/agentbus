@@ -281,6 +281,23 @@ def test_env_unclassifiable_option_rejected(tmp_path):
         load_swarm_config(tmp_path)
 
 
+@pytest.mark.parametrize('option', ['-q', '--quiet', '-q --quiet', '--'])
+def test_inbox_exclusivity_recognizes_agentbus_global_options(tmp_path, option):
+    ab = tmp_path / '.agentbus'
+    ab.mkdir()
+    for name, mode in [('new', 'task_inbox'), ('old', 'wake_file')]:
+        (ab / f'{name}.yaml').write_text(yaml.safe_dump({
+            'runner_id': name, 'producer_id': 'codex', 'accept_to': ['codex'],
+            'intake': {'mode': mode},
+        }))
+    _write_swarm(tmp_path, {
+        'new': 'agentbus run --config .agentbus/new.yaml',
+        'old': f'env TRACE=1 timeout 0 agentbus {option} run --config .agentbus/old.yaml',
+    })
+    with pytest.raises(ValueError, match='overlap.*codex'):
+        load_swarm_config(tmp_path)
+
+
 @pytest.mark.parametrize("prefix", ["", "nice -n 5 env DEBUG=1 "])
 @pytest.mark.parametrize("command", ["status", "sleep", "wake", "init"])
 def test_non_consuming_worker_commands_do_not_require_worker_config(tmp_path: Path, prefix: str, command: str):

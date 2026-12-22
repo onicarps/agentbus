@@ -132,6 +132,17 @@ def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
         configured_argv = _parse_command(service.command)
         args, module = _command_target(configured_argv, strict=True)
         is_agentbus = bool(args) and _executable(args[0]) == "agentbus" and module in (None, "agentbus")
+        if is_agentbus:
+            index = 1
+            while index < len(args) and args[index] in {"-q", "--quiet"}:
+                index += 1
+            if index < len(args) and args[index] == "--":
+                index += 1
+            args = [args[0], *args[index:]]
+            if args[1:2] and args[1].startswith("-") and any(
+                token in {"run", "worker"} for token in args[2:]
+            ):
+                raise ValueError(f"service {service.name} has an unsupported agentbus global option")
         is_runner = is_agentbus and args[1:2] == ["run"]
         is_worker = is_agentbus and args[1:3] in (["worker", "up"], ["worker", "once"])
         if not (is_runner or is_worker):
