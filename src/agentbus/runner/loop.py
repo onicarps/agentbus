@@ -1810,6 +1810,11 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                                 if str(exc) not in {"broker_unavailable", "broker_store_busy"}:
                                     raise
                                 return [{"event_id": details["event_id"], "status": "retry_pending"}]
+                            except sqlite3.Error as exc:
+                                from agentbus.retry import is_transient_sqlite_error
+                                if broker is not None or not is_transient_sqlite_error(exc):
+                                    raise
+                                return [{"event_id": details["event_id"], "status": "retry_pending"}]
                             except OSError:
                                 return [{"event_id": details["event_id"], "status": "retry_pending"}]
                             if not released:
@@ -1958,6 +1963,11 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                             else inbox.defer_retry(claim, checkpoint_runner_id=checkpoint_runner_id))
             except BrokerTransportError as exc:
                 if str(exc) not in {"broker_unavailable", "broker_store_busy"}:
+                    raise
+                return [{"event_id": details["event_id"], "status": "retry_pending"}]
+            except sqlite3.Error as exc:
+                from agentbus.retry import is_transient_sqlite_error
+                if broker is not None or not is_transient_sqlite_error(exc):
                     raise
                 return [{"event_id": details["event_id"], "status": "retry_pending"}]
             except OSError:

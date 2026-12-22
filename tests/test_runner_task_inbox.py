@@ -2635,8 +2635,10 @@ def test_intent_directory_sync_failure_clears_own_intent_and_retries_once(tmp_pa
         assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 
-def test_failed_unused_intent_cleanup_releases_claim_and_retains_when_defer_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize('sqlite_busy', [False, True])
+def test_failed_unused_intent_cleanup_releases_claim_and_retains_when_defer_fails(tmp_path, monkeypatch, sqlite_busy):
     import agentbus.wake_mailbox as wake_mailbox
+    import sqlite3
     from agentbus.task_inbox import TaskInbox
 
     setup_task(tmp_path)
@@ -2656,9 +2658,28 @@ def test_failed_unused_intent_cleanup_releases_claim_and_retains_when_defer_fail
         assert inbox.list_tasks()[0]['status'] == 'READY'
 
     _make_task_available(tmp_path)
-    monkeypatch.setattr(TaskInbox, 'defer_retry', lambda *a, **kw: (_ for _ in ()).throw(OSError('defer unavailable')))
+    error = sqlite3.OperationalError('database is locked') if sqlite_busy else OSError('defer unavailable')
+    monkeypatch.setattr(TaskInbox, 'defer_retry', lambda *a, **kw: (_ for _ in ()).throw(error))
     assert run_once(tmp_path, cfg)[0]['status'] == 'retry_pending'
     with TaskInbox(tmp_path / cfg.intake.inbox_path, workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
+
+
+def test_prestart_defer_busy_returns_retry_pending(tmp_path, monkeypatch):
+    import sqlite3
+    import agentbus.wake_mailbox as wake_mailbox
+
+    setup_task(tmp_path)
+    original_sync = wake_mailbox.sync_directory
+    def failing_sync(path):
+        if Path(path).name == 'execution-intents':
+            raise OSError('intent sync unavailable')
+        return original_sync(path)
+    monkeypatch.setattr(wake_mailbox, 'sync_directory', failing_sync)
+    monkeypatch.setattr(loop, '_clear_execution_intent', lambda *a, **kw: (_ for _ in ()).throw(OSError('cleanup unavailable')))
+    monkeypatch.setattr(TaskInbox, 'defer_retry', lambda *a, **kw: (_ for _ in ()).throw(sqlite3.OperationalError('database is locked')))
+    assert run_once(tmp_path, config(tmp_path))[0]['status'] == 'retry_pending'
+    with TaskInbox(tmp_path / '.agentbus' / 'task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
 
 
