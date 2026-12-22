@@ -1653,8 +1653,8 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             resume = candidate.payload.get("resume")
             wait_id = resume.get("wait_id") if isinstance(resume, dict) else None
             try:
-                wait = WaitStore(root).load(wait_id) if isinstance(wait_id, str) else None
-            except ValueError:
+                wait = WaitStore(root)._load_strict(wait_id) if isinstance(wait_id, str) else None
+            except (OSError, ValueError, TypeError, UnicodeDecodeError, RecursionError):
                 wait = None
             try:
                 resume_causation = int(wait.chain_key) if wait else None

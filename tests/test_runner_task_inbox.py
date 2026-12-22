@@ -486,6 +486,30 @@ def test_pruned_direct_resume_requires_matching_wait(tmp_path, tampered):
     assert result[0]['status'] == ('quarantined' if tampered else 'processed')
 
 
+def test_pruned_direct_resume_rejects_malformed_publication_flag(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore, build_resume_payload
+    from agentbus.runner.wait_tick import deliver_resume_intake
+
+    cfg = config(tmp_path)
+    waits = WaitStore(tmp_path)
+    wait = WaitRegistration(
+        wait_id='wait-bad', runner_id=cfg.runner_id, producer_id=cfg.producer_id,
+        chain_key='1', origin_event_id=1, suspended_at='', timeout_at='', reason='',
+        predicate=WaitPredicate(), status='fulfilled', fulfilled_by=2,
+        intake_hint=loop._intake_hint(cfg), claim_resume_status='ok', claim_reason='matched',
+        resume_event_id=123, resume_published=True, intake_delivered=True,
+    )
+    waits.save(wait)
+    payload = build_resume_payload(wait, fulfilled_by=2, status='ok', reason='matched')
+    deliver_resume_intake(tmp_path, wait, resume_event_id=123, payload=payload, causation_id=1)
+    path = waits.path_for(wait.wait_id)
+    data = json.loads(path.read_text())
+    data['resume_published'] = 'false'
+    path.write_text(json.dumps(data))
+    result = run_once(tmp_path, cfg)
+    assert result[0]['status'] == 'quarantined'
+
+
 def _symlink_or_skip(link: Path, target: str, *, target_is_directory: bool = False) -> None:
     import os
 
