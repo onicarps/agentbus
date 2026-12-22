@@ -1778,7 +1778,10 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
             intent_key = hashlib.sha256(
                 f"{path.resolve()}\0{cfg.producer_id}\0{details['event_id']}".encode()
             ).hexdigest()
-            intent = root / ".agentbus" / "execution-intents" / f"{intent_key}.json"
+            candidate_intent = root / ".agentbus" / "execution-intents" / f"{intent_key}.json"
+            if not candidate_intent.parent.resolve().is_relative_to(root):
+                raise ValueError("execution intent path must be confined to workspace")
+            intent = candidate_intent
             if not checkpoint.is_file() and intent.exists():
                 try:
                     prior_intent = json.loads(intent.read_text(encoding="utf-8"))

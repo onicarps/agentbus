@@ -2340,6 +2340,22 @@ def test_budget_exceeded_without_intent_dir_does_not_sync_missing_dir(tmp_path, 
     assert len(acks) == 1 and 'budget exceeded' in acks[0][0]
 
 
+def test_task_inbox_rejects_symlinked_execution_intent_dir(tmp_path, monkeypatch):
+    setup_task(tmp_path)
+    cfg = load_runner_config(_write_runner_yaml(tmp_path / 'runner.yaml', intake={'mode': 'task_inbox'}))
+    outside = tmp_path.parent / f'{tmp_path.name}-intent-outside'
+    outside.mkdir()
+    intents = tmp_path / '.agentbus' / 'execution-intents'
+    intents.parent.mkdir(parents=True, exist_ok=True)
+    intents.symlink_to(outside, target_is_directory=True)
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
+    result = run_once(tmp_path, cfg)
+    assert started == []
+    assert result[0]['status'] == 'quarantined'
+    assert list(outside.iterdir()) == []
+
+
 def test_clear_execution_intent_syncs_parent_only_after_unlink(tmp_path, monkeypatch):
     synced = []
     monkeypatch.setattr(loop, 'sync_directory', synced.append)

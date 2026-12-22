@@ -49,4 +49,8 @@ def runner_artifact_dir(
     runs_dir = Path(str(options.get("runs_dir") or ".agentbus/runs"))
     if not runs_dir.is_absolute():
         runs_dir = workspace / runs_dir
-    return runs_dir / runner_id / str(event_id)
+    root = workspace.resolve()
+    candidate = runs_dir / runner_id / str(event_id)
+    if not candidate.resolve().is_relative_to(root):
+        raise ValueError("runner artifact path must be confined to workspace")
+    return candidate

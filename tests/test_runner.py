@@ -671,6 +671,18 @@ def test_runner_device_names(tmp_path, runner_id, valid):
             runner_artifact_dir(tmp_path, {"_runner_id": runner_id}, 1, fallback_runner_id="r")
 
 
+def test_runner_artifact_dir_rejects_symlinked_runner_namespace(tmp_path):
+    from agentbus.runner.artifacts import runner_artifact_dir
+
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    runs = tmp_path / ".agentbus" / "runs"
+    runs.mkdir(parents=True)
+    (runs / "worker").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="confined"):
+        runner_artifact_dir(tmp_path, {"_runner_id": "worker"}, 1, fallback_runner_id="r")
+
+
 @pytest.mark.parametrize('revoked', [False, True])
 def test_legacy_final_gate_rechecks_trust_after_sla_clears(monkeypatch, revoked):
     from types import SimpleNamespace
