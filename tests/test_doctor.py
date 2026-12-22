@@ -473,6 +473,25 @@ def test_inbox_readiness_honors_explicit_unsafe_sqlite_override(tmp_path, monkey
     monkeypatch.setattr(doctor, '_read_database_header', lambda path: (False, b'\0' * 18 + b'\x02\x02'))
     assert check_task_inbox(workspace).status == 'OK'
 
+
+def test_unsafe_broker_source_does_not_hide_inbox_error(tmp_path, monkeypatch):
+    import agentbus.doctor as doctor
+    import agentbus.sqlite_safety as safety
+    from agentbus.task_inbox import TaskInbox, TaskInboxReader
+
+    workspace = initialized_workspace(tmp_path)
+    with TaskInbox(workspace / '.agentbus' / 'task_inbox.db', workspace=workspace):
+        pass
+    monkeypatch.delenv('AGENTBUS_ALLOW_UNSAFE_SQLITE', raising=False)
+    monkeypatch.setattr(safety, 'sqlite_runtime_safe', lambda: False)
+    monkeypatch.setattr(doctor, '_read_database_header', lambda path: (False, b'\0' * 18 + b'\x02\x02'))
+    monkeypatch.setattr(doctor, '_broker_only_source', lambda path: True)
+    def corrupt(*args, **kwargs):
+        raise ValueError('inbox is corrupt')
+    monkeypatch.setattr(TaskInboxReader, '__init__', corrupt)
+    result = check_task_inbox(workspace)
+    assert result.status == 'FAIL' and 'inbox is corrupt' in result.message
+
 def test_unreadable_broker_does_not_hide_other_corrupt_inbox(tmp_path, monkeypatch):
     import sqlite3
     from agentbus.task_inbox import TaskInbox, TaskInboxReader
