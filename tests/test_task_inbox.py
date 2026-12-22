@@ -1551,6 +1551,26 @@ def test_legacy_resume_rejects_other_inbox(tmp_path, monkeypatch):
         assert inbox.claim('codex', 'worker', runner_id='runner').task_id == task
 
 
+@pytest.mark.parametrize('relative', [True, False])
+def test_legacy_resume_matching_hint_uses_workspace(tmp_path, monkeypatch, relative):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    path = workspace / '.agentbus' / 'inbox.db'
+    hint = '.agentbus/inbox.db' if relative else str(path)
+    WaitStore(workspace).create(runner_id='runner', producer_id='codex', chain_key='1',
+                                origin_event_id=1, predicate=WaitPredicate(), wait_id='w',
+                                timeout_hours=1, intake_hint={'mode': 'task_inbox', 'inbox_path': hint})
+    monkeypatch.chdir(elsewhere)
+    with TaskInbox(path, workspace=workspace) as inbox:
+        task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}}})
+        claim = inbox.claim('codex', 'worker', runner_id='runner')
+        assert claim is not None and claim.task_id == task
+
+
 def test_clock_recovery_undelivered_replaces_old_unknown_audit(tmp_path):
     with TaskInbox(tmp_path / 'inbox.db') as inbox:
         task = inbox.enqueue(1, 'codex', {})
