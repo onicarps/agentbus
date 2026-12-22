@@ -448,19 +448,32 @@ def test_inbox_readiness_never_opens_unsafe_wal_source(tmp_path, monkeypatch, br
     import agentbus.sqlite_safety as safety
 
     workspace = initialized_workspace(tmp_path)
-    source = workspace / '.agentbus' / 'events.db'
     monkeypatch.delenv('AGENTBUS_ALLOW_UNSAFE_SQLITE', raising=False)
     monkeypatch.setattr(safety, 'sqlite_runtime_safe', lambda: False)
     monkeypatch.setattr(doctor, '_read_database_header', lambda path: (False, b'\0' * 18 + b'\x02\x02'))
     monkeypatch.setattr(doctor, '_broker_only_source', lambda path: broker)
-    original = doctor.sqlite3.connect
     def connect(database, *args, **kwargs):
-        assert str(source) not in str(database), 'unsafe source was opened'
-        return original(database, *args, **kwargs)
+        pytest.fail(f'unsafe source was opened: {database}')
     monkeypatch.setattr(doctor.sqlite3, 'connect', connect)
     result = check_task_inbox(workspace)
     assert result.status == ('WARN' if broker else 'FAIL')
     assert 'SQLite' in result.message
+
+
+@pytest.mark.parametrize('initial_unreadable', [False, True])
+def test_inbox_readiness_warns_for_private_broker_source(tmp_path, monkeypatch, initial_unreadable):
+    import agentbus.doctor as doctor
+
+    workspace = initialized_workspace(tmp_path)
+    (workspace / '.agentbus' / 'runner.broker.yaml').write_text(
+        'runner_id: r\nproducer_id: codex\naccept_to: [codex]\n'
+        'intake: {mode: task_inbox, broker_socket: .agentbus/broker.sock}\n'
+    )
+    checks = iter([initial_unreadable, True])
+    monkeypatch.setattr(doctor, '_source_unreadable', lambda path: next(checks))
+    monkeypatch.setattr(doctor, '_read_database_header', lambda path: (_ for _ in ()).throw(OSError('probe denied')))
+    result = check_task_inbox(workspace)
+    assert result.status == 'WARN' and 'source is unreadable' in result.message
 
 
 def test_inbox_readiness_honors_explicit_unsafe_sqlite_override(tmp_path, monkeypatch):
@@ -523,7 +536,7 @@ def test_unreadable_broker_does_not_hide_other_corrupt_inbox(tmp_path, monkeypat
     monkeypatch.setattr('agentbus.doctor.os.access', unreadable)
     assert check_task_inbox(workspace).status == 'FAIL'
     assert inspected == [broker, bad]
-    assert access_checks == [broker]
+    assert access_checks == [workspace / '.agentbus' / 'events.db', broker]
 
 
 def test_inbox_readiness_handles_denied_stat(tmp_path, monkeypatch):

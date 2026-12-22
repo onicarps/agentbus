@@ -744,7 +744,9 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
             raise ValueError("events database must not be a symlink")
         source_unreadable = False
         source_unsafe_runtime = False
-        if source.exists():
+        if source.exists() and _broker_only_source(workspace) and _source_unreadable(source):
+            source_unreadable = True
+        elif source.exists():
             try:
                 from agentbus.sqlite_safety import UnsafeSQLiteRuntimeError, require_safe_sqlite
 
@@ -785,7 +787,7 @@ def check_task_inbox(workspace: Path) -> DiagnosticCheck:
                             details["routes"] = conn.execute("SELECT count(*) FROM inbox_capture_routes").fetchone()[0]
                             if not details["routes"]:
                                 raise ValueError("capture has no routes")
-            except (PermissionError, sqlite3.OperationalError):
+            except (OSError, sqlite3.OperationalError):
                 if (not _broker_only_source(workspace)
                         or not _source_unreadable(source)):
                     raise
