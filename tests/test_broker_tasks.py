@@ -4,6 +4,7 @@ import copy
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +12,25 @@ from agentbus.broker.server import BrokerApplication, BrokerServer
 from agentbus.client import BrokerTransport, BrokerTransportError
 from agentbus.task_inbox import TaskInbox
 from test_broker import _peer, _workspace
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Unix broker requires POSIX')
+def test_relative_broker_inbox_is_workspace_relative(tmp_path, monkeypatch):
+    workspace, _, username = _workspace(tmp_path)
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    app = BrokerApplication(workspace, inbox_path=Path('.agentbus/tasks.db'))
+    try:
+        assert app.inbox.path == workspace / '.agentbus' / 'tasks.db'
+        app.inbox.enqueue(1, 'codex', {'message': 'work'})
+        claim = app.handle(_peer(username), 'task_claim', {
+            'recipient': 'codex', 'worker_id': 'worker', 'expected_inbox': '.agentbus/tasks.db',
+        })
+        assert claim is not None
+        assert not (elsewhere / '.agentbus' / 'tasks.db').exists()
+    finally:
+        app.close()
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')

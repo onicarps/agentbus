@@ -74,7 +74,10 @@ class BrokerApplication:
         self.broker_uid = os.geteuid() if broker_uid is None else broker_uid
         self.store = EventStore(self.workspace, auto_prune=False)
         try:
-            self.inbox = TaskInbox(inbox_path, workspace=self.workspace) if inbox_path is not None else None
+            selected_inbox = Path(inbox_path) if inbox_path is not None else None
+            if selected_inbox is not None and not selected_inbox.is_absolute():
+                selected_inbox = self.workspace / selected_inbox
+            self.inbox = TaskInbox(selected_inbox, workspace=self.workspace) if selected_inbox is not None else None
         except BaseException:
             self.store.close()
             raise
