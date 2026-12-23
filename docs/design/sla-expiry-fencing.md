@@ -1,5 +1,7 @@
 # SLA expiry fencing: verified inventory and fail-closed design
 
+Refresh: this revision is the commit that follows `890822c`. It corrects the inbox migration summary, adds `enqueue(expired=True)`, `inbox_outbox_terminal`, the CLI task commands and `TaskInbox.recover_clock` to section 2, states the insert-fence behavior (3.3), adds the no-reinsert finding (4.8), and puts runnable probe source in the appendix. All line references are still pinned to `7e1842b`.
+
 Status: design and inventory only. Nothing in this document makes workspace-wide SLA expiry safe. The product decision is that source SLA expiry is **HELD** everywhere, because the three preconditions for safe expiry (a complete inbox inventory, fencing of every writer, and rollback-proof restore provenance) cannot be established by a same-UID local SQLite tool.
 
 All `file:line` references were checked against commit `7e1842b` (branch `factory/sla-end-to-end-20261222`). Paths are relative to the repository root. Line numbers point at the `def` line or at the exact statement named.
@@ -12,7 +14,7 @@ All `file:line` references were checked against commit `7e1842b` (branch `factor
 4. Resolved questions, with code evidence and probes
 5. Schedule mapping: prototype schedules to production regressions
 6. Unimplemented sidecar/shard arbitration protocol, trusted-deployment preconditions and residuals
-7. Appendix: probe commands and outputs
+7. Appendix: probe source, commands and outputs
 
 ---
 
@@ -80,16 +82,30 @@ Related refusals that read the deadline but do not write the source: `task unsti
 - **Source reads from the inbox:** `_source_expiry` (`task_inbox.py:1227-1286`) opens `events.db` read-only with `timeout=0` (`1238`) while holding the inbox writer. A busy or damaged source aborts the claim rather than blocking, which avoids inversion with source-first writers.
 - **Lock order (today):** shared restore lifetime lock (`src/agentbus/restore_lock.py:160`, startup variant `226`) -> source writer -> inbox writer. Routing (`task_outbox`) and expiry follow source -> inbox. The inbox claim path holds the inbox writer and only does a non-blocking read-only source read.
 - **Poll barrier (visibility ordering):** `poll` stops the ordered page at the first row that is overdue, uncleared and authoritative, sets `has_more=False`, and returns `visibility_barrier=<event_id>` (`store.py:1718-1735`). `tick_waits` turns a barrier into a per-topic cursor ceiling `barrier-1` (`wait_tick.py:706-710`) and treats a failed poll as `cursor_blocked` (`702-705`).
-- **Migration states (inbox):** `PRAGMA user_version` 0..8 (`task_inbox.py:344-346`). v0 with tables is refused as unversioned (`347-355`). v1/v2 rebuild `task_inbox` to change its CHECK constraint (`411` onward, new table at `422-433`); v3 rebuilds `task_audit`; v4-v6 add `delivered`, `target_runner` (`400-406`); v7 adds `pending_sla_reconcile` and backfills it from audit (`396-398`); v8 adds `delivery_target_runner` (`529-540`).
+- **Migration states (inbox):** `PRAGMA user_version` 0..8 (`task_inbox.py:344-346`). A v0 file that already has tables is refused as unversioned (`347-355`, again at `457-464`). Versions 0-6 are upgraded to 7 inside one inbox writer transaction (`_write(initialize)`, `528`); 7 -> 8 is a second transaction (`529-541`); v7 and v8 run `initialize()` only to validate (`525-526`, checks `390-395`). Per starting version:
+
+  | From | What `initialize()` does | Lines |
+  | --- | --- | --- |
+  | v0 (empty) | Creates `task_inbox`, an optional `task_prune_horizon` when a source exists, and `task_audit`; adds `delivered`, `target_runner`, `pending_sla_reconcile`; installs audit protection; sets 7 | `457-509`, `515-523` |
+  | v1 | Rebuilds `task_inbox` through `task_inbox_new` to change its CHECK constraint and add `consecutive_crashes`/`consecutive_unknown`, keeping task ids and the `sqlite_sequence` high-water mark; creates `task_audit`; adds the three columns; sets 7 | `411-456`, `503-509`, `515-523` |
+  | v2 | As v1, and first saves `task_audit` to a temp table and drops it (`417-421`), then recreates it and copies the rows back (`503-514`) | `411-456`, `503-523` |
+  | v3 | Rebuilds `task_audit` only: saves and drops it (`409-410`), recreates it (`503-508`), copies rows back (`510-514`); then adds `delivered` (with `delivered=1` for `CLAIMED`), `target_runner`, `pending_sla_reconcile`; sets 7 | `409-410`, `503-523` |
+  | v4 | Adds `delivered` and backfills `delivered=1` for `CLAIMED` (`400-402`), adds `target_runner` (`403-404`) and `pending_sla_reconcile` (`405-406`, no audit backfill); sets 7 (`407`) | `400-407` |
+  | v5 | Requires `delivered` (`385-386`); adds `target_runner` (`403-404`) and `pending_sla_reconcile` (`405-406`); sets 7 | `403-407` |
+  | v6 | Requires `target_runner` (`387-389`); adds `pending_sla_reconcile` (`396`) and backfills it to 1 for READY/CLAIMED tasks whose latest decisive audit is a non-checkpointed `retry_deferred` (`397`); sets 7 (`398`) | `396-398` |
+  | v7 | Validates; then `migrate_delivery_target` adds `delivery_target_runner`, backfills it from `target_runner` unless a `checkpoint_owner`/`redrive` audit exists without `legacy_resume_target`, and sets 8 | `529-541` |
+  | v8 | Validates only (`delivery_target_runner` and `pending_sla_reconcile` required) | `391-395` |
+
+  So the column each schema version introduced is: v5 `delivered`, v6 `target_runner`, v7 `pending_sla_reconcile`, v8 `delivery_target_runner`. No inbox migration reads or writes source SLA state.
 - **Broker:** one configured inbox per broker (`broker/server.py:72`). Thread locks `_store_lock` (RLock) and `_sla_completion_lock` (`broker/server.py:87-88`). Completion, defer and quarantine take `_sla_completion_lock` non-blocking and fail with `broker_store_busy` if expiry holds it (`broker/server.py:153-159`).
 
 ### 2.2 Operation table
 
 | Operation | Location | Identity keys | Transaction / lock order | SLA interaction today | Crash recovery |
 | --- | --- | --- | --- | --- | --- |
-| Open / migrate inbox | `TaskInbox.__init__` `task_inbox.py:197`, `_initialize` `313` | path; `user_version` | startup restore lock (`restore_lock.py:226`), then inbox `BEGIN IMMEDIATE` migration | none | Migration is one transaction; a crash leaves the previous version |
-| Admit (`enqueue`) | `task_inbox.py:692` (insert `799-803`, terminal update `772-777`) | `(event_id, recipient)` unique | inbox writer | envelope may carry `sla_deadline_ms`/`expires_at_ms` | Atomic insert; duplicate is idempotent |
-| Admit via capture/route | `task_outbox.install_capture` `src/agentbus/task_outbox.py:334` (under `event_store_initialization_lock`, `363`), `_install_capture_locked` `398` (`BEGIN IMMEDIATE` `414`); `route_pending` `763`, `_route_pending_locked` `1115` | `(event_id, recipient)`, destination binding `(event_id, recipient, inbox_path)` | source `BEGIN IMMEDIATE` then inbox writes | `_source_timed_out` (`task_outbox.py:719`) decides from committed source `TIMEOUT_FAILED`; mirror triggers `_ensure_terminal_capture` (`170`, created at `188`) react to a committed status change | Source outbox row is the durable intent; re-route on next pass. Not wired by default (experimental) |
+| Open / migrate inbox | `TaskInbox.__init__` `task_inbox.py:197`, `_initialize` `313` | path; `user_version` | startup restore lock (`restore_lock.py:226`), then inbox `BEGIN IMMEDIATE` migration | none | v0-v6 -> v7 is one transaction (`528`) and v7 -> v8 a second (`541`); a crash leaves the previous committed version |
+| Admit (`enqueue`) | `task_inbox.py:692` (`expired` keyword at `694`; insert `799-803`, terminal update `772-777`) | `(event_id, recipient)` unique | inbox writer | Envelope may carry `sla_deadline_ms`/`expires_at_ms`. `enqueue(expired=True)` (`724-779`) rewrites the envelope `status` and `sla_status` to `TIMEOUT_FAILED` (`724-728`); a new row is inserted as `CANCELLED` (`802`); an existing row that is not `CLAIMED`/`DONE` and not a checkpointed retry is retired (`READY -> CANCELLED`, `fence+1`, audit `timeout_expired`, `767-779`). Callers set `expired` only from `_source_timed_out`, a committed-timeout signal (next row) | Atomic insert; a duplicate is idempotent, and an expired replay of the original body is accepted (`760-763`) |
+| Admit via capture/route | `task_outbox.install_capture` `src/agentbus/task_outbox.py:334` (under `event_store_initialization_lock`, `363`), `_install_capture_locked` `398` (`BEGIN IMMEDIATE` `414`); `route_pending` `763`, `_route_pending_locked` `1115` | `(event_id, recipient)`, destination binding `(event_id, recipient, inbox_path)` | source `BEGIN IMMEDIATE` then inbox writes | `route_pending` calls `enqueue(..., expired=_source_timed_out(...) and not control)` (`task_outbox.py:1455-1460`). `_source_timed_out` (`719-724`) is true when `events.status='TIMEOUT_FAILED'` or the `inbox_outbox_terminal` table has a row for `(event_id, recipient)` (`720-723`). `inbox_outbox_terminal` (created `178-180`, `CHECK(status='TIMEOUT_FAILED')`) is filled only from committed source timeouts: a backfill (`181-185`), the mirror triggers `inbox_capture_timeout_new`/`_old` on `UPDATE OF status`/`DELETE` of `events` (`186-193`), and `inbox_timeout_pending_insert`/`_update` on `inbox_outbox` (`231-237`). Recover-receipt (`1307-1332`, `cancel_source_timeout` at `1332`) and adoption (`1788-1825`) use the same signal. None of these is deadline-only, so they already satisfy 3.6 | Source outbox row is the durable intent; re-route on next pass. Not wired by default (experimental) |
 | Claim | `TaskInbox.claim` `task_inbox.py:934`; broker `TaskBroker.claim` `src/agentbus/task_broker.py:48` (`_deliver=False` then `_deliver_claim`) | task_id, new `fence=fence+1`, owner, lease | inbox writer; non-blocking ro source read inside | Cancels READY work as `CANCELLED` + audit `claim_timeout_cancelled` (`1090-1092`) when the envelope status is `TIMEOUT_FAILED`, an envelope `sla_deadline_ms`/`expires_at_ms` is due (`1000-1004`, `1012-1016`, `1077-1081`), or `_source_expiry` reports terminal or an elapsed uncleared deadline (`1007`, `1022`, `1075`, `1083`, `1024-1027`); `pending_sla_reconcile` suppresses deadline-only cancel for the reconciling runner (`1028-1033`) | Claim is one transaction (`UPDATE ... status='CLAIMED'` `1097-1104`) |
 | Deliver / retract grant | `_deliver_claim` `task_inbox.py:1126`; `retract_undelivered_grant` `1202` | claim tuple | inbox writer | none | Undelivered grants are retracted or requeued as `undelivered` |
 | Start (prestart marker) | `record_prestart_safe` `task_inbox.py:1413`; `record_checkpoint_owner` `1381` | claim tuple, `target_runner` | inbox writer | runner calls `_final_start_gate` (`loop.py:539`) which calls R21 | Audit rows are durable; checkpoint pins `target_runner` |
@@ -103,6 +119,10 @@ Related refusals that read the deadline but do not write the source: `task unsti
 | Backup | `backup_paired_databases` `src/agentbus/task_backup.py:492` | manifest v2 with generation UUID and epochs (`validate_paired_backup` `283`, `_epochs` `260`) | shared restore lock, SQLite `backup()` | none | Staged then `os.replace` (`task_backup.py:604`) |
 | Restore | `restore_paired_databases` `task_backup.py:1582` | journal states INITIALIZED -> ROLLBACK_STAGING -> ROLLBACK_DURABLE -> RESTORE_STAGED -> SWAPPING -> SWAPPED -> CLEANUP | exclusive restore lock; `os.replace` of staged files over live paths (`1662`), canonical events via `_materialize_canonical_events` (`682`, `os.replace` `702`) | Restored CLAIMED -> READY or QUARANTINE (`_prepare_restored_inbox` `193`); live completions carried as `task_restore_completions` (`_reconcile_live_completions` `1006`); live sequence and fences (`_preserve_live_inbox_sequence` `1087`); live event sequence/nonces only (`_preserve_live_event_state` `979`) | `recover_interrupted_restore` (`task_backup.py:1960`) resumes or rolls back from the journal at startup |
 | Prune | `prune_terminal_tasks` `task_backup.py:1843` | cutoff | restore lock | deletes `inbox_outbox_sla_cleared` receipts with their events | Journaled like restore |
+| CLI `task cutover` | `cli.py:1217` (command `1208`); `install_capture` at `1532`; `task_cutovers` insert at `1547` | `(recipient, sender, source_event_id)` | opens the inbox, then a source connection; `install_capture` takes `event_store_initialization_lock` and source `BEGIN IMMEDIATE` (`task_outbox.py:363`, `414`) | none: run while publishers and workers are stopped; reads no SLA deadline and writes no source status. The capture it installs adds the `inbox_outbox_terminal` mirror (Admit via capture/route) | `--dry-run` writes nothing (`1508`); a failure after capture is active reports that the watermark write failed (`1549`) |
+| CLI `task capture-install` | `cli.py:1563` -> `install_capture` (`1577`) | `recipient:sender` routes | as `install_capture` | none: installs capture and the terminal-mirror triggers; the `inbox_outbox_terminal` backfill copies committed `TIMEOUT_FAILED` rows only | install is one source transaction (`task_outbox.py:414`) |
+| CLI `task route` | `cli.py:1661` -> `route_pending(..., reclaim_expired=True)` (`1674-1675`) | `(event_id, recipient)` | as Admit via capture/route | committed-timeout signal only (`enqueue(expired=_source_timed_out(...))`). `reclaim_expired=True` also requeues or quarantines expired leases (`task_outbox.py:1210-1215`); that is lease expiry, not SLA | as Admit via capture/route |
+| CLI `task clock-recover` / `TaskInbox.recover_clock` | `cli.py:1948` (command `1942`, call `1959`); `task_inbox.py:882` | inbox path; `task_clock_sample.recovery_generation` | one inbox writer transaction (`923`); never opens `events.db` | clock baseline: sets `task_clock.high_water_ms` to the current wall clock (`911-914`) and bumps `recovery_generation` (`902-910`), so `_check_clock` (`837`, re-baseline `851-857`) accepts the new clock. `claim` compares envelope deadlines and the source `sla_deadline` with this clock (`975`, `1011-1026`). It also quarantines every `CLAIMED` row with `fence+1` and audit `quarantine` (`893-901`). No source write | Single transaction; the `clock_recover` audit is immutable (`574`, written at `915-920`) |
 
 Envelope fields `sla_deadline_ms` and `expires_at_ms` are read only at `task_inbox.py:1003`, `1015` and `1080`. No code in `src/`, `go-core/` or `packages/` produces them; only tests set them. See 4.3.
 
@@ -143,6 +163,7 @@ Exact semantics:
 
 - The triggers fire only on a transition into `TIMEOUT_FAILED`, on inserting a `TIMEOUT_FAILED` row, or on inserting an SLA-breach dead letter. HITL (`PENDING_APPROVAL -> PUBLISHED/REJECTED`), normal publishes, `RETRY_EXHAUSTED` and `WAIT_TIMEOUT` dead letters, hash updates and the Go store are unaffected (probe A, probe B).
 - The `json_valid` guard is required. Without it, any later statement that evaluates `json_extract` over a non-JSON payload fails with `malformed JSON`, which would make the fence a denial of service on unrelated inserts. With the guard, a dead letter whose payload is not valid JSON is allowed; such a row is not an SLA dead letter by the stored format (4.4).
+- **The insert fence always aborts `TIMEOUT_FAILED` inserts.** In a `BEFORE INSERT` trigger the rowid alias `NEW.event_id` is not assigned yet when the insert omits it; SQLite reports `-1` there (probe A). Both event writers omit it (`store.py:1370-1377`, `go-core/internal/store/store.go:879-883`), so `agentbus_sla_timeout_insert_fence` aborts every such insert, even when an authorization row for the intended event exists (probe A, "authorized INSERT status TIMEOUT_FAILED, rowid omitted"). This is intentional. No legitimate path inserts a `TIMEOUT_FAILED` row (4.8), and the authorized path changes the existing row with the guarded `UPDATE` (`store.py:1020-1025`), which `agentbus_sla_timeout_status_fence` checks. Probe A also measured two raw-SQL inserts that do pass: an explicit `event_id` with a matching authorization row, and an omitted rowid with an authorization row keyed `-1`. The gate never writes either (it keys rows on a positive candidate `event_id` and deletes them before commit), so both belong to the raw-SQL residual in 6.4. Adding `CHECK(event_id > 0)` to `sla_timeout_authorizations` would close the `-1` case; that is optional hardening and not part of the stable definition above.
 - `RAISE(ABORT)` rolls back the whole statement, including side effects of sibling `BEFORE` triggers (probe B), and the existing `task_outbox` mirror triggers never see an unauthorized change.
 - **Authorization-row invariant:** the gate inserts the row inside the expiry source transaction (publish's `BEGIN IMMEDIATE`, `store.py:1321`) before the guarded `UPDATE`, keeps it through the dead-letter `INSERT` (ending `store.py:1399`), and deletes it before `COMMIT` (`store.py:1433`). No authorization row survives a commit. Because `publish` today offers only `_before_insert` and `_after_transaction`, the implementation needs a pre-commit step after the dead-letter insert to delete the row; a rollback removes it automatically.
 - `install(conn)` runs inside the caller's write transaction on every writable `EventStore` open (alongside `_init_schema`/`_migrate_schema_locked`, `store.py:276-308`, under `event_store_initialization_lock`, `restore_lock.py:37`). It creates missing objects and recreates any trigger whose SQL differs. It must also recreate a dropped `sla_timeout_authorizations` table: with the triggers present and the table dropped, every insert into `events` fails with `no such table: main.sla_timeout_authorizations` (probe A). That is fail-closed for expiry but blocks all publishing until the table is restored.
@@ -168,7 +189,7 @@ Before the candidate select at `store.py:985`, before any writer and before `_in
 
 ### 3.6 Inbox deadline-only rule
 
-`TaskInbox.claim` must not cancel READY work (`claim_timeout_cancelled`, `task_inbox.py:1090-1092`) on an SLA deadline alone (envelope `sla_deadline_ms` or a `_source_expiry` elapsed deadline) unless a read-only `sla_authority.evaluate` of the source returns allowed. It still cancels when the source row is already committed `TIMEOUT_FAILED` (the `terminal OR e.status='TIMEOUT_FAILED'` term at `task_inbox.py:1257`, `1281`) or when the envelope status is `TIMEOUT_FAILED`. An unreadable source counts as held and does not cancel. The same rule applies to `redrive_quarantined` (`1596-1597`), CLI `task unstick` (`cli.py:1927-1934`), `route_pending`, adoption and `cancel_source_timeout`. Non-SLA expiry (`expires_at_ms`, 4.3) keeps current behavior.
+`TaskInbox.claim` must not cancel READY work (`claim_timeout_cancelled`, `task_inbox.py:1090-1092`) on an SLA deadline alone (envelope `sla_deadline_ms` or a `_source_expiry` elapsed deadline) unless a read-only `sla_authority.evaluate` of the source returns allowed. It still cancels when the source row is already committed `TIMEOUT_FAILED` (the `terminal OR e.status='TIMEOUT_FAILED'` term at `task_inbox.py:1257`, `1281`) or when the envelope status is `TIMEOUT_FAILED`. An unreadable source counts as held and does not cancel. The same rule applies to `redrive_quarantined` (`1596-1597`), CLI `task unstick` (`cli.py:1927-1934`), `route_pending`, adoption and `cancel_source_timeout`. At `7e1842b` the last three already act only on the committed-timeout signal from `_source_timed_out` (events status or `inbox_outbox_terminal`, 2.2), including `enqueue(expired=True)`; they must stay that way. Non-SLA expiry (`expires_at_ms`, 4.3) keeps current behavior.
 
 ### 3.7 Lock-order rule
 
@@ -218,6 +239,36 @@ SQLite re-prepares old handles after the schema cookie changes, so a process ope
 ### 4.7 Restore and the fence
 
 Restore replaces `events.db` with a staged copy via `os.replace` (`task_backup.py:1662`, `702`). `_preserve_live_event_state` (`task_backup.py:979-1003`) carries only sequence and identity nonces from the live file, not triggers. Restoring a backup taken before the fence was installed therefore removes the fence until the next writable open of new code, which reinstalls it. Between those two points an old-code process could expire. This is a residual (6.4) and needs a regression (`test_restore_of_pre_fence_backup_reinstalls_fence_and_holds`).
+
+### 4.8 Historical TIMEOUT_FAILED rows and SLA dead letters need no authorization backfill
+
+The three triggers fire only on a new `INSERT` into `events` or on an `UPDATE OF status` into `TIMEOUT_FAILED` from another status. They never re-check existing rows. Rows written before the fence (historical `TIMEOUT_FAILED` sources and SLA dead letters) are affected only if a legitimate path copies them back into `events` with `INSERT` or rebuilds the table. At `7e1842b` no path does either:
+
+| Path | Evidence (7e1842b) | Writes to `events` |
+| --- | --- | --- |
+| Publish | `store.py:1368-1399` (`INSERT INTO events` at `1370`) is the only Python insert and omits `event_id`. The status comes from the caller (`status or STATUS_PUBLISHED`, `store.py:1286`), but no product caller passes `status` (search 6) and the broker client refuses it (`client.py:263-265`). A direct in-process `publish(status='TIMEOUT_FAILED')` is exactly what the insert fence aborts. | New rows only |
+| Go store | `go-core/internal/store/store.go:878-886` inserts with `status=StatusPublished` and omits `event_id`; `907` updates only `hash`. No `TIMEOUT_FAILED` or `SLA_BREACH` in `go-core/` (search 5). | New `PUBLISHED` rows only; Go dead letters are `RETRY_EXHAUSTED` (4.5) |
+| Backup | `backup_paired_databases` copies with SQLite's online `backup()` (`task_backup.py:552`), then writes only `agentbus_snapshot_generation` in the copy (`553-555`). | None in the live file. The copy is page-for-page, so it carries whatever triggers the live file had |
+| Restore, rollback, alias materialization | `_copy_restore_file` (`task_backup.py:912-920`), `_stage_rollback_pair` (`617-643`), `_restore_rollback_pair` (`646-676`) and `_materialize_canonical_events` (`682-705`) are `shutil.copyfileobj` byte copies installed with `os.replace` (`1662`, `641`, `674`, `702`). | None; whole-file replacement (4.7 covers the pre-fence-backup residual) |
+| Restore state carry-over | `_preserve_live_event_state` (`task_backup.py:979-1003`) writes only `sqlite_sequence` (`990-992`), `identity_nonces` (`993-996`) and `identity_key_high_water` (`997-1001`) in the staged copy. | None |
+| Prune | `_prune_expired_locked` (`store.py:623`) runs the only `DELETE FROM events` (`757-758`). `_finish_prune` (`task_backup.py:1743`, used by `prune_terminal_tasks` `1843`) deletes inbox rows (`1822-1823`) and the outbox tables `inbox_outbox`, `inbox_outbox_destinations`, `inbox_outbox_sla_cleared` (`1834-1838`), and upserts `task_resume_retirement` (`1831`). | `DELETE` only; the fence does not fire on `DELETE` |
+| Schema migration | Python (`_migrate_schema_locked`, `store.py:308`) and Go (`store.go:413-424`) only `ALTER TABLE events ADD COLUMN` (search 3). The only backfills are `projected_to_log = 1` (`store.py:596`) and `status = 'PUBLISHED'` where status is NULL or empty (`598`). `CREATE TABLE IF NOT EXISTS events` (`store.py:326`, `store.go:358`) never replaces an existing table. | No row copy; no `TIMEOUT_FAILED` value |
+| Other status updates | Every `UPDATE events SET status` writes `PUBLISHED` or `REJECTED` (`store.py:598`, `861`, `1969-1972`, `2028`) except the expiry writer (`1020-1025`). The `projected_to_log`, `sla_cleared` and `hash` updates do not touch `status` (search 2). | Not fenced; only a change into `TIMEOUT_FAILED` is |
+| Non-product code | `experiments/inbox_shadow/fixture.py:354-374` inserts synthetic rows, some `TIMEOUT_FAILED` (`504`), into a database it creates itself with `O_EXCL` (`311-330`); `experiments/inbox_shadow/observer.py:530`, `545` set `PUBLISHED`/`REJECTED` in that fixture. `examples/04_sla_timeouts.py:34` only backdates `sla_deadline` and then uses the public expiry path. | Never a workspace `events.db` |
+
+Consequences: installing the fence on an existing workspace needs no authorization backfill. Historical `TIMEOUT_FAILED` sources stay terminal, their SLA dead letters stay readable, and `inbox_outbox_terminal` rows derived from them keep cancelling inbox work through the committed-timeout term (3.6). Rewriting a row that is already `TIMEOUT_FAILED` does not fire the status fence (`OLD.status IS NOT 'TIMEOUT_FAILED'`). Pruning a historical `TIMEOUT_FAILED` row fires the `inbox_capture_timeout_old` mirror (`task_outbox.py:186-193`) but not the fence.
+
+Searches, run in the base export (`git archive 7e1842b | tar -x -C /tmp/sla-mission/base-7e1842b`; `cd /tmp/sla-mission/base-7e1842b`). `X` stands for `-g '!tests/**' -g '!**/*_test.go' -g '!**/node_modules/**' -g '!*.md'`:
+
+1. `rg -n -i 'into\s+"?(main\.)?events"?(\s|\(|$)' X .` -> `src/agentbus/store.py:1370`, `go-core/internal/store/store.go:879`, `experiments/inbox_shadow/fixture.py:359`.
+2. `rg -n -i 'update\s+"?events"?(\s|$)' X .` -> `store.py:596, 598, 861, 1021, 1077, 1087, 1407, 1969, 2028, 2073`, `project_log.py:90`, `store.go:907`, `experiments/inbox_shadow/observer.py:530, 545`, `examples/04_sla_timeouts.py:34`.
+3. `rg -n -i '(drop|alter)\s+table\s+(if exists\s+)?"?events"?(\s|$)|rename\s+to\s+"?events|events_new' X .` -> only `ALTER TABLE events ADD COLUMN` lines (`store.py:371-593`, `store.go:414-419`); no `DROP`, `RENAME` or `events_new`.
+4. `rg -n -i 'create\s+table\s+(if not exists\s+)?"?events"?(\s|\(|$)' X .` -> `store.py:326`, `store.go:358`, `experiments/inbox_shadow/fixture.py:44`, all `IF NOT EXISTS`.
+5. `rg -n 'TIMEOUT_FAILED|SLA_BREACH' go-core packages scripts deploy -g '!**/node_modules/**'` -> no hits (exit 1).
+6. `rg -n -U -P '\.publish\((?:[^()]|\([^()]*\))*?[^_a-z]status\s*=' src` -> no hits (exit 1); the same pattern over `tests` does match, which shows the pattern works.
+7. `rg -n -i 'delete\s+from\s+"?events"?(\s|$)' X .` -> `store.py:758` only.
+8. `rg -n '\.backup\(|iterdump|VACUUM INTO' X src go-core` -> `task_backup.py:552` and the wrapper `source_connection.py:115`.
+9. `rg -n 'copyfileobj|os\.replace\(' src/agentbus/task_backup.py` -> byte copies at `636`, `666`, `696`, `917`; replacements at `604`, `641`, `674`, `702`, `1662` (plus journal, marker and checkpoint files at `842`, `1235`, `1274`, `1693`).
 
 ---
 
@@ -307,6 +358,7 @@ AgentBus is a same-UID local tool. Any process running as the user can open the 
 | --- | --- | --- |
 | SQLite single writer | An unrelated writer holding an inbox or the source can still delay renewal and completion. | Expiry no longer contributes (3.7). Asserted by `test_unrelated_inbox_writer_stall_still_blocks_renewal_residual`. |
 | Raw SQL drops the triggers | A same-UID process can `DROP TRIGGER`; an old process could then expire until new code reopens. | New code reinstalls on every writable open and reports `db_fence_missing` when evaluation finds the fence absent. New-version routes hold regardless because the gate is evaluated first. Regression: `test_dropped_trigger_is_residual_reported_and_reinstalled`. |
+| Raw SQL writes its own authorization row | A same-UID process can insert into `sla_timeout_authorizations` (or key a row `-1`, or insert with an explicit `event_id`, 3.3) and then commit a timeout or a `TIMEOUT_FAILED` row. | Same class as dropping the triggers: the fence does not stop same-UID raw SQL, which is why `writer_fence_unenforced` is constant. New-version routes still hold because the gate is evaluated first. Covered by the raw-SQL writer residual regression (M3). |
 | Raw SQL drops `sla_timeout_authorizations` only | All `events` inserts fail (`no such table`) until reinstall. | `install` recreates the table; evaluation reports `db_fence_missing`. Same regression. |
 | Same-inode or out-of-band rollback | Not detectable by file identity. | Constant `restore_provenance_unverifiable`; L13. |
 | Restore of a pre-fence backup | Fence absent until new code reopens; an old process could expire in that window. | Reinstall on open; L12. |
@@ -316,13 +368,20 @@ AgentBus is a same-UID local tool. Any process running as the user can open the 
 
 ---
 
-## 7. Appendix: probe commands and outputs
+## 7. Appendix: probe source, commands and outputs
 
-Base code was exported with `git archive 7e1842b | tar -x -C /tmp/sla-mission/base-7e1842b`. The probes created temp workspaces under `/tmp/sla-mission/`, installed the trigger set from 3.3 with raw SQL inside `BEGIN IMMEDIATE ... COMMIT`, backdated `sla_deadline` to `2000-01-01T00:00:00Z`, and exercised base routes. Probe files were deleted afterwards.
+The probes run base code exported with `git archive 7e1842b | tar -x -C /tmp/sla-mission/base-7e1842b`. Each probe creates a fresh workspace under its own directory, installs the trigger set from 3.3 with raw SQL inside `BEGIN IMMEDIATE ... COMMIT`, and exercises base routes. They never touch a real workspace. For this revision the four files below were recreated in `/tmp/sla-mission/probes/`, rerun, and deleted afterwards; the source here is complete, so saving the four files into one directory is enough to rerun them.
 
-Environment prefix: `env -u AGENTBUS_WORKSPACE -u AGENTBUS_ALLOW_UNSAFE_SQLITE -u AGENTBUS_PRODUCER_ID LD_LIBRARY_PATH=/home/oni/.local/lib/agentbus-sqlite3513 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/tmp/sla-mission/base-7e1842b/src`, interpreter `/home/oni/okf_agent_workspace/projects/agentbus-inbox-e2e/.venv/bin/python`.
+Command (both probes exited 0; replace `probe_trigger.py` with `probe_hitl.py` for probe B):
 
-Trigger SQL used:
+```sh
+cd /tmp/sla-mission/probes && env -u AGENTBUS_WORKSPACE -u AGENTBUS_ALLOW_UNSAFE_SQLITE -u AGENTBUS_PRODUCER_ID \
+  LD_LIBRARY_PATH=/home/oni/.local/lib/agentbus-sqlite3513 PYTHONDONTWRITEBYTECODE=1 \
+  PYTHONPATH=/tmp/sla-mission/base-7e1842b/src:/tmp/sla-mission/probes \
+  /home/oni/okf_agent_workspace/projects/agentbus-inbox-e2e/.venv/bin/python probe_trigger.py
+```
+
+### `sla_fence.sql`: trigger set from 3.3
 
 ```sql
 CREATE TABLE IF NOT EXISTS sla_timeout_authorizations(event_id INTEGER PRIMARY KEY, attempt_id TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -342,9 +401,158 @@ CREATE TRIGGER IF NOT EXISTS agentbus_sla_dead_letter_fence BEFORE INSERT ON eve
  BEGIN SELECT RAISE(ABORT,'agentbus_sla_timeout_unauthorized'); END;
 ```
 
-### Probe A: base routes under the fence
+### `probe_common.py`: shared helpers
 
-Command: `cd /tmp/sla-mission && <env> <python> probe_trigger.py` (exit 0). The `store` handle was opened before the triggers were installed; `store2` is a fresh launch. Output:
+```python
+"""Shared helpers for the SLA fence probes (base 7e1842b on PYTHONPATH)."""
+import logging, sqlite3, sys, tempfile
+from pathlib import Path
+
+import agentbus
+from agentbus.store import EventStore
+
+FENCE_SQL = (Path(__file__).parent / "sla_fence.sql").read_text()
+logging.basicConfig(format="LOG %(levelname)s %(name)s: %(message)s", stream=sys.stdout)
+print("agentbus from", agentbus.__file__, "sqlite", sqlite3.sqlite_version)
+
+
+def workspace() -> Path:
+    return Path(tempfile.mkdtemp(prefix="probe-", dir=Path(__file__).parent))
+
+
+def publish(store, **kw):
+    publish.n = getattr(publish, "n", 0) + 1  # unique payloads avoid duplicate suppression
+    kw.setdefault("payload", {"from": "agy", "to": "codex", "summary": f"probe {publish.n}"})
+    kw.setdefault("topic", "okf/handoff")
+    return store.publish(producer_id="agy", schema_version="1.0", skip_rbac=True,
+                         skip_intercept=True, **kw)[0].event_id
+
+
+def raw(ws: Path) -> sqlite3.Connection:
+    return sqlite3.connect(ws / ".agentbus" / "events.db", isolation_level=None, timeout=5)
+
+
+def install_fence(ws: Path) -> None:
+    with raw(ws) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for stmt in FENCE_SQL.split(";\n"):
+            if stmt.strip():
+                conn.execute(stmt)
+        conn.execute("COMMIT")
+
+
+def step(label, fn):
+    try:
+        print(f"[{label}] returned {fn()!r}")
+    except sqlite3.Error as exc:
+        print(f"[{label}] raised sqlite3.{type(exc).__name__}: {exc} "
+              f"(sqlite_errorname={getattr(exc, 'sqlite_errorname', '?')})")
+```
+
+### Probe A: base routes under the fence (`probe_trigger.py`)
+
+The `store` handle is opened before the triggers are installed (an old open handle); `store2` is a fresh launch afterwards. `state` prints `((status, sla_cleared), SLA dead-letter count)` for event 1. Every step that writes inside an explicit transaction rolls back, so the probe database keeps its state between steps.
+
+```python
+"""Probe A: base 7e1842b SLA expiry routes against the trigger fence."""
+import sqlite3
+from types import SimpleNamespace
+
+from probe_common import EventStore, install_fence, publish, raw, step, workspace
+from agentbus import distill
+from agentbus.runner import loop
+
+ws = workspace()
+DL = "SELECT count(*) FROM events WHERE topic='okf/dead-letter' AND " \
+     "(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.reason') END)='SLA_BREACH'"
+
+
+def state(label="state"):
+    row = conn.execute("SELECT status, sla_cleared FROM events WHERE event_id=1").fetchone()
+    print(label, (row, conn.execute(DL).fetchone()[0]))
+
+
+def dead_letter(reason, original):
+    return {"reason": reason, "original_event_id": original, "original_event": {}, "summary": "probe"}
+
+
+store = EventStore(ws, auto_prune=False)  # opened before the fence: the "old handle"
+conn = raw(ws)
+publish(store, sla_timeout_minutes=1)
+conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=1")
+state("pre-trigger state")
+install_fence(ws)
+print("triggers", [r[0] for r in conn.execute(
+    "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'agentbus_sla_%' ORDER BY name")])
+step("old-handle expire defer=True", lambda: store.expire_sla_breaches(_defer_notice_errors=True)); state()
+step("old-handle expire defer=False", store.expire_sla_breaches); state()
+step("poll", lambda: {k: v for k, v in store.poll("okf/handoff").items() if k != "events"})
+step("review_pending", store.review_pending)
+step("list_active_slas", store.list_active_slas)
+step("distill._collect", lambda: distill._collect(store, high_water=0, limit=10))
+step("runner _sla_expiry_result", lambda: loop._sla_expiry_result(store, SimpleNamespace(event_id=1)))
+state("state after all routes")
+store2 = EventStore(ws, auto_prune=False)  # fresh launch after the fence exists
+step("new-launch expire defer=False", store2.expire_sla_breaches); state()
+step("normal publish", lambda: publish(store2))
+step("RETRY_EXHAUSTED dead letter", lambda: publish(
+    store2, topic="okf/dead-letter", payload=dead_letter("RETRY_EXHAUSTED", 2)))
+step("public SLA_BREACH dead letter publish", lambda: publish(
+    store2, topic="okf/dead-letter", payload=dead_letter("SLA_BREACH", 1), causation_id=1)); state()
+INS = "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,causation_id,status) " \
+      "VALUES(?,?,'2000-01-01T00:00:00Z','1.0',?,?,?)"
+step("raw UPDATE TIMEOUT_FAILED", lambda: conn.execute(
+    "UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=1").rowcount)
+step("raw INSERT SLA dead letter", lambda: conn.execute(
+    INS, ("okf/dead-letter", "x", '{"reason":"SLA_BREACH","original_event_id":1}', 1, "PUBLISHED")).lastrowid)
+step("raw INSERT dead letter invalid JSON payload", lambda: conn.execute(
+    INS, ("okf/dead-letter", "x", "not json", None, "PUBLISHED")).lastrowid)
+step("raw INSERT status TIMEOUT_FAILED", lambda: conn.execute(
+    INS, ("okf/handoff", "x", "{}", None, "TIMEOUT_FAILED")).lastrowid); state()
+
+
+def authorized_update():
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("INSERT INTO sla_timeout_authorizations VALUES(1,'probe','now')")
+        n = conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=1").rowcount
+        conn.execute(INS, ("okf/dead-letter", "agentbus", '{"reason":"SLA_BREACH","original_event_id":1}',
+                           1, "PUBLISHED"))
+        conn.execute("DELETE FROM sla_timeout_authorizations WHERE event_id=1")
+        return n
+    finally:
+        conn.execute("ROLLBACK")  # keep the probe database unchanged
+
+
+def authorized_insert(auth_id=None, explicit=False):
+    nxt = conn.execute("SELECT seq + 1 FROM sqlite_sequence WHERE name='events'").fetchone()[0]
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("INSERT INTO sla_timeout_authorizations VALUES(?,'probe','now')", (auth_id or nxt,))
+        sql = INS.replace("events(", "events(event_id,").replace("VALUES(", f"VALUES({nxt},") if explicit else INS
+        return conn.execute(sql, ("okf/handoff", "x", "{}", None, "TIMEOUT_FAILED")).lastrowid
+    finally:
+        conn.execute("ROLLBACK")
+
+
+step("authorized txn (rolled back)", authorized_update); state()
+print("auth rows", conn.execute("SELECT count(*) FROM sla_timeout_authorizations").fetchone()[0])
+step("authorized INSERT status TIMEOUT_FAILED, rowid omitted (rolled back)", authorized_insert)
+step("INSERT TIMEOUT_FAILED, rowid omitted, auth row -1 (rolled back)", lambda: authorized_insert(-1))
+step("INSERT TIMEOUT_FAILED, explicit event_id, auth row (rolled back)", lambda: authorized_insert(explicit=True))
+scratch = sqlite3.connect(":memory:")
+scratch.executescript("CREATE TABLE t(id INTEGER PRIMARY KEY, s); CREATE TABLE seen(v);"
+                      "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN INSERT INTO seen VALUES(NEW.id); END;"
+                      "INSERT INTO t(s) VALUES('x');")
+print("NEW.<rowid alias> in BEFORE INSERT with rowid omitted:", scratch.execute("SELECT v FROM seen").fetchone()[0])
+step("causation reply clears SLA", lambda: publish(store2, causation_id=1)); state()
+conn.execute("DROP TABLE sla_timeout_authorizations")
+step("publish with auth table dropped", lambda: publish(store2))
+step("raw publish insert with auth table dropped", lambda: conn.execute(
+    INS, ("okf/handoff", "x", "{}", None, "PUBLISHED")).lastrowid)
+```
+
+Output:
 
 ```
 agentbus from /tmp/sla-mission/base-7e1842b/src/agentbus/__init__.py sqlite 3.51.3
@@ -376,28 +584,60 @@ state (('PUBLISHED', 0), 0)
 [raw INSERT status TIMEOUT_FAILED] raised sqlite3.IntegrityError: agentbus_sla_timeout_unauthorized (sqlite_errorname=SQLITE_CONSTRAINT_TRIGGER)
 state (('PUBLISHED', 0), 0)
 [authorized txn (rolled back)] returned 1
-state (('PUBLISHED', 0), 0) auth rows 0
+state (('PUBLISHED', 0), 0)
+auth rows 0
+[authorized INSERT status TIMEOUT_FAILED, rowid omitted (rolled back)] raised sqlite3.IntegrityError: agentbus_sla_timeout_unauthorized (sqlite_errorname=SQLITE_CONSTRAINT_TRIGGER)
+[INSERT TIMEOUT_FAILED, rowid omitted, auth row -1 (rolled back)] returned 5
+[INSERT TIMEOUT_FAILED, explicit event_id, auth row (rolled back)] returned 5
+NEW.<rowid alias> in BEFORE INSERT with rowid omitted: -1
 [causation reply clears SLA] returned 5
 state (('PUBLISHED', 1), 0)
 [publish with auth table dropped] raised sqlite3.OperationalError: no such table: main.sla_timeout_authorizations (sqlite_errorname=SQLITE_ERROR)
 [raw publish insert with auth table dropped] raised sqlite3.OperationalError: no such table: main.sla_timeout_authorizations (sqlite_errorname=SQLITE_ERROR)
 ```
 
-`state` is `((status, sla_cleared), SLA dead-letter count)` for event 1. The "authorized txn" step inserted an authorization row, updated the status (rowcount 1), inserted an SLA dead letter and deleted the row in one transaction, then rolled back to keep the probe database unchanged. During development, a state query that used `json_extract` without the `json_valid` guard failed with `malformed JSON` once the invalid-JSON row existed, which is why the guard is mandatory.
+Reading the output: the base expiry writer never commits a timeout under the fence (defer True logs and returns `[]`; defer False, `list_active_slas` and `distill._collect` raise `IntegrityError` with `SQLITE_CONSTRAINT_TRIGGER`; the runner gets `sla_pending`). Normal publishes, `RETRY_EXHAUSTED` dead letters, a non-JSON dead letter and a causation reply that clears the SLA all succeed. "authorized txn" shows that an authorization row lets the guarded `UPDATE` and the SLA dead letter through in one transaction. The three `INSERT TIMEOUT_FAILED` steps and the scratch table support 3.3: with the rowid omitted, `NEW.event_id` is `-1`, so an authorization row for the real next id does not help, while an authorization row keyed `-1`, or an explicit `event_id` with its authorization row, passes. Dropping `sla_timeout_authorizations` while the triggers remain blocks every insert, which is why `install` must recreate the table. During the original run, a state query that used `json_extract` without the `json_valid` guard failed with `malformed JSON` once the non-JSON row existed, which is why the guard is mandatory.
 
-### Probe B: HITL and statement rollback
+### Probe B: HITL and statement rollback (`probe_hitl.py`)
 
-Command: `cd /tmp/sla-mission && <env> <python> probe_hitl.py` (exit 0). Output:
+```python
+"""Probe B: HITL approve/reject under the fence, and statement rollback of sibling triggers."""
+from probe_common import EventStore, install_fence, publish, raw, step, workspace
+
+ws = workspace()
+store = EventStore(ws, auto_prune=False)
+conn = raw(ws)
+install_fence(ws)
+pending = [publish(store, status="PENDING_APPROVAL", pending_until="2999-01-01T00:00:00Z") for _ in range(2)]
+sla = publish(store, sla_timeout_minutes=1)
+step("approve_event (PENDING_APPROVAL->PUBLISHED)", lambda: store.approve_event(pending[0], "reviewer")["status"])
+step("reject_event (PENDING_APPROVAL->REJECTED)", lambda: store.reject_event(pending[1], "reviewer")["status"])
+print("statuses (event_id, status, has_sla)", conn.execute(
+    "SELECT event_id, status, sla_deadline IS NOT NULL FROM events WHERE event_id IN (?,?,?)",
+    (*pending, sla)).fetchall())
+conn.execute("CREATE TABLE side(v)")
+for name in ("side_a", "side_b"):
+    conn.execute(f"CREATE TRIGGER {name} BEFORE UPDATE OF status ON events "
+                 f"BEGIN INSERT INTO side VALUES('{name}'); END")
+step("raw UPDATE TIMEOUT_FAILED with sibling triggers", lambda: conn.execute(
+    "UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (sla,)).rowcount)
+print("side rows after abort", conn.execute("SELECT count(*) FROM side").fetchone()[0])
+step("raw UPDATE PUBLISHED->REJECTED (not fenced)", lambda: conn.execute(
+    "UPDATE events SET status='REJECTED' WHERE event_id=?", (sla,)).rowcount)
+print("side rows after allowed update", conn.execute("SELECT count(*) FROM side").fetchone()[0])
+```
+
+Output:
 
 ```
 agentbus from /tmp/sla-mission/base-7e1842b/src/agentbus/__init__.py sqlite 3.51.3
 [approve_event (PENDING_APPROVAL->PUBLISHED)] returned 'PUBLISHED'
 [reject_event (PENDING_APPROVAL->REJECTED)] returned 'REJECTED'
-statuses [(1, 'PUBLISHED', 1), (2, 'REJECTED', 0), (3, 'PUBLISHED', 0)]
+statuses (event_id, status, has_sla) [(1, 'PUBLISHED', 0), (2, 'REJECTED', 0), (3, 'PUBLISHED', 1)]
 [raw UPDATE TIMEOUT_FAILED with sibling triggers] raised sqlite3.IntegrityError: agentbus_sla_timeout_unauthorized (sqlite_errorname=SQLITE_CONSTRAINT_TRIGGER)
 side rows after abort 0
-[raw UPDATE PUBLISHED->DELIVERED-like other status] returned 1
+[raw UPDATE PUBLISHED->REJECTED (not fenced)] returned 1
 side rows after allowed update 2
 ```
 
-Two extra `BEFORE UPDATE OF status` triggers that insert into a side table were added before the aborted update; the abort rolled back their rows (0), while an allowed status change kept both (2).
+Approve and reject work with the fence installed. Two extra `BEFORE UPDATE OF status` triggers insert into a side table; the aborted `TIMEOUT_FAILED` update rolled back their rows (0), while an unfenced status change kept both (2).
