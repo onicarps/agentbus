@@ -378,6 +378,12 @@ class BrokerTransport:
             raise BrokerTransportError("invalid_broker_expire_sla_breaches_result")
         return result
 
+    def sla_expiry_status(self) -> dict:
+        result = self.request("sla_expiry_status", {})
+        if not isinstance(result, dict) or result.get("status") not in {"HELD", "ALLOWED"}:
+            raise BrokerTransportError("invalid_broker_sla_expiry_status_result")
+        return result
+
     def status(self, producer_id: str | None = None) -> dict:
         # The authenticated kernel principal determines producer identity.
         del producer_id

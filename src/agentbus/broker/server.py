@@ -298,6 +298,21 @@ class BrokerApplication:
             event_id = body.get("inbox_event_id")
             if event_id is not None and (type(event_id) is not int or event_id <= 0):
                 raise BrokerProtocolError("invalid_broker_operation_fields")
+            if event_id is not None:
+                with self._lock:
+                    if self._closed:
+                        raise BrokerProtocolError("broker_shutdown")
+                    if self.inbox is None or not self.inbox._conn.execute(
+                        "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=? "
+                        "AND status='CLAIMED' LIMIT 1",
+                        (event_id, producer),
+                    ).fetchone():
+                        raise IdentityError("task_recipient_not_authorized")
+            # A held expiry must not wait behind completion or take an inbox
+            # writer; otherwise the policy check itself could consume a live
+            # claim's lease window.
+            if self.store.sla_expiry_status()["status"] == "HELD":
+                return []
             with self._sla_completion_lock:
                 if event_id is None:
                     if self.inbox is None:
@@ -321,6 +336,9 @@ class BrokerApplication:
                     _defer_notice_errors=defer, inbox_event_id=event_id,
                     _inbox_fence=lambda candidate: self._inbox_sla_fence(candidate, allow_claimed=True),
                 )
+        if operation == "sla_expiry_status":
+            self._require_fields(body, set(), set())
+            return self.store.sla_expiry_status()
         if operation == "status":
             self._require_fields(body, set(), set())
             return self.store.status(producer_id=producer)

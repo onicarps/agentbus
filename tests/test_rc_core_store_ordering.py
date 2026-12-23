@@ -110,7 +110,7 @@ def test_poll_chunks_rows_and_artifacts_within_live_variable_limit(tmp_path, mon
     assert len(artifact_queries) == 3
 
 
-def test_poll_chunked_hydration_stops_at_visibility_barrier(tmp_path):
+def test_poll_chunked_hydration_advances_past_held_sla(tmp_path):
     with EventStore(tmp_path, auto_prune=False) as store:
         _populate(store, 12)
         store._conn.execute(
@@ -120,9 +120,10 @@ def test_poll_chunked_hydration_stops_at_visibility_barrier(tmp_path):
         store._conn.commit()
         store._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 5)
         page = store.poll("test", limit=10)
-        assert [e["event_id"] for e in page["events"]] == list(range(1, 8))
+        assert [e["event_id"] for e in page["events"]] == list(range(1, 11))
         assert all(len(e["payload"]["artifacts"]) == 2 for e in page["events"])
-        assert (page["latest_id"], page["has_more"], page["visibility_barrier"]) == (7, False, 8)
+        assert (page["latest_id"], page["has_more"], page["visibility_barrier"]) == (10, True, None)
+        assert page["held_sla_event_ids"] == [8]
         assert not store._conn.in_transaction
 
 
@@ -139,7 +140,9 @@ def test_poll_all_hydrates_artifacts_within_live_variable_limit(tmp_path):
 
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
 @pytest.mark.parametrize("operation", ["reject", "timeout"])
-def test_base_exception_rolls_back_acquired_transition(tmp_path, monkeypatch, interrupt, operation):
+def test_base_exception_rolls_back_acquired_transition(
+    tmp_path, monkeypatch, interrupt, operation, sla_expiry_test_authorization
+):
     monkeypatch.setattr(store_module, "check_approve_rbac", lambda *a, **k: None)
     with EventStore(tmp_path, auto_prune=False) as store:
         event = publish(store, "work", status=STATUS_PENDING if operation == "reject" else None,
@@ -164,7 +167,8 @@ def test_base_exception_rolls_back_acquired_transition(tmp_path, monkeypatch, in
                 if operation == "reject":
                     store.reject_event(event.event_id, "human")
                 else:
-                    store.expire_sla_breaches()
+                    with sla_expiry_test_authorization():
+                        store.expire_sla_breaches()
         assert caught.value is raised
         assert seen and seen[0] != before_status
         assert not store._conn.in_transaction
@@ -180,7 +184,8 @@ def test_base_exception_rolls_back_acquired_transition(tmp_path, monkeypatch, in
         if operation == "reject":
             store.reject_event(event.event_id, "human")
         else:
-            assert store.expire_sla_breaches() == [event.event_id]
+            with sla_expiry_test_authorization():
+                assert store.expire_sla_breaches() == [event.event_id]
         assert store._conn.execute(
             "SELECT count(*) FROM events WHERE causation_id=?", (event.event_id,)).fetchone()[0] == 1
 

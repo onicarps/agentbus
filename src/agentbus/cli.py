@@ -700,7 +700,7 @@ def serve(
     "--sla-timeout-minutes",
     type=int,
     default=None,
-    help="SLA window; auto-escalate to okf/dead-letter if no causation_id reply",
+    help="SLA window; overdue events remain visible until a causation reply clears them",
 )
 @click.option(
     "--trace-id", default=None, help="Distributed trace ID (W3C-style lineage)"

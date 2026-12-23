@@ -378,11 +378,15 @@ def _validate_snapshot_chain(path: Path) -> None:
             raise ValueError("invalid snapshot event chain checkpoint")
         # Validate even an entirely pruned chain's hash anchor.
         event_digest(previous, {})
-        if meta.get("checkpoint_legacy") == "1":
-            anchor = conn.execute("SELECT * FROM events WHERE event_id=?", (checkpoint,)).fetchone()
+        legacy_anchor_id = int(meta.get(
+            "legacy_anchor_event_id", str(checkpoint if meta.get("checkpoint_legacy") == "1" else 0)
+        ))
+        legacy_anchor_hash = meta.get("legacy_anchor_hash", previous)
+        if legacy_anchor_id:
+            anchor = conn.execute("SELECT * FROM events WHERE event_id=?", (legacy_anchor_id,)).fetchone()
             if anchor is not None and event_digest(
                 GENESIS_HASH, EventStore._chain_body_from_row(anchor, prev_hash=GENESIS_HASH)
-            ) != previous:
+            ) != legacy_anchor_hash:
                 raise ValueError("snapshot event chain checkpoint mismatch")
         for row in conn.execute("SELECT * FROM events WHERE event_id>? ORDER BY event_id", (checkpoint,)):
             if row["prev_hash"] != previous or event_digest(
@@ -390,6 +394,73 @@ def _validate_snapshot_chain(path: Path) -> None:
             ) != row["hash"]:
                 raise ValueError(f"snapshot event chain discontinuity at event {row['event_id']}")
             previous = row["hash"]
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sla_retention_pins'"
+        ).fetchone():
+            legacy_anchor_id = int(meta.get("legacy_anchor_event_id", "0"))
+            for (event_id,) in conn.execute(
+                "SELECT event_id FROM sla_retention_pins WHERE event_id<=? ORDER BY event_id", (checkpoint,)
+            ):
+                try:
+                    row = conn.execute("SELECT * FROM events WHERE event_id=?", (event_id,)).fetchone()
+                except sqlite3.OperationalError as exc:
+                    if "Could not decode to UTF-8" in str(exc):
+                        raise ValueError(f"snapshot retained SLA source contains malformed text at event {event_id}") from exc
+                    raise
+                if row is None:
+                    raise ValueError(f"snapshot retained SLA source is missing at event {event_id}")
+                if row["prev_hash"] is None or row["hash"] is None:
+                    if int(event_id) <= legacy_anchor_id:
+                        continue
+                    raise ValueError(f"snapshot retained SLA source has missing chain hash at event {event_id}")
+                if event_digest(str(row["prev_hash"]), EventStore._chain_body_from_row(row)) != row["hash"]:
+                    raise ValueError(f"snapshot retained SLA source hash mismatch at event {event_id}")
+            if "event_chain_archive" in {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )}:
+                pinned_rows = [conn.execute("SELECT * FROM events WHERE event_id=?", (event_id,)).fetchone()
+                               for (event_id,) in conn.execute(
+                                   "SELECT event_id FROM sla_retention_pins WHERE event_id<=? ORDER BY event_id",
+                                   (checkpoint,),
+                               )]
+                legacy_pins = [row for row in pinned_rows if int(row["event_id"]) <= legacy_anchor_id]
+                chained_pins = [row for row in pinned_rows if int(row["event_id"]) > legacy_anchor_id]
+                records = []
+                if chained_pins:
+                    archive_floor = legacy_anchor_id if legacy_pins else int(chained_pins[0]["event_id"])
+                    records.extend((int(row["event_id"]), row, False) for row in chained_pins)
+                    records.extend((int(row["event_id"]), row, True) for row in conn.execute(
+                        "SELECT event_id,prev_hash,hash FROM event_chain_archive "
+                        "WHERE event_id>? AND event_id<=? ORDER BY event_id", (archive_floor, checkpoint),
+                    ))
+                elif legacy_pins:
+                    records.extend((int(row[0]), row, True) for row in conn.execute(
+                        "SELECT event_id,prev_hash,hash FROM event_chain_archive "
+                        "WHERE event_id>? AND event_id<=? ORDER BY event_id", (legacy_anchor_id, checkpoint),
+                    ))
+                records.sort(key=lambda item: item[0])
+                expected_prev = meta.get("legacy_anchor_hash") if legacy_pins else None
+                seen = set()
+                for event_id, row, _archived in records:
+                    if event_id in seen:
+                        continue
+                    seen.add(event_id)
+                    if expected_prev is None:
+                        expected_prev = str(row["prev_hash"])
+                    elif row["prev_hash"] != expected_prev:
+                        raise ValueError(f"snapshot retained/archive chain discontinuity at event {event_id}")
+                    expected_prev = str(row["hash"])
+                checkpoint_row = conn.execute(
+                    "SELECT hash FROM events WHERE event_id=? UNION ALL "
+                    "SELECT hash FROM event_chain_archive WHERE event_id=? LIMIT 1",
+                    (checkpoint, checkpoint),
+                ).fetchone()
+                if chained_pins and checkpoint >= (legacy_anchor_id if legacy_pins else records[0][0]):
+                    if checkpoint_row is None or str(checkpoint_row[0]) != meta.get("checkpoint_hash"):
+                        raise ValueError("snapshot retained/archive chain checkpoint mismatch")
+                elif legacy_pins and records and checkpoint > legacy_anchor_id:
+                    if checkpoint_row is None or str(checkpoint_row[0]) != meta.get("checkpoint_hash"):
+                        raise ValueError("snapshot retained/archive chain checkpoint mismatch")
 
 
 def _reject_restore_lock_target(workspace: Path, *targets: Path) -> None:

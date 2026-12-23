@@ -867,7 +867,10 @@ def test_direct_resume_retry_is_idempotent_after_source_pruned(tmp_path):
 def test_live_source_timeout_rechecked_after_preturn_lease_check(tmp_path, monkeypatch):
     event_id = setup_task(tmp_path)
     started = []
-    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
+    monkeypatch.setattr(
+        EchoAdapter, 'start_turn',
+        lambda *a, **k: started.append(True) or TurnResult(ok=True, summary='done'),
+    )
     original_adapter = loop.get_adapter
     observed = []
 
@@ -887,7 +890,9 @@ def test_live_source_timeout_rechecked_after_preturn_lease_check(tmp_path, monke
         assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 @pytest.mark.parametrize('notice_fails', [True, False])
-def test_sla_expiry_completes_only_after_timeout_commits(tmp_path, monkeypatch, notice_fails):
+def test_sla_expiry_completes_only_after_timeout_commits(
+    tmp_path, monkeypatch, notice_fails, sla_expiry_test_authorization
+):
     import sqlite3
 
     event_id = setup_task(tmp_path)
@@ -912,7 +917,8 @@ def test_sla_expiry_completes_only_after_timeout_commits(tmp_path, monkeypatch, 
         return res
 
     patch_main_thread_renew(monkeypatch, expire_deadline)
-    res = run_once(tmp_path, config(tmp_path))
+    with sla_expiry_test_authorization():
+        res = run_once(tmp_path, config(tmp_path))
     assert started == []
     with EventStore(tmp_path, auto_prune=False) as store:
         status = store.get_event(event_id).status
@@ -943,75 +949,99 @@ def _captured_handoff(ws, cfg):
     return event.event_id
 
 
-@pytest.mark.parametrize('then', ['timeout_commits', 'sla_clears'])
-def test_sla_deferral_stays_claimable_until_timeout_commits(tmp_path, monkeypatch, then):
-    import sqlite3
-
+@pytest.mark.sla_held
+def test_sla_held_deadline_does_not_block_claim_or_adapter(tmp_path, monkeypatch):
     cfg = config(tmp_path)
     event_id = _captured_handoff(tmp_path, cfg)
     started = []
-    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
-    notice_fails = [True]
-    orig_publish = EventStore.publish
-
-    def publish(self, *args, **kwargs):
-        if notice_fails[0] and kwargs.get('topic') == 'okf/dead-letter':
-            raise sqlite3.DatabaseError('notice journal unavailable')
-        return orig_publish(self, *args, **kwargs)
-
-    monkeypatch.setattr(EventStore, 'publish', publish)
+    monkeypatch.setattr(
+        EchoAdapter, 'start_turn',
+        lambda self, wake, **k: started.append(wake.event_id) or TurnResult(ok=True, summary='done'),
+    )
 
     def expire_deadline(call, renew):
-        res = renew()
+        result = renew()
         if call == 1:
             with EventStore(tmp_path, auto_prune=False) as store:
-                store._conn.execute("UPDATE events SET sla_cleared=0, sla_deadline='2000-01-01T00:00:00Z' "
-                                    "WHERE event_id=?", (event_id,))
+                store._conn.execute(
+                    "UPDATE events SET sla_cleared=0, sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?",
+                    (event_id,),
+                )
                 store._conn.commit()
-        return res
+        return result
 
     patch_main_thread_renew(monkeypatch, expire_deadline)
-
-    def state():
-        with EventStore(tmp_path, auto_prune=False) as store:
-            source = store.get_event(event_id).status
-        with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
-            return source, inbox.list_tasks()[0]['status']
-
-    # Two drains while the timeout notice cannot commit: the elapsed deadline
-    # alone must not cancel a task the runner explicitly deferred.
-    for drain in (1, 2):
-        res = run_once(tmp_path, cfg)
-        assert [r['status'] for r in res] == ['retry_deferred'], (drain, state())
-        assert state() == ('PUBLISHED', 'READY')
-        _make_task_available(tmp_path)
-    assert started == []
-
-    if then == 'timeout_commits':
-        notice_fails[0] = False
-        assert run_once(tmp_path, cfg)[0]['status'] == 'sla_expired'
-        assert started == []
-        assert state() == ('TIMEOUT_FAILED', 'DONE')
-    else:
-        with EventStore(tmp_path, auto_prune=False) as store:
-            store._conn.execute('UPDATE events SET sla_cleared=1 WHERE event_id=?', (event_id,))
-            store._conn.commit()
-        res = run_once(tmp_path, cfg)
-        assert res[0]['status'] == 'processed' and res[0]['ok']
-        assert started == [event_id]
-        assert state() == ('PUBLISHED', 'DONE')
+    result = run_once(tmp_path, cfg)
+    assert result[0]['status'] == 'processed' and result[0]['ok']
+    assert started == [event_id]
+    with EventStore(tmp_path, auto_prune=False) as store:
+        assert store.get_event(event_id).status == 'PUBLISHED'
+        assert store.poll('okf/dead-letter', since_id=0)['events'] == []
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 
-def test_unclaimed_captured_task_past_deadline_is_still_cancelled(tmp_path):
+@pytest.mark.sla_held
+def test_unclaimed_captured_task_past_held_deadline_remains_claimable(tmp_path):
     cfg = config(tmp_path)
     event_id = _captured_handoff(tmp_path, cfg)
     with EventStore(tmp_path, auto_prune=False) as store:
         store._conn.execute("UPDATE events SET sla_cleared=0, sla_deadline='2000-01-01T00:00:00Z' "
                             "WHERE event_id=?", (event_id,))
         store._conn.commit()
+        changed = store.get_event(event_id)
+        assert changed.sla_cleared is False
+        assert changed.sla_deadline == '2000-01-01T00:00:00Z'
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
-        assert inbox.claim(cfg.producer_id, 'worker') is None
-        assert inbox.list_tasks()[0]['status'] == 'CANCELLED'
+        claim = inbox.claim(cfg.producer_id, 'worker')
+        assert claim is not None and claim.event_id == event_id
+        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
+
+
+@pytest.mark.sla_held
+def test_skip_completes_wake_while_source_sla_is_held(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        store._conn.execute(
+            "UPDATE events SET sla_cleared=0,sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?",
+            (event_id,),
+        )
+        store._conn.commit()
+    monkeypatch.setattr(loop, "should_skip", lambda *_: "test_skip")
+    result = run_once(tmp_path, config(tmp_path))
+    assert result[0]["status"] == "skipped"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        assert store.get_event(event_id).status == "PUBLISHED"
+    with TaskInbox(tmp_path / ".agentbus/task_inbox.db", workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]["status"] == "DONE"
+
+
+@pytest.mark.sla_held
+def test_suppress_ack_completes_wake_while_source_sla_is_held(tmp_path, monkeypatch):
+    event_id = setup_task(tmp_path)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        before = store._conn.execute("SELECT COALESCE(MAX(event_id),0) FROM events").fetchone()[0]
+        store._conn.execute(
+            "UPDATE events SET sla_cleared=0,sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?",
+            (event_id,),
+        )
+        store._conn.commit()
+    monkeypatch.setattr(
+        EchoAdapter, "start_turn",
+        lambda self, wake, **kwargs: TurnResult(ok=True, summary="NO-OP", suppress_ack=True),
+    )
+    result = run_once(tmp_path, config(tmp_path))
+    assert result[0]["status"] == "processed"
+    with EventStore(tmp_path, auto_prune=False) as store:
+        assert store.get_event(event_id).status == "PUBLISHED"
+        assert store.poll("okf/dead-letter", since_id=0)["events"] == []
+        later = store.poll("okf/handoff", since_id=before)["events"]
+        assert not any(
+            item.get("payload", {}).get("action", {}).get("type") in {"runner_ack", "runner_error"}
+            for item in later
+        )
+    with TaskInbox(tmp_path / ".agentbus/task_inbox.db", workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]["status"] == "DONE"
 
 
 @pytest.mark.parametrize('checkpoint', [None, 'malformed'])
@@ -1732,7 +1762,7 @@ def test_broker_completion_lost_reply_observes_done(tmp_path, monkeypatch, broke
     assert run_once(ws, cfg) == []
 
 
-def test_sla_expires_during_final_lease_renewal(tmp_path, monkeypatch):
+def test_sla_expires_during_final_lease_renewal(tmp_path, monkeypatch, sla_expiry_test_authorization):
     from datetime import datetime, timedelta, timezone
     event_id = setup_task(tmp_path)
     clock = [datetime.now(timezone.utc)]
@@ -1760,7 +1790,8 @@ def test_sla_expires_during_final_lease_renewal(tmp_path, monkeypatch):
             clock[0] += timedelta(seconds=2)
         return result
     patch_main_thread_renew(monkeypatch, expire)
-    result = run_once(tmp_path, config(tmp_path))
+    with sla_expiry_test_authorization():
+        result = run_once(tmp_path, config(tmp_path))
     assert calls[:2] == [1, 2]
     assert result[0]['status'] == 'sla_expired' and not started
     with EventStore(tmp_path, auto_prune=False) as store:
@@ -1851,7 +1882,8 @@ def test_stale_retained_source_runs_but_default_read_rejects(tmp_path, monkeypat
     assert started == [True]
 
 
-def test_stale_inbox_source_sla_expires(tmp_path, monkeypatch):
+@pytest.mark.sla_held
+def test_stale_inbox_source_sla_remains_held(tmp_path, monkeypatch):
     from datetime import datetime, timedelta
     import agentbus.identity as identity
     import agentbus.store as store_module
@@ -1879,12 +1911,18 @@ def test_stale_inbox_source_sla_expires(tmp_path, monkeypatch):
     with EventStore(tmp_path, auto_prune=False) as store:
         assert store.get_verified_event(event.event_id)[1].reason == 'envelope_stale'
         assert store.expire_sla_breaches() == []
+    started = []
+    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda self, wake, **kwargs: started.append(wake.event_id) or TurnResult(ok=True, summary='done'))
     result = run_once(tmp_path, config(tmp_path))
-    assert result[0]['status'] == 'sla_expired'
+    assert result[0]['status'] == 'processed'
+    assert started == [event.event_id]
     with EventStore(tmp_path, auto_prune=False) as store:
         source, verification = store.get_verified_event(event.event_id, enforce_replay_window=False)
         assert verification.verified
-        assert source.status == 'TIMEOUT_FAILED'
+        assert source.status == 'PUBLISHED'
+        assert store.poll('okf/dead-letter', since_id=0)['events'] == []
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox.list_tasks()[0]['status'] == 'DONE'
 
 
 def test_execution_intent_quarantines_across_runs_dirs(tmp_path, monkeypatch):
@@ -2121,8 +2159,9 @@ def test_lease_loss_during_started_intent_write_never_starts_adapter(tmp_path, m
     assert _intent_files(tmp_path) == []
 
 
-@pytest.mark.parametrize('stage', ['reserved', 'started'])
-def test_sla_deadline_during_intent_sync_never_starts_adapter(tmp_path, monkeypatch, stage):
+@pytest.mark.parametrize('stage', [pytest.param('reserved', marks=pytest.mark.sla_held),
+                                   pytest.param('started', marks=pytest.mark.sla_held)])
+def test_sla_deadline_during_intent_sync_runs_under_hold(tmp_path, monkeypatch, stage):
     from datetime import datetime, timedelta, timezone
     event_id = setup_task(tmp_path)
     clock = [datetime.now(timezone.utc)]
@@ -2144,7 +2183,10 @@ def test_sla_deadline_during_intent_sync_never_starts_adapter(tmp_path, monkeypa
         store._conn.execute('UPDATE events SET sla_cleared=0, sla_deadline=? WHERE event_id=?', (deadline, event_id))
         store._conn.commit()
     started = []
-    monkeypatch.setattr(EchoAdapter, 'start_turn', lambda *a, **k: started.append(True))
+    monkeypatch.setattr(
+        EchoAdapter, 'start_turn',
+        lambda *a, **k: started.append(True) or TurnResult(ok=True, summary='done'),
+    )
 
     synced = []
     original_write = loop.write_synced_json
@@ -2156,12 +2198,11 @@ def test_sla_deadline_during_intent_sync_never_starts_adapter(tmp_path, monkeypa
     monkeypatch.setattr(loop, 'write_synced_json', write)
     result = run_once(tmp_path, config(tmp_path))
     assert len(synced) == 1
-    assert result[0]['status'] == 'sla_expired' and not started
-    assert _intent_files(tmp_path) == []
-    assert not list(tmp_path.rglob('turn.json'))
+    assert result[0]['status'] == 'processed' and result[0]['ok'] and started
     assert not list(tmp_path.rglob('outcome-unknown.json'))
     with EventStore(tmp_path, auto_prune=False) as store:
-        assert store.get_event(event_id).status == 'TIMEOUT_FAILED'
+        assert store.get_event(event_id).status == 'PUBLISHED'
+        assert store.poll('okf/dead-letter', since_id=0)['events'] == []
     with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
         assert inbox.list_tasks()[0]['status'] == 'DONE'
 

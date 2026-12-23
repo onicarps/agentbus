@@ -1217,14 +1217,15 @@ def test_claim_cancels_expired_backlog_in_bounded_transactions(tmp_path, monkeyp
         assert batches == [64, 128, 130]
 
 
-def test_generic_claim_cancels_elapsed_deferred_sla(tmp_path, monkeypatch):
+def test_generic_claim_keeps_deferred_sla_held(tmp_path, monkeypatch):
     with TaskInbox(tmp_path / 'tasks.db') as inbox:
         inbox.enqueue(1, 'codex', {})
         claim = inbox.claim('codex', 'codex:worker', runner_id='codex')
         assert inbox.defer_retry(claim, delay_ms=0)
         monkeypatch.setattr(inbox, '_source_expiry', lambda *args: (False, 1.0))
-        assert inbox.claim('codex', 'generic', runner_id='codex') is None
-        assert inbox.list_tasks()[0]['status'] == 'CANCELLED'
+        retried = inbox.claim('codex', 'generic', runner_id='codex')
+        assert retried is not None and retried.task_id == claim.task_id
+        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
 
 
 def test_audit_index_created_and_repaired_for_current_schema(tmp_path):
@@ -1708,7 +1709,7 @@ def test_new_inbox_horizon_excludes_source_writer_until_read(tmp_path, monkeypat
         assert inbox._initial_horizon == (0, 0, 0)
 
 
-def test_legacy_resume_source_deadline_crosses_during_read(tmp_path, monkeypatch):
+def test_legacy_resume_source_deadline_crosses_during_read_stays_held(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from agentbus.runner.wait_store import WaitStore
     import agentbus.task_inbox as inbox_module
@@ -1728,8 +1729,10 @@ def test_legacy_resume_source_deadline_crosses_during_read(tmp_path, monkeypatch
                 current[0] += 2
             return False, deadline
         monkeypatch.setattr(inbox, '_source_expiry', expiry)
-        assert inbox.claim('codex', 'worker', runner_id='runner') is None
-        assert inbox.task_details(task)['status'] == 'CANCELLED'
+        claim = inbox.claim('codex', 'worker', runner_id='runner', _deliver=False)
+        assert claim is not None and claim.task_id == task
+        assert calls[0] >= 2
+        assert inbox.task_details(task)['status'] == 'CLAIMED'
 
 
 @pytest.mark.parametrize('status', ['QUARANTINE', 'POISON_QUARANTINE', 'READY', 'SUCCESSOR'])
@@ -1779,7 +1782,7 @@ def test_legacy_resume_rereads_cleared_source_after_wait(tmp_path, monkeypatch):
             return (False, None if len(calls) == 3 else deadline)
         monkeypatch.setattr(inbox, '_source_expiry', expiry)
         assert inbox.claim('codex', 'worker', runner_id='runner', _deliver=False) is not None
-        assert len(calls) == 3
+        assert len(calls) == 4
 
 
 def test_legacy_delivered_quarantine_requires_reconciliation(tmp_path):

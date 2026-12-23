@@ -119,7 +119,7 @@ def test_ordinary_conflict_adoption_remains_claimable(tmp_path, signed_handoff, 
 @pytest.mark.skipif(os.name == "nt", reason="Windows restore remains disabled")
 @pytest.mark.parametrize("expired", [False, True])
 def test_committed_adoption_receipt_retry_survives_restore_evidence(
-    tmp_path, signed_handoff, monkeypatch, expired,
+    tmp_path, signed_handoff, monkeypatch, expired, sla_expiry_test_authorization,
 ):
     path, event_id, task_id = conflicting_pair(tmp_path)
     write = TaskInbox._write
@@ -142,8 +142,11 @@ def test_committed_adoption_receipt_retry_survives_restore_evidence(
     task_backup.restore_paired_databases(tmp_path, path, snapshot, actor="op", reason="restore")
     with EventStore(tmp_path, auto_prune=False) as store, TaskInbox(path, workspace=tmp_path) as inbox:
         if expired:
-            store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event_id,))
-            store._conn.commit()
+            from agentbus.sla_authority import authorize
+            with sla_expiry_test_authorization():
+                authorize(store._conn, event_id, "restore-review-test")
+                store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event_id,))
+                store._conn.commit()
         task = inbox.task_details(task_id)
         proof = [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_restore_completions")]
         receipt = [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_adoption_receipts")]

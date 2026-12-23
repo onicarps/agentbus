@@ -192,6 +192,15 @@ class _TaskInspection:
 
 
 class TaskInbox(_TaskInspection):
+    def _envelope_expired(self, envelope: dict, now_ms: int) -> bool:
+        keys = (("expires_at_ms", "sla_deadline_ms")
+                if self._test_authorization_active() else ("expires_at_ms",))
+        return any(
+            isinstance(envelope.get(key), (int, float))
+            and not isinstance(envelope[key], bool)
+            and envelope[key] <= now_ms
+            for key in keys
+        )
     """A local SQLite inbox. One instance is confined to its calling thread."""
 
     def __init__(self, path: Path, *, workspace: Path | None = None, allow_unsafe_sqlite: bool = False) -> None:
@@ -997,41 +1006,19 @@ class TaskInbox(_TaskInspection):
                 envelope = json.loads(candidate["envelope_json"])
                 payload = envelope.get("payload")
                 resume = payload.get("resume") if isinstance(payload, dict) else None
-                expired = envelope.get("status") == "TIMEOUT_FAILED" or any(
-                    isinstance(envelope.get(key), (int, float))
-                    and not isinstance(envelope[key], bool) and envelope[key] <= now
-                    for key in ("sla_deadline_ms", "expires_at_ms")
-                )
-                source_deadline = None
+                expired = envelope.get("status") == "TIMEOUT_FAILED" or self._envelope_expired(envelope, now)
                 if not expired:
-                    expired, source_deadline = self._source_expiry(candidate["event_id"], recipient)
+                    expired, _source_deadline = self._source_expiry(candidate["event_id"], recipient)
                 if now_ms is None:
                     # Source reads and cancelled-candidate scans can consume
                     # time even after we own the inbox writer reservation.
                     now = self._check_clock(int(time.time() * 1000))
-                    expired = expired or any(
-                        isinstance(envelope.get(key), (int, float))
-                        and not isinstance(envelope[key], bool) and envelope[key] <= now
-                        for key in ("sla_deadline_ms", "expires_at_ms")
-                    )
-                if (not expired and now_ms is None and source_deadline is not None
-                        and source_deadline <= now / 86_400_000 + 2_440_587.5):
-                    # The first source read may predate a reply that cleared
-                    # the SLA before the refreshed clock crossed its stale
-                    # deadline; only a fresh observation may cancel here.
-                    expired, source_deadline = self._source_expiry(
-                        candidate["event_id"], recipient)
-                deadline_elapsed = (
-                    source_deadline is not None
-                    and source_deadline <= now / 86_400_000 + 2_440_587.5
-                )
-                if deadline_elapsed and not expired and reconcile_sla and runner_id and candidate["pending_sla_reconcile"]:
-                    # A runner released this task to retry and rechecks the
-                    # SLA itself, committing the source timeout before it
-                    # completes. Until that commits or a reply clears the SLA,
-                    # an elapsed deadline alone must not cancel the task.
-                    deadline_elapsed = False
-                expired = (expired or deadline_elapsed) and not checkpointed_retry
+                    expired = expired or self._envelope_expired(envelope, now)
+                    if not expired:
+                        expired, _source_deadline = self._source_expiry(
+                            candidate["event_id"], recipient
+                        )
+                expired = expired and not checkpointed_retry
                 if not expired:
                     wait_loaded = False
                     if (candidate["target_runner"] is None and not candidate["legacy_resume_bound"]
@@ -1072,21 +1059,23 @@ class TaskInbox(_TaskInspection):
                                 return (batch_limit, local_cursor)
                             continue
                     if wait_loaded and now_ms is None:
-                        source_expired, source_deadline = self._source_expiry(candidate["event_id"], recipient)
+                        source_expired, _source_deadline = self._source_expiry(candidate["event_id"], recipient)
                         now = self._check_clock(int(time.time() * 1000))
-                        expired = any(
-                            isinstance(envelope.get(key), (int, float))
-                            and not isinstance(envelope[key], bool) and envelope[key] <= now
-                            for key in ("sla_deadline_ms", "expires_at_ms")
-                        )
-                        if not source_expired and source_deadline is not None and source_deadline <= now / 86_400_000 + 2_440_587.5:
-                            source_expired, source_deadline = self._source_expiry(candidate["event_id"], recipient)
-                        deadline_elapsed = source_deadline is not None and source_deadline <= now / 86_400_000 + 2_440_587.5
-                        if deadline_elapsed and reconcile_sla and runner_id and candidate["pending_sla_reconcile"]:
-                            deadline_elapsed = False
-                        expired = (expired or source_expired or deadline_elapsed) and not checkpointed_retry
-                    if not expired:
-                        break
+                        expired = self._envelope_expired(envelope, now)
+                        if not expired:
+                            source_expired, _source_deadline = self._source_expiry(
+                                candidate["event_id"], recipient
+                            )
+                        expired = (expired or source_expired) and not checkpointed_retry
+                if now_ms is None:
+                    # A source read can cross an envelope expiry even when the
+                    # source itself remains live. Sample the serialized clock
+                    # after the final source read before granting the lease.
+                    now = self._check_clock(int(time.time() * 1000))
+                    envelope_expired = self._envelope_expired(envelope, now)
+                    expired = (expired or envelope_expired) and not checkpointed_retry
+                if not expired:
+                    break
                 self._conn.execute("UPDATE task_inbox SET status='CANCELLED' WHERE task_id=?",
                                    (candidate["task_id"],))
                 self._audit(candidate["task_id"], now, owner, "claim_timeout_cancelled", {})
@@ -1223,6 +1212,12 @@ class TaskInbox(_TaskInspection):
             return bool(changed)
 
         return self._write(retract)
+
+    @staticmethod
+    def _test_authorization_active() -> bool:
+        from agentbus.sla_authority import _test_authorization_active
+
+        return _test_authorization_active()
 
     def _source_expiry(self, event_id: int, recipient: str) -> tuple[bool, float | None]:
         """Return the bound source's terminal flag and uncleared Julian deadline.

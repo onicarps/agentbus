@@ -214,7 +214,7 @@ def check_database(workspace: Path) -> DiagnosticCheck:
     try:
         _, header = _read_database_header(db)
         with closing(sqlite3.connect(
-            f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=5
+            f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=5
         )) as conn:
             integrity = [row[0] for row in conn.execute("PRAGMA integrity_check").fetchall()]
             tables = {
@@ -223,6 +223,9 @@ def check_database(workspace: Path) -> DiagnosticCheck:
                 ).fetchall()
             }
             columns = {row[1] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
+            from agentbus.sla_authority import evaluate as evaluate_sla_expiry
+
+            sla_expiry = evaluate_sla_expiry(conn).to_dict()
         journal = "WAL" if header[18:20] == b"\x02\x02" else "ROLLBACK"
         try:
             configured_busy = int(os.environ.get("AGENTBUS_SQLITE_BUSY_TIMEOUT") or "0")
@@ -230,6 +233,11 @@ def check_database(workspace: Path) -> DiagnosticCheck:
             configured_busy = 0
         busy = configured_busy if configured_busy > 0 else (10000 if os.name == "nt" else 5000)
     except (OSError, sqlite3.Error) as exc:
+        if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
+            return DiagnosticCheck(
+                "database", "WARN", "database inspection deferred while another process holds a SQLite lock",
+                {"path": str(db)},
+            )
         if (isinstance(exc, (OSError, sqlite3.OperationalError))
                 and _source_unreadable(db) and _broker_only_source(workspace)):
             return DiagnosticCheck("database", "WARN", "broker source is unreadable; health was not verified")
@@ -249,6 +257,7 @@ def check_database(workspace: Path) -> DiagnosticCheck:
         "tables": sorted(tables),
         "missing_event_columns": missing,
         "missing_identity_tables": sorted(required_tables - tables),
+        "sla_expiry": sla_expiry,
     }
     if integrity != ["ok"] or required_tables - tables or missing:
         return DiagnosticCheck("database", "FAIL", "integrity or schema/migration check failed", details)

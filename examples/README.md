@@ -23,7 +23,7 @@ python examples/09_langgraph_bridge.py
 | **[01_core_pub_sub.py](01_core_pub_sub.py)** | 🟢 Beginner | **Core Pub/Sub** | Publish and poll events on local SQLite bus with zero extra daemons. |
 | **[02_hitl_intercepts.py](02_hitl_intercepts.py)** | 🟡 Intermediate | **Human-in-the-Loop (HITL)** | Intercept dangerous actions (e.g., database drops) and require human approval. |
 | **[03_swarm_rbac.py](03_swarm_rbac.py)** | 🔴 Advanced | **Swarm RBAC & Identity** | Enforce topic-level permissions so only authorized agents can publish to sensitive channels. |
-| **[04_sla_timeouts.py](04_sla_timeouts.py)** | 🟡 Intermediate | **SLA Timeouts & Dead-Letter** | Catch deadlocks or ghosting agents by automatically expiring timed-out tasks into a dead-letter queue. |
+| **[04_sla_timeouts.py](04_sla_timeouts.py)** | 🟡 Intermediate | **SLA deadlines & hold reporting** | Observe overdue tasks and the fail-closed hold while automatic dead-letter escalation is unavailable. |
 | **[05_observability.py](05_observability.py)** | 🟡 Intermediate | **Distributed Lineage** | Propagate `trace_id` and `parent_span_id` across multi-agent handoffs for OpenTelemetry-style waterfalls. |
 | **[06_distributed_context.py](06_distributed_context.py)** | 🟡 Intermediate | **Large Context Attachments** | Pass large files or git diffs via SHA256-verified attachments without blowing up payload limits. |
 | **[07_pydantic_schemas.py](07_pydantic_schemas.py)** | 🟢 Beginner | **Pydantic Validation** | Enforce strict JSON schemas at the insertion layer using Python typing and Pydantic models. |

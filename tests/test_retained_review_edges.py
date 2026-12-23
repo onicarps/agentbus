@@ -50,7 +50,7 @@ def test_claim_clock_error_rolls_back_scan_cancellations(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_claim_source_deadline_uses_time_after_source_read(tmp_path, monkeypatch, explicit):
+def test_claim_source_deadline_stays_held_after_source_read(tmp_path, monkeypatch, explicit):
     path = tmp_path / "inbox.db"
     with EventStore(tmp_path, auto_prune=False) as store:
         event = setup_delivery(tmp_path, store)
@@ -78,11 +78,11 @@ def test_claim_source_deadline_uses_time_after_source_read(tmp_path, monkeypatch
                     return Lookup()
             monkeypatch.setattr(task_inbox.sqlite3, "connect", lambda *a, **kw: SourceRead(connect(*a, **kw)))
             claim = inbox.claim("codex", "worker", now_ms=900 if explicit else None)
-            assert (claim is not None) == explicit
-            if explicit:
-                assert claim.lease_until_ms == 60_900
-            else:
-                assert inbox.task_details(1)["status"] == "CANCELLED"
+            status = inbox.task_details(1)["status"]
+            assert claim is not None
+            assert claim.lease_until_ms == (60_900 if explicit else 61_100)
+            assert status == "CLAIMED"
+            assert status != "CANCELLED"
 
 
 def test_physical_unsafe_event_writer_rejects_external_wal_switch(tmp_path, monkeypatch):

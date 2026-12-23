@@ -8,7 +8,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from agentbus import store as store_module
 from agentbus.store import EventStore
+from agentbus.task_backup import _validate_snapshot_chain
 
 
 def test_prune_expired_removes_old_events(tmp_path, cutover_legacy_events):
@@ -43,6 +45,224 @@ def test_prune_expired_removes_old_events(tmp_path, cutover_legacy_events):
     store.close()
 
 
+def test_held_sla_source_does_not_block_later_retention(tmp_path, monkeypatch):
+    start = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+    class Clock:
+        value = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.value.astimezone(tz) if tz else cls.value
+
+    monkeypatch.setattr(store_module, "datetime", Clock)
+    with EventStore(tmp_path, retention_days=1, auto_prune=False) as store:
+        held, _ = store.publish(
+            topic="okf/handoff", producer_id="agy", schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": "unanswered"},
+            sla_timeout_minutes=1, skip_rbac=True, skip_intercept=True,
+        )
+        later, _ = store.publish(
+            topic="okf/handoff", producer_id="codex", schema_version="1.0",
+            payload={"from": "codex", "to": "agy", "summary": "later"},
+            skip_rbac=True, skip_intercept=True,
+        )
+        Clock.value = start + timedelta(days=2)
+        assert store.prune_expired() == 1
+        assert store.get_event(held.event_id).status == "PUBLISHED"
+        assert store.get_event(later.event_id) is None
+        assert store._meta("checkpoint_event_id") == str(later.event_id)
+        assert store.verify_chain(since_checkpoint=True)["ok"]
+        reply, _ = store.publish(
+            topic="okf/handoff", producer_id="codex", schema_version="1.0",
+            payload={"from": "codex", "to": "agy", "summary": "resolved"},
+            causation_id=held.event_id, skip_rbac=True, skip_intercept=True,
+        )
+        assert reply.event_id > later.event_id
+        assert store.get_event(held.event_id) is None
+        assert store.verify_chain(since_checkpoint=True)["ok"]
+
+
+def test_retained_sla_source_remains_chain_verified_below_checkpoint(tmp_path, monkeypatch):
+    start = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+    class Clock:
+        value = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.value.astimezone(tz) if tz else cls.value
+
+    monkeypatch.setattr(store_module, "datetime", Clock)
+    store = EventStore(tmp_path, retention_days=1, auto_prune=False)
+    try:
+        source, _ = store.publish(
+            topic="okf/handoff", producer_id="agy", schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": "unanswered"},
+            sla_timeout_minutes=1, skip_rbac=True, skip_intercept=True,
+        )
+        later, _ = store.publish(
+            topic="okf/handoff", producer_id="codex", schema_version="1.0",
+            payload={"from": "codex", "to": "agy", "summary": "later"},
+            skip_rbac=True, skip_intercept=True,
+        )
+        Clock.value = start + timedelta(days=2)
+        assert store.prune_expired() == 1
+        assert store._meta("checkpoint_event_id") == str(later.event_id)
+        assert store.verify_chain(since_checkpoint=True)["ok"]
+        store._conn.execute("UPDATE events SET payload=? WHERE event_id=?", ('{"tampered":true}', source.event_id))
+        result = store.verify_chain(since_checkpoint=True)
+        assert result["ok"] is False
+        assert result["divergence"]["event_id"] == source.event_id
+        assert result["divergence"]["reason"] == "hash_mismatch"
+        store._conn.commit()
+        snapshot = store.db_path
+        store.close()
+        with pytest.raises(ValueError, match="retained SLA source hash mismatch"):
+            _validate_snapshot_chain(snapshot)
+    finally:
+        store.close()
+
+
+def test_multiple_retained_sla_sources_stay_in_ordered_chain_walk(tmp_path, monkeypatch):
+    start = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+    class Clock:
+        value = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.value.astimezone(tz) if tz else cls.value
+
+    monkeypatch.setattr(store_module, "datetime", Clock)
+    with EventStore(tmp_path, retention_days=1, auto_prune=False) as store:
+        first, _ = store.publish(topic="x", producer_id="agy", schema_version="1.0", payload={"n": 1}, sla_timeout_minutes=1, skip_rbac=True, skip_intercept=True)
+        store.publish(topic="x", producer_id="agy", schema_version="1.0", payload={"n": 2}, skip_rbac=True, skip_intercept=True)
+        third, _ = store.publish(topic="x", producer_id="agy", schema_version="1.0", payload={"n": 3}, sla_timeout_minutes=1, skip_rbac=True, skip_intercept=True)
+        last, _ = store.publish(topic="x", producer_id="agy", schema_version="1.0", payload={"n": 4}, skip_rbac=True, skip_intercept=True)
+        Clock.value = start + timedelta(days=2)
+        assert store.prune_expired() == 2
+        assert store.get_event(first.event_id) is not None
+        assert store.get_event(third.event_id) is not None
+        assert store.get_event(last.event_id) is None
+        assert store.verify_chain(since_checkpoint=True)["ok"]
+        snapshot = store.db_path
+        store.close()
+        _validate_snapshot_chain(snapshot)
+        with closing(sqlite3.connect(snapshot)) as conn:
+            conn.execute("DELETE FROM event_chain_archive WHERE event_id=2")
+            conn.commit()
+        with pytest.raises(ValueError, match="retained/archive chain discontinuity"):
+            _validate_snapshot_chain(snapshot)
+
+
+def test_pending_legacy_row_blocks_checkpoint_advance_past_legacy_anchor(tmp_path, monkeypatch, cutover_legacy_events):
+    start = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+    class Clock:
+        value = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.value.astimezone(tz) if tz else cls.value
+
+    monkeypatch.setattr(store_module, "datetime", Clock)
+    with EventStore(tmp_path, retention_days=1, auto_prune=False) as store:
+        store._conn.executemany(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,pending_until) "
+            "VALUES('old','agy','2020-01-01T00:00:00Z','1.0','{}',?,?)",
+            [("PENDING_APPROVAL", "2020-01-02T00:00:00Z"), ("PUBLISHED", None), ("PUBLISHED", None)],
+        )
+        cutover_legacy_events(store)
+        anchor_id = int(store._meta("checkpoint_event_id"))
+        later, _ = store.publish(
+            topic="old", producer_id="agy", schema_version="1.0", payload={"later": True},
+            skip_rbac=True, skip_intercept=True,
+        )
+        Clock.value = start + timedelta(days=2)
+        store.prune_expired()
+        assert store._meta("checkpoint_event_id") == str(anchor_id)
+        assert store._meta("checkpoint_legacy") == "1"
+        assert store.get_event(later.event_id) is not None
+
+
+def test_checkpoint_sla_pin_hash_is_bound_to_checkpoint(tmp_path, monkeypatch):
+    from agentbus.canonical import event_digest
+
+    start = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+    class Clock:
+        value = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.value.astimezone(tz) if tz else cls.value
+
+    monkeypatch.setattr(store_module, "datetime", Clock)
+    store = EventStore(tmp_path, retention_days=1, auto_prune=False)
+    try:
+        source, _ = store.publish(
+            topic="x", producer_id="agy", schema_version="1.0", payload={"n": 1},
+            sla_timeout_minutes=1, skip_rbac=True, skip_intercept=True,
+        )
+        Clock.value = start + timedelta(days=2)
+        assert store.prune_expired() == 0
+        assert store._meta("checkpoint_event_id") == str(source.event_id)
+        row = store._conn.execute("SELECT * FROM events WHERE event_id=?", (source.event_id,)).fetchone()
+        changed_payload = '{"n":2}'
+        changed = dict(row)
+        changed["payload"] = changed_payload
+        rewritten_hash = event_digest(str(row["prev_hash"]), store._chain_body_from_row(changed))
+        store._conn.execute(
+            "UPDATE events SET payload=?,hash=? WHERE event_id=?",
+            (changed_payload, rewritten_hash, source.event_id),
+        )
+        store._conn.commit()
+        assert store.verify_chain()["ok"] is False
+        snapshot = store.db_path
+        store.close()
+        with pytest.raises(ValueError, match="checkpoint mismatch"):
+            _validate_snapshot_chain(snapshot)
+    finally:
+        store.close()
+
+
+def test_snapshot_verifies_retained_legacy_anchor_after_checkpoint_advances(tmp_path, monkeypatch, cutover_legacy_events):
+    start = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+    class Clock:
+        value = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.value.astimezone(tz) if tz else cls.value
+
+    monkeypatch.setattr(store_module, "datetime", Clock)
+    store = EventStore(tmp_path, retention_days=1, auto_prune=False)
+    try:
+        store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,sla_deadline,sla_cleared) "
+            "VALUES('old','agy','2020-01-01T00:00:00Z','1.0','{}','PUBLISHED',"
+            "'2020-01-02T00:00:00Z',0)"
+        )
+        cutover_legacy_events(store)
+        anchor_id = int(store._meta("checkpoint_event_id"))
+        later, _ = store.publish(topic="old", producer_id="agy", schema_version="1.0", payload={"later": True}, skip_rbac=True, skip_intercept=True)
+        Clock.value = start + timedelta(days=2)
+        assert store.prune_expired() == 1
+        assert store._meta("checkpoint_event_id") == str(later.event_id)
+        assert store._meta("legacy_anchor_event_id") == str(anchor_id)
+        assert store.verify_chain(since_checkpoint=True)["ok"]
+        store._conn.execute("UPDATE events SET payload=? WHERE event_id=?", ('{"tampered":true}', anchor_id))
+        store._conn.commit()
+        assert store.verify_chain()["ok"] is False
+        snapshot = store.db_path
+        store.close()
+        with pytest.raises(ValueError, match="snapshot event chain checkpoint mismatch"):
+            _validate_snapshot_chain(snapshot)
+    finally:
+        store.close()
+
 @pytest.mark.parametrize("variable_limit,count", [
     (3, 13), (7, 13), (32766, 32764), (32766, 32765), (32766, 32766), (32766, 32767),
 ])
@@ -67,7 +287,10 @@ def test_prune_respects_connection_variable_limit(tmp_path, variable_limit, coun
         assert not conn.in_transaction
         assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
         assert store._meta("checkpoint_event_id") == str(count)
-        assert all(row[0] == 0 for row in conn.execute("SELECT value FROM counters"))
+        assert all(row[0] == 0 for row in conn.execute(
+            "SELECT value FROM counters WHERE name!='latest_event_id'"
+        ))
+        assert store.latest_event_id() == count
         assert store.prune_expired() == 0
 
 

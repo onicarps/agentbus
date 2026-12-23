@@ -8,6 +8,7 @@ import json
 import hashlib
 import logging
 import os
+from collections import deque
 import sqlite3
 import stat
 import tempfile
@@ -562,7 +563,7 @@ def _final_start_gate(
         raise _LeaseLostError("inbox lease lost before adapter execution")
     if deadline is not None and not cleared and deadline < datetime.now(timezone.utc):
         result = _sla_expiry_result(store, wake, inbox=inbox)
-        if result is not None:
+        if _sla_result_stops_turn(result):
             return result
         if lease_check is not None:
             lease_check()
@@ -579,7 +580,7 @@ def _final_start_gate(
     final_cleared = event.sla_cleared if event is not None else cleared
     if (event is not None and event.status == "TIMEOUT_FAILED") or (final_deadline is not None and not final_cleared and final_deadline < datetime.now(timezone.utc)):
         result = _sla_expiry_result(store, wake, inbox=inbox)
-        if result is not None:
+        if _sla_result_stops_turn(result):
             return result
         if lease_check is not None:
             lease_check()
@@ -597,7 +598,7 @@ def _final_start_gate(
         final_deadline is not None and not final_cleared and final_deadline < datetime.now(timezone.utc)
     ):
         result = _sla_expiry_result(store, wake, inbox=inbox)
-        if result is not None:
+        if _sla_result_stops_turn(result):
             return result
         if lease_assert is None and lease_check is None:
             _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
@@ -616,7 +617,7 @@ def _final_start_gate(
             final_deadline is not None and not final_cleared and final_deadline < datetime.now(timezone.utc)
         ):
             result = _sla_expiry_result(store, wake, inbox=inbox)
-            if result is not None:
+            if _sla_result_stops_turn(result):
                 return result
             _verify_final_trust(store, wake, wake_digest, retained=retained, inbox=inbox, retained_wake_check=retained_wake_check)
         lease_assert()
@@ -687,7 +688,32 @@ def _sla_expiry_result(store: Any, wake: WakeEnvelope, *, inbox: bool = False) -
         return {"event_id": wake.event_id, "status": "sla_expired"}
     if event is not None and event.status == "PUBLISHED" and event.sla_cleared:
         return None
+    status_reader = getattr(store, "sla_expiry_status", None)
+    status = status_reader() if status_reader is not None else None
+    if isinstance(status, dict) and status.get("status") == "HELD":
+        return {
+            "event_id": wake.event_id,
+            "status": "sla_held",
+            "conditions": status.get("conditions", []),
+        }
     return {"event_id": wake.event_id, "status": "sla_pending"}
+
+
+_reported_held_sla_events: deque[int] = deque(maxlen=4096)
+
+
+def _sla_result_stops_turn(result: dict[str, Any] | None) -> bool:
+    """A held SLA remains runnable; only a committed timeout stops the turn."""
+    if result is None or result.get("status") != "sla_held":
+        return result is not None
+    event_id = result.get("event_id")
+    if isinstance(event_id, int) and event_id not in _reported_held_sla_events:
+        log.info(
+            "SLA expiry held event_id=%s conditions=%s; continuing ordinary execution",
+            event_id, result.get("conditions", []),
+        )
+        _reported_held_sla_events.append(event_id)
+    return False
 
 
 def process_envelope(
@@ -795,10 +821,14 @@ def process_envelope(
         if (deadline is not None and not event.get("sla_cleared")
                 and deadline < datetime.now(timezone.utc)):
             sla_result = _sla_expiry_result(store, wake, inbox=cfg.intake.mode == "task_inbox")
-            if sla_result is not None:
+            if _sla_result_stops_turn(sla_result):
                 return sla_result
     skip = should_skip(wake, cfg)
     if skip and completed is None:
+        if deadline is not None and not event.get("sla_cleared") and deadline < datetime.now(timezone.utc):
+            sla_result = _sla_expiry_result(store, wake, inbox=cfg.intake.mode == "task_inbox")
+            if _sla_result_stops_turn(sla_result):
+                return sla_result
         _mark_done(cfg, done_path, wake.event_id)
         done.add(wake.event_id)
         log.info("skip event_id=%s reason=%s", wake.event_id, skip)
@@ -835,7 +865,7 @@ def process_envelope(
         if (deadline is not None and not event.get("sla_cleared")
                 and deadline < datetime.now(timezone.utc)):
             sla_result = _sla_expiry_result(store, wake, inbox=cfg.intake.mode == "task_inbox")
-            if sla_result is not None:
+            if _sla_result_stops_turn(sla_result):
                 return sla_result
         if lease_lost is not None and lease_lost.is_set():
             raise _LeaseLostError("inbox lease lost before adapter execution")
@@ -910,20 +940,20 @@ def process_envelope(
                 if (live_deadline is not None and not live_event.sla_cleared
                         and live_deadline < datetime.now(timezone.utc)):
                     sla_result = _sla_expiry_result(store, wake, inbox=cfg.intake.mode == "task_inbox")
-                    if sla_result is not None:
+                    if _sla_result_stops_turn(sla_result):
                         return sla_result
             else:
                 recheck = _parse_iso_utc(str(_event_headers(wake).get("sla_deadline") or ""))
                 if (recheck is not None and not _event_headers(wake).get("sla_cleared")
                         and recheck < datetime.now(timezone.utc)):
                     sla_result = _sla_expiry_result(store, wake, inbox=cfg.intake.mode == "task_inbox")
-                    if sla_result is not None:
+                    if _sla_result_stops_turn(sla_result):
                         return sla_result
             deadline = live_deadline if live_event is not None else recheck
             cleared = live_event.sla_cleared if live_event is not None else _event_headers(wake).get("sla_cleared")
             if deadline is not None and not cleared and deadline < datetime.now(timezone.utc):
                 sla_result = _sla_expiry_result(store, wake, inbox=cfg.intake.mode == "task_inbox")
-                if sla_result is not None:
+                if _sla_result_stops_turn(sla_result):
                     return sla_result
             if lease_lost is not None and lease_lost.is_set():
                 raise _LeaseLostError("inbox lease lost before adapter execution")
@@ -1877,7 +1907,7 @@ def _process_inbox_claim(root, cfg, path, lease, interval, broker, store):
                                       record_checkpoint_owner=record_checkpoint_owner,
                                       checkpoint_expected=details.get("checkpoint_expected", False),
                                       observed_timeout=event is not None and event.status == "TIMEOUT_FAILED")
-            if result.get("status") == "sla_pending":
+            if result.get("status") in {"sla_pending", "sla_held"}:
                 retry = True
         except _LeaseLostError:
             lost.set()

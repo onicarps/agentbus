@@ -8,6 +8,7 @@ import logging
 import os
 import sqlite3
 import weakref
+import uuid
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
@@ -168,6 +169,9 @@ class EventStore:
                 raise ValueError("events database must not be a symlink")
             self._conn = self._source_lifetime.connect(check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
+            had_events_table = bool(self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'"
+            ).fetchone())
             if self._schema_current():
                 self._configure_pragmas(allow_unsafe_sqlite=allow_unsafe_sqlite)
             else:
@@ -179,6 +183,8 @@ class EventStore:
                 with event_store_initialization_lock(self.workspace):
                     self._configure_pragmas(allow_unsafe_sqlite=allow_unsafe_sqlite)
                     self._init_schema()
+            self._install_sla_authority(origin="migrated" if had_events_table else "fresh")
+            self._last_sla_expiry_decision = None
             # Monitor/TUI hot paths avoid competing for a write lock.
             if auto_prune:
                 try:
@@ -288,6 +294,21 @@ class EventStore:
             self._conn.rollback()
             raise
 
+    def _install_sla_authority(self, *, origin: str) -> None:
+        """Repair a missing or changed timeout fence without locking warm opens."""
+        from agentbus.sla_authority import install, needs_install
+
+        if not needs_install(self._conn):
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if needs_install(self._conn):
+                install(self._conn, origin=origin)
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
     def _schema_current(self) -> bool:
         if not self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_version'"
@@ -296,7 +317,7 @@ class EventStore:
         row = self._conn.execute(
             "SELECT version FROM schema_version WHERE component='event_store'"
         ).fetchone()
-        return row is not None and row[0] >= 21
+        return row is not None and row[0] >= 22
 
     def _schema_statements(self, script: str) -> None:
         # These fixed schema fragments contain no triggers or quoted semicolons.
@@ -344,8 +365,8 @@ class EventStore:
         self._migrate_scoped_idempotency()
         self._migrate_fast_ledger()
         self._conn.execute(
-            "INSERT INTO schema_version(component, version) VALUES('event_store', 21) "
-            "ON CONFLICT(component) DO UPDATE SET version=MAX(version, 21)"
+            "INSERT INTO schema_version(component, version) VALUES('event_store', 22) "
+            "ON CONFLICT(component) DO UPDATE SET version=MAX(version, 22)"
         )
 
     def _migrate_fast_ledger(self) -> None:
@@ -355,6 +376,13 @@ class EventStore:
         retained as a legacy checkpoint; the first new row chains from its
         deterministic immutable-envelope digest.
         """
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS sla_retention_pins (event_id INTEGER PRIMARY KEY)"
+        )
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS event_chain_archive (event_id INTEGER PRIMARY KEY, "
+            "prev_hash TEXT NOT NULL, hash TEXT NOT NULL)"
+        )
         self._schema_statements(
             """
             CREATE TABLE IF NOT EXISTS meta (
@@ -394,6 +422,9 @@ class EventStore:
             self._set_meta("checkpoint_event_id", str(checkpoint_id))
             self._set_meta("checkpoint_hash", checkpoint_hash)
             self._set_meta("checkpoint_legacy", legacy_checkpoint)
+        if self._meta("legacy_anchor_event_id") is None and self._meta("checkpoint_legacy") == "1":
+            self._set_meta("legacy_anchor_event_id", self._meta("checkpoint_event_id") or "0")
+            self._set_meta("legacy_anchor_hash", self._meta("checkpoint_hash") or GENESIS_HASH)
 
         if self._meta("counter_projection_version") != "1":
             self._rebuild_counters_locked()
@@ -675,10 +706,52 @@ class EventStore:
                     pinned = notice_pin if pinned is None else min(pinned, notice_pin)
             checkpoint_id = int(self._meta("checkpoint_event_id") or 0)
             checkpoint_hash = self._meta("checkpoint_hash") or GENESIS_HASH
+            legacy_checkpoint = self._meta("checkpoint_legacy") == "1"
             checkpoint_row = None
-            expired_ids = []
-            ids = (row[0] for row in self._conn.execute("SELECT event_id FROM events ORDER BY event_id ASC"))
-            with closing(self._conn.execute("SELECT * FROM events ORDER BY event_id ASC")) as rows:
+            expired_ids = [int(row[0]) for row in self._conn.execute(
+                "SELECT p.event_id FROM sla_retention_pins p JOIN events e USING(event_id) "
+                "WHERE e.timestamp<? AND (e.status<>? OR e.sla_cleared=1 OR e.sla_deadline IS NULL) "
+                "ORDER BY p.event_id", (cutoff_str, STATUS_PUBLISHED),
+            )]
+            legacy_barrier = False
+            if legacy_checkpoint and checkpoint_id > 1:
+                legacy_rows = self._conn.execute(
+                    "SELECT event_id,timestamp,status,pending_until,sla_cleared,sla_deadline FROM events "
+                    "WHERE event_id<? AND NOT EXISTS "
+                    "(SELECT 1 FROM sla_retention_pins p WHERE p.event_id=events.event_id) "
+                    "ORDER BY event_id", (checkpoint_id,),
+                ).fetchall()
+                for row in legacy_rows:
+                    event_id = int(row["event_id"])
+                    if row["timestamp"] >= cutoff_str:
+                        legacy_barrier = True
+                        break
+                    if pinned is not None and event_id >= pinned:
+                        legacy_barrier = True
+                        break
+                    if row["status"] == STATUS_PENDING and row["pending_until"] is not None:
+                        legacy_barrier = True
+                        break
+                    retain_sla_source = (
+                        row["status"] == STATUS_PUBLISHED and not row["sla_cleared"]
+                        and row["sla_deadline"] is not None
+                    )
+                    if retain_sla_source:
+                        self._conn.execute(
+                            "INSERT OR IGNORE INTO sla_retention_pins(event_id) VALUES(?)", (event_id,)
+                        )
+                    else:
+                        expired_ids.append(event_id)
+            scan_from = checkpoint_id if legacy_checkpoint else checkpoint_id + 1
+            scan_sql = "SELECT * FROM events WHERE event_id>=? ORDER BY event_id ASC"
+            scan_args: tuple = (scan_from,)
+            if legacy_barrier:
+                scan_sql = "SELECT * FROM events WHERE event_id=?"
+                scan_args = (checkpoint_id,)
+            ids = (row[0] for row in self._conn.execute(
+                scan_sql.replace("SELECT *", "SELECT event_id"), scan_args
+            ))
+            with closing(self._conn.execute(scan_sql, scan_args)) as rows:
                 for event_id in ids:
                     try:
                         row = next(rows)
@@ -694,17 +767,25 @@ class EventStore:
                     # is itself the durable record for a deferred expiry retry.
                     if row["status"] == STATUS_PENDING and row["pending_until"] is not None:
                         break
-                    # An unresolved SLA source is the durable retry intent for
-                    # its timeout notice (and, with capture, a delivery may be
-                    # acknowledged before the terminal ledger records it). Keep
-                    # the ordered prefix until a timeout or reply commits.
-                    if (row["status"] == STATUS_PUBLISHED and not row["sla_cleared"]
-                            and row["sla_deadline"] is not None):
-                        break
+                    # Keep the unresolved source row as durable SLA intent, but
+                    # continue validating the chain and pruning later expired
+                    # rows. The checkpoint may advance across retained rows:
+                    # SLA state is mutable and excluded from the event hash.
+                    retain_sla_source = (
+                        row["status"] == STATUS_PUBLISHED and not row["sla_cleared"]
+                        and row["sla_deadline"] is not None
+                    )
                     try:
-                        if event_id == checkpoint_id and self._meta("checkpoint_legacy") == "1":
+                        if event_id == checkpoint_id and legacy_checkpoint:
                             if event_digest(GENESIS_HASH, self._chain_body_from_row(row, prev_hash=GENESIS_HASH)) != checkpoint_hash:
                                 break
+                            if retain_sla_source:
+                                self._conn.execute(
+                                    "INSERT OR IGNORE INTO sla_retention_pins(event_id) VALUES(?)", (event_id,)
+                                )
+                            else:
+                                expired_ids.append(event_id)
+                            continue
                         if event_id > checkpoint_id:
                             if (row["prev_hash"] != checkpoint_hash or row["hash"] is None
                                     or event_digest(checkpoint_hash, self._chain_body_from_row(row)) != row["hash"]):
@@ -714,13 +795,19 @@ class EventStore:
                     except ValueError as exc:
                         logging.getLogger(__name__).warning("Retention chain barrier at event %s: %s", event_id, exc)
                         break
-                    expired_ids.append(event_id)
-            if not expired_ids:
+                    if retain_sla_source:
+                        self._conn.execute(
+                            "INSERT OR IGNORE INTO sla_retention_pins(event_id) VALUES(?)", (event_id,)
+                        )
+                    if not retain_sla_source:
+                        expired_ids.append(event_id)
+            if not expired_ids and checkpoint_row is None:
                 self._conn.commit()
                 return 0
             # The counter query also binds two statuses. Chunk statements, not
             # transactions: the entire ordered prefix and checkpoint stay atomic.
             batch_size = self._conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - 2
+            expired_ids = list(dict.fromkeys(expired_ids))
             if batch_size < 1:
                 raise sqlite3.OperationalError("retention pruning requires at least three SQL variables")
             has_capture = self._conn.execute(
@@ -734,6 +821,11 @@ class EventStore:
             for start in range(0, len(expired_ids), batch_size):
                 batch = expired_ids[start:start + batch_size]
                 placeholders = ",".join("?" for _ in batch)
+                self._conn.execute(
+                    f"INSERT OR IGNORE INTO event_chain_archive(event_id,prev_hash,hash) "
+                    f"SELECT event_id,prev_hash,hash FROM events WHERE event_id IN ({placeholders}) "
+                    "AND prev_hash IS NOT NULL AND hash IS NOT NULL", batch,
+                )
                 if has_outbox:
                     self._conn.execute("CREATE TABLE IF NOT EXISTS inbox_outbox_sla_cleared (event_id INTEGER PRIMARY KEY)")
                     self._conn.execute(
@@ -758,19 +850,31 @@ class EventStore:
                     f"DELETE FROM events WHERE event_id IN ({placeholders})", batch,
                 )
                 deleted += cur.rowcount
+                self._conn.execute(
+                    f"DELETE FROM sla_retention_pins WHERE event_id IN ({placeholders})", batch,
+                )
             if checkpoint_row is not None:
                 self._set_meta("checkpoint_event_id", str(checkpoint_row["event_id"]))
                 self._set_meta("checkpoint_hash", str(checkpoint_row["hash"]))
                 self._set_meta("checkpoint_legacy", "0")
+            oldest_pin = self._conn.execute(
+                "SELECT MIN(event_id) FROM sla_retention_pins"
+            ).fetchone()[0]
+            if oldest_pin is None:
+                self._conn.execute("DELETE FROM event_chain_archive")
+            else:
+                self._conn.execute(
+                    "DELETE FROM event_chain_archive WHERE event_id<=?", (oldest_pin,)
+                )
             for row in removed:
                 self._counter("total_events", -row["total"])
                 self._counter(f"topic.{row['topic']}", -row["total"])
                 self._counter("pending_approval", -row["pending"])
                 self._counter("sla_active", -row["sla"])
-            self._set_counter(
-                "latest_event_id",
+            self._set_counter("latest_event_id", max(
+                int(self._meta("checkpoint_event_id") or 0),
                 self._conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0],
-            )
+            ))
             self._conn.commit()
             return deleted
         except BaseException:
@@ -980,7 +1084,13 @@ class EventStore:
                             _inbox_eligible: Callable[[int], bool] | None = None,
                             _inbox_fence: Callable | None = None,
                             _deferred_out: set[int] | None = None) -> list[int]:
-        """Mark SLA-expired events TIMEOUT_FAILED and publish okf/dead-letter escalations."""
+        """Expire only when the authority gate allows it; otherwise preserve all state."""
+        from agentbus.sla_authority import evaluate, _test_authorization_active
+
+        decision = evaluate(self._conn, test_authorized=_test_authorization_active())
+        self._last_sla_expiry_decision = decision
+        if not decision.allowed:
+            return []
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         query = """SELECT * FROM events
             WHERE status = ? AND sla_cleared = 0 AND sla_deadline IS NOT NULL
@@ -1017,6 +1127,10 @@ class EventStore:
                         if _deferred_out is not None:
                             _deferred_out.add(event.event_id)
                         raise _NoLongerExpired
+                from agentbus.sla_authority import authorize
+
+                attempt_id = uuid.uuid4().hex
+                authorize(self._conn, event.event_id, attempt_id)
                 cur = self._conn.execute(
                     "UPDATE events SET status = ? "
                     "WHERE event_id = ? AND status = ? AND sla_cleared = 0 "
@@ -1026,6 +1140,12 @@ class EventStore:
                 if cur.rowcount != 1:
                     raise _NoLongerExpired
                 self._counter("sla_active", -1)
+
+            def revoke_authorization() -> None:
+                self._conn.execute(
+                    "DELETE FROM sla_timeout_authorizations WHERE event_id = ?",
+                    (event.event_id,),
+                )
 
             def release_fence() -> None:
                 nonlocal held_fence
@@ -1054,6 +1174,7 @@ class EventStore:
                     skip_intercept=True,
                     skip_rbac=True,
                     _before_insert=transition,
+                    _before_commit=revoke_authorization,
                     _after_transaction=release_fence,
                 )
             except _NoLongerExpired:
@@ -1070,6 +1191,14 @@ class EventStore:
                 continue
             timed_out.append(event.event_id)
         return timed_out
+
+    def sla_expiry_status(self) -> dict[str, object]:
+        """Return current fail-closed expiry status and its condition codes."""
+        from agentbus.sla_authority import evaluate, _test_authorization_active
+
+        decision = evaluate(self._conn, test_authorized=_test_authorization_active())
+        self._last_sla_expiry_decision = decision
+        return decision.to_dict()
 
     def _clear_sla(self, event_id: int) -> None:
         cur = self._conn.execute(
@@ -1141,6 +1270,7 @@ class EventStore:
         auto_sign: bool = True,
         signing_key_path: Path | None = None,
         _before_insert: Callable[[], None] | None = None,
+        _before_commit: Callable[[], None] | None = None,
         _after_transaction: Callable[[], None] | None = None,
     ) -> tuple[Event, bool]:
         """Return (event, duplicate)."""
@@ -1430,6 +1560,8 @@ class EventStore:
                 ):
                     self._counter("sla_active", 1)
                 self._save_artifacts(event_id, artifacts)
+                if _before_commit is not None:
+                    _before_commit()
                 self._conn.commit()
                 return event_id
             except sqlite3.IntegrityError as exc:
@@ -1691,8 +1823,9 @@ class EventStore:
 
     def poll(self, topic: str, since_id: int = 0, limit: int = 50, *, _inbox_eligible=None, _inbox_fence=None) -> dict:
         self.expire_pending()
+        deferred_expiry_ids: set[int] = set()
         self.expire_sla_breaches(_defer_notice_errors=True, _inbox_eligible=_inbox_eligible,
-                                 _inbox_fence=_inbox_fence)
+                                 _inbox_fence=_inbox_fence, _deferred_out=deferred_expiry_ids)
         ids = [row[0] for row in self._conn.execute(
             "SELECT event_id FROM events WHERE topic = ? AND event_id > ? AND status = ? "
             "ORDER BY event_id ASC LIMIT ?", (topic, since_id, STATUS_PUBLISHED, limit + 1),
@@ -1715,24 +1848,19 @@ class EventStore:
                 ).fetchall())
         authoritative = self._authoritative_events_from_rows(rows)
         visible_ids = {event.event_id for event in authoritative}
-        # Deferred or failed timeout publication leaves a reversible visibility
-        # decision: a later reply may clear this SLA. Hold the ordered page at that row,
-        # rather than advancing a consumer past work that can reappear. Do not
-        # advertise a drainable next page at the barrier; retry on the next poll.
-        visibility_barrier = None
-        for index, row in enumerate(rows):
-            if row["sla_expired"] and row["event_id"] in visible_ids:
-                visibility_barrier = row["event_id"]
-                rows = rows[:index]
-                has_more = False
-                break
+        # Held deadlines remain visible for monitoring, but cannot pin the
+        # topic cursor: unrelated events must continue to flow.
+        held_sla_event_ids = [row["event_id"] for row in rows
+                              if row["sla_expired"] and row["event_id"] in visible_ids]
         page_ids = {row["event_id"] for row in rows}
-        events = [event.to_dict() for event in authoritative if event.event_id in page_ids]
+        events = [event.to_dict() for event in authoritative
+                  if event.event_id in page_ids and event.event_id not in deferred_expiry_ids]
         # Advance past filtered tampered rows; otherwise protected consumers can
         # be pinned forever on the same invalid database record.
         latest_id = rows[-1]["event_id"] if rows else since_id
         return {"events": events, "latest_id": latest_id, "has_more": has_more,
-                "visibility_barrier": visibility_barrier}
+                "visibility_barrier": None, "held_sla_event_ids": held_sla_event_ids,
+                "sla_expiry": self.sla_expiry_status()}
 
     def poll_all(self, since_id: int = 0, limit: int = 50) -> dict:
         """Read published events across topics in global event-id order.
@@ -2097,7 +2225,11 @@ class EventStore:
             }
             for event in events
         ]
-        return {"active": active, "sla_active_count": len(active)}
+        return {
+            "active": active,
+            "sla_active_count": len(active),
+            "sla_expiry": self.sla_expiry_status(),
+        }
 
     def latest_event_id(self) -> int:
         row = self._conn.execute(
@@ -2126,27 +2258,128 @@ class EventStore:
         legacy_checkpoint = self._meta("checkpoint_legacy") == "1"
         divergence: dict | None = None
 
-        if legacy_checkpoint and not since_checkpoint:
+        # SLA sources may be retained below the checkpoint. Their immutable
+        # hashes and the hashes of rows pruned after them preserve verification
+        # coverage through the checkpoint.
+        pins = [int(row[0]) for row in self._conn.execute(
+            "SELECT event_id FROM sla_retention_pins WHERE event_id<=? ORDER BY event_id",
+            (checkpoint_id,),
+        )] if self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sla_retention_pins'"
+        ).fetchone() else []
+        if pins:
+            pinned_rows = []
+            batch_size = self._variable_batch_size(0)
+            malformed_pin = None
+            for offset in range(0, len(pins), batch_size):
+                batch = pins[offset:offset + batch_size]
+                try:
+                    pinned_rows.extend(self._conn.execute(
+                        "SELECT * FROM events WHERE event_id IN (" + ",".join("?" for _ in batch)
+                        + ") ORDER BY event_id", batch,
+                    ).fetchall())
+                except sqlite3.OperationalError as exc:
+                    if "Could not decode to UTF-8" not in str(exc):
+                        raise
+                    for event_id in batch:
+                        try:
+                            row = self._conn.execute("SELECT * FROM events WHERE event_id=?", (event_id,)).fetchone()
+                            if row is not None:
+                                pinned_rows.append(row)
+                        except sqlite3.OperationalError as row_exc:
+                            if "Could not decode to UTF-8" not in str(row_exc):
+                                raise
+                            malformed_pin = malformed_pin or {"event_id": event_id, "reason": "malformed_text", "detail": "invalid UTF-8 text"}
+            divergence = divergence or malformed_pin
+            if len(pinned_rows) != len(pins):
+                found = {int(row["event_id"]) for row in pinned_rows}
+                missing = next((event_id for event_id in pins if event_id not in found), None)
+                if missing is not None and not (malformed_pin and malformed_pin["event_id"] == missing):
+                    divergence = divergence or {"event_id": missing, "reason": "retained_sla_source_missing"}
+            else:
+                legacy_anchor_id = int(self._meta("legacy_anchor_event_id") or 0)
+                legacy_anchor_hash = self._meta("legacy_anchor_hash") or GENESIS_HASH
+                legacy_pins = [row for row in pinned_rows if int(row["event_id"]) <= legacy_anchor_id]
+                chained_pins = [row for row in pinned_rows if int(row["event_id"]) > legacy_anchor_id]
+                records = []
+                if chained_pins:
+                    start_id = int(chained_pins[0]["event_id"])
+                    records.extend((int(row["event_id"]), row, False) for row in chained_pins)
+                    archive_floor = legacy_anchor_id if legacy_pins else start_id
+                    records.extend((int(row["event_id"]), row, True) for row in self._conn.execute(
+                        "SELECT event_id,prev_hash,hash FROM event_chain_archive "
+                        "WHERE event_id>? AND event_id<=? ORDER BY event_id", (archive_floor, checkpoint_id),
+                    ).fetchall())
+                elif legacy_pins:
+                    records.extend((int(row["event_id"]), row, True) for row in self._conn.execute(
+                        "SELECT event_id,prev_hash,hash FROM event_chain_archive "
+                        "WHERE event_id>? AND event_id<=? ORDER BY event_id",
+                        (legacy_anchor_id, checkpoint_id),
+                    ).fetchall())
+                else:
+                    records = []
+                # Include every retained chained source in ID order with archived
+                # predecessors, so multiple pins do not break continuity.
+                records.extend((int(row["event_id"]), row, False) for row in chained_pins)
+                records.sort(key=lambda item: item[0])
+                expected_prev = legacy_anchor_hash if legacy_pins else None
+                seen = set()
+                for event_id, row, archived_row in records:
+                    if event_id in seen:
+                        continue
+                    seen.add(event_id)
+                    if not archived_row:
+                        if row["prev_hash"] is None or row["hash"] is None:
+                            divergence = divergence or {"event_id": event_id, "reason": "missing_chain_hash"}
+                            continue
+                        try:
+                            computed = event_digest(str(row["prev_hash"]), self._chain_body_from_row(row))
+                        except ValueError as exc:
+                            computed = None
+                            divergence = divergence or {"event_id": event_id, "reason": "malformed_prev_hash", "detail": str(exc)}
+                        if computed is not None and computed != row["hash"]:
+                            divergence = divergence or {"event_id": event_id, "reason": "hash_mismatch", "expected": computed, "found": row["hash"]}
+                    stored_prev, stored_hash = row["prev_hash"], row["hash"]
+                    if expected_prev is None:
+                        expected_prev = str(stored_prev)
+                    elif stored_prev != expected_prev:
+                        divergence = divergence or {"event_id": event_id, "reason": "prev_hash_mismatch", "expected": expected_prev, "found": stored_prev}
+                    expected_prev = str(stored_hash)
+                checkpoint_entry = self._conn.execute(
+                    "SELECT hash FROM events WHERE event_id=? UNION ALL "
+                    "SELECT hash FROM event_chain_archive WHERE event_id=? LIMIT 1",
+                    (checkpoint_id, checkpoint_id),
+                ).fetchone()
+                if chained_pins and checkpoint_id >= (legacy_anchor_id if legacy_pins else pins[0]):
+                    if checkpoint_entry is None or str(checkpoint_entry[0]) != checkpoint_hash:
+                        divergence = divergence or {"event_id": checkpoint_id, "reason": "checkpoint_hash_mismatch"}
+                elif legacy_pins and checkpoint_id > legacy_anchor_id:
+                    if checkpoint_entry is None or str(checkpoint_entry[0]) != checkpoint_hash:
+                        divergence = divergence or {"event_id": checkpoint_id, "reason": "checkpoint_hash_mismatch"}
+
+        legacy_anchor_id = int(self._meta("legacy_anchor_event_id") or (checkpoint_id if legacy_checkpoint else 0))
+        legacy_anchor_digest = self._meta("legacy_anchor_hash") or checkpoint_hash
+        if legacy_anchor_id and not since_checkpoint:
             try:
                 anchor = self._conn.execute(
-                    "SELECT * FROM events WHERE event_id = ?", (checkpoint_id,)
+                    "SELECT * FROM events WHERE event_id = ?", (legacy_anchor_id,)
                 ).fetchone()
             except sqlite3.OperationalError as exc:
                 if "Could not decode to UTF-8" not in str(exc):
                     raise
                 anchor = None
-                divergence = {"event_id": checkpoint_id, "reason": "malformed_text", "detail": "invalid UTF-8 text"}
+                divergence = {"event_id": legacy_anchor_id, "reason": "malformed_text", "detail": "invalid UTF-8 text"}
             if anchor is not None:
                 recomputed_anchor = event_digest(
                     GENESIS_HASH,
                     self._chain_body_from_row(anchor, prev_hash=GENESIS_HASH),
                 )
-                if recomputed_anchor != checkpoint_hash:
+                if recomputed_anchor != legacy_anchor_digest:
                     divergence = {
-                        "event_id": checkpoint_id,
+                        "event_id": legacy_anchor_id,
                         "reason": "checkpoint_hash_mismatch",
                         "expected": recomputed_anchor,
-                        "found": checkpoint_hash,
+                        "found": legacy_anchor_digest,
                     }
 
         ids = [int(row[0]) for row in self._conn.execute(

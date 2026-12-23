@@ -41,6 +41,7 @@ class OldDatetime(datetime):
 
 
 @pytest.mark.parametrize("journal", ["WAL", "DELETE"])
+@pytest.mark.sla_held
 def test_warmed_store_open_needs_no_writer_reservation(tmp_path, monkeypatch, journal):
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", journal)
     monkeypatch.setenv("AGENTBUS_SQLITE_BUSY_TIMEOUT", "25")
@@ -425,7 +426,7 @@ def test_real_legacy_migration_is_atomic_and_bounded(tmp_path, monkeypatch, inte
         legacy.rollback()
     with EventStore(tmp_path, auto_prune=False) as migrated:
         assert migrated.get_event(1).producer_id == "legacy"
-        assert migrated._conn.execute("SELECT version FROM schema_version").fetchone()[0] == 21
+        assert migrated._conn.execute("SELECT version FROM schema_version").fetchone()[0] == 22
         assert migrated.verify_chain()["ok"]
         assert not migrated._conn.in_transaction
 

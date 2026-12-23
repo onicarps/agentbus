@@ -200,9 +200,9 @@ def test_runner_store_operations_over_socket(tmp_path, monkeypatch):
                                      payload={'from': 'codex', 'to': 'agy', 'summary': 'work'}, skip_rbac=True)
         assert event.event_id > 0
         assert client.latest_event_id() == event.event_id
-        assert client.expire_sla_breaches() == [7]
-        assert client.expire_sla_breaches(_defer_notice_errors=True) == [7]
-        assert calls == [{'_defer_notice_errors': False}, {'_defer_notice_errors': True}]
+        assert client.expire_sla_breaches() == []
+        assert client.expire_sla_breaches(_defer_notice_errors=True) == []
+        assert calls == []
         with pytest.raises(BrokerTransportError, match='invalid_broker_operation_fields'):
             client.request('expire_sla_breaches', {'defer_notice_errors': 'yes'})
     finally:
@@ -361,7 +361,7 @@ def test_lifecycle_request_frames_fit_quarantine_preflight():
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="broker peer credentials require POSIX")
-def test_generic_broker_claim_cancels_elapsed_deferred_sla(tmp_path, monkeypatch):
+def test_generic_broker_claim_keeps_elapsed_held_sla_ready(tmp_path, monkeypatch):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
     peer = _peer(username)
@@ -371,8 +371,9 @@ def test_generic_broker_claim_cancels_elapsed_deferred_sla(tmp_path, monkeypatch
         assert app.handle(peer, 'task_defer_retry', cap)
         app.inbox._conn.execute('UPDATE task_inbox SET available_ms=0')
         monkeypatch.setattr(app.inbox, '_source_expiry', lambda *args: (False, 1.0))
-        assert app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'generic', 'runner_id': 'codex'}) is None
-        assert app.inbox.list_tasks()[0]['status'] == 'CANCELLED'
+        claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'generic', 'runner_id': 'codex'})
+        assert claim is not None
+        assert app.inbox.list_tasks()[0]['status'] == 'CLAIMED'
     finally:
         app.close()
 
@@ -396,7 +397,9 @@ def test_broker_reconciles_deferred_sla_for_another_runner(tmp_path, monkeypatch
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
-def test_broker_expire_sla_breaches_restricts_inbox_event_id(tmp_path, monkeypatch):
+def test_broker_expire_sla_breaches_restricts_inbox_event_id(
+    tmp_path, monkeypatch, sla_expiry_test_authorization
+):
     from agentbus.identity import IdentityError
 
     workspace, _, username = _workspace(tmp_path)
@@ -433,7 +436,8 @@ def test_broker_expire_sla_breaches_restricts_inbox_event_id(tmp_path, monkeypat
             calls.append(kwargs)
             return original(**kwargs)
         monkeypatch.setattr(app.store, 'expire_sla_breaches', track_expiry)
-        assert app.handle(peer, 'expire_sla_breaches', {'inbox_event_id': ev.event_id}) == [ev.event_id]
+        with sla_expiry_test_authorization():
+            assert app.handle(peer, 'expire_sla_breaches', {'inbox_event_id': ev.event_id}) == [ev.event_id]
         assert calls[0]['inbox_event_id'] == ev.event_id
         assert app.store.get_event(ev.event_id).status == 'TIMEOUT_FAILED'
         assert app.store.get_event(ev2.event_id).status == 'PUBLISHED'
@@ -637,11 +641,28 @@ def test_sla_store_allows_renew_but_fences_completion(tmp_path, monkeypatch, ope
             entered.set()
             assert release.wait(3)
             return False
-        monkeypatch.setattr(app.store, operation, blocked)
+        if operation == 'expire_sla_breaches':
+            original_status = app.store.sla_expiry_status
+            def paused_status():
+                entered.set()
+                assert release.wait(3)
+                return original_status()
+            monkeypatch.setattr(app.store, 'sla_expiry_status', paused_status)
+        else:
+            monkeypatch.setattr(app.store, operation, blocked)
         body = {'event_id': 1} if operation == 'inbox_sla_cleared' else {'inbox_event_id': 1}
         with ThreadPoolExecutor(max_workers=3) as pool:
             sla = pool.submit(app.handle, peer, operation, body)
             try:
+                if operation == 'expire_sla_breaches':
+                    assert entered.wait(2)
+                    assert app.handle(peer, 'task_renew', {**cap, 'lease_ms': 30000})
+                    assert app.handle(peer, 'task_complete', cap)
+                    assert not contended.is_set()
+                    assert not sla.done()
+                    release.set()
+                    assert sla.result(timeout=2) == []
+                    return
                 assert entered.wait(3)
                 completion = pool.submit(app.handle, peer, 'task_complete', cap)
                 renewal = pool.submit(app.handle, peer, 'task_renew', {**cap, 'lease_ms': 30000})
@@ -1100,7 +1121,7 @@ def test_event_only_server_keeps_full_store_capacity(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
-def test_unscoped_expiry_preserves_finished_inbox_task(tmp_path):
+def test_unscoped_expiry_preserves_finished_inbox_task(tmp_path, sla_expiry_test_authorization):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
     try:
@@ -1113,6 +1134,9 @@ def test_unscoped_expiry_preserves_finished_inbox_task(tmp_path):
         app.store._conn.commit()
         assert app.handle(_peer(username), 'expire_sla_breaches', {}) == []
         app.handle(_peer(username), 'poll', {'topic': 'okf/handoff'})
+        assert app.store.get_event(event.event_id).status == 'PUBLISHED'
+        with sla_expiry_test_authorization():
+            assert app.handle(_peer(username), 'expire_sla_breaches', {}) == []
         assert app.store.get_event(event.event_id).status == 'PUBLISHED'
         assert app.store._conn.execute("SELECT count(*) FROM events WHERE topic='okf/dead-letter'").fetchone()[0] == 0
     finally:
@@ -1135,7 +1159,7 @@ def test_sla_excludes_pruned_restore_completions(tmp_path):
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
 @pytest.mark.parametrize('targeted', [False, True])
-def test_sla_expiry_rechecks_direct_completion_inside_source_transaction(tmp_path, monkeypatch, targeted):
+def test_held_sla_expiry_does_not_take_inbox_fence(tmp_path, monkeypatch, targeted):
     from agentbus.task_inbox import TaskInbox
 
     workspace, _, username = _workspace(tmp_path)
@@ -1155,18 +1179,18 @@ def test_sla_expiry_rechecks_direct_completion_inside_source_transaction(tmp_pat
         with TaskInbox(path, workspace=workspace) as direct:
             injected = []
             def complete_before_fence(candidate, **kwargs):
-                current = claim
-                if not targeted:
-                    direct.enqueue(event.event_id, 'codex', {})
-                    current = direct.claim('codex', 'worker', lease_ms=60000)
-                assert direct.complete(current)
                 injected.append(True)
                 return original(candidate, **kwargs)
 
             monkeypatch.setattr(app, '_inbox_sla_fence', complete_before_fence)
             body = {'inbox_event_id': event.event_id} if targeted else {}
             assert app.handle(_peer(username), 'expire_sla_breaches', body) == []
-            assert injected == [True]
+            assert injected == []
+            current = claim
+            if not targeted:
+                direct.enqueue(event.event_id, 'codex', {})
+                current = direct.claim('codex', 'worker', lease_ms=60000)
+            assert direct.complete(current)
         assert app.store.get_event(event.event_id).status == 'PUBLISHED'
         assert app.store._conn.execute("SELECT count(*) FROM events WHERE topic='okf/dead-letter'").fetchone()[0] == 0
     finally:
@@ -1174,7 +1198,7 @@ def test_sla_expiry_rechecks_direct_completion_inside_source_transaction(tmp_pat
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
-def test_sla_fence_blocks_direct_completion_until_source_commit(tmp_path, monkeypatch):
+def test_held_sla_expiry_does_not_block_direct_completion(tmp_path, monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from agentbus.task_inbox import TaskInbox
@@ -1190,34 +1214,33 @@ def test_sla_fence_blocks_direct_completion_until_source_commit(tmp_path, monkey
         claim = app.inbox.claim('codex', 'worker', lease_ms=60000)
         app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
         app.store._conn.commit()
-        original = app.inbox.sla_expiry_eligible
-        started, attempted = threading.Event(), threading.Event()
-        with TaskInbox(path, workspace=workspace) as direct, ThreadPoolExecutor(max_workers=1) as pool:
-            direct._conn.set_trace_callback(
-                lambda sql: attempted.set() if sql.strip().upper() == 'BEGIN IMMEDIATE' else None
-            )
-            future = None
-            def eligible(candidate, **kwargs):
-                nonlocal future
-                def finish():
-                    started.set()
-                    return direct.complete(claim)
-                future = pool.submit(finish)
-                assert started.wait(5)
-                assert attempted.wait(5)
-                assert not future.done()
-                return original(candidate, **kwargs)
+        entered, release = threading.Event(), threading.Event()
+        original = app.store.sla_expiry_status
 
-            monkeypatch.setattr(app.inbox, 'sla_expiry_eligible', eligible)
-            assert app.handle(_peer(username), 'expire_sla_breaches', {'inbox_event_id': event.event_id}) == [event.event_id]
-            assert future.result(timeout=5)
-        assert app.store.get_event(event.event_id).status == 'TIMEOUT_FAILED'
+        def pause_status():
+            entered.set()
+            assert release.wait(5)
+            return original()
+
+        monkeypatch.setattr(app.store, 'sla_expiry_status', pause_status)
+        with TaskInbox(path, workspace=workspace) as direct, ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                expiry = pool.submit(
+                    app.handle, _peer(username), 'expire_sla_breaches', {'inbox_event_id': event.event_id}
+                )
+                assert entered.wait(5)
+                completion = pool.submit(direct.complete, claim)
+                assert completion.result(timeout=2)
+            finally:
+                release.set()
+            assert expiry.result(timeout=5) == []
+        assert app.store.get_event(event.event_id).status == 'PUBLISHED'
     finally:
         app.close()
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
-def test_sla_fence_releases_inbox_after_source_rollback(tmp_path, monkeypatch):
+def test_held_sla_expiry_does_not_start_source_transition(tmp_path, monkeypatch):
     from agentbus.task_inbox import TaskInbox
 
     workspace, _, username = _workspace(tmp_path)
@@ -1231,9 +1254,8 @@ def test_sla_fence_releases_inbox_after_source_rollback(tmp_path, monkeypatch):
         claim = app.inbox.claim('codex', 'worker', lease_ms=60000)
         app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
         app.store._conn.commit()
-        monkeypatch.setattr(app.store, '_counter', lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('injected source error')))
-        with pytest.raises(RuntimeError, match='injected source error'):
-            app.handle(_peer(username), 'expire_sla_breaches', {'inbox_event_id': event.event_id})
+        monkeypatch.setattr(app.store, '_counter', lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('unexpected source write')))
+        assert app.handle(_peer(username), 'expire_sla_breaches', {'inbox_event_id': event.event_id}) == []
         with TaskInbox(path, workspace=workspace) as direct:
             assert direct.complete(claim)
         assert app.store.get_event(event.event_id).status == 'PUBLISHED'
@@ -1242,11 +1264,9 @@ def test_sla_fence_releases_inbox_after_source_rollback(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
-def test_scoped_expiry_serializes_defer_retry(tmp_path, monkeypatch):
+def test_held_expiry_does_not_lock_out_task_operations(tmp_path, monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
-    from agentbus.broker.protocol import BrokerProtocolError
-
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
     peer = _peer(username)
@@ -1259,29 +1279,29 @@ def test_scoped_expiry_serializes_defer_retry(tmp_path, monkeypatch):
         claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'w', 'runner_id': 'r'})
         app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (event.event_id,))
         app.store._conn.commit()
-        original = app.store.expire_sla_breaches
-        def delayed(**kwargs):
+        original_status = app.store.sla_expiry_status
+        def delayed_status():
             entered.set()
             assert release.wait(5)
-            return original(**kwargs)
-        monkeypatch.setattr(app.store, 'expire_sla_breaches', delayed)
+            return original_status()
+        monkeypatch.setattr(app.store, 'sla_expiry_status', delayed_status)
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(app.handle, peer, 'expire_sla_breaches', {'inbox_event_id': event.event_id})
             try:
                 assert entered.wait(5)
-                with pytest.raises(BrokerProtocolError, match='broker_store_busy'):
-                    app.handle(peer, 'task_defer_retry', claim)
                 assert app.handle(peer, 'task_renew', {**claim, 'lease_ms': 30000})
+                assert app.handle(peer, 'task_defer_retry', {**claim, 'checkpoint_runner_id': 'r'})
+                assert not future.done()
             finally:
                 release.set()
-            assert future.result(timeout=5) == [event.event_id]
+            assert future.result(timeout=5) == []
     finally:
         release.set()
         app.close()
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
-def test_poll_holds_deferred_overdue_event_until_sla_is_cleared(tmp_path):
+def test_poll_reports_held_sla_and_advances_topic_cursor(tmp_path):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
     try:
@@ -1294,13 +1314,15 @@ def test_poll_holds_deferred_overdue_event_until_sla_is_cleared(tmp_path):
         app.store._conn.execute("UPDATE events SET sla_deadline='2000-01-01T00:00:00Z' WHERE event_id=?", (first.event_id,))
         app.store._conn.commit()
         result = app.handle(_peer(username), 'poll', {'topic': 'okf/handoff'})
-        assert result['visibility_barrier'] == first.event_id
-        assert result['events'] == [] and result['latest_id'] == 0
+        assert result['visibility_barrier'] is None
+        assert result['held_sla_event_ids'] == [first.event_id]
+        assert [event['event_id'] for event in result['events']] == [first.event_id, later.event_id]
+        assert result['latest_id'] == later.event_id
         app.store.publish(topic='okf/handoff', producer_id='codex', schema_version='1.0',
                           payload={'from': 'codex', 'to': 'codex', 'summary': 'reply'},
                           causation_id=first.event_id, skip_rbac=True, skip_intercept=True)
         resumed = app.handle(_peer(username), 'poll', {'topic': 'okf/handoff'})
-        assert resumed['visibility_barrier'] is None
+        assert resumed['held_sla_event_ids'] == []
         assert [event['event_id'] for event in resumed['events']][:2] == [first.event_id, later.event_id]
     finally:
         app.close()
@@ -1361,7 +1383,7 @@ def test_renew_response_can_exceed_admission_budget(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
-def test_poll_rechecks_deferred_inbox_eligibility(tmp_path):
+def test_poll_rechecks_deferred_inbox_eligibility(tmp_path, sla_expiry_test_authorization):
     workspace, _, _ = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
     try:
@@ -1374,8 +1396,10 @@ def test_poll_rechecks_deferred_inbox_eligibility(tmp_path):
         def eligible(event_id):
             calls.append(event_id)
             return len(calls) > 1
-        result = app.store.poll('okf/handoff', _inbox_eligible=eligible)
-        assert result['visibility_barrier'] == event.event_id
+        with sla_expiry_test_authorization():
+            result = app.store.poll('okf/handoff', _inbox_eligible=eligible)
+        assert result['visibility_barrier'] is None
+        assert result['held_sla_event_ids'] == [event.event_id]
         assert not result['events']
     finally:
         app.close()
@@ -1438,14 +1462,16 @@ def test_poll_expiry_between_scans_holds_ineligible_inbox(tmp_path, monkeypatch)
             return result
         monkeypatch.setattr(app.store, 'expire_sla_breaches', expire)
         result = app.store.poll('okf/handoff', _inbox_eligible=app._inbox_sla_eligible)
-        assert result['visibility_barrier'] == events[0].event_id
-        assert result['events'] == [] and result['latest_id'] == 0
+        assert result['visibility_barrier'] is None
+        assert result['held_sla_event_ids'] == [events[0].event_id]
+        assert [item['event_id'] for item in result['events']] == [events[0].event_id, events[1].event_id]
+        assert result['latest_id'] == events[1].event_id
     finally:
         app.close()
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix broker requires POSIX')
-def test_tick_waits_preserves_overdue_ineligible_inbox(tmp_path):
+def test_tick_waits_preserves_overdue_ineligible_inbox(tmp_path, sla_expiry_test_authorization):
     from agentbus.runner.wait_store import WaitPredicate, WaitStore
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
@@ -1465,7 +1491,8 @@ def test_tick_waits_preserves_overdue_ineligible_inbox(tmp_path):
         WaitStore(workspace).create(runner_id='codex', producer_id='codex', chain_key='test',
                                     origin_event_id=event.event_id, predicate=WaitPredicate(),
                                     wait_id='inbox-tick', timeout_hours=1)
-        app.handle(_peer(username), 'tick_waits', {})
+        with sla_expiry_test_authorization():
+            app.handle(_peer(username), 'tick_waits', {})
         rows = dict(app.store._conn.execute(
             'SELECT event_id, status FROM events WHERE event_id IN (?, ?)', (event.event_id, eligible.event_id)
         ).fetchall())
@@ -1524,7 +1551,7 @@ def test_tick_waits_holds_sla_completion_lock(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix domain broker sockets require POSIX')
-def test_claim_timeout_releases_overdue_source_barrier(tmp_path):
+def test_claim_timeout_reports_held_source_without_blocking_poll(tmp_path):
     workspace, _, username = _workspace(tmp_path)
     app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
     try:
@@ -1536,7 +1563,11 @@ def test_claim_timeout_releases_overdue_source_barrier(tmp_path):
         app.store._conn.commit()
         assert app.inbox.claim('codex', 'worker') is None
         assert app.inbox.list_tasks()[0]['status'] == 'CANCELLED'
-        app.handle(_peer(username), 'poll', {'topic': 'okf/handoff'})
-        assert app.store.get_event(event.event_id).status == 'TIMEOUT_FAILED'
+        page = app.handle(_peer(username), 'poll', {'topic': 'okf/handoff'})
+        assert page['visibility_barrier'] is None
+        assert page['held_sla_event_ids'] == [event.event_id]
+        assert [item['event_id'] for item in page['events']] == [event.event_id]
+        assert app.store.get_event(event.event_id).status == 'PUBLISHED'
+        assert app.store.poll('okf/dead-letter', since_id=0)['events'] == []
     finally:
         app.close()

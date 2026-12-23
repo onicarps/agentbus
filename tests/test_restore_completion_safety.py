@@ -328,8 +328,13 @@ def test_unbound_adoption_has_same_timeout_behavior_as_routing(tmp_path, signed_
                 store._conn.execute("DELETE FROM events WHERE event_id=?", (event_id,))
         store._conn.commit()
         with TaskInbox(path, workspace=tmp_path) as inbox:
-            assert inbox.claim("codex", "late") is None
-            assert inbox.list_tasks()[0]["status"] == "CANCELLED"
+            claim = inbox.claim("codex", "late")
+            if expiry == "deadline":
+                assert claim is not None and claim.event_id == event_id
+                assert inbox.list_tasks()[0]["status"] == "CLAIMED"
+            else:
+                assert claim is None
+                assert inbox.list_tasks()[0]["status"] == "CANCELLED"
         assert route_pending(store._conn, path, workspace=tmp_path) == 0
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox_timeout_delivered").fetchone()[0] == 0
 
