@@ -708,11 +708,41 @@ class EventStore:
             checkpoint_hash = self._meta("checkpoint_hash") or GENESIS_HASH
             legacy_checkpoint = self._meta("checkpoint_legacy") == "1"
             checkpoint_row = None
-            expired_ids = [int(row[0]) for row in self._conn.execute(
-                "SELECT p.event_id FROM sla_retention_pins p JOIN events e USING(event_id) "
+            expired_ids = []
+            resolved_pins = self._conn.execute(
+                "SELECT e.* FROM sla_retention_pins p JOIN events e USING(event_id) "
                 "WHERE e.timestamp<? AND (e.status<>? OR e.sla_cleared=1 OR e.sla_deadline IS NULL) "
                 "ORDER BY p.event_id", (cutoff_str, STATUS_PUBLISHED),
-            )]
+            ).fetchall()
+            for row in resolved_pins:
+                try:
+                    event_id = int(row["event_id"])
+                    legacy_anchor_id = int(self._meta("legacy_anchor_event_id") or 0)
+                    if row["hash"] is None or row["prev_hash"] is None:
+                        # Pre-chain rows have no per-row digest. The retained
+                        # legacy anchor is still authenticated by its metadata.
+                        if event_id > legacy_anchor_id:
+                            raise ValueError("retained SLA source missing chain hash")
+                        if event_id == legacy_anchor_id:
+                            legacy_hash = self._meta("legacy_anchor_hash") or GENESIS_HASH
+                            actual = event_digest(
+                                GENESIS_HASH,
+                                self._chain_body_from_row(row, prev_hash=GENESIS_HASH),
+                            )
+                            if actual != legacy_hash:
+                                raise ValueError("retained legacy SLA anchor hash mismatch")
+                    elif event_digest(row["prev_hash"], self._chain_body_from_row(row)) != row["hash"]:
+                        logging.getLogger(__name__).warning(
+                            "Retention chain barrier at event %s: retained SLA source hash mismatch",
+                            event_id,
+                        )
+                        continue
+                except ValueError as exc:
+                    logging.getLogger(__name__).warning(
+                        "Retention chain barrier at event %s: %s", row["event_id"], exc
+                    )
+                    continue
+                expired_ids.append(int(row["event_id"]))
             legacy_barrier = False
             if legacy_checkpoint and checkpoint_id > 1:
                 legacy_rows = self._conn.execute(

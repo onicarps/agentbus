@@ -76,25 +76,25 @@ def test_poll_exposes_ordered_hold_and_causation_reply_releases_it(tmp_path):
 def test_raw_sql_timeout_and_dead_letter_writes_are_rejected(tmp_path):
     with EventStore(tmp_path, auto_prune=False) as store:
         event_id = _publish_expired(store)
-        with pytest.raises(sqlite3.IntegrityError, match="agentbus_sla_timeout_unauthorized"):
-            store._conn.execute(
-                "UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event_id,)
-            )
-        store._conn.rollback()
-        with pytest.raises(sqlite3.IntegrityError, match="agentbus_sla_timeout_unauthorized"):
-            store._conn.execute(
+        with sqlite3.connect(store.db_path) as raw:
+            with pytest.raises(sqlite3.IntegrityError, match="agentbus_sla_timeout_unauthorized"):
+                raw.execute(
+                    "UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event_id,)
+                )
+        with sqlite3.connect(store.db_path) as raw:
+            with pytest.raises(sqlite3.IntegrityError, match="agentbus_sla_timeout_unauthorized"):
+                raw.execute(
                 "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status) "
                 "VALUES('test','agy','2020-01-01T00:00:00Z','1.0','{}','TIMEOUT_FAILED')"
-            )
-        store._conn.rollback()
+                )
         payload = json.dumps({"reason": "SLA_BREACH", "original_event_id": event_id})
-        with pytest.raises(sqlite3.IntegrityError, match="agentbus_sla_timeout_unauthorized"):
-            store._conn.execute(
+        with sqlite3.connect(store.db_path) as raw:
+            with pytest.raises(sqlite3.IntegrityError, match="agentbus_sla_timeout_unauthorized"):
+                raw.execute(
                 "INSERT INTO events(topic, producer_id, timestamp, schema_version, payload, causation_id) "
                 "VALUES('okf/dead-letter','agentbus','2020-01-01T00:00:00Z','1.0',?,?)",
                 (payload, event_id),
-            )
-        store._conn.rollback()
+                )
         assert store.get_event(event_id).status == STATUS_PUBLISHED
 
 

@@ -124,6 +124,54 @@ def test_retained_sla_source_remains_chain_verified_below_checkpoint(tmp_path, m
         store.close()
 
 
+def test_corrupt_resolved_sla_source_is_preserved_as_retention_barrier(tmp_path, monkeypatch, caplog):
+    start = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+    class Clock:
+        value = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.value.astimezone(tz) if tz else cls.value
+
+    monkeypatch.setattr(store_module, "datetime", Clock)
+    with EventStore(tmp_path, retention_days=1, auto_prune=False) as store:
+        source, _ = store.publish(
+            topic="okf/handoff", producer_id="agy", schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": "unanswered"},
+            sla_timeout_minutes=1, skip_rbac=True, skip_intercept=True,
+        )
+        later, _ = store.publish(
+            topic="okf/handoff", producer_id="codex", schema_version="1.0",
+            payload={"from": "codex", "to": "agy", "summary": "later"},
+            skip_rbac=True, skip_intercept=True,
+        )
+        Clock.value = start + timedelta(days=2)
+        assert store.prune_expired() == 1
+        assert store._meta("checkpoint_event_id") == str(later.event_id)
+        store._conn.execute(
+            "UPDATE events SET payload=? WHERE event_id=?", ('{"tampered":true}', source.event_id)
+        )
+        store._conn.commit()
+        store.publish(
+            topic="okf/handoff", producer_id="codex", schema_version="1.0",
+            payload={"from": "codex", "to": "agy", "summary": "resolved"},
+            causation_id=source.event_id, skip_rbac=True, skip_intercept=True,
+        )
+
+        store.prune_expired()
+
+        assert store.get_event(source.event_id) is not None
+        assert store._conn.execute(
+            "SELECT 1 FROM sla_retention_pins WHERE event_id=?", (source.event_id,)
+        ).fetchone() is not None
+        assert store._conn.execute(
+            "SELECT 1 FROM event_chain_archive WHERE event_id=?", (source.event_id,)
+        ).fetchone() is None
+        assert store.verify_chain(since_checkpoint=True)["ok"] is False
+        assert "retained SLA source hash mismatch" in caplog.text
+
+
 def test_multiple_retained_sla_sources_stay_in_ordered_chain_walk(tmp_path, monkeypatch):
     start = datetime(2030, 1, 1, tzinfo=timezone.utc)
 

@@ -143,8 +143,6 @@ Envelope fields `sla_deadline_ms` and `expires_at_ms` are read only at `task_inb
 | `restore_provenance_unverifiable` | Same-inode or out-of-band rollback cannot be detected. | product capability constant |
 | `db_fence_missing` | The events.db trigger fence is absent or differs from the expected SQL. | `sqlite_master` read |
 | `db_fence_unavailable` | Reading the events.db trigger fence raised a SQLite error; fail closed. | exception path |
-| `authority_record_missing` | `sla_expiry_authority` row `id=1` absent (not migrated, read-only open). | table read |
-| `authority_unreadable` | Reading authority state raised; fail closed. | exception path |
 
 Conditions are reported sorted. New codes require changing `sla_authority.py` and this document together.
 
