@@ -183,7 +183,7 @@ Before the candidate select at `store.py:985`, before any writer and before `_in
 | `review_pending` (R11-R13) | Return the normal list; never raise for held. |
 | `list_active_slas` / `agentbus sla list` (R14-R15) | Return rows plus HELD and conditions; never raise for held. |
 | Distill preflight (R16-R17) | Proceed; report hold; never raise for held. |
-| Broker RPC (R18-R20) | Evaluate first; return `expired: []`-compatible list plus `sla_expiry` decision; never take `_inbox_sla_fence` or `_sla_completion_lock` for expiry work under HELD. `client.py` relays the decision. |
+| Broker RPC (R18-R20) | `expire_sla_breaches` returns its list result (`[]` under HELD) and skips `_sla_completion_lock` and `_inbox_sla_fence` under HELD. The separate `sla_expiry_status` RPC returns the decision dict; `BrokerTransport.sla_expiry_status()` relays it. |
 | Runner (R21-R22) | A held overdue event is neither `sla_expired` nor `sla_pending`. Log `sla_held` with conditions once and continue ordinary execution; completion and reply clear the SLA. Never cancel, quarantine or complete as timed out because of a held deadline. |
 | Wait tick (R9-R10) | No source timeout. A wait's own `WAIT_TIMEOUT` (`wait_tick.py:438-469`) is unchanged. |
 | `doctor` / status JSON | Report `sla_expiry: HELD` with conditions. |
