@@ -81,7 +81,7 @@ Related refusals that read the deadline but do not write the source: `task unsti
 - **Inbox writer:** `TaskInbox._write` (`task_inbox.py:634`) runs each operation in `BEGIN IMMEDIATE` (`655`) with a busy timeout from `AGENTBUS_INBOX_WRITE_TIMEOUT` (default 10 s).
 - **Source reads from the inbox:** `_source_expiry` (`task_inbox.py:1227-1286`) opens `events.db` read-only with `timeout=0` (`1238`) while holding the inbox writer. A busy or damaged source aborts the claim rather than blocking, which avoids inversion with source-first writers.
 - **Lock order (today):** shared restore lifetime lock (`src/agentbus/restore_lock.py:160`, startup variant `226`) -> source writer -> inbox writer. Routing (`task_outbox`) and expiry follow source -> inbox. The inbox claim path holds the inbox writer and only does a non-blocking read-only source read.
-- **Poll barrier (visibility ordering):** `poll` includes the first overdue, uncleared authoritative row so a runner can execute it, sets `has_more=False`, returns `visibility_barrier=<event_id>`, and keeps `latest_id` immediately before that row (`store.py:1718-1735`). `tick_waits` turns a barrier into a per-topic cursor ceiling `barrier-1` (`wait_tick.py:706-710`) and treats a failed poll as `cursor_blocked` (`702-705`). The row repeats until completion or reply clears its SLA; later rows remain behind it.
+- **Held SLA poll behavior (current implementation):** `poll` includes overdue, uncleared rows, reports their IDs in `held_sla_event_ids`, and returns `sla_expiry.status=HELD`. It returns `visibility_barrier=None` and advances `latest_id` normally, so later rows are visible in the same page (`store.py`, `tests/test_sla_authority.py`, `tests/test_broker_tasks.py`). `tick_waits` applies normal cursor advancement. This follows section 3.5 and the current tests; Agy disposition is requested before treating it as a final workspace ordering decision.
 - **Migration states (inbox):** `PRAGMA user_version` 0..8 (`task_inbox.py:344-346`). A v0 file that already has tables is refused as unversioned (`347-355`, again at `457-464`). Versions 0-6 are upgraded to 7 inside one inbox writer transaction (`_write(initialize)`, `528`); 7 -> 8 is a second transaction (`529-541`); v7 and v8 run `initialize()` only to validate (`525-526`, checks `390-395`). Per starting version:
 
   | From | What `initialize()` does | Lines |
@@ -132,7 +132,7 @@ Envelope fields `sla_deadline_ms` and `expires_at_ms` are read only at `task_inb
 
 ### 3.1 Authority evaluator
 
-`src/agentbus/sla_authority.py` (to be built): `evaluate(conn) -> SlaExpiryDecision(allowed, conditions, authority_generation)`, read-only, never opens a writer, never raises for SQLite errors. In this product it can never return `allowed=True`. `to_dict()` returns `{"state": "HELD"|"ALLOWED", "conditions": [...], "authority_generation": n}`. Only the private hook `_product_preconditions` may be monkeypatched, in-process, by the opt-in test fixture `sla_expiry_test_authorization`. No API, CLI flag, config key, env var or DB value changes the outcome.
+`src/agentbus/sla_authority.py`: `evaluate(conn) -> SlaExpiryDecision(allowed, conditions, checked_at)` is read-only and never opens a writer. SQLite read errors become a held condition. In this product it can never return `allowed=True` outside the private test scope. `to_dict()` returns `{"status": "HELD"|"ALLOWED", "allowed": bool, "conditions": [...], "checked_at": timestamp}`. Only the private test authorization context may enable the test path. No public API, CLI flag, config key, environment variable or DB value changes the product outcome.
 
 ### 3.2 Closed condition vocabulary
 
@@ -142,6 +142,7 @@ Envelope fields `sla_deadline_ms` and `expires_at_ms` are read only at `task_inb
 | `writer_fence_unenforced` | Old or arbitrary same-UID writers cannot be excluded. | product capability constant |
 | `restore_provenance_unverifiable` | Same-inode or out-of-band rollback cannot be detected. | product capability constant |
 | `db_fence_missing` | The events.db trigger fence is absent or differs from the expected SQL. | `sqlite_master` read |
+| `db_fence_unavailable` | Reading the events.db trigger fence raised a SQLite error; fail closed. | exception path |
 | `authority_record_missing` | `sla_expiry_authority` row `id=1` absent (not migrated, read-only open). | table read |
 | `authority_unreadable` | Reading authority state raised; fail closed. | exception path |
 
@@ -197,7 +198,7 @@ An unresolved `PUBLISHED` SLA row remains as the durable retry intent. Retention
 
 ### 3.7 Lock-order rule
 
-Unchanged order: shared restore lifetime lock -> source writer -> inbox writer. New rule: under HELD, expiry takes no writer at all (no source `BEGIN IMMEDIATE`, no inbox fence, no broker `_sla_completion_lock`). This removes expiry as a cause of renewal starvation (repro I5). SQLite's single-writer limit for unrelated writers remains a residual (6.4).
+Unchanged order: shared restore lifetime lock -> source writer -> inbox writer. The direct `EventStore.expire_sla_breaches` path short-circuits under HELD before taking a source writer or inbox fence. Broker `poll` and `tick_waits` still hold `_sla_completion_lock` while running their normal handlers (R5 and R10); concurrent completion, defer, or quarantine calls can return `broker_store_busy` during those operations. Do not generalize the direct expiry no-writer guarantee to these sibling broker routes. SQLite's single-writer limit for unrelated writers remains a residual (6.4).
 
 ---
 
@@ -319,7 +320,7 @@ Planned test files: `tests/test_sla_fail_closed_schedules.py` (S) and `tests/tes
 
 | # | Repro | Planned regression | File | Expected outcome |
 | --- | --- | --- | --- | --- |
-| I1 | `test_raw_source_preserves_completion_in_inbox_created_before_source[expire,targeted,poll,review,wait_tick]` | `test_direct_routes_hold_with_completion_in_pre_source_inbox[entry]` | S | Each entry: held, DONE preserved, source `PUBLISHED`, barrier at the event for poll/wait tick. |
+| I1 | `test_raw_source_preserves_completion_in_inbox_created_before_source[expire,targeted,poll,review,wait_tick]` | `test_direct_routes_hold_with_completion_in_pre_source_inbox[entry]` | S | Each entry: held, DONE preserved, source `PUBLISHED`; poll and wait tick report the held event ID, return no visibility barrier, and advance the cursor normally. |
 | I2 | `test_broker_preserves_completion_in_second_inbox[expire,targeted,poll]` | `test_broker_routes_hold_with_completion_in_second_inbox[entry]` | S | Broker response carries `sla_expiry` HELD; `expired == []`; DONE in the second inbox preserved. |
 | I3 | `test_broker_does_not_accept_empty_database_at_previously_used_path` | `test_broker_with_replaced_empty_inbox_holds` | RW | Held; no timeout from the empty replacement. |
 | I4 | `test_pair_restore_cannot_prove_scope_when_another_inbox_holds_work` | `test_pair_restore_with_other_inbox_work_holds` | RW | After paired restore, routes held; other inbox's work preserved. |
