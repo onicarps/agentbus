@@ -458,7 +458,7 @@ def _validate_snapshot_chain(path: Path) -> None:
                 if chained_pins and checkpoint >= (legacy_anchor_id if legacy_pins else records[0][0]):
                     if checkpoint_row is None or str(checkpoint_row[0]) != meta.get("checkpoint_hash"):
                         raise ValueError("snapshot retained/archive chain checkpoint mismatch")
-                elif legacy_pins and records and checkpoint > legacy_anchor_id:
+                elif legacy_pins and checkpoint > legacy_anchor_id:
                     if checkpoint_row is None or str(checkpoint_row[0]) != meta.get("checkpoint_hash"):
                         raise ValueError("snapshot retained/archive chain checkpoint mismatch")
 

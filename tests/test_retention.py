@@ -311,6 +311,38 @@ def test_snapshot_verifies_retained_legacy_anchor_after_checkpoint_advances(tmp_
     finally:
         store.close()
 
+
+def test_snapshot_checks_legacy_pin_checkpoint_hash_with_empty_archive(tmp_path, cutover_legacy_events):
+    store = EventStore(tmp_path, auto_prune=False)
+    try:
+        store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,sla_deadline,sla_cleared) "
+            "VALUES('old','agy','2020-01-01T00:00:00Z','1.0','{}','PUBLISHED','2020-01-02T00:00:00Z',0)"
+        )
+        cutover_legacy_events(store)
+        anchor_id = int(store._meta("legacy_anchor_event_id"))
+        checkpoint, _ = store.publish(
+            topic="old", producer_id="agy", schema_version="1.0",
+            payload={"checkpoint": True}, skip_rbac=True, skip_intercept=True,
+        )
+        store._conn.execute(
+            "INSERT OR IGNORE INTO sla_retention_pins(event_id) VALUES(?)", (anchor_id,)
+        )
+        store._set_meta("checkpoint_event_id", str(checkpoint.event_id))
+        store._set_meta("checkpoint_hash", "0" * 64)
+        store._set_meta("checkpoint_legacy", "0")
+        store._conn.commit()
+        assert store._conn.execute("SELECT count(*) FROM event_chain_archive").fetchone()[0] == 0
+        assert store.verify_chain()["ok"] is False
+        snapshot = store.db_path
+        store.close()
+
+        with pytest.raises(ValueError, match="snapshot retained/archive chain checkpoint mismatch"):
+            _validate_snapshot_chain(snapshot)
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize("variable_limit,count", [
     (3, 13), (7, 13), (32766, 32764), (32766, 32765), (32766, 32766), (32766, 32767),
 ])

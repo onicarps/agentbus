@@ -399,6 +399,10 @@ def _assert_public_expiry_held(store: EventStore, event_id: int, *, fence_missin
     _assert_untouched_overdue(store, event_id)
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or sqlite3.sqlite_version_info < (3, 51, 3),
+    reason="same-UID process residuals are characterized on POSIX with SQLite >= 3.51.3",
+)
 def test_same_uid_process_raw_authorization_row_bypass_is_documented_residual_public_expiry_held(tmp_path):
     """Documented same-UID residual, not an approved product path (design 6.4).
 
@@ -444,6 +448,10 @@ def test_same_uid_process_raw_authorization_row_bypass_is_documented_residual_pu
         ).fetchone()
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or sqlite3.sqlite_version_info < (3, 51, 3),
+    reason="same-UID process residuals are characterized on POSIX with SQLite >= 3.51.3",
+)
 def test_same_uid_process_raw_insert_fence_bypass_boundary_is_documented_residual_public_expiry_held(tmp_path):
     """Documented same-UID residual, not an approved product path (design 3.3, 6.4).
 
@@ -503,6 +511,10 @@ def test_same_uid_process_raw_insert_fence_bypass_boundary_is_documented_residua
         _assert_public_expiry_held(store, overdue_id, fence_missing=False)
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or sqlite3.sqlite_version_info < (3, 51, 3),
+    reason="same-UID process residuals are characterized on POSIX with SQLite >= 3.51.3",
+)
 def test_same_uid_process_dropped_trigger_residual_is_held_then_repaired_on_reopen(tmp_path):
     """Documented same-UID residual, not an approved product path (design 6.4).
 
@@ -557,6 +569,10 @@ def test_same_uid_process_dropped_trigger_residual_is_held_then_repaired_on_reop
         _assert_public_expiry_held(reopened, event_id, fence_missing=False)
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or sqlite3.sqlite_version_info < (3, 51, 3),
+    reason="same-UID process residuals are characterized on POSIX with SQLite >= 3.51.3",
+)
 def test_same_uid_process_dropped_authorization_table_residual_fails_closed_then_repaired_on_reopen(tmp_path):
     """Documented same-UID residual, not an approved product path (design 6.4).
 
