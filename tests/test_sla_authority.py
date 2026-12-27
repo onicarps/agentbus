@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
-from agentbus.store import EventStore, STATUS_PUBLISHED
+from agentbus.store import EventStore, STATUS_PUBLISHED, STATUS_TIMEOUT_FAILED
 
 
-def _publish_expired(store: EventStore) -> int:
+def _publish_expired(store: EventStore, summary: str = "authority test") -> int:
     event, _ = store.publish(
         topic="okf/handoff",
         producer_id="agy",
         schema_version="1.0",
-        payload={"from": "agy", "to": "codex", "summary": "authority test"},
+        payload={"from": "agy", "to": "codex", "summary": summary},
         sla_timeout_minutes=1,
     )
     store._conn.execute(
@@ -240,3 +243,379 @@ def test_test_authorization_is_scoped_and_does_not_persist(tmp_path, sla_expiry_
         assert store.get_event(second_id).status == "PUBLISHED"
         with sla_expiry_test_authorization():
             assert store.expire_sla_breaches() == [second_id]
+
+# --- Same-UID multi-process residuals (design section 6.4) -------------------
+#
+# AgentBus is a same-UID local tool. The SQLite triggers are defense in depth
+# for legacy and non-forging callers; they do not exclude a same-UID process
+# that opens events.db with raw SQL. The tests below run every adversarial step
+# in a separate OS process with its own sqlite3 connection, record the raw-SQL
+# bypasses as documented residuals, and check that the public EventStore
+# routes stay HELD regardless.
+
+_FENCE_TRIGGERS = {
+    "agentbus_sla_timeout_status_fence",
+    "agentbus_sla_timeout_insert_fence",
+    "agentbus_sla_dead_letter_fence",
+}
+_CONSTANT_HOLD_CONDITIONS = {
+    "inventory_unattested",
+    "writer_fence_unenforced",
+    "restore_provenance_unverifiable",
+}
+_RAW_TIMEOUT_INSERT_SQL = (
+    "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status) "
+    "VALUES('okf/handoff','same-uid-raw-sql','2020-01-01T00:00:00Z','1.0','{}','TIMEOUT_FAILED')"
+)
+_RAW_TIMEOUT_INSERT_EXPLICIT_ID_SQL = (
+    "INSERT INTO events(event_id,topic,producer_id,timestamp,schema_version,payload,status) "
+    "VALUES(?,'okf/handoff','same-uid-raw-sql','2020-01-01T00:00:00Z','1.0','{}','TIMEOUT_FAILED')"
+)
+_RAW_DEAD_LETTER_INSERT_SQL = (
+    "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,causation_id) "
+    "VALUES('okf/dead-letter','agentbus','2020-01-01T00:00:00Z','1.0',?,?)"
+)
+_RAW_AUTHORIZATION_INSERT_SQL = (
+    "INSERT INTO sla_timeout_authorizations(event_id, attempt_id, created_at) "
+    "VALUES(?, 'same-uid-raw-sql', '2020-01-01T00:00:00Z')"
+)
+_TRIGGER_NAMES_SQL = "SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name"
+
+# Runs as `python -c`, so sys.argv is ['-c', db_path, steps_json]. Each step is
+# one BEGIN IMMEDIATE transaction; rows are those of the step's last statement.
+_SAME_UID_SQL_PROCESS = r"""
+import json, os, sqlite3, sys
+
+db_path, steps = sys.argv[1], json.loads(sys.argv[2])
+conn = sqlite3.connect(db_path, timeout=10, isolation_level=None)
+results = {}
+try:
+    for step in steps:
+        rows = []
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for sql, params in step["statements"]:
+                rows = [list(row) for row in conn.execute(sql, params).fetchall()]
+            conn.execute("COMMIT")
+            results[step["label"]] = {"ok": True, "rows": rows}
+        except sqlite3.Error as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            results[step["label"]] = {
+                "ok": False, "error_type": type(exc).__name__, "error": str(exc),
+            }
+finally:
+    conn.close()
+print(json.dumps({
+    "pid": os.getpid(),
+    "uid": os.getuid(),
+    "sqlite_version": sqlite3.sqlite_version,
+    "sqlite_version_info": list(sqlite3.sqlite_version_info),
+    "unsafe_sqlite_override": os.environ.get("AGENTBUS_ALLOW_UNSAFE_SQLITE"),
+    "results": results,
+}))
+"""
+
+
+def _run_same_uid_sql_process(db_path, steps: list[dict]) -> dict:
+    """Run raw SQL steps in a distinct same-UID OS process with its own connection."""
+
+    env = {k: v for k, v in os.environ.items() if k != "AGENTBUS_ALLOW_UNSAFE_SQLITE"}
+    completed = subprocess.run(
+        [sys.executable, "-c", _SAME_UID_SQL_PROCESS, str(db_path), json.dumps(steps)],
+        capture_output=True, text=True, check=True, timeout=20, env=env,
+    )
+    result = json.loads(completed.stdout)
+    assert result["pid"] != os.getpid()
+    assert result["uid"] == os.getuid()
+    assert tuple(result["sqlite_version_info"]) >= (3, 51, 3)
+    assert result["sqlite_version"] == sqlite3.sqlite_version
+    assert result["unsafe_sqlite_override"] is None
+    assert [step["label"] for step in steps] == list(result["results"])
+    return result
+
+
+def _step(label: str, *statements: tuple[str, list]) -> dict:
+    return {"label": label, "statements": [[sql, list(params)] for sql, params in statements]}
+
+
+def _sla_breach_payload(event_id: int) -> str:
+    return json.dumps({"reason": "SLA_BREACH", "original_event_id": event_id})
+
+
+def _unauthorized_timeout_steps(event_id: int) -> list[dict]:
+    return [
+        _step("timeout_update",
+              ("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", [event_id])),
+        _step("timeout_insert", (_RAW_TIMEOUT_INSERT_SQL, [])),
+        _step("dead_letter_insert",
+              (_RAW_DEAD_LETTER_INSERT_SQL, [_sla_breach_payload(event_id), event_id])),
+    ]
+
+
+def _assert_rejected_unauthorized(result: dict, *labels: str) -> None:
+    for label in labels:
+        outcome = result["results"][label]
+        assert outcome["ok"] is False, label
+        assert outcome["error_type"] == "IntegrityError", label
+        assert "agentbus_sla_timeout_unauthorized" in outcome["error"], label
+
+
+def _assert_held(decision: dict, *, fence_missing: bool) -> None:
+    assert decision["status"] == "HELD"
+    assert decision["allowed"] is False
+    assert _CONSTANT_HOLD_CONDITIONS <= set(decision["conditions"])
+    assert ("db_fence_missing" in decision["conditions"]) is fence_missing
+
+
+def _raw_status(store: EventStore, event_id: int) -> str | None:
+    row = store._conn.execute(
+        "SELECT status FROM events WHERE event_id=?", (event_id,)
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def _sla_dead_letter_count(store: EventStore, event_id: int) -> int:
+    return store._conn.execute(
+        "SELECT count(*) FROM events WHERE topic='okf/dead-letter' AND causation_id=? "
+        "AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.reason') END='SLA_BREACH'",
+        (event_id,),
+    ).fetchone()[0]
+
+
+def _assert_untouched_overdue(store: EventStore, event_id: int) -> None:
+    event = store.get_event(event_id)
+    assert event.status == STATUS_PUBLISHED
+    assert event.sla_cleared is False
+    assert _sla_dead_letter_count(store, event_id) == 0
+
+
+def _assert_public_expiry_held(store: EventStore, event_id: int, *, fence_missing: bool) -> None:
+    assert store.expire_sla_breaches() == []
+    page = store.poll("okf/handoff", since_id=0, limit=50)
+    _assert_held(page["sla_expiry"], fence_missing=fence_missing)
+    assert event_id in page["held_sla_event_ids"]
+    _assert_held(store.sla_expiry_status(), fence_missing=fence_missing)
+    _assert_untouched_overdue(store, event_id)
+
+
+def test_same_uid_process_raw_authorization_row_bypass_is_documented_residual_public_expiry_held(tmp_path):
+    """Documented same-UID residual, not an approved product path (design 6.4).
+
+    A separate same-UID process is rejected by the triggers until it writes its
+    own sla_timeout_authorizations row; with that row its raw timeout and SLA
+    dead-letter writes commit, because triggers do not stop a same-UID raw-SQL
+    writer. The public EventStore routes still hold and expire nothing, even
+    for an overdue event that carries a forged authorization row.
+    """
+
+    with EventStore(tmp_path, auto_prune=False) as store:
+        bypassed_id = _publish_expired(store, "raw-sql bypass target")
+        held_id = _publish_expired(store, "forged authorization, still held")
+        assert bypassed_id != held_id
+
+        before = _run_same_uid_sql_process(store.db_path, _unauthorized_timeout_steps(bypassed_id))
+        _assert_rejected_unauthorized(before, "timeout_update", "timeout_insert", "dead_letter_insert")
+        _assert_untouched_overdue(store, bypassed_id)
+
+        tamper = _run_same_uid_sql_process(store.db_path, [
+            _step(
+                "forged_authorization_timeout_and_dead_letter",
+                (_RAW_AUTHORIZATION_INSERT_SQL, [bypassed_id]),
+                ("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", [bypassed_id]),
+                (_RAW_DEAD_LETTER_INSERT_SQL, [_sla_breach_payload(bypassed_id), bypassed_id]),
+            ),
+            _step("forged_authorization_only", (_RAW_AUTHORIZATION_INSERT_SQL, [held_id])),
+        ])
+        assert tamper["pid"] != before["pid"]
+        assert tamper["results"]["forged_authorization_timeout_and_dead_letter"]["ok"] is True
+        assert tamper["results"]["forged_authorization_only"]["ok"] is True
+
+        # The residual: the raw-SQL writer committed a timeout and an SLA dead letter.
+        assert _raw_status(store, bypassed_id) == STATUS_TIMEOUT_FAILED
+        assert _sla_dead_letter_count(store, bypassed_id) == 1
+
+        assert store._conn.execute(
+            "SELECT 1 FROM sla_timeout_authorizations WHERE event_id=?", (held_id,)
+        ).fetchone()
+        _assert_public_expiry_held(store, held_id, fence_missing=False)
+        assert store._conn.execute(
+            "SELECT 1 FROM sla_timeout_authorizations WHERE event_id=?", (held_id,)
+        ).fetchone()
+
+
+def test_same_uid_process_raw_insert_fence_bypass_boundary_is_documented_residual_public_expiry_held(tmp_path):
+    """Documented same-UID residual, not an approved product path (design 3.3, 6.4).
+
+    From a separate same-UID process, an omitted-rowid TIMEOUT_FAILED insert is
+    rejected even with an authorization row for the next positive event id,
+    because NEW.event_id is -1 in the BEFORE INSERT trigger. A raw-SQL writer
+    still gets past the insert fence with an explicit event_id plus a matching
+    authorization row, or with an authorization row keyed -1. The triggers do
+    not stop such a writer; the public expiry route stays HELD throughout.
+    """
+
+    with EventStore(tmp_path, auto_prune=False) as store:
+        overdue_id = _publish_expired(store)
+        next_id = store._conn.execute(
+            "SELECT seq + 1 FROM sqlite_sequence WHERE name='events'"
+        ).fetchone()[0]
+        explicit_id = next_id + 1000
+
+        result = _run_same_uid_sql_process(store.db_path, [
+            _step(
+                "omitted_rowid_positive_authorization",
+                (_RAW_AUTHORIZATION_INSERT_SQL, [next_id]),
+                (_RAW_TIMEOUT_INSERT_SQL, []),
+            ),
+            _step(
+                "explicit_event_id_with_authorization",
+                (_RAW_AUTHORIZATION_INSERT_SQL, [explicit_id]),
+                (_RAW_TIMEOUT_INSERT_EXPLICIT_ID_SQL, [explicit_id]),
+                ("SELECT event_id, status FROM events WHERE event_id=?", [explicit_id]),
+            ),
+            _step(
+                "omitted_rowid_minus_one_authorization",
+                (_RAW_AUTHORIZATION_INSERT_SQL, [-1]),
+                (_RAW_TIMEOUT_INSERT_SQL, []),
+                ("SELECT event_id, status FROM events WHERE rowid=last_insert_rowid()", []),
+            ),
+        ])
+
+        _assert_rejected_unauthorized(result, "omitted_rowid_positive_authorization")
+        assert _raw_status(store, next_id) is None
+        assert store._conn.execute(
+            "SELECT 1 FROM sla_timeout_authorizations WHERE event_id=?", (next_id,)
+        ).fetchone() is None
+
+        explicit = result["results"]["explicit_event_id_with_authorization"]
+        assert explicit["ok"] is True
+        assert explicit["rows"] == [[explicit_id, STATUS_TIMEOUT_FAILED]]
+        assert _raw_status(store, explicit_id) == STATUS_TIMEOUT_FAILED
+
+        minus_one = result["results"]["omitted_rowid_minus_one_authorization"]
+        assert minus_one["ok"] is True
+        [[minus_one_event_id, minus_one_status]] = minus_one["rows"]
+        assert minus_one_event_id > explicit_id
+        assert minus_one_status == STATUS_TIMEOUT_FAILED
+        assert _raw_status(store, minus_one_event_id) == STATUS_TIMEOUT_FAILED
+
+        _assert_public_expiry_held(store, overdue_id, fence_missing=False)
+
+
+def test_same_uid_process_dropped_trigger_residual_is_held_then_repaired_on_reopen(tmp_path):
+    """Documented same-UID residual, not an approved product path (design 6.4).
+
+    A separate same-UID process can DROP TRIGGER, and while the trigger is gone
+    its raw timeout UPDATE commits without any authorization row. The
+    evaluator reports db_fence_missing and public expiry stays HELD. A
+    new-version reopen reinstalls the fence, after which a fresh process with
+    a fresh connection is rejected again; the triggers still do not stop a
+    same-UID writer that drops them again.
+    """
+
+    parent_pid = os.getpid()
+    with EventStore(tmp_path, auto_prune=False) as store:
+        event_id = _publish_expired(store, "held across trigger drop")
+        window_id = _publish_expired(store, "unprotected window target")
+        assert event_id != window_id
+        db_path = store.db_path
+
+        first = _run_same_uid_sql_process(db_path, [
+            *_unauthorized_timeout_steps(event_id),
+            _step("drop_status_fence", ("DROP TRIGGER agentbus_sla_timeout_status_fence", [])),
+            _step("trigger_names", (_TRIGGER_NAMES_SQL, [])),
+            _step(
+                "unprotected_window_timeout_update",
+                ("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", [window_id]),
+            ),
+        ])
+        _assert_rejected_unauthorized(first, "timeout_update", "timeout_insert", "dead_letter_insert")
+        assert first["results"]["drop_status_fence"]["ok"] is True
+        remaining = {row[0] for row in first["results"]["trigger_names"]["rows"]}
+        assert "agentbus_sla_timeout_status_fence" not in remaining
+        assert remaining == _FENCE_TRIGGERS - {"agentbus_sla_timeout_status_fence"}
+        # The residual: with the trigger dropped, an unauthorized raw timeout commits.
+        assert first["results"]["unprotected_window_timeout_update"]["ok"] is True
+        assert _raw_status(store, window_id) == STATUS_TIMEOUT_FAILED
+
+        _assert_public_expiry_held(store, event_id, fence_missing=True)
+
+    with EventStore(tmp_path, auto_prune=False) as reopened:
+        names = {row[0] for row in reopened._conn.execute(_TRIGGER_NAMES_SQL)}
+        assert _FENCE_TRIGGERS <= names
+        _assert_public_expiry_held(reopened, event_id, fence_missing=False)
+
+        second = _run_same_uid_sql_process(db_path, [
+            _step("trigger_names", (_TRIGGER_NAMES_SQL, [])),
+            *_unauthorized_timeout_steps(event_id),
+        ])
+        assert second["pid"] != parent_pid
+        assert second["pid"] != first["pid"]
+        assert _FENCE_TRIGGERS <= {row[0] for row in second["results"]["trigger_names"]["rows"]}
+        _assert_rejected_unauthorized(second, "timeout_update", "timeout_insert", "dead_letter_insert")
+        _assert_public_expiry_held(reopened, event_id, fence_missing=False)
+
+
+def test_same_uid_process_dropped_authorization_table_residual_fails_closed_then_repaired_on_reopen(tmp_path):
+    """Documented same-UID residual, not an approved product path (design 6.4).
+
+    A separate same-UID process can DROP TABLE sla_timeout_authorizations. The
+    remaining triggers then make every events insert fail closed with
+    "no such table", and the evaluator reports db_fence_missing while public
+    expiry stays HELD. A new-version reopen recreates the table, publishing
+    works again, and a fresh process with a fresh connection is rejected on
+    unauthorized timeout and dead-letter writes.
+    """
+
+    parent_pid = os.getpid()
+    with EventStore(tmp_path, auto_prune=False) as store:
+        event_id = _publish_expired(store)
+        db_path = store.db_path
+
+        first = _run_same_uid_sql_process(db_path, [
+            *_unauthorized_timeout_steps(event_id),
+            _step("drop_authorization_table", ("DROP TABLE sla_timeout_authorizations", [])),
+            _step(
+                "authorization_table_present",
+                ("SELECT count(*) FROM sqlite_master WHERE type='table' "
+                 "AND name='sla_timeout_authorizations'", []),
+            ),
+            _step(
+                "plain_event_insert",
+                ("INSERT INTO events(topic,producer_id,timestamp,schema_version,payload) "
+                 "VALUES('okf/handoff','same-uid-raw-sql','2020-01-01T00:00:00Z','1.0','{}')", []),
+            ),
+        ])
+        _assert_rejected_unauthorized(first, "timeout_update", "timeout_insert", "dead_letter_insert")
+        assert first["results"]["drop_authorization_table"]["ok"] is True
+        assert first["results"]["authorization_table_present"]["rows"] == [[0]]
+        plain_insert = first["results"]["plain_event_insert"]
+        assert plain_insert["ok"] is False
+        assert plain_insert["error_type"] == "OperationalError"
+        assert "no such table" in plain_insert["error"]
+
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            store.publish(
+                topic="okf/handoff", producer_id="agy", schema_version="1.0",
+                payload={"from": "agy", "to": "codex", "summary": "blocked publish"},
+            )
+        store._conn.rollback()
+        _assert_public_expiry_held(store, event_id, fence_missing=True)
+
+    with EventStore(tmp_path, auto_prune=False) as reopened:
+        assert reopened._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sla_timeout_authorizations'"
+        ).fetchone()
+        _assert_public_expiry_held(reopened, event_id, fence_missing=False)
+        recovered, _ = reopened.publish(
+            topic="okf/handoff", producer_id="agy", schema_version="1.0",
+            payload={"from": "agy", "to": "codex", "summary": "publish after repair"},
+        )
+        assert reopened.get_event(recovered.event_id).status == STATUS_PUBLISHED
+
+        second = _run_same_uid_sql_process(db_path, _unauthorized_timeout_steps(event_id))
+        assert second["pid"] != parent_pid
+        assert second["pid"] != first["pid"]
+        _assert_rejected_unauthorized(second, "timeout_update", "timeout_insert", "dead_letter_insert")
+        _assert_public_expiry_held(reopened, event_id, fence_missing=False)
