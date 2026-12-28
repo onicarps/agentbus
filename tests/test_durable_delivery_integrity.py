@@ -134,19 +134,26 @@ def test_dead_letter_bypass_migrates_legacy_control_index(tmp_path):
 
 @pytest.mark.skipif(os.name != "posix", reason="actual abrupt process exit leaves SQLite recovery state")
 @pytest.mark.parametrize("operation", ["route", "adopt"])
-def test_process_exit_after_terminal_inbox_commit_replays_same_receipt(tmp_path, operation):
+def test_process_exit_after_terminal_inbox_commit_replays_same_receipt(
+    tmp_path, operation, sla_expiry_test_authorization
+):
     _prepare_identity(tmp_path)
     path = tmp_path / "inbox.db"
     with EventStore(tmp_path, auto_prune=False) as store:
         install_capture(store._conn, [("codex", "agy")])
-        event = _publish(store)
+        event = _publish(store, sla_timeout_minutes=1)
         if operation == "adopt":
             with TaskInbox(path) as inbox:
                 inbox.enqueue(event.event_id, "codex", {"conflict": True})
             with pytest.raises(InboxConflict):
                 route_pending(store._conn, path, workspace=tmp_path)
-        store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event.event_id,))
+        store._conn.execute(
+            "UPDATE events SET sla_deadline='2020-01-01T00:00:00Z' WHERE event_id=?",
+            (event.event_id,),
+        )
         store._conn.commit()
+        with sla_expiry_test_authorization():
+            assert store.expire_sla_breaches() == [event.event_id]
     code = """
 import os, sys
 from pathlib import Path

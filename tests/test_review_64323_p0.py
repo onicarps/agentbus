@@ -319,9 +319,10 @@ def test_ord_038_claim_rereads_source_sla_after_clock_crossing(tmp_path, monkeyp
                 assert claim is not None
                 assert inbox.task_details(1)["status"] == "CLAIMED"
             else:
-                # A genuinely uncleared deadline still cancels after the re-read.
-                assert claim is None
-                assert inbox.task_details(1)["status"] == "CANCELLED"
+                # Product expiry is held, so an uncleared source deadline is
+                # observed but cannot cancel a task or claim.
+                assert claim is not None
+                assert inbox.task_details(1)["status"] == "CLAIMED"
             assert len(reads) == 2
 
 
@@ -354,8 +355,9 @@ def test_ord_038_explicit_now_ms_keeps_single_source_read(tmp_path, monkeypatch)
             return False, 2_440_587.5 + 1001 / 86_400
 
         monkeypatch.setattr(inbox, "_source_expiry", spy)
-        assert inbox.claim("codex", "worker", now_ms=1_002_000) is None
-        assert inbox.task_details(1)["status"] == "CANCELLED"
+        claim = inbox.claim("codex", "worker", now_ms=1_002_000)
+        assert claim is not None
+        assert inbox.task_details(1)["status"] == "CLAIMED"
         assert len(reads) == 1
 
 

@@ -7,13 +7,18 @@ cross-OS process groups so Ctrl+C / ``agentbus down`` does not orphan agents.
 from __future__ import annotations
 
 import json
+import ntpath
 import os
+import re
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Collection
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,7 +67,7 @@ def logs_dir(workspace: Path) -> Path:
     return swarm_dir(workspace) / LOG_DIRNAME
 
 
-def load_swarm_config(workspace: Path) -> SwarmConfig:
+def load_swarm_config(workspace: Path, *, validate_inbox: bool = True) -> SwarmConfig:
     path = swarm_yaml_path(workspace)
     if not path.is_file():
         raise FileNotFoundError(
@@ -107,7 +112,115 @@ def load_swarm_config(workspace: Path) -> SwarmConfig:
             "swarm.yaml has no enabled services "
             "(all entries set enabled: false — flip at least one to true)"
         )
-    return SwarmConfig(version=version, services=services, path=path)
+    config = SwarmConfig(version=version, services=services, path=path)
+    if validate_inbox:
+        _validate_inbox_exclusivity(workspace, config)
+    return config
+
+
+def _validate_inbox_exclusivity(workspace: Path, config: SwarmConfig) -> None:
+    """Reject configured legacy consumers for any durable-inbox recipient."""
+    from agentbus.runner.config import load_runner_config
+
+    inbox: set[str] = set()
+    legacy: set[str] = set()
+    go_recipients: set[str] = set()
+    wildcard = False
+    for service in config.services.values():
+        if not service.enabled:
+            continue
+        configured_argv = _parse_command(service.command)
+        args, module = _command_target(configured_argv, strict=True)
+        is_agentbus = bool(args) and (
+            (_executable(args[0]) == "agentbus" and module in (None, "agentbus"))
+            or module == "agentbus.cli"
+        )
+        if is_agentbus:
+            index = 1
+            while index < len(args) and args[index] in {"-q", "--quiet"}:
+                index += 1
+            if index < len(args) and args[index] == "--":
+                index += 1
+            args = [args[0], *args[index:]]
+            if args[1:2] and args[1].startswith("-") and any(
+                token in {"run", "worker"} for token in args[2:]
+            ):
+                raise ValueError(f"service {service.name} has an unsupported agentbus global option")
+        is_runner = is_agentbus and args[1:2] == ["run"]
+        is_worker = is_agentbus and args[1:3] in (["worker", "up"], ["worker", "once"])
+        if not (is_runner or is_worker):
+            if not is_agentbus and (
+                _shell_wraps_agentbus_consumer(configured_argv)
+                or re.search(
+                    r"(?:^|[ /])agentbus(?:\s+run\b|\s+worker\s+(?:up|once)\b)",
+                    " ".join(configured_argv),
+                )
+            ):
+                raise ValueError(f"service {service.name} has an unsupported agentbus launcher")
+            continue
+        cwd = workspace.resolve()
+        if service.cwd:
+            service_cwd = Path(service.cwd)
+            cwd = (service_cwd if service_cwd.is_absolute() else cwd / service_cwd).resolve()
+        workspace_args = [i for i, token in enumerate(args) if token == "--workspace" or token.startswith("--workspace=")]
+        if workspace_args:
+            index = workspace_args[-1]
+            token = args[index]
+            value = token.split("=", 1)[1] if "=" in token else (args[index + 1] if index + 1 < len(args) else "")
+            if not value or (cwd / Path(value).expanduser()).resolve() != workspace.resolve():
+                raise ValueError(f"service {service.name} has a workspace different from the swarm root")
+        name = _config_argument(args)
+        if not name and is_worker:
+            path = workspace.resolve() / ".agentbus" / "worker.yaml"
+        else:
+            if not name:
+                raise ValueError(f"service {service.name} requires an explicit config")
+            path = Path(name)
+            if not path.is_absolute():
+                cwd = workspace.resolve()
+                if service.cwd:
+                    service_cwd = Path(service.cwd)
+                    cwd = service_cwd if service_cwd.is_absolute() else cwd / service_cwd
+                path = cwd.resolve() / path
+        if is_runner:
+            runner = load_runner_config(path)
+            if runner.intake.mode == "task_inbox":
+                inbox.add(runner.producer_id)
+            else:
+                legacy.update(runner.accept_to)
+        else:
+            try:
+                raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            except FileNotFoundError as exc:
+                raise ValueError(f"worker config does not exist: {path}") from exc
+            if not isinstance(raw, dict) or not isinstance(raw.get("subscribe"), list):
+                raise ValueError(f"invalid worker config: {path}")
+            for subscription in raw["subscribe"]:
+                if not isinstance(subscription, dict) or not isinstance(subscription.get("to", []), list):
+                    raise ValueError(f"invalid worker subscription: {path}")
+                if subscription.get("topic", "") not in ("", "okf/handoff"):
+                    continue
+                # Go workers match * and all only to broadcasts; an empty list matches all recipients.
+                recipients = subscription.get("to", [])
+                if not recipients:
+                    wildcard = True
+                else:
+                    go_recipients.update(value.strip().lower() for value in recipients if isinstance(value, str) and value.strip().lower() not in {"", "*", "all"})
+    if not legacy and not go_recipients and not wildcard:
+        return
+    db = workspace / ".agentbus" / "events.db"
+    if db.exists():
+        try:
+            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone():
+                    inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_capture_routes"))
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'").fetchone():
+                    inbox.update(row[0] for row in conn.execute("SELECT DISTINCT recipient FROM inbox_outbox"))
+        except sqlite3.Error as exc:
+            raise ValueError(f"unreadable events database {db}: {exc}") from exc
+    conflict = {recipient for recipient in inbox if wildcard or recipient in legacy or recipient.strip().lower() in go_recipients}
+    if conflict:
+        raise ValueError("inbox and legacy services overlap for recipient(s): " + ", ".join(sorted(conflict)))
 
 
 def _now_iso() -> str:
@@ -166,6 +279,24 @@ def _write_state(workspace: Path, state: dict[str, Any]) -> None:
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if sys.platform.startswith("win"):
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x00100000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            return kernel.WaitForSingleObject(handle, 0) == 0x102
+        finally:
+            kernel.CloseHandle(handle)
     if not _IS_WINDOWS:
         # Prefer /proc when present (Linux) so zombies (state Z) count as dead.
         # Fall back to os.kill(0) on macOS/BSD where /proc is unavailable.
@@ -244,48 +375,325 @@ def _proc_started_at(pid: int) -> str | None:
 
 
 def _config_argument(argv: list[str]) -> str | None:
+    result = None
     for index, token in enumerate(argv):
         if token == "--config" and index + 1 < len(argv):
-            return argv[index + 1]
+            result = argv[index + 1]
         if token.startswith("--config="):
-            return token.split("=", 1)[1]
-    return None
+            result = token.split("=", 1)[1]
+    return result
 
 
-def _command_matches(actual: list[str], expected: list[str]) -> bool:
-    """Match a service command inside interpreter/wrapper-prefixed argv."""
-    if not actual or not expected:
+def _executable(token: str) -> str:
+    name = ntpath.basename(token)
+    if os.name == "nt" or sys.platform == "win32":
+        return name.lower().removesuffix(".exe")
+    return name
+
+
+def _command_target(argv: list[str], *, strict: bool = False) -> tuple[list[str], str | None]:
+    argv, split = _unwrap_launchers(argv, strict=strict)
+    module = None
+    if len(argv) >= 2 and re.fullmatch(r"python(?:[0-9.]+)?", _executable(argv[0])):
+        index = 1
+        options = True
+        while index < len(argv):
+            flag = argv[index]
+            if flag == "--":
+                index += 1
+                options = False
+                break
+            if re.fullmatch(r"-[diuBbEOsSIqvPR]+", flag):
+                index += 1
+            elif flag in {"-W", "-X"} and index + 1 < len(argv):
+                index += 2
+            elif (flag.startswith("-W") or flag.startswith("-X")) and len(flag) > 2:
+                index += 1
+            else:
+                break
+        if options and index + 1 < len(argv) and argv[index] == "-m":
+            module = argv[index + 1]
+            argv = argv[index + 1:]
+        elif index < len(argv) and not argv[index].startswith("-"):
+            argv = argv[index:]
+    if split and argv and _executable(argv[0]) in {"agentbus", "agentbus.__main__"}:
+        if strict:
+            raise ValueError("unsupported env split-string launcher for agentbus")
+        return [], None
+    return argv, module
+
+
+def _is_agentbus_consumer(argv: list[str]) -> bool:
+    args, module = _command_target(argv, strict=True)
+    if not args or not (
+        (_executable(args[0]) == "agentbus" and module in (None, "agentbus"))
+        or module == "agentbus.cli"
+    ):
         return False
-    for start in range(len(actual) - len(expected) + 1):
-        candidate = actual[start : start + len(expected)]
-        if candidate == expected:
-            return True
-        # A config may say `agentbus ...`, while the process has the absolute
-        # venv script path.  Only relax the executable token comparison.
-        if (
-            Path(candidate[0]).name == Path(expected[0]).name
-            and candidate[1:] == expected[1:]
-        ):
-            return True
+    index = 1
+    while index < len(args) and args[index] in {"-q", "--quiet"}:
+        index += 1
+    if index < len(args) and args[index] == "--":
+        index += 1
+    return (index < len(args) and args[index] in {"run", "worker"}) or any(
+        token in {"run", "worker"} for token in args[index + 1 :]
+    )
+
+
+def _shell_wraps_agentbus_consumer(argv: list[str]) -> bool:
+    args, _ = _command_target(argv, strict=True)
+    if not args or _executable(args[0]) not in {"sh", "bash", "dash", "zsh", "ash", "ksh"}:
+        return False
+    for index, token in enumerate(args[1:-1], start=1):
+        if token == "-c":
+            return _is_agentbus_consumer(_parse_command(args[index + 1]))
     return False
+
+
+def _command_matches(actual: list[str], expected: list[str], *, prefix: bool = False, strict: bool = False) -> bool:
+    """Match executable and arguments after supported launcher prefixes."""
+    actual, actual_module = _command_target(actual, strict=strict)
+    expected, expected_module = _command_target(expected, strict=strict)
+    if ((actual_module is not None and actual_module != "agentbus")
+            or (expected_module is not None and expected_module != "agentbus")):
+        if actual_module != expected_module:
+            return False
+    if not actual or not expected or _executable(actual[0]) != _executable(expected[0]):
+        return False
+    return actual[1 : len(expected)] == expected[1:] if prefix else actual[1:] == expected[1:]
+
+
+_SUPERVISOR_PREFIXES = frozenset({
+    "tini", "tini-static", "dumb-init", "catatonit", "docker-init",
+    "setsid", "nohup", "nice", "ionice", "timeout", "stdbuf",
+    "taskset", "chpst", "setpriv", "su-exec", "gosu",
+})
+_TINI_LAUNCHERS = frozenset({"tini", "tini-static", "docker-init"})
+# Only allow options with known arity and no identity-changing behavior.
+_SUPERVISOR_FLAGS = {
+    "tini": {"-g", "-s", "-v", "-w"},
+    "dumb-init": {"-c", "--single-child", "-v", "--verbose"},
+    "catatonit": {"-g"},
+    "setsid": {"-c", "--ctty", "-f", "--fork", "-w", "--wait"},
+    "ionice": {"-t", "--ignore"},
+    "timeout": {"--foreground", "--preserve-status", "-v", "--verbose"},
+    "taskset": {"-c", "--cpu-list"},
+    "setpriv": {"--no-new-privs", "--nnp"},
+}
+_DURATION = r"[0-9]+(?:\.[0-9]+)?[smhd]?"
+_SIGNAL = r"[A-Z][A-Z0-9]*|[0-9]+"
+_INTEGER = r"[+-]?[0-9]+"
+_IO_CLASS = r"[0-3]|none|realtime|best-effort|idle"
+_SUPERVISOR_VALUES = {
+    "tini": {"-p": r"SIG[A-Z][A-Z0-9]*"},
+    "nice": {"-n": _INTEGER, "--adjustment": _INTEGER},
+    "ionice": {"-c": _IO_CLASS, "--class": _IO_CLASS, "-n": r"[0-7]", "--classdata": r"[0-7]"},
+    "timeout": {"-k": _DURATION, "--kill-after": _DURATION, "-s": _SIGNAL, "--signal": _SIGNAL},
+    "stdbuf": dict.fromkeys(
+        ("-i", "-o", "-e", "--input", "--output", "--error"),
+        r"L|[0-9]+(?:[kKMGTPEZYRQ](?:i?B)?)?",
+    ),
+}
+
+
+def _launcher_option(token: str, short_values: Collection[str]) -> tuple[str, str | None]:
+    """Split a long option or a short option with a known value operand."""
+    if token.startswith("--"):
+        option, separator, value = token.partition("=")
+        return option, value if separator else None
+    if len(token) > 2 and token[:2] in short_values:
+        return token[:2], token[2:]
+    return token, None
+
+
+def _require_child(launcher: str, args: list[str]) -> list[str]:
+    if not args or not args[0]:
+        raise ValueError(f"{launcher} launcher requires a child command")
+    return args
+
+
+def _supervisor_child(launcher: str, args: list[str], *, discovery: bool) -> list[str]:
+    if launcher in {"su-exec", "gosu"}:
+        if not args or not re.fullmatch(r"[\w.][\w.-]*(?::[\w.][\w.-]*)?", args[0]):
+            raise ValueError(f"{launcher} launcher requires a user or user:group")
+        return _require_child(launcher, args[1:])
+
+    kind = "tini" if launcher in _TINI_LAUNCHERS else launcher
+    flags = _SUPERVISOR_FLAGS.get(kind, set())
+    values = _SUPERVISOR_VALUES.get(kind, {})
+    index = 0
+    delimited = False
+    seen_flags = set()
+    while index < len(args) and args[index].startswith("-"):
+        token = args[index]
+        index += 1
+        if token == "--":
+            delimited = True
+            break
+        if token in flags:
+            seen_flags.add(token)
+            continue
+        if kind == "nice" and re.fullmatch(r"-[+-]?[0-9]+", token):
+            continue
+        option, value = _launcher_option(token, values)
+        if option not in values:
+            raise ValueError(f"unsupported {launcher} launcher option: {option}")
+        if value is None:
+            if index == len(args):
+                raise ValueError(f"incomplete {launcher} launcher option: {option}")
+            value = args[index]
+            index += 1
+        if not re.fullmatch(values[option], value) or (option in {"-i", "--input"} and value == "L"):
+            raise ValueError(f"invalid value for {launcher} launcher option: {option}")
+
+    if kind in {"timeout", "taskset"}:
+        if kind == "timeout":
+            pattern, operand = _DURATION, "a duration"
+        elif seen_flags & {"-c", "--cpu-list"}:
+            cpu_range = r"[0-9]+(?:-[0-9]+(?::[0-9]+)?)?"
+            pattern, operand = rf"{cpu_range}(?:,{cpu_range})*", "a CPU list"
+        else:
+            pattern, operand = r"(?:0[xX])?[a-fA-F0-9]+", "a CPU mask"
+        if index == len(args) or not re.fullmatch(pattern, args[index]):
+            raise ValueError(f"{launcher} launcher requires {operand} before its child command")
+        index += 1
+    if kind == "stdbuf" and index == int(delimited):
+        raise ValueError("stdbuf launcher requires a buffering option")
+    child = _require_child(launcher, args[index:])
+    if kind in {"tini", "catatonit", "chpst"} and not delimited:
+        # getopt may permute options past the child on some builds. Don't rely
+        # on that at launch. For legacy Tini discovery a long first child
+        # option indicates stop-at-child parsing: Tini uses short getopt.
+        first_option = next((arg for arg in child if arg.startswith("-") and arg != "-"), None)
+        if first_option is not None and not (
+            discovery and kind == "tini" and first_option.startswith("--") and first_option != "--"
+        ):
+            raise ValueError(f"{launcher} launcher requires -- before a child with options")
+    return child
+
+
+_SWARM_MARKERS = frozenset({"AGENTBUS_WORKSPACE", "AGENTBUS_SWARM_SERVICE"})
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class _UnsupportedEnvOption(ValueError):
+    pass
+
+
+def _env_child(args: list[str], *, protect_identity: bool) -> tuple[list[str], bool]:
+    index = 0
+    split = False
+    # GNU env stops processing options at the first assignment or command.
+    while index < len(args) and args[index].startswith("-") and args[index] != "-":
+        token = args[index]
+        index += 1
+        if token == "--":
+            break
+        if token in {"-i", "--ignore-environment"}:
+            if protect_identity:
+                raise ValueError("env launcher cannot clear or obscure swarm identity")
+            continue
+        option, value = _launcher_option(token, {"-u", "-S"})
+        if option not in {"-u", "--unset", "-S", "--split-string"}:
+            raise _UnsupportedEnvOption(f"unsupported env launcher option: {option}")
+        if value is None:
+            if index == len(args):
+                raise ValueError(f"incomplete env launcher option: {option}")
+            value = args[index]
+            index += 1
+        if option in {"-u", "--unset"}:
+            if not _ENV_NAME.fullmatch(value):
+                raise ValueError("env launcher has an unsupported unset name")
+            if protect_identity and value in _SWARM_MARKERS:
+                raise ValueError("env launcher cannot unset swarm identity")
+        else:
+            # Accept only literal quoting, not GNU env -S expansion, escapes
+            # or comments, which shlex would interpret differently.
+            if any(ch in value for ch in "$\\#\r\n\v\f\0"):
+                raise ValueError("env launcher cannot obscure swarm identity")
+            words = shlex.split(value)
+            if not words:
+                raise ValueError("env launcher cannot resolve an empty split string")
+            args = words + args[index:]
+            index = 0
+            split = True
+    if index < len(args) and args[index] == "-":
+        if protect_identity:
+            raise ValueError("env launcher cannot clear swarm identity")
+        index += 1
+    while index < len(args) and "=" in args[index]:
+        key = args[index].split("=", 1)[0]
+        if not _ENV_NAME.fullmatch(key):
+            raise ValueError("env launcher has an unsupported assignment")
+        if protect_identity and key in _SWARM_MARKERS:
+            raise ValueError("env launcher cannot replace swarm identity")
+        index += 1
+    child = _require_child("env", args[index:])
+    if child[0].startswith("-"):
+        raise ValueError("env launcher requires an unambiguous child command")
+    return child, split
+
+
+def _unwrap_launchers(
+    argv: list[str], *, strict: bool = False, protect_identity: bool = False
+) -> tuple[list[str], bool]:
+    split = False
+    try:
+        while argv:
+            launcher = _executable(argv[0])
+            if launcher == "env":
+                argv, used_split = _env_child(argv[1:], protect_identity=protect_identity)
+                split |= used_split
+            elif launcher in _SUPERVISOR_PREFIXES:
+                argv = _supervisor_child(launcher, argv[1:], discovery=not (strict or protect_identity))
+            else:
+                break
+    except _UnsupportedEnvOption:
+        # Preserve config loading for unrelated services with unknown env
+        # options. Launch preflight still rejects them before any service runs.
+        if protect_identity or (strict and any(
+            re.search(r"(?:^|[ /=])agentbus(?:\.__main__)?(?:$|[ /])", token) for token in argv
+        )):
+            raise
+        return [], False
+    except ValueError:
+        if strict or protect_identity:
+            raise
+        return [], False
+    return argv, split
 
 
 def _service_match_score(
     env: dict[str, str], actual: list[str], spec: ServiceSpec
 ) -> int:
     """Return a confidence score for assigning a process to a service."""
-    if env.get("AGENTBUS_SWARM_SERVICE") == spec.name:
-        return 100
+    marker = env.get("AGENTBUS_SWARM_SERVICE")
+    if marker is not None:
+        return 100 if marker == spec.name else 0
     expected = _parse_command(spec.command)
     if _command_matches(actual, expected):
         return 90
+    actual, _ = _unwrap_launchers(actual)
+    expected, _ = _unwrap_launchers(expected)
+    leader = _executable(actual[0]) if actual else ""
+    # A kernel shebang inserts its interpreter before the configured script.
+    if expected and re.fullmatch(r"(?:sh|bash|dash|zsh|ksh|python(?:[0-9.]+)?)", leader):
+        index = 1
+        interpreter_flags = r"-[diuBbEOsSIqvPR]+" if leader.startswith("python") else r"-[eufvx]+"
+        while index < len(actual) and re.fullmatch(interpreter_flags, actual[index]):
+            index += 1
+        if (index < len(actual) and ntpath.basename(actual[index]) == ntpath.basename(expected[0])
+                and actual[index + 1:] == expected[1:]):
+            return 90
     # Older launchers did not set AGENTBUS_SWARM_SERVICE and the Go worker
     # replaces `agentbus worker up` in argv.  Its workspace-scoped config path
     # plus producer identity is still a strong, unambiguous service key.
     expected_config = _config_argument(expected)
     actual_config = _config_argument(actual)
     if (
-        expected_config
+        leader == "agentbus-go-worker"
+        and _command_matches(expected, ["agentbus", "worker", "up"], prefix=True)
+        and expected_config
         and expected_config == actual_config
         and spec.env
         and all(env.get(key) == value for key, value in spec.env.items())
@@ -381,6 +789,11 @@ def _service_log_paths(workspace: Path, name: str) -> tuple[Path, Path]:
     return d / f"{name}.stdout.log", d / f"{name}.stderr.log"
 
 
+def _validate_env_launchers(argv: list[str]) -> None:
+    """Keep service discovery markers intact through supported launchers."""
+    _unwrap_launchers(argv, protect_identity=True)
+
+
 def start_service(
     workspace: Path,
     spec: ServiceSpec,
@@ -391,6 +804,7 @@ def start_service(
     argv = _parse_command(spec.command)
     if not argv:
         raise ValueError(f"empty command for service '{spec.name}'")
+    _validate_env_launchers(argv)
 
     env = os.environ.copy()
     env["AGENTBUS_WORKSPACE"] = str(workspace.resolve())
@@ -512,7 +926,7 @@ def stop_all(workspace: Path) -> list[dict[str, Any]]:
     # so that untracked/orphan processes are terminated even if state was lost.
     state = prune_dead(workspace)
     try:
-        config = load_swarm_config(workspace)
+        config = load_swarm_config(workspace, validate_inbox=False)
     except (FileNotFoundError, OSError, ValueError):
         config = None
     if config is not None:
@@ -548,7 +962,7 @@ def prune_dead(workspace: Path) -> dict[str, Any]:
 def list_processes(workspace: Path) -> list[dict[str, Any]]:
     state = prune_dead(workspace)
     try:
-        config = load_swarm_config(workspace)
+        config = load_swarm_config(workspace, validate_inbox=False)
     except (FileNotFoundError, OSError, ValueError):
         config = None
     if config is not None:
@@ -596,6 +1010,14 @@ def swarm_up(
 ) -> dict[str, Any]:
     """Start all services. If not detach and run_monitor, block in monitor until exit."""
     cfg = config or load_swarm_config(workspace)
+    if config is not None:
+        _validate_inbox_exclusivity(workspace, cfg)
+    for spec in cfg.services.values():
+        if spec.enabled:
+            argv = _parse_command(spec.command)
+            if not argv:
+                raise ValueError(f"empty command for service '{spec.name}'")
+            _validate_env_launchers(argv)
     # Stop any prior managed services for clean restart
     stop_all(workspace)
 
@@ -730,6 +1152,10 @@ version: "1.0"
 services:
   watch:
     command: "agentbus watch --no-shell"
+  # Create the inbox and install capture before enabling this service.
+  # task-router:
+  #   enabled: false
+  #   command: "agentbus task --inbox .agentbus/task_inbox.db route"
   # --- v0.15 headless reason-plane (opt-in) ---
   # Requires runner configs under .agentbus/runner.*.yaml
   # hermes-runner:

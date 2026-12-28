@@ -111,7 +111,9 @@ def test_approval_samples_clock_after_real_writer_reservation(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("resolution", ["reply", "timeout"])
-def test_future_uncleared_captured_sla_pins_retention_until_resolution(tmp_path, monkeypatch, resolution):
+def test_held_sla_retains_source_without_blocking_prefix(
+    tmp_path, monkeypatch, resolution, sla_expiry_test_authorization
+):
     start = datetime(2030, 1, 1, tzinfo=timezone.utc)
     Clock.value = start
     monkeypatch.setattr(store_module, "datetime", Clock)
@@ -130,7 +132,8 @@ def test_future_uncleared_captured_sla_pins_retention_until_resolution(tmp_path,
             assert store._conn.execute("SELECT value FROM counters WHERE name='sla_active'").fetchone()[0] == 0
         else:
             Clock.value = start + timedelta(days=3)
-            assert store.expire_sla_breaches() == [event.event_id]
+            with sla_expiry_test_authorization():
+                assert store.expire_sla_breaches() == [event.event_id]
             assert store._conn.execute("SELECT status FROM inbox_outbox_terminal WHERE event_id=?",
                                        (event.event_id,)).fetchone()[0] == "TIMEOUT_FAILED"
         # Publication's post-commit prune has already released this prefix.
@@ -142,7 +145,9 @@ def test_future_uncleared_captured_sla_pins_retention_until_resolution(tmp_path,
 
 @pytest.mark.parametrize("resolution", ["reply", "timeout"])
 @pytest.mark.parametrize("limit", [1, 2, 50])
-def test_poll_preserves_order_across_uncommitted_timeout(tmp_path, resolution, limit):
+def test_poll_advances_past_held_sla_without_losing_order(
+    tmp_path, resolution, limit, sla_expiry_test_authorization
+):
     with EventStore(tmp_path, auto_prune=False) as store:
         first = publish(store, "first")
         hidden = publish(store, "temporarily hidden", sla_timeout_minutes=1)
@@ -151,19 +156,31 @@ def test_poll_preserves_order_across_uncommitted_timeout(tmp_path, resolution, l
         store._conn.execute("CREATE TRIGGER reject_notice BEFORE INSERT ON events WHEN NEW.topic='okf/dead-letter' BEGIN SELECT RAISE(ABORT,'notice unavailable'); END")
         store._conn.commit()
         cursor, seen = 0, []
+        held = []
         for _ in range(3):
             page = store.poll("okf/handoff", since_id=cursor, limit=limit)
             seen.extend(row["event_id"] for row in page["events"])
+            held.extend(page["held_sla_event_ids"])
             cursor = page["latest_id"]
-            assert cursor < hidden.event_id
-        assert seen == [first.event_id]
+            assert page["visibility_barrier"] is None
+            if not page["has_more"]:
+                break
+        assert seen == [first.event_id, hidden.event_id, last.event_id]
+        assert held == [hidden.event_id]
         if resolution == "reply":
             reply = publish(store, "late reply", causation_id=hidden.event_id)
-            expected = [hidden.event_id, last.event_id, reply.event_id]
+            expected = [reply.event_id]
         else:
+            with sla_expiry_test_authorization():
+                with pytest.raises(sqlite3.IntegrityError, match="notice unavailable"):
+                    store.expire_sla_breaches()
+            assert store.get_event(hidden.event_id).status == "PUBLISHED"
+            assert store.poll("okf/dead-letter", since_id=0)["events"] == []
             store._conn.execute("DROP TRIGGER reject_notice")
             store._conn.commit()
-            expected = [last.event_id]
+            with sla_expiry_test_authorization():
+                assert store.expire_sla_breaches() == [hidden.event_id]
+            expected = []
         delivered = []
         for _ in range(5):
             page = store.poll("okf/handoff", since_id=cursor, limit=limit)
@@ -172,6 +189,10 @@ def test_poll_preserves_order_across_uncommitted_timeout(tmp_path, resolution, l
             if not page["has_more"]:
                 break
         assert delivered == expected
+        if resolution == "timeout":
+            assert store.get_event(hidden.event_id).status == "TIMEOUT_FAILED"
+            assert len(store.poll("okf/dead-letter", since_id=0)["events"]) == 1
+            assert cursor >= last.event_id
 
 
 @pytest.mark.parametrize("topic", [None, "okf/handoff"])
@@ -244,7 +265,9 @@ def test_definite_ineligible_adoption_releases_only_new_binding(tmp_path, monkey
 
 @pytest.mark.parametrize("final_ms", [999, 1000, 1001])
 @pytest.mark.parametrize("explicit", [False, True])
-def test_claim_checks_observed_source_deadline_at_final_clock(tmp_path, monkeypatch, final_ms, explicit):
+def test_claim_does_not_cancel_on_uncommitted_source_deadline(
+    tmp_path, monkeypatch, final_ms, explicit, sla_expiry_test_authorization
+):
     path = tmp_path / "inbox.db"
     with EventStore(tmp_path, auto_prune=False) as store:
         capture(tmp_path, store)
@@ -261,17 +284,16 @@ def test_claim_checks_observed_source_deadline_at_final_clock(tmp_path, monkeypa
             monkeypatch.setattr(inbox, "_check_clock", final_clock)
             monkeypatch.setattr(task_inbox.time, "time", lambda: 0.9)
             claim = inbox.claim("codex", "worker", now_ms=900 if explicit else None)
-            eligible = explicit or final_ms < 1000
-            assert (claim is not None) == eligible
             task = inbox._conn.execute("SELECT task_id,status,fence FROM task_inbox").fetchone()
-            assert task["status"] == ("CLAIMED" if eligible else "CANCELLED")
-            if eligible:
-                snapshot = inbox.task_details(claim.task_id)
-                store._conn.execute("UPDATE events SET status='TIMEOUT_FAILED' WHERE event_id=?", (event.event_id,))
-                store._conn.commit()
-                assert route_pending(store._conn, path, workspace=tmp_path) == 0
-                assert inbox.task_details(claim.task_id) == snapshot
-                assert inbox.complete(claim, now_ms=final_ms)
+            assert claim is not None
+            assert task["status"] == "CLAIMED"
+            assert task["status"] != "CANCELLED"
+            snapshot = inbox.task_details(claim.task_id)
+            with sla_expiry_test_authorization():
+                assert store.expire_sla_breaches(inbox_event_id=event.event_id) == [event.event_id]
+            assert route_pending(store._conn, path, workspace=tmp_path) == 0
+            assert inbox.task_details(claim.task_id) == snapshot
+            assert inbox.complete(claim, now_ms=final_ms)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="native Windows paired restore remains disabled")

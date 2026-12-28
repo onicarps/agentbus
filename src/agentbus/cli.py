@@ -7,10 +7,12 @@ import importlib
 import io
 import json
 import logging
+import math
 import os
 import sqlite3
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -698,7 +700,7 @@ def serve(
     "--sla-timeout-minutes",
     type=int,
     default=None,
-    help="SLA window; auto-escalate to okf/dead-letter if no causation_id reply",
+    help="SLA window; overdue events remain visible until a causation reply clears them",
 )
 @click.option(
     "--trace-id", default=None, help="Distributed trace ID (W3C-style lineage)"
@@ -1162,7 +1164,7 @@ _SQLITE_INTEGER_MAX = 2**63 - 1
 @click.pass_context
 def task_group(ctx: click.Context, inbox_path: Path | None, workspace: str | None) -> None:
     """Inspect an experimental local inbox by explicit path."""
-    if inbox_path is None and ctx.invoked_subcommand not in {"clock-recover", "backup", "restore"}:
+    if inbox_path is None and ctx.invoked_subcommand not in {"clock-recover", "backup", "restore", "capture-install", "capture-status", "cutover"}:
         raise click.UsageError("--inbox is required")
     explicit_workspace = ctx.get_parameter_source("workspace") in {
         click.core.ParameterSource.COMMANDLINE, click.core.ParameterSource.ENVIRONMENT,
@@ -1177,7 +1179,7 @@ def task_group(ctx: click.Context, inbox_path: Path | None, workspace: str | Non
         target = _task_workspace(workspace)
         if inbox_path is not None and not inbox_path.resolve().is_relative_to(target.resolve()):
             raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
-    ctx.obj = {"inbox_path": inbox_path, "workspace": target, "explicit_workspace": explicit_workspace}
+    ctx.obj = {"inbox_path": inbox_path, "workspace": target, "explicit_workspace": explicit_workspace, "workspace_arg": workspace}
 
 
 def _task_workspace(workspace: str | None) -> Path:
@@ -1201,6 +1203,483 @@ def _task_child_workspace(ctx: click.Context, workspace: str | None, path: Path 
     if path is not None and not path.resolve().is_relative_to(target.resolve()):
         raise click.BadParameter("inbox path must be inside the selected workspace", param_hint="--inbox")
     return target
+
+
+@task_group.command("cutover")
+@click.option("--recipient", required=True)
+@click.option("--sender", required=True)
+@click.option("--inbox", "inbox_path", type=click.Path(path_type=Path, dir_okay=False))
+@click.option("--wake-file", type=click.Path(path_type=Path, dir_okay=False))
+@click.option("--done-file", type=click.Path(path_type=Path, dir_okay=False))
+@click.option("--runner-config", "runner_configs", multiple=True, type=click.Path(path_type=Path, exists=True, dir_okay=False), help="Additional standalone runner config; may be repeated.")
+@click.option("--dry-run", is_flag=True)
+@click.pass_context
+def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runner_configs, dry_run):
+    """Prepare a cutover while all publishers and workers are stopped."""
+    import hashlib
+    import re
+    import stat
+    from datetime import datetime, timezone
+
+    import yaml
+
+    from agentbus.restore_lock import require_inbox_workspace
+    from agentbus.source_connection import open_source_connection
+    from agentbus.swarm import _pid_alive
+    from agentbus.task_inbox import TaskInbox, TaskInboxReader
+    from agentbus.task_outbox import CAPTURE_ELIGIBILITY, _issued_event_watermark, _require_operational_inbox, install_capture
+
+    try:
+        workspace = _task_child_workspace(ctx, None, inbox_path or ctx.obj["inbox_path"])
+        if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value) for value in (recipient, sender)):
+            raise ValueError("invalid route identifiers")
+        if recipient.lower() in {"all", "swarm"}:
+            raise ValueError("broadcast recipients are not supported")
+        path = inbox_path or ctx.obj["inbox_path"] or workspace / ".agentbus" / "task_inbox.db"
+        if not path.resolve().is_relative_to(workspace.resolve()):
+            raise ValueError("inbox path must be inside the selected workspace")
+        require_inbox_workspace(path, workspace)
+        wake = wake_file or workspace / ".agentbus" / f"WAKE.{recipient}.json"
+        done_path = done_file or workspace / ".agentbus" / f"runner.{recipient}.done.ids"
+        from agentbus.runner.config import load_runner_config
+        from agentbus.runner.intake import envelope_from_queue_record
+        from agentbus.wake_mailbox import reject_json_constant
+        from agentbus.runner.loop import _done_path, _queue_path, _wake_file_path
+
+        queue_runners = []
+        wake_runners = []
+        configured_runners = []
+
+        config_paths = sorted({p.resolve() for p in (workspace / ".agentbus").glob("runner.*.yaml")} |
+                              {p.resolve() for p in runner_configs})
+        for config_path in config_paths:
+            try:
+                cfg = load_runner_config(config_path)
+            except (TypeError, yaml.YAMLError) as exc:
+                raise ValueError(f"invalid runner config {config_path}: {exc}") from exc
+            configured_runners.append(cfg)
+            if recipient not in cfg.accept_to:
+                continue
+            if cfg.intake.mode == "webhook_queue":
+                queue_runners.append(cfg)
+                continue
+            if cfg.intake.mode != "wake_file":
+                continue
+            wake_runners.append(cfg)
+        state_path = workspace / ".agentbus" / "swarm.state.json"
+        if state_path.exists() or state_path.is_symlink():
+            if state_path.is_symlink() or not state_path.is_file():
+                raise ValueError(f"invalid swarm state: not a regular file: {state_path}")
+            state = json.loads(state_path.read_text())
+            if not isinstance(state, dict) or not isinstance(state.get("services"), dict):
+                raise ValueError("invalid swarm state")
+            for record in state["services"].values():
+                if not isinstance(record, dict) or type(record.get("pid")) is not int or record["pid"] <= 0:
+                    raise ValueError("invalid swarm service record")
+                if _pid_alive(record["pid"]):
+                    raise ValueError("swarm has live services; stop all publishers and workers")
+        def read_done(path):
+            done = set()
+            if not path.exists() and not path.is_symlink():
+                return done
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"invalid done ledger: not a regular file: {path}")
+            data = path.read_bytes()
+            if data and not data.endswith(b"\n"):
+                raise ValueError("incomplete done ledger")
+            for line in data.split(b"\n"):
+                if not line:
+                    continue
+                if not re.fullmatch(rb"[0-9]+\r?", line) or not 0 < int(line) <= 2**63 - 1:
+                    raise ValueError("invalid done ledger")
+                done.add(int(line))
+            return done
+
+        done = read_done(done_path)
+        active_ledgers = []
+        for cfg in queue_runners:
+            queue_done = read_done(_done_path(workspace, cfg))
+            active_ledgers.append(queue_done)
+            queue = _queue_path(workspace, cfg)
+            if queue.is_symlink() or (queue.exists() and not queue.is_file()):
+                raise ValueError(f"unreadable webhook queue: not a regular file: {queue}")
+            try:
+                with queue.open("rb") as stream:
+                    for number, line in enumerate(stream, 1):
+                        try:
+                            if not line.endswith(b"\n"):
+                                raise ValueError("truncated record")
+                            record = json.loads(line.decode("utf-8"), parse_constant=reject_json_constant)
+                            envelope = envelope_from_queue_record(record) if isinstance(record, dict) else None
+                            if envelope is None:
+                                raise ValueError("invalid envelope")
+                        except (ValueError, UnicodeError, RecursionError) as exc:
+                            raise ValueError(f"invalid webhook queue {queue} line {number}: {exc}") from exc
+                        if envelope.event_id not in queue_done and envelope.to in cfg.accept_to:
+                            raise ValueError(f"undrained webhook event {envelope.event_id}")
+            except FileNotFoundError:
+                if queue.exists() or queue.is_symlink():
+                    raise ValueError(f"unreadable webhook queue {queue}") from None
+            except OSError as exc:
+                raise ValueError(f"unreadable webhook queue {queue}: {exc}") from exc
+
+        def check_wake(entry, ledger):
+            if entry.is_symlink() or not entry.is_file():
+                raise ValueError(f"invalid wake entry: {entry}")
+            record = json.loads(entry.read_text(), parse_constant=reject_json_constant)
+            event_id = record.get("event_id") if isinstance(record, dict) else None
+            if type(event_id) is not int or not 0 < event_id <= 2**63 - 1:
+                raise ValueError(f"invalid wake event: {entry}")
+            if event_id not in ledger:
+                raise ValueError(f"undrained wake event {event_id}")
+
+        wake_sources = [(_wake_file_path(workspace, cfg), read_done(_done_path(workspace, cfg)))
+                        for cfg in wake_runners]
+        if wake_file is not None or done_file is not None:
+            selected = wake.resolve()
+            wake_sources = [(candidate, done if candidate.resolve() == selected else ledger)
+                            for candidate, ledger in wake_sources]
+        if not any(candidate.resolve() == wake.resolve() for candidate, _ in wake_sources):
+            wake_sources.append((wake, done))
+        active_ledgers.extend(ledger for _, ledger in wake_sources)
+        done_max = max((event_id for ledger in active_ledgers for event_id in ledger), default=0)
+        for wake_path, ledger in wake_sources:
+            for lane in (wake_path, Path(str(wake_path) + ".legacy")):
+                if lane.exists() or lane.is_symlink():
+                    check_wake(lane, ledger)
+                directory = Path(str(lane) + ".d")
+                if directory.exists() or directory.is_symlink():
+                    if directory.is_symlink() or not directory.is_dir():
+                        raise ValueError("invalid wake directory")
+                    for entry in directory.iterdir():
+                        if entry.name != ".workspace" and not (entry.name.startswith(".wake-") and entry.name.endswith(".tmp")):
+                            check_wake(entry, ledger)
+        db = workspace / ".agentbus" / "events.db"
+        if db.is_symlink():
+            raise ValueError("events database must not be a symlink")
+        if not db.is_file():
+            raise ValueError("source events database does not exist")
+        if path.exists() or path.is_symlink():
+            with TaskInboxReader(path, workspace=workspace) as existing:
+                if os.name != "nt" and stat.S_IMODE(path.stat().st_mode) != 0o600:
+                    raise ValueError("inbox file permissions must be 0600")
+                _require_operational_inbox(existing)
+        timestamp = datetime.now(timezone.utc).isoformat()
+        routes = {(recipient, sender)}
+        def check_accounted(source, watermark, selected_routes, inbox_connection):
+            # Once an ID is missing its former recipient and eligibility are
+            # unknowable here. Refuse cutover rather than certify the gap.
+            issued = _issued_event_watermark(source)
+            present = source.execute(
+                "SELECT COUNT(*) FROM events WHERE event_id > 0 AND event_id <= ?", (issued,),
+            ).fetchone()[0]
+            if present != issued:
+                raise ValueError("cutover cannot account for missing event history; restore and reconcile source history before retrying")
+            tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            eligibility = CAPTURE_ELIGIBILITY.replace("NEW.", "e.")
+            inbox_tables = ({row[0] for row in inbox_connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")} if inbox_connection is not None else set())
+            outbox_columns = ({row[1] for row in source.execute("PRAGMA table_info(inbox_outbox)")}
+                              if "inbox_outbox" in tables else set())
+            recipient_ledgers = {recipient: active_ledgers}
+            for route_recipient, _ in selected_routes:
+                if route_recipient not in recipient_ledgers:
+                    ledgers = [read_done(workspace / ".agentbus" / f"runner.{route_recipient}.done.ids")]
+                    ledgers.extend(read_done(_done_path(workspace, cfg)) for cfg in configured_runners
+                                   if route_recipient in cfg.accept_to and cfg.intake.mode in {"wake_file", "webhook_queue"})
+                    recipient_ledgers[route_recipient] = ledgers
+            for route_recipient, route_sender in selected_routes:
+                prior_watermark = 0
+                if "task_cutovers" in inbox_tables:
+                    row = inbox_connection.execute(
+                        "SELECT MAX(source_event_id) FROM task_cutovers WHERE recipient=? AND sender=?",
+                        (route_recipient, route_sender),
+                    ).fetchone()
+                    prior_watermark = row[0] or 0
+                events = source.execute(
+                    f"SELECT e.event_id FROM events e JOIN (SELECT ? AS recipient, ? AS sender) r "
+                    f"WHERE e.event_id <= ? AND {eligibility}",
+                    (route_recipient, route_sender, watermark),
+                )
+                for (event_id,) in events:
+                    if "inbox_outbox" in tables:
+                        digest_col = "envelope_digest" if "envelope_digest" in outbox_columns else "NULL"
+                        body_col = "envelope_json" if "envelope_json" in outbox_columns else "NULL"
+                        delivery = source.execute(
+                            f"SELECT state,{digest_col},{body_col} FROM inbox_outbox WHERE event_id=? AND recipient=?",
+                            (event_id, route_recipient),
+                        ).fetchone()
+                        if delivery and delivery[0] == "DELIVERED":
+                            binding = (source.execute(
+                                "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                                (event_id, route_recipient),
+                            ).fetchone() if "inbox_outbox_destinations" in tables else None)
+                            if binding and binding[0] != str(path.resolve()):
+                                raise ValueError(f"delivered source event {event_id} for {route_recipient} is bound to another inbox; reconcile before cutover")
+                            receipts = []
+                            if inbox_connection is not None:
+                                for table in ("task_inbox", "task_restore_completions"):
+                                    if table in inbox_tables:
+                                        receipts.extend(row[0] for row in inbox_connection.execute(
+                                            f"SELECT envelope_json FROM {table} WHERE event_id=? AND recipient=?",
+                                            (event_id, route_recipient),
+                                        ).fetchall())
+                            if (not receipts or not isinstance(delivery[1], str) or any(
+                                not isinstance(receipt, str)
+                                or hashlib.sha256(receipt.encode("utf-8")).hexdigest() != delivery[1]
+                                or (delivery[2] is not None and receipt != delivery[2])
+                                for receipt in receipts
+                            )):
+                                raise ValueError(f"delivered source event {event_id} for {route_recipient} has no matching inbox evidence; reconcile before cutover")
+                    completed_in_legacy = any(event_id in ledger for ledger in recipient_ledgers[route_recipient])
+                    if completed_in_legacy and "inbox_outbox" in tables and source.execute(
+                        "SELECT 1 FROM inbox_outbox WHERE event_id=? AND recipient=? AND state='PENDING'",
+                        (event_id, route_recipient),
+                    ).fetchone():
+                        raise ValueError(f"legacy-completed source event {event_id} for {route_recipient} has a pending delivery; reconcile before cutover")
+                    if completed_in_legacy and inbox_connection is not None and "task_inbox" in inbox_tables and inbox_connection.execute(
+                        "SELECT 1 FROM task_inbox WHERE event_id=? AND recipient=? AND status NOT IN ('DONE','CANCELLED')",
+                        (event_id, route_recipient),
+                    ).fetchone():
+                        raise ValueError(f"legacy-completed source event {event_id} for {route_recipient} has a runnable or quarantined inbox copy; reconcile before cutover")
+                    if completed_in_legacy and "inbox_outbox_destinations" in tables and source.execute(
+                        "SELECT 1 FROM inbox_outbox_destinations WHERE event_id=? AND recipient=? AND inbox_path<>?",
+                        (event_id, route_recipient, str(path.resolve())),
+                    ).fetchone():
+                        raise ValueError(f"legacy-completed source event {event_id} for {route_recipient} is bound to another inbox; reconcile before cutover")
+                    if {"inbox_outbox", "inbox_outbox_destinations"} <= tables and source.execute(
+                        "SELECT 1 FROM inbox_outbox o JOIN inbox_outbox_destinations d USING(event_id,recipient) "
+                        "WHERE o.event_id=? AND o.recipient=? AND o.state='PENDING' AND d.inbox_path<>?",
+                        (event_id, route_recipient, str(path.resolve())),
+                    ).fetchone():
+                        raise ValueError(f"unaccounted eligible source event {event_id} for {route_recipient}: bound to another inbox")
+                    if event_id <= prior_watermark:
+                        continue
+                    if completed_in_legacy:
+                        continue
+                    outbox = (source.execute(
+                        "SELECT state FROM inbox_outbox WHERE event_id=? AND recipient=?", (event_id, route_recipient)
+                    ).fetchone() if "inbox_outbox" in tables else None)
+                    if outbox:
+                        binding = (source.execute(
+                            "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                            (event_id, route_recipient),
+                        ).fetchone() if "inbox_outbox_destinations" in tables else None)
+                        if outbox[0] == "PENDING" and binding and binding[0] != str(path.resolve()):
+                            raise ValueError(f"unaccounted eligible source event {event_id} for {route_recipient}: bound to another inbox")
+                        if "inbox_outbox_destinations" not in tables or not source.execute(
+                            "SELECT 1 FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                            (event_id, route_recipient),
+                        ).fetchone() or source.execute(
+                            "SELECT 1 FROM inbox_outbox_destinations WHERE event_id=? AND recipient=? AND inbox_path=?",
+                            (event_id, route_recipient, str(path.resolve())),
+                        ).fetchone():
+                            continue
+                    if inbox_connection is not None:
+                        receipts = []
+                        for table in ("task_inbox", "task_restore_completions"):
+                            if table in inbox_tables:
+                                receipts.extend(row[0] for row in inbox_connection.execute(
+                                    f"SELECT envelope_json FROM {table} WHERE event_id=? AND recipient=?",
+                                    (event_id, route_recipient),
+                                ))
+                        if receipts:
+                            source_event = source.execute(
+                                "SELECT topic,producer_id,timestamp,schema_version,payload,causation_id "
+                                "FROM events WHERE event_id=?", (event_id,),
+                            ).fetchone()
+                            fields = ("topic", "producer_id", "timestamp", "schema_version", "payload", "causation_id")
+                            try:
+                                expected = dict(zip(fields, source_event, strict=True))
+                                expected["payload"] = json.loads(expected["payload"])
+                                matching = all(
+                                    isinstance(envelope := json.loads(receipt), dict)
+                                    and envelope.get("event_id") == event_id
+                                    and all(envelope.get(key) == value for key, value in expected.items())
+                                    for receipt in receipts
+                                )
+                            except (TypeError, ValueError, RecursionError):
+                                matching = False
+                            if not matching:
+                                raise ValueError(f"source event {event_id} for {route_recipient} has mismatched inbox evidence; reconcile before cutover")
+                            continue
+                    raise ValueError(f"unaccounted eligible source event {event_id} for {route_recipient}")
+
+        if dry_run:
+            from agentbus.sqlite_safety import require_safe_sqlite
+
+            with contextlib.closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as source:
+                require_safe_sqlite(journal_mode=source.execute("PRAGMA journal_mode").fetchone()[0])
+                latest = _issued_event_watermark(source)
+                exists = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_routes'").fetchone()
+                if exists:
+                    routes |= {tuple(row) for row in source.execute("SELECT recipient,sender FROM inbox_capture_routes")}
+                if source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_cutover_pending'").fetchone():
+                    pending = source.execute("SELECT source_event_id FROM inbox_cutover_pending WHERE recipient=? AND sender=? AND inbox=?", (recipient, sender, str(path.resolve()))).fetchone()
+                    if pending:
+                        latest = pending[0]
+                if path.exists():
+                    with TaskInboxReader(path, workspace=workspace) as existing:
+                        check_accounted(source, latest, routes, existing._conn)
+                else:
+                    check_accounted(source, latest, routes, None)
+            route_count = len(routes)
+        else:
+            watermark: dict[str, int] = {}
+            cutover_key = (recipient, sender, str(path.resolve()))
+            with TaskInbox(path, workspace=workspace) as inbox:
+                with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
+                    install_capture(
+                        source, sorted(routes), workspace=workspace, replace_routes=True,
+                        inbox_path=path, merge_existing_routes=True, watermark_out=watermark,
+                        cutover_key=cutover_key,
+                        before_commit=lambda conn, mark, installed: check_accounted(
+                            conn, mark, installed, inbox._conn),
+                    )
+                if watermark:
+                    latest = watermark["source_event_id"]
+                    route_count = watermark["routes"]
+                else:
+                    latest = 0
+                    route_count = len(routes)
+                try:
+                    inbox._conn.execute("CREATE TABLE IF NOT EXISTS task_cutovers (recipient TEXT NOT NULL, sender TEXT NOT NULL, source_event_id INTEGER NOT NULL, done_max INTEGER NOT NULL, timestamp TEXT NOT NULL)")
+                    inbox._conn.execute("INSERT INTO task_cutovers SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM task_cutovers WHERE recipient=? AND sender=? AND source_event_id=?)", (recipient, sender, latest, done_max, timestamp, recipient, sender, latest))
+                except sqlite3.Error as exc:
+                    raise RuntimeError("capture is active but cutover watermark write failed; inspect and recover before retrying") from exc
+                with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
+                    source.execute("DELETE FROM inbox_cutover_pending WHERE recipient=? AND sender=? AND inbox=?", cutover_key)
+        click.echo(json.dumps({"recipient": recipient, "sender": sender, "source_event_id": latest, "done_max": done_max, "timestamp": timestamp, "routes": route_count, "dry_run": dry_run}))
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        raise _task_error(exc) from exc
+
+
+@task_group.command("capture-install")
+@click.option("--route", "routes", multiple=True, required=True, help="Recipient:sender pair; repeat for each route.")
+@click.option("--replace-routes", is_flag=True, help="Replace routes for future captures while publishers are stopped.")
+@click.option("--max-pending", type=click.IntRange(min=1), help="Maximum pending outbox rows.")
+@click.option("--max-pending-bytes", type=click.IntRange(min=1), help="Maximum pending envelope bytes.")
+@click.pass_context
+def task_capture_install(
+    ctx: click.Context, routes: tuple[str, ...], replace_routes: bool,
+    max_pending: int | None, max_pending_bytes: int | None,
+) -> None:
+    """Install or upgrade capture while publishers are stopped."""
+    from agentbus.source_connection import open_source_connection
+    from agentbus.task_outbox import install_capture
+
+    try:
+        pairs = [tuple(route.split(":")) for route in routes]
+        if any(len(pair) != 2 for pair in pairs):
+            raise ValueError("each route must be recipient:sender")
+        workspace = ctx.obj["workspace"]
+        with contextlib.closing(open_source_connection(workspace, autocommit=True)) as connection:
+            install_capture(connection, pairs, workspace=workspace, replace_routes=replace_routes,
+                            max_pending=max_pending, max_pending_bytes=max_pending_bytes,
+                            inbox_path=ctx.obj["inbox_path"])
+        click.echo(json.dumps({"installed": True, "routes": len(set(pairs))}))
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        raise _task_error(exc) from exc
+
+
+@task_group.command("capture-status")
+@click.pass_context
+def task_capture_status(ctx: click.Context) -> None:
+    """Show capture routes, outstanding pins, and source database sizes."""
+    from agentbus.source_connection import open_source_connection
+
+    workspace = ctx.obj["workspace"]
+    db_file = workspace / ".agentbus" / "events.db"
+    try:
+        inbox_path = ctx.obj["inbox_path"] or workspace / ".agentbus" / "task_inbox.db"
+        inbox_wal = Path(str(inbox_path) + "-wal")
+
+        def wal_size(path: Path) -> int:
+            try:
+                return path.stat().st_size
+            except FileNotFoundError:
+                return 0
+
+        if not db_file.exists() and not db_file.is_symlink():
+            result = {
+                "installed": False,
+                "db_bytes": None,
+                "wal_bytes": 0,
+                "inbox_db_bytes": inbox_path.stat().st_size if inbox_path.exists() else None,
+                "inbox_wal_bytes": wal_size(inbox_wal),
+            }
+            click.echo(json.dumps(result))
+            return
+        with contextlib.closing(open_source_connection(workspace, autocommit=True)) as connection:
+            connection.execute("BEGIN DEFERRED")
+            try:
+                installed = bool(connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
+                ).fetchone())
+                result = {"installed": installed}
+                if installed:
+                    result["routes"] = [list(row) for row in connection.execute(
+                        "SELECT recipient,sender FROM inbox_capture_routes ORDER BY recipient,sender")]
+                    result["pinned_event_id"] = connection.execute(
+                        "SELECT min(event_id) FROM inbox_outbox WHERE state = 'PENDING'"
+                    ).fetchone()[0]
+                    result["pin_age_seconds"] = connection.execute(
+                        "SELECT max(0, (julianday('now') - julianday(timestamp)) * 86400) "
+                        "FROM events WHERE event_id=?", (result["pinned_event_id"],)
+                    ).fetchone()
+                    result["pin_age_seconds"] = (result["pin_age_seconds"][0]
+                                                 if result["pin_age_seconds"] else None)
+                    result["backlog_by_recipient"] = dict(connection.execute(
+                        "SELECT recipient,count(*) FROM inbox_outbox WHERE state='PENDING' GROUP BY recipient"))
+            finally:
+                connection.execute("ROLLBACK")
+            db_path = Path(connection.execute("PRAGMA database_list").fetchone()[2])
+            result["db_bytes"] = db_path.stat().st_size
+            wal = Path(str(db_path) + "-wal")
+            result["wal_bytes"] = wal_size(wal)
+            inbox_path = ctx.obj["inbox_path"] or workspace / ".agentbus" / "task_inbox.db"
+            inbox_wal = Path(str(inbox_path) + "-wal")
+            result["inbox_db_bytes"] = inbox_path.stat().st_size if inbox_path.exists() else None
+            result["inbox_wal_bytes"] = wal_size(inbox_wal)
+        click.echo(json.dumps(result))
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        raise _task_error(exc) from exc
+
+
+def _finite_interval(ctx, param, value):
+    if not math.isfinite(value):
+        raise click.BadParameter("must be finite", ctx=ctx, param=param)
+    return value
+
+
+@task_group.command("route")
+@click.option("--once", is_flag=True, help="Route one bounded batch and exit.")
+@click.option("--interval", type=click.FloatRange(min=0.1, max=86400), default=1.0, show_default=True, callback=_finite_interval)
+@click.option("--batch-size", type=click.IntRange(1, 1000), default=100, show_default=True)
+@click.option("--high-water-mark", type=click.IntRange(min=1), default=100, show_default=True)
+@click.pass_context
+def task_route(ctx: click.Context, once: bool, interval: float, batch_size: int, high_water_mark: int) -> None:
+    """Route captured tasks continuously, or process one batch with --once."""
+    from agentbus.source_connection import open_source_connection
+    from agentbus.task_outbox import route_pending
+
+    workspace = ctx.obj["workspace"]
+    try:
+        with contextlib.closing(open_source_connection(workspace, autocommit=True)) as connection:
+            if not connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
+            ).fetchone():
+                raise ValueError("inbox capture is not installed")
+            while True:
+                count = route_pending(connection, ctx.obj["inbox_path"], workspace=workspace,
+                                      limit=batch_size, high_water_mark=high_water_mark, reclaim_expired=True)
+                if once:
+                    click.echo(json.dumps({"routed": count}))
+                    return
+                if count < batch_size:
+                    time.sleep(interval)
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        raise _task_error(exc) from exc
 
 
 @task_group.command("backup")
@@ -1280,6 +1759,24 @@ def task_restore(ctx: click.Context, snapshot_dir: Path | None, workspace: str |
         raise _task_error(exc) from exc
 
 
+@task_group.command("prune")
+@click.option("--older-than-days", required=True, type=click.IntRange(1))
+@click.option("--dry-run", is_flag=True, help="Report eligible records without deleting them.")
+@click.pass_context
+def task_prune(ctx: click.Context, older_than_days: int, dry_run: bool) -> None:
+    """Prune old terminal tasks and their delivered outbox records."""
+    from agentbus.task_backup import prune_terminal_tasks
+
+    cutoff_ms = int(time.time() * 1000) - older_than_days * 86400000
+    if cutoff_ms < 0:
+        raise click.BadParameter("age produces a cutoff before the Unix epoch", param_hint="--older-than-days")
+    try:
+        result = prune_terminal_tasks(ctx.obj["workspace"], ctx.obj["inbox_path"], cutoff_ms, dry_run=dry_run)
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        raise _task_error(exc) from exc
+    click.echo(json.dumps(result))
+
+
 @task_group.command("list")
 @click.option("--recipient")
 @click.option("--status")
@@ -1322,26 +1819,123 @@ def task_show(ctx: click.Context, task_id: int, show_envelope: bool) -> None:
     click.echo(json.dumps(row))
 
 
+def _unstick_checkpoint_holders(workspace: Path, event_id: int, recipient: str, envelope_json: str, *, inbox_path: Path | None = None) -> set[str]:
+    """Find preserved checkpoints; malformed discovery evidence stops recovery."""
+    import stat
+    import yaml
+    from agentbus.runner.artifacts import runner_artifact_dir
+    from agentbus.runner.config import load_runner_config
+    from agentbus.runner.types import WakeEnvelope
+    from agentbus.runner.loop import _wake_digest
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    from agentbus.runner.intake import envelope_from_queue_record
+
+    record = json.loads(envelope_json)
+    expected = envelope_from_queue_record(record, producer_fallback=True) if isinstance(record, dict) and record.get("event_id") is not None else None
+    if expected is not None:
+        expected.source = "task_inbox"
+    holders = set()
+    for path in sorted((workspace / ".agentbus").glob("runner.*.yaml")):
+        if not stat.S_ISREG(path.resolve(strict=True).stat().st_mode):
+            raise ValueError(f"runner config is not a regular file: {path}")
+        try:
+            cfg = load_runner_config(path)
+        except (TypeError, yaml.YAMLError) as exc:
+            raise ValueError(f"invalid runner config {path}: {exc}") from exc
+        checkpoint = runner_artifact_dir(workspace, {"runs_dir": cfg.runs_dir, "_runner_id": cfg.runner_id}, event_id, fallback_runner_id=cfg.runner_id) / "turn.json"
+        try:
+            checkpoint_mode = checkpoint.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(checkpoint_mode):
+            raise ValueError(f"checkpoint is not a regular file: {checkpoint}")
+        try:
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            wake = WakeEnvelope(**saved["wake"])
+            result = saved["result"]
+            if (saved.get("runner_id") != cfg.runner_id or saved.get("workspace_id") != ensure_workspace_id(workspace)
+                    or wake.event_id != event_id
+                    or saved.get("wake_digest") != _wake_digest(wake)
+                    or not isinstance(result, dict) or not isinstance(result.get("summary"), str)
+                    or result.get("status") not in {"ok", "error", "suspended"}
+                    or type(saved.get("scan_from_event_id")) is not int):
+                raise ValueError("checkpoint identity or result mismatch")
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
+            raise ValueError(f"invalid checkpoint {checkpoint}: {exc}") from exc
+        if wake.to != recipient or (expected is not None and _wake_digest(wake) != _wake_digest(expected)):
+            continue
+        configured_inbox = workspace / cfg.intake.inbox_path
+        configured_inbox = configured_inbox.parent.resolve() / configured_inbox.name
+        if (cfg.intake.mode != "task_inbox" or cfg.producer_id != recipient or recipient not in cfg.accept_to
+                or (inbox_path is not None and configured_inbox != inbox_path)):
+            raise ValueError(f"checkpoint holder {cfg.runner_id} cannot claim this inbox task; configure a task-inbox runner for {recipient} that can use the preserved checkpoint")
+        holders.add(cfg.runner_id)
+    return holders
+
+
 @task_group.command("unstick")
 @click.argument("task_id", type=click.IntRange(1, _SQLITE_INTEGER_MAX))
 @click.option("--reason", required=True)
 @click.option("--actor", required=True)
+@click.option("--target-runner", default=None, help="Runner holding an externally configured checkpoint.")
+@click.option("--reconciled-unknown-outcome", is_flag=True,
+              help="Confirm the effects of a turn whose outcome is unknown were reconciled. "
+                   "Required to redrive such a task; the runner still holds it while its "
+                   "execution-intent evidence remains.")
 @click.pass_context
-def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str) -> None:
+def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
+                 reconciled_unknown_outcome: bool, target_runner: str | None) -> None:
     """Redrive a quarantined task with an audited operator reason."""
     import time
 
     from agentbus.task_inbox import TaskInbox
+    from agentbus.source_connection import open_source_connection, source_operation
 
     if not actor.strip() or not reason.strip():
         raise click.ClickException("actor and reason must not be blank")
+    sla_expired = False
     try:
-        with TaskInbox(ctx.obj["inbox_path"], workspace=ctx.obj["workspace"]) as inbox:
-            changed = inbox.redrive_quarantined(task_id, now_ms=int(time.time() * 1000), actor=actor, reason=reason)
+        workspace = ctx.obj["workspace"]
+        source_path = workspace / ".agentbus" / "events.db"
+        source_context = (contextlib.closing(open_source_connection(workspace, autocommit=True))
+                          if source_path.exists() else contextlib.nullcontext(None))
+        with source_context as source:
+            with source_operation(source, workspace) if source is not None else contextlib.nullcontext():
+                if source is not None:
+                    source.execute("PRAGMA synchronous=EXTRA")
+                with TaskInbox(ctx.obj["inbox_path"], workspace=workspace) as inbox:
+                    row = inbox._conn.execute(
+                        "SELECT event_id,recipient,fence,envelope_json FROM task_inbox WHERE task_id=? "
+                        "AND status IN ('QUARANTINE','POISON_QUARANTINE')", (task_id,),
+                    ).fetchone()
+                    if row is None:
+                        changed = False
+                    else:
+                        holders = _unstick_checkpoint_holders(workspace, row[0], row[1], row[3], inbox_path=inbox.path)
+                        if holders and target_runner is not None and target_runner not in holders:
+                            raise ValueError("target runner conflicts with discovered checkpoint holders")
+                        if len(holders) > 1 and target_runner is None:
+                            raise ValueError("checkpoint holders conflict with target runner; specify --target-runner before unstick")
+                        if target_runner is None and holders:
+                            target_runner = next(iter(holders))
+                        changed = inbox.redrive_quarantined(
+                            task_id, actor=actor, reason=reason,
+                            reconciled_unknown_outcome=reconciled_unknown_outcome, target_runner=target_runner,
+                        )
+                        if not changed and not inbox._checkpoint_retry(task_id, row[2]):
+                            terminal, deadline = inbox._source_expiry(row[0], row[1])
+                            now_ms = int(time.time() * 1000)
+                            sla_expired = terminal or (deadline is not None and deadline <= now_ms / 86400000 + 2440587.5)
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise _task_error(exc) from exc
     if not changed:
-        raise click.ClickException("task not found, not quarantined, or requires completion reconciliation")
+        if sla_expired:
+            raise click.ClickException("task source SLA has expired or source delivery is terminal; redrive refused")
+        raise click.ClickException(
+            "task not found, not quarantined, or requires completion reconciliation "
+            "(or --reconciled-unknown-outcome)"
+        )
     click.echo(json.dumps({"task_id": task_id, "status": "READY"}))
 
 
@@ -3757,6 +4351,7 @@ def broker_group() -> None:
 
 @broker_group.command("run")
 @click.option("--workspace", default=None, envvar="AGENTBUS_WORKSPACE")
+@click.option("--inbox", "inbox_path", type=click.Path(path_type=Path, dir_okay=False), default=None)
 @click.option(
     "--socket",
     "socket_path",
@@ -3769,14 +4364,14 @@ def broker_group() -> None:
     is_flag=True,
     help="Reclaim an owner-matched stale socket after proving no broker accepts it.",
 )
-def broker_run(workspace: str | None, socket_path: Path, force: bool) -> None:
+def broker_run(workspace: str | None, socket_path: Path, force: bool, inbox_path: Path | None) -> None:
     """Serve authenticated, length-prefixed requests over a Unix socket."""
     if os.name != "posix":
         raise click.ClickException("strict broker is supported on POSIX hosts only")
     from agentbus.broker import run_broker
 
     try:
-        run_broker(_cli_workspace(workspace), socket_path, force=force)
+        run_broker(_cli_workspace(workspace), socket_path, force=force, inbox_path=inbox_path)
     except (_identity_error(), OSError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 

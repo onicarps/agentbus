@@ -1574,10 +1574,17 @@ def test_recovery_infers_external_inbox_and_preserves_caller_lock(tmp_path):
             pass
     state = tmp_path / ".agentbus"
     _write_restore_journal(state, {"state": "INITIALIZED", "inbox_path": str(inbox_path), "keep_previous": False})
+    journal = state / "restore_journal.json"
+    original = journal.read_bytes()
+    wrong_inbox = tmp_path / "wrong.db"
+    with pytest.raises(ValueError, match="inbox path mismatch with restore journal"):
+        TaskInbox(wrong_inbox, workspace=tmp_path)
+    assert not wrong_inbox.exists()
+    assert journal.read_bytes() == original
     fd = acquire_exclusive_restore_lock(tmp_path)
     try:
         with pytest.raises(ValueError, match="inbox path mismatch"):
-            recover_interrupted_restore(tmp_path, tmp_path / "wrong.db", lock_fd=fd)
+            recover_interrupted_restore(tmp_path, wrong_inbox, lock_fd=fd)
         assert recover_interrupted_restore(tmp_path, lock_fd=fd)
         os.fstat(fd)
     finally:
@@ -2046,3 +2053,431 @@ def test_early_recovery_materializes_events_alias(tmp_path):
         events = reopened.poll("test")["events"]
         assert [ev["event_id"] for ev in events] == [sent.event_id]
         assert events[0]["payload"]["summary"] == "sentinel"
+def test_prune_horizon_snapshot_immutable_live_reads_wal(tmp_path, monkeypatch):
+    import sqlite3
+
+    from agentbus.task_backup import _prune_horizon
+
+    live = tmp_path / "live.db"
+    snapshot = tmp_path / "snapshot.db"
+    with closing(sqlite3.connect(live)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        conn.execute("CREATE TABLE task_prune_horizon (singleton INTEGER, max_event_id INTEGER, cutoff_ms INTEGER)")
+        conn.execute("INSERT INTO task_prune_horizon VALUES (1, 3, 4)")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        with closing(sqlite3.connect(snapshot)) as dest:
+            conn.backup(dest)
+        conn.execute("UPDATE task_prune_horizon SET max_event_id=5")
+        conn.commit()
+        assert _prune_horizon(live) == (5, 4, 0)
+        original_connect = sqlite3.connect
+        checked = []
+
+        class SnapshotConnection(sqlite3.Connection):
+            def close(self):
+                assert not (tmp_path / "snapshot.db-shm").exists()
+                assert not (tmp_path / "snapshot.db-wal").exists()
+                checked.append(True)
+                super().close()
+
+        def connect_checked(*args, **kwargs):
+            assert args[0] == snapshot.as_uri() + "?mode=ro&immutable=1"
+            assert kwargs.get("uri") is True
+            return original_connect(*args, **kwargs, factory=SnapshotConnection)
+
+        monkeypatch.setattr(sqlite3, "connect", connect_checked)
+        assert _prune_horizon(snapshot, immutable=True) == (3, 4, 0)
+        assert checked == [True]
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
+def test_cross_workspace_restore_refuses_live_resume_retirement(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "WAL")
+    monkeypatch.setenv("AGENTBUS_ALLOW_UNSAFE_SQLITE", "1")
+    from agentbus.task_backup import restore_paired_databases
+
+    inbox_path = tmp_path / 'inbox.db'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        with TaskInbox(inbox_path):
+            pass
+        snapshot = backup_paired_databases(store.db_path, inbox_path, tmp_path / 'backup')
+        store._conn.execute('CREATE TABLE task_resume_retirement(event_id INTEGER, recipient TEXT, wait_id TEXT, prune_generation INTEGER)')
+        store._conn.execute("INSERT INTO task_resume_retirement VALUES (1, 'codex', 'w', 1)")
+        store._conn.commit()
+    (tmp_path / '.agentbus/workspace_id').write_text('different-workspace', encoding='utf-8')
+    with pytest.raises(ValueError, match='discard local resume retirements'):
+        restore_paired_databases(tmp_path, inbox_path, snapshot, actor='op', reason='test', allow_cross_workspace_restore=True)
+    with sqlite3.connect(tmp_path / '.agentbus/events.db') as conn:
+        assert conn.execute('SELECT wait_id FROM task_resume_retirement').fetchone() == ('w',)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
+@pytest.mark.parametrize('other_recipient', [False, True])
+@pytest.mark.parametrize('mismatch', [None, 'digest', 'body'])
+def test_prune_sla_marker_only_after_last_delivery(tmp_path, other_recipient, mismatch):
+    from agentbus.task_backup import prune_terminal_tasks
+
+    state = tmp_path / '.agentbus'
+    state.mkdir()
+    inbox = state / 'inbox.db'
+    events = state / 'events.db'
+    with sqlite3.connect(events) as conn:
+        conn.executescript("""
+            CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT, envelope_digest TEXT, envelope_json TEXT);
+            CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);
+            CREATE TABLE inbox_outbox_adoption(event_id INTEGER, recipient TEXT);
+            CREATE TABLE inbox_outbox_timeout_delivered(event_id INTEGER, recipient TEXT);
+            CREATE TABLE inbox_outbox_sla_cleared(event_id INTEGER);
+            INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED',NULL,NULL);
+            INSERT INTO inbox_outbox_sla_cleared VALUES(1);
+        """)
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(1,'a',?)", (str(inbox),))
+        if other_recipient:
+            conn.execute("INSERT INTO inbox_outbox VALUES(1,'b','PENDING',NULL,NULL)")
+    with TaskInbox(inbox, workspace=tmp_path) as ti:
+        tid = ti.enqueue(1, 'a', {'ok': True})
+        ti._conn.execute("UPDATE task_inbox SET status='DONE' WHERE task_id=?", (tid,))
+        ti._conn.execute("INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(?,10,'op','complete','{}')", (tid,))
+        ti._conn.execute('UPDATE task_audit SET at_ms=10 WHERE task_id=?', (tid,))
+        ti._conn.commit()
+        envelope = ti._conn.execute('SELECT envelope_json FROM task_inbox WHERE task_id=?', (tid,)).fetchone()[0]
+    import hashlib
+    with sqlite3.connect(events) as conn:
+        conn.execute("UPDATE inbox_outbox SET envelope_digest=?, envelope_json=? WHERE recipient='a'", (hashlib.sha256(envelope.encode()).hexdigest(), envelope))
+    if mismatch:
+        with sqlite3.connect(events) as conn:
+            if mismatch == 'digest':
+                conn.execute("UPDATE inbox_outbox SET envelope_digest=? WHERE recipient='a'", ('0' * 64,))
+            else:
+                conn.execute("UPDATE inbox_outbox SET envelope_json=? WHERE recipient='a'", ('{}',))
+            before_rows = conn.execute('SELECT * FROM inbox_outbox ORDER BY recipient').fetchall()
+            before_sla = conn.execute('SELECT * FROM inbox_outbox_sla_cleared').fetchall()
+        with sqlite3.connect(inbox) as conn:
+            before_inbox = conn.execute("SELECT * FROM task_inbox ORDER BY task_id").fetchall()
+            before_audit = conn.execute("SELECT * FROM task_audit ORDER BY audit_id").fetchall()
+        from agentbus.task_backup import _prune_horizon
+        horizons = [_prune_horizon(path) for path in (events, inbox)]
+        for dry_run in (True, False):
+            with pytest.raises(ValueError, match='receipt mismatch'):
+                prune_terminal_tasks(tmp_path, inbox, 20, dry_run=dry_run)
+            assert [_prune_horizon(path) for path in (events, inbox)] == horizons
+            with sqlite3.connect(events) as conn:
+                assert conn.execute("SELECT * FROM inbox_outbox ORDER BY recipient").fetchall() == before_rows
+                assert conn.execute("SELECT * FROM inbox_outbox_sla_cleared").fetchall() == before_sla
+            with sqlite3.connect(inbox) as conn:
+                assert conn.execute("SELECT * FROM task_inbox ORDER BY task_id").fetchall() == before_inbox
+                assert conn.execute("SELECT * FROM task_audit ORDER BY audit_id").fetchall() == before_audit
+        assert not (state / 'restore_journal.json').exists()
+        with sqlite3.connect(events) as conn:
+            assert conn.execute('SELECT * FROM inbox_outbox ORDER BY recipient').fetchall() == before_rows
+            assert conn.execute('SELECT * FROM inbox_outbox_sla_cleared').fetchall() == before_sla
+        with sqlite3.connect(inbox) as conn:
+            assert conn.execute('SELECT count(*) FROM task_inbox').fetchone()[0] == 1
+        return
+    prune_terminal_tasks(tmp_path, inbox, 20)
+    with sqlite3.connect(events) as conn:
+        assert conn.execute("SELECT event_id,recipient,state FROM inbox_outbox ORDER BY recipient").fetchall() == ([(1, "b", "PENDING")] if other_recipient else [])
+        assert conn.execute('SELECT count(*) FROM inbox_outbox_sla_cleared').fetchone()[0] == int(other_recipient)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
+def test_prune_keeps_completed_task_while_source_sla_is_live(tmp_path):
+    from agentbus.task_backup import prune_terminal_tasks
+
+    state = tmp_path / '.agentbus'
+    state.mkdir()
+    inbox_path, events = state / 'inbox.db', state / 'events.db'
+    with sqlite3.connect(events) as conn:
+        conn.executescript("""
+            CREATE TABLE events(event_id INTEGER PRIMARY KEY, status TEXT, sla_cleared INTEGER, sla_deadline TEXT);
+            INSERT INTO events VALUES(1,'PUBLISHED',0,'2000-01-01T00:00:00Z');
+            CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT, envelope_digest TEXT, envelope_json TEXT);
+            CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);
+            CREATE TABLE inbox_outbox_adoption(event_id INTEGER, recipient TEXT);
+            CREATE TABLE inbox_outbox_timeout_delivered(event_id INTEGER, recipient TEXT);
+        """)
+    with TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+        task = inbox.enqueue(1, 'a', {'ok': True})
+        inbox._conn.execute("UPDATE task_inbox SET status='DONE' WHERE task_id=?", (task,))
+        inbox._conn.execute("INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(?,10,'op','complete','{}')", (task,))
+        inbox._conn.execute("UPDATE task_audit SET at_ms=10 WHERE task_id=?", (task,))
+        receipt = inbox._conn.execute('SELECT envelope_json FROM task_inbox WHERE task_id=?', (task,)).fetchone()[0]
+    with sqlite3.connect(events) as conn:
+        conn.execute("INSERT INTO inbox_outbox VALUES(1,'a','DELIVERED',?,?)", (hashlib.sha256(receipt.encode()).hexdigest(), receipt))
+        conn.execute("INSERT INTO inbox_outbox_destinations VALUES(1,'a',?)", (str(inbox_path),))
+    assert prune_terminal_tasks(tmp_path, inbox_path, 20) == {'tasks': 0, 'outbox': 0}
+    with sqlite3.connect(inbox_path) as conn:
+        assert conn.execute('SELECT status FROM task_inbox').fetchone() == ('DONE',)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore is disabled')
+def test_backup_rejects_inbox_horizon_ahead_of_scoped_source(tmp_path):
+    from agentbus.task_backup import _advance_prune_horizon
+
+    inbox_path = tmp_path / 'inbox.db'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        events = store.db_path
+        with TaskInbox(inbox_path, workspace=tmp_path):
+            pass
+    _advance_prune_horizon(events, inbox_path, 5, 50, 1)
+    with sqlite3.connect(inbox_path) as conn:
+        conn.execute('UPDATE task_prune_horizon SET max_event_id=6 WHERE singleton=1')
+    destination = tmp_path / 'snapshot'
+    with pytest.raises(ValueError, match='source predates task prune horizon'):
+        backup_paired_databases(events, inbox_path, destination)
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("status", ["READY", "QUARANTINE", "DONE"])
+def test_reconcile_keeps_queued_resume_after_event_pruned(tmp_path, status):
+    from agentbus import task_backup
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    inbox_path = tmp_path / "inbox.db"
+    waits = WaitStore(tmp_path)
+    with EventStore(tmp_path, auto_prune=False) as store, TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+        wait = waits.create(runner_id="runner", producer_id="bob", chain_key="chain", origin_event_id=1,
+                            predicate=WaitPredicate(), wait_id="queued")
+        wait.status, wait.resume_event_id, wait.resume_published = "fulfilled", 50, True
+        waits.save(wait)
+        envelope = {"producer_id": "agentbus", "payload": {"to": "bob", "resume": {
+            "wait_id": "queued", "chain_key": "chain", "origin_event_id": 1}}}
+        inbox.enqueue(50, "bob", envelope)
+        receipt = inbox._conn.execute("SELECT envelope_json FROM task_inbox").fetchone()[0]
+        inbox._conn.execute("UPDATE task_inbox SET status=?", (status,))
+        store._conn.executescript("CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT, envelope_digest TEXT, envelope_json TEXT); CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);")
+        store._conn.execute("INSERT INTO inbox_outbox VALUES(50,'bob','DELIVERED',?,?)", (hashlib.sha256(receipt.encode()).hexdigest(), receipt))
+        store._conn.execute("INSERT INTO inbox_outbox_destinations VALUES(50,'bob',?)", (str(inbox_path),))
+        task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"inbox_path": str(inbox_path)})
+        restored = waits.load("queued")
+        assert restored.status == "fulfilled" and restored.resume_published and restored.resume_event_id == 50
+        assert inbox._conn.execute("SELECT status FROM task_inbox").fetchone()[0] == status
+        store._conn.execute("UPDATE inbox_outbox SET envelope_digest='invalid'")
+        task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"inbox_path": str(inbox_path)})
+        assert waits.load("queued").status == "pending"
+
+
+def test_reconcile_keeps_wait_when_receipt_lookup_is_unavailable(tmp_path, monkeypatch):
+    from agentbus import task_backup
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    inbox_path = tmp_path / "inbox.db"
+    waits = WaitStore(tmp_path)
+    with EventStore(tmp_path, auto_prune=False) as store, TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+        wait = waits.create(runner_id="runner", producer_id="bob", chain_key="chain", origin_event_id=1,
+                            predicate=WaitPredicate(), wait_id="queued")
+        wait.status, wait.resume_event_id, wait.resume_published = "fulfilled", 50, True
+        waits.save(wait)
+        inbox.enqueue(50, "bob", {"producer_id": "agentbus", "payload": {"to": "bob", "resume": {
+            "wait_id": "queued", "chain_key": "chain", "origin_event_id": 1}}})
+        original_connect = task_backup._connect
+
+        def unavailable(path, **kwargs):
+            if path == inbox_path:
+                raise sqlite3.OperationalError("receipt temporarily unavailable")
+            return original_connect(path, **kwargs)
+
+        monkeypatch.setattr(task_backup, "_connect", unavailable)
+        with pytest.raises(sqlite3.OperationalError, match="receipt temporarily unavailable"):
+            task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"inbox_path": str(inbox_path)})
+        assert waits.load("queued").status == "fulfilled"
+        assert inbox.list_tasks()[0]["status"] == "READY"
+
+
+@pytest.mark.parametrize("status", ["READY", "QUARANTINE", "POISON_QUARANTINE", "DONE"])
+@pytest.mark.parametrize("outbox_tables", [False, True])
+@pytest.mark.parametrize("alter", [None, "no_producer", "source", "topic", "to", "wait_id", "chain_key", "origin_event_id", "fulfilled_by", "target_runner", "causation_missing", "causation_id"])
+def test_reconcile_direct_resume_receipt(tmp_path, status, alter, outbox_tables):
+    from agentbus import task_backup
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore, build_resume_payload
+
+    inbox_path = tmp_path / "inbox.db"
+    waits = WaitStore(tmp_path)
+    with EventStore(tmp_path, auto_prune=False) as store, TaskInbox(inbox_path, workspace=tmp_path) as inbox:
+        wait = waits.create(runner_id="runner", producer_id="bob", chain_key="chain", origin_event_id=1,
+                            predicate=WaitPredicate(), wait_id="direct")
+        wait.status, wait.resume_event_id, wait.fulfilled_by = "fulfilled", 50, 7
+        waits.save(wait)
+        envelope = {"source": "resume", "topic": "okf/handoff", "producer_id": "agentbus",
+                    "causation_id": 1, "payload": build_resume_payload(
+                        wait, fulfilled_by=7, status=wait.claim_resume_status, reason=wait.claim_reason)}
+        if alter == "causation_missing":
+            del envelope["causation_id"]
+        if alter == "no_producer":
+            del envelope["producer_id"]
+        elif alter in ("source", "topic", "causation_id"):
+            envelope[alter] = "wrong"
+        elif alter == "to":
+            envelope["payload"][alter] = "wrong"
+        elif alter in ("wait_id", "chain_key", "origin_event_id", "fulfilled_by"):
+            envelope["payload"]["resume"][alter] = "wrong"
+        inbox.enqueue(50, "bob", envelope, target_runner="wrong" if alter == "target_runner" else "runner")
+        inbox._conn.execute("UPDATE task_inbox SET status=?", (status,))
+        if outbox_tables:
+            store._conn.executescript("CREATE TABLE inbox_outbox(event_id INTEGER, recipient TEXT, state TEXT, envelope_digest TEXT, envelope_json TEXT); CREATE TABLE inbox_outbox_destinations(event_id INTEGER, recipient TEXT, inbox_path TEXT);")
+        task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={"inbox_path": str(inbox_path)})
+        assert waits.load("direct").status == ("fulfilled" if alter in (None, "no_producer") else "pending")
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore is disabled')
+def test_restore_checks_staged_horizon_before_swap(tmp_path, monkeypatch):
+    from agentbus import task_backup
+
+    inbox_path = tmp_path / 'inbox.db'
+    with EventStore(tmp_path, auto_prune=False) as store:
+        events = store.db_path
+        with TaskInbox(inbox_path, workspace=tmp_path):
+            pass
+        snapshot = backup_paired_databases(events, inbox_path, tmp_path / 'backup')
+    task_backup._advance_prune_horizon(events, inbox_path, 3, 4)
+    before = [path.read_bytes() for path in (events, inbox_path)]
+    validate = task_backup._validate_prune_horizon
+    checks = []
+
+    def check(events_path, inbox_file, snapshot_path, **kwargs):
+        checks.append(bool(kwargs.get('staged')))
+        if kwargs.get('staged'):
+            validate(events_path, inbox_file, snapshot_path, **kwargs)
+
+    monkeypatch.setattr(task_backup, '_validate_prune_horizon', check)
+    with pytest.raises(ValueError, match='predates task prune horizon'):
+        task_backup.restore_paired_databases(tmp_path, inbox_path, snapshot, actor='op', reason='test')
+    assert checks == [False, True]
+    assert [path.read_bytes() for path in (events, inbox_path)] == before
+    assert task_backup.recover_interrupted_restore(tmp_path, inbox_path)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore is disabled')
+def test_cross_workspace_restore_checks_sqlite_safety_before_retirement_query(tmp_path, monkeypatch):
+    from agentbus import task_backup
+
+    src_ws = tmp_path / 'src'
+    dst_ws = tmp_path / 'dst'
+    src_inbox = src_ws / 'inbox.db'
+    dst_inbox = dst_ws / 'inbox.db'
+    with EventStore(src_ws, auto_prune=False) as s_store, TaskInbox(src_inbox, workspace=src_ws):
+        snapshot = backup_paired_databases(s_store.db_path, src_inbox, tmp_path / 'snap')
+    with EventStore(dst_ws, auto_prune=False), TaskInbox(dst_inbox, workspace=dst_ws):
+        pass
+    queried = []
+    orig_connect = task_backup._connect
+
+    def guarded_connect(path, *args, **kwargs):
+        if Path(path) == dst_ws / '.agentbus' / 'events.db' and not kwargs.get('readonly'):
+            queried.append(True)
+        return orig_connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(task_backup, '_connect', guarded_connect)
+    monkeypatch.setattr(task_backup, '_checkpoint_live_database', lambda p: (_ for _ in ()).throw(ValueError('unsafe sidecar')))
+    with pytest.raises(ValueError, match='unsafe sidecar'):
+        task_backup.restore_paired_databases(
+            dst_ws, dst_inbox, snapshot, actor='op', reason='test', allow_cross_workspace_restore=True,
+        )
+    assert queried == []
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore is disabled')
+def test_pruning_one_inbox_keeps_other_inbox_backup_and_restore_compatible(tmp_path):
+    from agentbus import task_backup
+    from agentbus.identity import bootstrap_workspace_identity, enroll_identity
+    from agentbus.task_outbox import install_capture, route_pending
+    from agentbus.workspace_identity import ensure_workspace_id
+
+    ws = tmp_path / 'ws'
+    bootstrap_workspace_identity(ws)
+    enroll_identity(ws, 'agentbus', capabilities=('message',), topics=('okf/handoff',))
+    ensure_workspace_id(ws)
+    inbox_a = ws / '.agentbus' / 'inbox_a.db'
+    inbox_b = ws / '.agentbus' / 'inbox_b.db'
+    with EventStore(ws, auto_prune=False) as store, \
+         TaskInbox(inbox_a, workspace=ws) as ia, TaskInbox(inbox_b, workspace=ws) as ib:
+        events = store.db_path
+        install_capture(store._conn, [('codex', 'agentbus')])
+        ev1, _ = store.publish(topic='okf/handoff', producer_id='agentbus', schema_version='1.0',
+                               payload={'from': 'agentbus', 'to': 'codex', 'summary': 'task-a'},
+                               skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, inbox_a, workspace=ws) == 1
+        ca = ia.claim('codex', 'w1', now_ms=10)
+        assert ca is not None and ia.complete(ca, now_ms=10)
+        ia._conn.execute('UPDATE task_audit SET at_ms=10 WHERE task_id=?', (ca.task_id,))
+        install_capture(store._conn, [('factory', 'agentbus')], replace_routes=True)
+        ev2, _ = store.publish(topic='okf/handoff', producer_id='agentbus', schema_version='1.0',
+                               payload={'from': 'agentbus', 'to': 'factory', 'summary': 'task-b'},
+                               skip_rbac=True, skip_intercept=True)
+        assert route_pending(store._conn, inbox_b, workspace=ws) == 1
+        assert ev1.event_id < ev2.event_id and ib.list_tasks(recipient='factory')[0]['event_id'] == ev2.event_id
+    assert task_backup.prune_terminal_tasks(ws, inbox_a, 20)['tasks'] == 1
+    post_snap_b = backup_paired_databases(events, inbox_b, tmp_path / 'post_prune_b')
+    stale_snap = tmp_path / 'stale_b'
+    stale_snap.mkdir()
+    for fname in ('events.db.bak', 'inbox.db.bak', 'manifest.json'):
+        (stale_snap / fname).write_bytes((post_snap_b / fname).read_bytes())
+    manifest = json.loads((stale_snap / 'manifest.json').read_text(encoding='utf-8'))
+    with sqlite3.connect(stale_snap / 'events.db.bak') as sconn:
+        sconn.execute('PRAGMA journal_mode=DELETE')
+        sconn.execute('UPDATE task_inbox_prune_horizons SET max_event_id=0, cutoff_ms=0, prune_generation=0')
+        sconn.execute('UPDATE task_prune_horizon SET max_event_id=0, cutoff_ms=0, prune_generation=0')
+        sconn.commit()
+    manifest['checksums']['events.db'] = task_backup._digest(stale_snap / 'events.db.bak')
+    (stale_snap / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='predates task prune horizon'):
+        task_backup.restore_paired_databases(ws, inbox_b, stale_snap, actor='op', reason='rewound')
+    task_backup.restore_paired_databases(ws, inbox_b, post_snap_b, actor='op', reason='valid')
+    with TaskInbox(inbox_b, workspace=ws) as ib:
+        assert ib.list_tasks(recipient='factory')[0]['event_id'] == ev2.event_id
+
+
+def test_reconcile_wait_handles_legacy_inbox_without_target_runner(tmp_path):
+    from agentbus import task_backup
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    inbox_path = tmp_path / 'legacy.db'
+    with closing(sqlite3.connect(inbox_path)) as inbox, inbox:
+        inbox.execute('CREATE TABLE task_inbox(event_id INTEGER, recipient TEXT, envelope_json TEXT, status TEXT)')
+        inbox.execute('PRAGMA user_version=5')
+    waits = WaitStore(tmp_path)
+    wait = waits.create(runner_id='runner', producer_id='bob', chain_key='1', origin_event_id=1,
+                        predicate=WaitPredicate(), wait_id='legacy')
+    wait.status, wait.resume_event_id, wait.resume_published = 'fulfilled', 50, True
+    waits.save(wait)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        task_backup._reconcile_restored_waits(tmp_path, store._conn, journal={'inbox_path': str(inbox_path)})
+    restored = waits.load('legacy')
+    assert restored.status == 'pending' and restored.resume_event_id is None
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows restore remains disabled')
+def test_restore_legacy_inbox_reconciles_erased_resume(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+    from agentbus.task_backup import restore_paired_databases
+
+    inbox_path = tmp_path / 'legacy.db'
+    with closing(sqlite3.connect(inbox_path)) as inbox, inbox:
+        assert inbox.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+        inbox.executescript('''
+            CREATE TABLE task_inbox (
+                task_id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL,
+                recipient TEXT NOT NULL, envelope_json TEXT NOT NULL, status TEXT NOT NULL,
+                available_ms INTEGER NOT NULL, owner TEXT, lease_until_ms INTEGER,
+                fence INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+                consecutive_crashes INTEGER NOT NULL DEFAULT 0, consecutive_unknown INTEGER NOT NULL DEFAULT 0,
+                delivered INTEGER NOT NULL DEFAULT 0, UNIQUE(event_id,recipient));
+            CREATE TABLE task_audit (
+                audit_id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER REFERENCES task_inbox(task_id),
+                at_ms INTEGER NOT NULL, actor TEXT NOT NULL, operation TEXT NOT NULL, detail_json TEXT NOT NULL);
+            PRAGMA user_version=5;
+        ''')
+    inbox_path.chmod(0o600)
+    with EventStore(tmp_path, auto_prune=False) as store:
+        snapshot = backup_paired_databases(store.db_path, inbox_path, tmp_path / 'backup')
+    waits = WaitStore(tmp_path)
+    wait = waits.create(runner_id='runner', producer_id='bob', chain_key='1', origin_event_id=1,
+                        predicate=WaitPredicate(), wait_id='legacy-restore')
+    wait.status, wait.resume_event_id, wait.resume_published = 'fulfilled', 50, True
+    waits.save(wait)
+    restore_paired_databases(tmp_path, inbox_path, snapshot, actor='operator', reason='test legacy recovery')
+    recovered = waits.load('legacy-restore')
+    assert recovered.status == 'pending' and recovered.resume_event_id is None
+    assert not (tmp_path / '.agentbus' / 'restore_journal.json').exists()

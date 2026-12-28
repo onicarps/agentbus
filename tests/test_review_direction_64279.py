@@ -155,7 +155,7 @@ def test_paired_restore_quarantines_custom_and_default_checkpoints(tmp_path, mon
     assert len(archived) == 1 and archived[0].read_bytes() == original
 
 
-def test_sla_expiry_between_turns_is_escalated_before_adapter(tmp_path, monkeypatch):
+def test_sla_expiry_between_turns_is_escalated_before_adapter(tmp_path, monkeypatch, sla_expiry_test_authorization):
     from agentbus.store import EventStore
     from agentbus import store as store_module
     from agentbus.runner.config import runner_state_path
@@ -190,7 +190,8 @@ def test_sla_expiry_between_turns_is_escalated_before_adapter(tmp_path, monkeypa
             return TurnResult(summary="finished", suppress_ack=True)
 
     monkeypatch.setattr(loop, "get_adapter", lambda *a, **kw: Adapter())
-    loop.run_once(tmp_path, cfg)
+    with sla_expiry_test_authorization():
+        loop.run_once(tmp_path, cfg)
     assert seen == ids[:1]
     with EventStore(tmp_path, auto_prune=False) as store:
         assert store.get_event(ids[1]).status == "TIMEOUT_FAILED"

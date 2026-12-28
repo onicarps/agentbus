@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from agentbus.task_inbox import InboxConflict, TaskInbox
+from agentbus.task_inbox import _CURRENT_SCHEMA_VERSION, InboxConflict, TaskInbox
 
 
 @pytest.mark.parametrize("history", [2000, 30000])
@@ -64,22 +64,69 @@ def test_capacity_index_upgrades_existing_v4_without_changing_state(tmp_path):
     with TaskInbox(path) as inbox:
         first = inbox.enqueue(1, "codex", {"immutable": "body"})
         claim = inbox.claim("codex", "worker")
-        inbox.enqueue(2, "codex", {})
+        second = inbox.enqueue(2, "codex", {})
         inbox._conn.execute("DROP INDEX IF EXISTS task_active")
+        inbox._conn.execute("DROP INDEX IF EXISTS idx_task_audit_task_id")
+        for operation in ("update", "delete"):
+            inbox._conn.execute(f"DROP TRIGGER task_legacy_resume_audit_no_{operation}")
         inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN delivered")
-        before = [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_inbox")]
-        audit = [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_audit")]
+        inbox._conn.execute("UPDATE task_inbox SET target_runner='runner-a' WHERE task_id=?", (first,))
+        inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN delivery_target_runner")
+        inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN pending_sla_reconcile")
+        before = [dict(row) for row in inbox._conn.execute("SELECT * FROM task_inbox ORDER BY task_id")]
+        audit = [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_audit ORDER BY audit_id")]
         inbox._conn.execute("PRAGMA user_version=4")
         assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 4
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 5
-        assert [tuple(row)[:-1] for row in inbox._conn.execute("SELECT * FROM task_inbox")] == before
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == _CURRENT_SCHEMA_VERSION
+        after = [dict(row) for row in inbox._conn.execute("SELECT * FROM task_inbox ORDER BY task_id")]
+        assert [{key: row[key] for key in old} for row, old in zip(after, before, strict=True)] == before
+        assert [row["delivery_target_runner"] for row in after] == ["runner-a", None]
+        assert all(row["pending_sla_reconcile"] == 0 for row in after)
         assert inbox._conn.execute("SELECT delivered FROM task_inbox WHERE task_id=?", (first,)).fetchone()[0] == 1
-        assert [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_audit")] == audit
+        assert inbox._conn.execute("SELECT delivered FROM task_inbox WHERE task_id=?", (second,)).fetchone()[0] == 0
+        assert [tuple(row) for row in inbox._conn.execute("SELECT * FROM task_audit ORDER BY audit_id")] == audit
         index = inbox._conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='index' AND name='task_active'"
         ).fetchone()
         assert index is not None
+        assert "WHERE status IN ('READY','CLAIMED')" in index[0]
+        objects = {row[0] for row in inbox._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('index', 'trigger')"
+        )}
+        assert {"idx_task_audit_task_id", "task_legacy_resume_audit_no_update",
+                "task_legacy_resume_audit_no_delete"} <= objects
+        for operation in ("legacy_resume_target", "control"):
+            inbox._conn.execute(
+                "INSERT INTO task_audit(task_id,at_ms,actor,operation,detail_json) VALUES(?,42,'test',?,?)",
+                (first, operation, '{"runner_id":"runner-a"}'),
+            )
+        for statement in ("UPDATE task_audit SET operation='control'",
+                          f"UPDATE task_audit SET task_id={second}",
+                          "UPDATE task_audit SET actor='changed'",
+                          "UPDATE task_audit SET at_ms=0",
+                          "UPDATE task_audit SET detail_json='{\"runner_id\":\"runner-b\"}'",
+                          "DELETE FROM task_audit"):
+            before_row = tuple(inbox._conn.execute(
+                "SELECT * FROM task_audit WHERE operation='legacy_resume_target'"
+            ).fetchone())
+            with pytest.raises(sqlite3.IntegrityError):
+                inbox._conn.execute(statement + " WHERE operation='legacy_resume_target'")
+            after_row = inbox._conn.execute(
+                "SELECT * FROM task_audit WHERE audit_id=?", (before_row[0],)
+            ).fetchone()
+            assert after_row is not None and tuple(after_row) == before_row
+        audit_id = inbox._conn.execute("SELECT audit_id FROM task_audit WHERE operation='control'").fetchone()[0]
+        assert inbox._conn.execute("UPDATE task_audit SET task_id=? WHERE audit_id=?", (second, audit_id)).rowcount == 1
+        assert inbox._conn.execute("SELECT task_id FROM task_audit WHERE audit_id=?", (audit_id,)).fetchone()[0] == second
+        assert inbox._conn.execute("UPDATE task_audit SET at_ms=0 WHERE audit_id=?", (audit_id,)).rowcount == 1
+        assert inbox._conn.execute("SELECT at_ms FROM task_audit WHERE audit_id=?", (audit_id,)).fetchone()[0] == 0
+        assert inbox._conn.execute("UPDATE task_audit SET operation='control_changed' WHERE audit_id=?", (audit_id,)).rowcount == 1
+        assert inbox._conn.execute("SELECT operation FROM task_audit WHERE audit_id=?", (audit_id,)).fetchone()[0] == "control_changed"
+        assert inbox._conn.execute("UPDATE task_audit SET actor='changed' WHERE operation='control_changed'").rowcount == 1
+        assert inbox._conn.execute("UPDATE task_audit SET detail_json='{}' WHERE operation='control_changed'").rowcount == 1
+        assert inbox._conn.execute("DELETE FROM task_audit WHERE audit_id=?", (audit_id,)).rowcount == 1
+        assert inbox._conn.execute("SELECT 1 FROM task_audit WHERE audit_id=?", (audit_id,)).fetchone() is None
         assert inbox.enqueue(3, "codex", {}, max_depth=2) is None
         assert inbox.complete(claim)
         assert inbox.enqueue(3, "codex", {}, max_depth=2) is not None

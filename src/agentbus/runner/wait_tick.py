@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
 import logging
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -73,6 +76,7 @@ def deliver_resume_intake(
     resume_event_id: int,
     payload: dict[str, Any],
     causation_id: int | None,
+    high_water_mark: int = 100,
 ) -> None:
     """Write wake file and/or queue so the waiting runner can pick up the resume."""
     hint = wait.intake_hint or {}
@@ -87,6 +91,200 @@ def deliver_resume_intake(
         runtime = validate_runtime(runtime)
     path_runtime = runtime or producer_runtime
     mode = hint.get("mode")
+    if mode == "task_inbox":
+        from agentbus.task_inbox import TaskInbox
+
+        requested = Path(hint.get("inbox_path") or "")
+        if not hint.get("inbox_path"):
+            raise ValueError("intake path requires an explicit path or valid runtime")
+        if not requested.is_absolute():
+            requested = workspace.resolve() / requested
+        path = requested.parent.resolve() / requested.name
+        if not path.is_relative_to(workspace.resolve()):
+            raise ValueError("intake path escapes workspace without a safe default")
+        db_path = workspace / ".agentbus" / "events.db"
+        headers = {}
+        bind_pending = False
+        if db_path.exists():
+            with contextlib.closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+                event_cols = {c[1] for c in connection.execute("PRAGMA table_info(events)")}
+                idemp_col = (
+                    "COALESCE(scoped_idempotency_key,idempotency_key)"
+                    if "scoped_idempotency_key" in event_cols else "idempotency_key"
+                )
+                row = connection.execute(
+                    f"SELECT timestamp,producer_id,schema_version,{idemp_col},identity_envelope "
+                    "FROM events WHERE event_id=?", (resume_event_id,),
+                ).fetchone()
+                if row:
+                    headers = dict(zip(("timestamp", "producer_id", "schema_version", "idempotency_key", "identity_envelope"), row))
+                    if headers["identity_envelope"] is not None:
+                        headers["identity_envelope"] = json.loads(headers["identity_envelope"])
+                has_outbox = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox'"
+                ).fetchone()
+                if has_outbox:
+                    has_destinations = connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_outbox_destinations'"
+                    ).fetchone()
+                    if has_destinations:
+                        outbox_row = connection.execute(
+                            "SELECT o.state, d.inbox_path FROM inbox_outbox o "
+                            "LEFT JOIN inbox_outbox_destinations d USING(event_id,recipient) "
+                            "WHERE o.event_id=? AND o.recipient=?",
+                            (resume_event_id, producer),
+                        ).fetchone()
+                        if outbox_row:
+                            state, dest = outbox_row
+                            if state == "DELIVERED" and dest == str(path):
+                                return
+                            if dest is not None and dest != str(path):
+                                raise ValueError("resume outbox destination conflict")
+                            if state == "PENDING":
+                                bind_pending = True
+                            else:
+                                raise ValueError("resume outbox delivery unavailable")
+                    else:
+                        pending_row = connection.execute(
+                            "SELECT state FROM inbox_outbox WHERE event_id=? AND recipient=?",
+                            (resume_event_id, producer),
+                        ).fetchone()
+                        if pending_row:
+                            if pending_row[0] != "PENDING":
+                                raise ValueError("resume outbox delivery unavailable")
+                            bind_pending = True
+        if bind_pending:
+            from agentbus.source_connection import open_source_connection
+            from agentbus.task_outbox import (
+                DeliveryDestinationConflict,
+                _bind_delivery_destination_transaction,
+                _commit,
+                _release_unrouted_binding,
+                _require_operational_inbox,
+                _rollback,
+            )
+
+            # Never reserve the delivery for an inbox the router cannot open.
+            with TaskInbox(path, workspace=workspace) as inbox:
+                _require_operational_inbox(inbox)
+            with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source_conn:
+                source_conn.execute("BEGIN IMMEDIATE")
+                try:
+                    current = source_conn.execute(
+                        "SELECT state FROM inbox_outbox WHERE event_id=? AND recipient=?",
+                        (resume_event_id, producer),
+                    ).fetchone()
+                    if current and current[0] == "PENDING":
+                        created = _bind_delivery_destination_transaction(
+                            source_conn, resume_event_id, producer, path,
+                        )
+                        _commit(source_conn)
+                        from agentbus.task_outbox import route_pending
+
+                        try:
+                            route_pending(source_conn, path, workspace=workspace, event_id=resume_event_id, recipient=producer, high_water_mark=high_water_mark)
+                        except BaseException:
+                            if created:
+                                # A binding left in place is the fail-closed outcome;
+                                # report the routing failure, not a cleanup failure.
+                                with contextlib.suppress(Exception):
+                                    _release_unrouted_binding(source_conn, resume_event_id, producer, path)
+                            raise
+                        delivered = source_conn.execute(
+                            "SELECT state FROM inbox_outbox WHERE event_id=? AND recipient=?",
+                            (resume_event_id, producer),
+                        ).fetchone()
+                        if delivered and delivered[0] == "DELIVERED":
+                            return
+                        raise ValueError("resume outbox delivery pending")
+                    if current and current[0] == "DELIVERED":
+                        dest_row = source_conn.execute(
+                            "SELECT inbox_path FROM inbox_outbox_destinations WHERE event_id=? AND recipient=?",
+                            (resume_event_id, producer),
+                        ).fetchone()
+                        if dest_row and dest_row[0] == str(path):
+                            _rollback(source_conn)
+                            return
+                        if dest_row:
+                            raise ValueError("resume outbox destination conflict")
+                    if current:
+                        raise ValueError("resume outbox delivery unavailable")
+                    _rollback(source_conn)
+                except DeliveryDestinationConflict:
+                    _rollback(source_conn)
+                    raise
+                except BaseException:
+                    _rollback(source_conn)
+                    raise
+        def resume_retired() -> bool:
+            if not db_path.exists():
+                return False
+            with contextlib.closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+                has_retirements = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_resume_retirement'"
+                ).fetchone()
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(task_resume_retirement)")} if has_retirements else set()
+                try:
+                    workspace_id = (workspace / ".agentbus" / "workspace_id").read_text(encoding="utf-8").strip()
+                except OSError:
+                    workspace_id = ""
+                return bool(workspace_id and "workspace_id" in columns and connection.execute(
+                    "SELECT 1 FROM task_resume_retirement WHERE event_id=? AND recipient=? AND wait_id=? AND workspace_id=?",
+                    (resume_event_id, producer, getattr(wait, "wait_id", None), workspace_id),
+                ).fetchone())
+
+        # Avoid creating an inbox when retirement was already durable. The
+        # check is repeated after opening the inbox because initialization may
+        # need the exclusive restore lock between these two shared-lock scopes.
+        from agentbus.restore_lock import acquire_shared_restore_lock, release_restore_lock
+
+        retirement_lock = acquire_shared_restore_lock(workspace)
+        try:
+            if resume_retired():
+                return
+        finally:
+            release_restore_lock(retirement_lock)
+        envelope = {
+            **headers,
+            "event_id": resume_event_id,
+            "topic": "okf/handoff",
+            "causation_id": causation_id,
+            "payload": payload,
+            "source": "resume",
+        }
+        expected_target = wait.runner_id or producer
+        with TaskInbox(path, workspace=workspace) as inbox:
+            from agentbus.task_outbox import _require_operational_inbox
+
+            _require_operational_inbox(inbox)
+            # TaskInbox holds the shared restore lock through enqueue, so an
+            # exclusive prune cannot retire the resume between this read and
+            # the inbox write.
+            if resume_retired():
+                return
+            if not headers:
+                existing = inbox._conn.execute(
+                    "SELECT envelope_json, target_runner FROM task_inbox WHERE event_id=? AND recipient=?",
+                    (resume_event_id, producer),
+                ).fetchone()
+                if existing is not None:
+                    try:
+                        prior = json.loads(existing["envelope_json"])
+                    except (ValueError, TypeError):
+                        prior = None
+                    if (
+                        isinstance(prior, dict)
+                        and existing["target_runner"] == expected_target
+                        and prior.get("source") == "resume"
+                        and prior.get("topic") == "okf/handoff"
+                        and prior.get("causation_id") == causation_id
+                        and prior.get("payload") == payload
+                    ):
+                        return
+            if inbox.enqueue(resume_event_id, producer, envelope, target_runner=expected_target,
+                             max_depth=high_water_mark) is None:
+                raise ValueError("resume inbox delivery pending: inbox is full")
+        return
 
     # Resolve every path before writing. An explicit queue is independently
     # sufficient, but it must not manufacture an unsafe compatibility wake.
@@ -196,17 +394,45 @@ def _publish_resume(
         chain_causation = int(wait.chain_key)
     except (TypeError, ValueError):
         chain_causation = wait.origin_event_id
-    event, duplicate = store.publish(
-        topic="okf/handoff",
-        producer_id="agentbus",
-        schema_version="1.0",
-        payload=payload,
-        causation_id=chain_causation,
-        idempotency_key=resume_idempotency_key(wait.wait_id, fulfilled_by),
-        skip_rbac=True,
-        skip_intercept=True,
-    )
-    return event, duplicate
+    from agentbus.identity import IdentityError
+
+    key = resume_idempotency_key(wait.wait_id, fulfilled_by)
+    try:
+        return store.publish(
+            topic="okf/handoff",
+            producer_id="agentbus",
+            schema_version="1.0",
+            payload=payload,
+            causation_id=chain_causation,
+            idempotency_key=key,
+            skip_rbac=True,
+            skip_intercept=True,
+        )
+    except IdentityError as exc:
+        if str(exc) != "403 Forbidden: unverified_duplicate_record" or not isinstance(store, EventStore):
+            raise
+        # The publish may have committed before wait progress was persisted.
+        # Only the exact internally generated resume may bypass the age window;
+        # the stored signature, key revocation and other trust checks still run.
+        with store._source_lifetime.mutex:
+            row = store._conn.execute(
+                "SELECT * FROM events WHERE producer_id='agentbus' AND "
+                "(scoped_idempotency_key=? OR (scoped_idempotency_key IS NULL AND idempotency_key=?)) "
+                "ORDER BY event_id DESC LIMIT 1", (key, key),
+            ).fetchone()
+            if (row is None or row["topic"] != "okf/handoff" or row["schema_version"] != "1.0"
+                    or row["status"] != "PUBLISHED" or row["causation_id"] != chain_causation):
+                raise
+            try:
+                same_payload = json.loads(row["payload"]) == payload
+            except (TypeError, ValueError, RecursionError):
+                same_payload = False
+            if not same_payload or store._fetch_artifacts([row["event_id"]]).get(row["event_id"]):
+                raise
+            event = store._authoritative_event_from_row(row, enforce_replay_window=False)
+            if event is None or event.verification_status != "verified":
+                raise
+            return event, True
 
 
 def _publish_wait_timeout_dead_letter(
@@ -262,6 +488,7 @@ def fulfill_wait(
     fulfilled_by: int,
     status: str,
     reason: str,
+    high_water_mark: int = 100,
 ) -> dict[str, Any] | None:
     """Claim wait, publish resume (idempotent), deliver intake, mark terminal.
 
@@ -340,6 +567,7 @@ def fulfill_wait(
                 reason=claim_reason,
             ),
             causation_id=chain_causation,
+            high_water_mark=high_water_mark,
         )
         current.intake_delivered = True
         current = waits.save_progress(current)
@@ -368,6 +596,10 @@ def tick_waits(
     waits: WaitStore | None = None,
     now: datetime | None = None,
     topics: list[str] | None = None,
+    producer_id: str | None = None,
+    high_water_mark: int = 100,
+    _inbox_eligible: Callable[[int], bool] | None = None,
+    _inbox_fence: Callable | None = None,
 ) -> list[dict[str, Any]]:
     """Scan pending waits: timeouts + new events from durable cursor.
 
@@ -380,6 +612,8 @@ def tick_waits(
 
     # 0) Crash recovery: finish in-flight claims (publish/intake/terminal).
     for wait in wait_store.list_waits(status="fulfilling"):
+        if producer_id is not None and wait.producer_id != producer_id:
+            continue
         try:
             outcome = fulfill_wait(
                 workspace,
@@ -389,6 +623,7 @@ def tick_waits(
                 fulfilled_by=int(wait.fulfilled_by or wait.origin_event_id or 0),
                 status=wait.claim_resume_status or "ok",
                 reason=wait.claim_reason or "resume incomplete claim",
+                high_water_mark=high_water_mark,
             )
         except Exception as exc:  # noqa: BLE001
             # Isolate the failure: the claim stays retryable while healthy
@@ -398,7 +633,8 @@ def tick_waits(
         if outcome:
             results.append(outcome)
 
-    pending = wait_store.list_waits(status="pending")
+    pending = [w for w in wait_store.list_waits(status="pending")
+               if producer_id is None or w.producer_id == producer_id]
     if not pending:
         # Still advance cursor if events exist so we don't re-scan forever later
         return results
@@ -422,6 +658,7 @@ def tick_waits(
                 fulfilled_by=fulfilled_by or wait.origin_event_id,
                 status="timeout",
                 reason=f"wait timeout at {wait.timeout_at}",
+                high_water_mark=high_water_mark,
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("timeout fulfillment failed wait=%s: %s", wait.wait_id, exc)
@@ -430,7 +667,8 @@ def tick_waits(
             results.append(outcome)
 
     # Refresh pending after timeouts
-    pending = wait_store.list_waits(status="pending")
+    pending = [w for w in wait_store.list_waits(status="pending")
+               if producer_id is None or w.producer_id == producer_id]
     if not pending:
         return results
 
@@ -455,7 +693,12 @@ def tick_waits(
             continue
         since = min(boundaries[w.wait_id] for w in relevant)
         try:
-            polled = store.poll(topic, since_id=since, limit=500)
+            poll_options = {}
+            if _inbox_eligible is not None:
+                poll_options['_inbox_eligible'] = _inbox_eligible
+            if _inbox_fence is not None:
+                poll_options['_inbox_fence'] = _inbox_fence
+            polled = store.poll(topic, since_id=since, limit=500, **poll_options)
         except Exception as exc:  # noqa: BLE001
             log.warning("poll %s failed during wait tick: %s", topic, exc)
             cursor_blocked = True
@@ -491,6 +734,7 @@ def tick_waits(
             try:
                 outcome = fulfill_wait(
                     workspace, store, wait_store, wait, fulfilled_by=eid, status="ok",
+                    high_water_mark=high_water_mark,
                     reason=f"predicate matched event_id={eid} from={(ev.get('payload') or {}).get('from')}",
                 )
             except Exception as exc:  # noqa: BLE001
@@ -511,7 +755,7 @@ def tick_waits(
             cursor_blocked = True
 
     # Legacy global cursor is informational; per-wait cursors govern continuation.
-    if topic_end and not cursor_blocked:
+    if producer_id is None and topic_end and not cursor_blocked:
         max_seen = max(topic_end.values())
         if cursor_ceiling is not None:
             max_seen = min(max_seen, cursor_ceiling)

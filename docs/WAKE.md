@@ -57,6 +57,19 @@ Swarm multi-agent:
 agentbus up -d   # watch + grok-wake + agy-wake + hermes-wake per swarm.yaml
 ```
 
+Swarm preflight checks recognized launchers before stopping or starting any
+service. For example, `nice -n 5 env TRACE=1 ...` is supported, but a nested
+`env` cannot clear, unset, or replace `AGENTBUS_WORKSPACE` or
+`AGENTBUS_SWARM_SERVICE`. Use `--` before a child with options when using
+`tini` (including `tini-static` and `docker-init`), `catatonit`, or `chpst`,
+such as `tini -g -- agentbus run --config runner.yaml`.
+
+Launcher options are allowlisted, not guessed. In particular, combined short
+flags and environment-changing options such as `setpriv --reset-env` and
+`chpst -e` are rejected. Literal `env -S` strings are supported for unrelated
+services, but not for AgentBus consumers. These checks cover recognized launcher
+commands, not environment changes inside arbitrary scripts or custom binaries.
+
 ## Webhook wake (v0.13 — Hermes / Factory first)
 
 Programmatic runtimes get push via HTTP. File wake remains the local durable signal when `on_task.write` is set.
@@ -245,6 +258,59 @@ or its effects. This is **at-least-once delivery, not
 exactly-once execution**; implementations must make their effects idempotent.
 Do not run multiple independent consumers against one runner state/done ledger.
 
+An untargeted legacy resume requires a workspace so its wait and intended runner
+can be checked. A standalone inbox rejects new untargeted resumes; an older
+unsupported row is quarantined on claim. Ordinary standalone tasks and explicitly
+targeted resumes remain supported.
+
+Task-inbox runners sync an execution intent before the adapter starts. Once the
+turn checkpoint is durable, the runner binds the task to itself (`target_runner`)
+before removing that intent. The broker authenticates the producer and passes the
+request runner_id to the inbox, which compares it with target_runner. Reclaim
+therefore uses runner-ID affinity, not cryptographic proof of checkpoint ownership.
+Operators must preserve checkpoints alongside that runner’s state. An adapter outcome that could
+not be checkpointed is quarantined as unknown and keeps its execution intent and
+`outcome-unknown.json` evidence. Generic `task unstick` refuses such a task;
+after reconciling its effects and before running `task unstick` with
+`--reconciled-unknown-outcome`, remove both the workspace-relative
+`.agentbus/execution-intents/<sha>.json` record and only the
+`runs_dir/<runner_id>/<event_id>/outcome-unknown.json` markers belonging to
+that task, using the runner’s configured `runs_dir`.
+Identify the intent by its JSON `event_id` and `recipient` and the SHA-256 of
+the resolved inbox path, recipient and event ID joined with NUL bytes,
+and identify markers by their event directory and saved task evidence; preserve
+evidence for all other tasks. An outcome marker, or an execution intent without
+a durable checkpoint, causes re-quarantine. If the checkpoint owner has been
+recorded, the pinned runner removes any remaining intent and completes bookkeeping
+without starting the adapter. A crash after writing `turn.json` but before recording
+the checkpoint owner leaves expired-claim handling unable to discover a checkpoint
+in an arbitrary `runs_dir`: it quarantines the claim with an unknown outcome.
+The operator must verify `turn.json` and the adapter's effects, preserve the
+checkpoint for replay or reconciliation, and reconcile using
+`task unstick --reconciled-unknown-outcome` and the evidence cleanup above.
+Before unstick, stop the runners and publishers while reconciling. The command inspects
+`.agentbus/runner.*.yaml` configs, including symlinks to regular config files,
+for matching `turn.json` checkpoints in each configured `runs_dir`. A discovered
+holder must use task-inbox intake, claim the task recipient, and select the same
+inbox; otherwise unstick preserves the checkpoint and refuses redrive. It pins
+the task to a matching checkpoint holder. For
+external runner configs, supply `--target-runner` with the checkpoint holder's
+runner ID when no local holder is discovered. If any local holder is found,
+an explicit target must be one of the discovered holders. To select an external
+holder in that case, add a regular `.agentbus/runner.*.yaml` config that accepts
+the task recipient and points to that holder's checkpoint before unstick. If
+multiple runners hold checkpoints, select the reconciled holder with
+`--target-runner`. Inbox runner artifact roots must be inside the workspace.
+Affinity matches only the `runner_id`; it does not check
+`runs_dir` or prove that the checkpoint is accessible. Preserve the checkpoint
+holder's effective `runs_dir` when restarting that runner. Independently verify
+the checkpoint and its effects before resuming. If effects
+were manually aborted instead of preserving the checkpoint for replay, remove the
+stale unowned `turn.json` only after fully reconciling the outcome.
+The runner writes the outcome marker when it handles
+an adapter failure; if it stops first, `quarantine_expired` can leave only the
+execution intent, and generic `task unstick` still refuses the task.
+
 File-mode await resumes use the same mailbox before snapshot replacement.
 Their idempotent mailbox commit precedes `intake_delivered` progress, without
 a pre-delivery marker that could swallow a failed write. Existing webhook
@@ -257,7 +323,22 @@ Migration preserves the current legacy wake and existing runner ID, budget,
 done ledger and worker cursor. It does **not** reset cursors or scan historical
 bus ranges: eligibility and prior completion cannot safely be reconstructed.
 Already overwritten historical wakes need explicit reconciliation and a bounded
-operator redrive policy, not an automatic replay. Standalone audit-mode
+operator redrive policy, not an automatic replay. Cutover refuses a source event
+that is both in a legacy done ledger and still pending in the inbox outbox, or
+has a runnable or quarantined inbox copy. Reconcile the conflicting delivery
+before retrying so the event cannot execute twice. A delivered outbox entry also
+requires matching inbox or retained completion evidence; an empty replacement
+inbox is not proof that the earlier delivery survived.
+When a cutover specifies a wake or done-file override, the selected done ledger
+is authoritative for every discovered runner using that wake path. Verify that
+it covers all of those runners before applying the override; other wake paths
+still use their discovered ledgers.
+Cutover also refuses gaps below the SQLite event sequence boundary because it cannot
+determine which missing events were eligible. For pruned events, restore and
+reconcile source history if an earlier backup contains them. A verified skipped
+ID that never held a committed event also blocks cutover; restoring an intact
+backup cannot fill that gap, and this cutover path has no reconciliation override.
+Standalone audit-mode
 synthetic legacy wakes retain their compatibility in a separate
 `<wake-path>.legacy.d` lane when preserved across snapshot replacement.
 Only that migration lane and the original slot retain the audit-mode exception.
@@ -480,6 +561,10 @@ commit real schema migrations atomically, recording the version last.
 Rejection/SLA timeout status, counters and notice publication share a writer
 transaction; a failed notice leaves the source transition retryable. Parent SLA
 clearance likewise commits only with the response insert.
+Polling holds the ordered topic cursor before an overdue event while its timeout
+is deferred, so that event cannot satisfy a wait and cannot be skipped. A later
+response that clears the SLA lets polling advance; an overdue completed task
+without such a response requires reconciliation before that cursor can advance.
 Automatic approval expiry may instead retain a durable notice intent when
 publication is unavailable. Retrying commits notice insertion and intent
 acknowledgement together, so a crash followed by event retention cannot
@@ -504,6 +589,18 @@ Wildcard, broadcast, comma-separated, and whitespace-padded destinations are
 not captured, including on approval. A direct resume keeps its `RESUME` routing
 type. Reinstall capture with publishers stopped to replace earlier triggers;
 this does not backfill events or delete previously captured rows.
+
+For an already installed capture and existing inbox, run
+`agentbus task --workspace WORKSPACE --inbox INBOX route` as a supervised
+foreground process under an account with direct filesystem access to `events.db`,
+the task inbox database, and the workspace lock, plus write access to the directories
+containing both databases so SQLite can create journal and WAL sidecars. Preserve
+the inbox's private permissions; broker access alone is insufficient.
+It drains bounded batches and waits between idle or
+backpressured batches. `--once` processes one batch and prints its count;
+`--batch-size`, `--high-water-mark`, and `--interval` set its bounds. Errors
+terminate the process for the supervisor to report or restart. This command
+does not install capture or configure a swarm service.
 
 Routing and quarantine adoption require the source connection's main database
 to resolve to that workspace's `.agentbus/events.db`. An explicit

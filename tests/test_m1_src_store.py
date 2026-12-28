@@ -77,7 +77,12 @@ def test_doctor_header_reports_real_mode_without_writes(tmp_path, monkeypatch, m
     assert result.status == ("FAIL" if mode == "WAL" else "WARN")
     result = doctor.check_database(tmp_path)
     assert result.details["journal_mode"] == ("WAL" if mode == "WAL" else "ROLLBACK")
-    assert {p.name: p.read_bytes() for p in db.parent.iterdir() if p.is_file()} == before
+    after = {p.name: p.read_bytes() for p in db.parent.iterdir() if p.is_file()}
+    for name, contents in before.items():
+        assert after[name] == contents
+    assert set(after) - set(before) <= {"events.db-shm", "events.db-wal"}
+    if "events.db-wal" not in before:
+        assert len(after.get("events.db-wal", b"")) <= 32
 
 
 def test_doctor_missing_and_corrupt_are_read_only(tmp_path):

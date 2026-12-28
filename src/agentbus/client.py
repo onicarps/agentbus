@@ -5,12 +5,13 @@ from __future__ import annotations
 import os
 import socket
 import stat
+import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from agentbus.artifacts import extract_artifacts
-from agentbus.broker.protocol import PROTOCOL_VERSION, recv_frame, send_frame
+from agentbus.broker.protocol import BrokerFrameEOF, PROTOCOL_VERSION, recv_frame, send_frame
 from agentbus.errors import IdentityError
 from agentbus.store import Event, EventStore
 
@@ -93,7 +94,7 @@ class BrokerTransport:
         self.socket_path = Path(socket_path)
         self.timeout_seconds = float(timeout_seconds)
 
-    def request(self, operation: str, body: dict[str, Any]) -> Any:
+    def request(self, operation: str, body: dict[str, Any], *, _deadline: float | None = None) -> Any:
         request_id = uuid.uuid4().hex
         request = {
             "protocol_version": PROTOCOL_VERSION,
@@ -101,38 +102,138 @@ class BrokerTransport:
             "operation": operation,
             "body": body,
         }
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                conn.settimeout(self.timeout_seconds)
-                conn.connect(os.fspath(self.socket_path))
-                send_frame(conn, request)
-                response = recv_frame(conn)
-        except (OSError, TimeoutError) as exc:
-            raise BrokerTransportError("broker_unavailable") from exc
+        budget = min(self.timeout_seconds * 0.25, 1.0)
+        deadline = time.monotonic() + budget
+        response_deadline = time.monotonic() + self.timeout_seconds
+        if _deadline is not None:
+            deadline = min(deadline, _deadline)
+            response_deadline = min(response_deadline, _deadline)
+        retry = False
+        retry_error = "broker_busy"
+        while True:
+            timeout = self.timeout_seconds
+            if retry and time.monotonic() >= deadline:
+                raise BrokerTransportError(retry_error)
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                    conn.settimeout(timeout)
+                    def remaining_timeout():
+                        remaining = response_deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("renewal deadline elapsed")
+                        conn.settimeout(min(timeout, remaining))
 
-        if response.get("protocol_version") != PROTOCOL_VERSION:
-            raise BrokerTransportError("invalid_broker_response_protocol")
-        if response.get("request_id") != request_id:
-            raise BrokerTransportError("broker_response_request_id_mismatch")
-        ok = response.get("ok")
-        if ok is True and set(response) == {
-            "protocol_version",
-            "request_id",
-            "ok",
-            "result",
-        }:
-            return response["result"]
-        if ok is False and set(response) == {
-            "protocol_version",
-            "request_id",
-            "ok",
-            "error",
-        }:
-            error = response.get("error")
-            code = error.get("code") if isinstance(error, dict) else None
-            if isinstance(code, str) and code:
-                raise BrokerTransportError(code)
-        raise BrokerTransportError("invalid_broker_response")
+                    class DeadlineReader:
+                        def recv(self, size):
+                            remaining_timeout()
+                            return conn.recv(size)
+
+                    class DeadlineWriter:
+                        def sendall(self, data):
+                            remaining_timeout()
+                            return conn.sendall(data)
+
+                    if operation == "task_renew":
+                        remaining_timeout()
+                    conn.connect(os.fspath(self.socket_path))
+                    if operation == "task_renew":
+                        remaining_timeout()
+                    send_frame(DeadlineWriter() if operation == "task_renew" else conn, request)
+                    response = recv_frame(DeadlineReader() if operation == "task_renew" else conn)
+                    if operation == "task_renew" and time.monotonic() >= response_deadline:
+                        raise TimeoutError("renewal deadline elapsed")
+            except (OSError, TimeoutError, BrokerFrameEOF) as exc:
+                remaining = deadline - time.monotonic()
+                if (operation == "task_renew" and remaining > 0
+                        and not isinstance(exc, (FileNotFoundError, ConnectionRefusedError))):
+                    retry_error = "broker_unavailable"
+                    time.sleep(min(0.02, remaining))
+                    retry = True
+                    continue
+                raise BrokerTransportError("broker_unavailable") from exc
+
+            if response.get("protocol_version") != PROTOCOL_VERSION:
+                raise BrokerTransportError("invalid_broker_response_protocol")
+            busy = response == {"protocol_version": PROTOCOL_VERSION, "request_id": "unknown",
+                                "ok": False, "error": {"code": "broker_busy"}}
+            if busy:
+                remaining = deadline - time.monotonic()
+                if operation == "task_renew" and remaining > 0:
+                    retry_error = "broker_busy"
+                    time.sleep(min(0.02, remaining))
+                    retry = True
+                    continue
+                raise BrokerTransportError("broker_busy")
+            if response.get("request_id") != request_id:
+                raise BrokerTransportError("broker_response_request_id_mismatch")
+            ok = response.get("ok")
+            if ok is True and set(response) == {"protocol_version", "request_id", "ok", "result"}:
+                return response["result"]
+            if ok is False and set(response) == {"protocol_version", "request_id", "ok", "error"}:
+                error = response.get("error")
+                code = error.get("code") if isinstance(error, dict) else None
+                if isinstance(code, str) and code:
+                    if code == "broker_busy" and operation == "task_renew":
+                        remaining = deadline - time.monotonic()
+                        if remaining > 0:
+                            retry_error = "broker_busy"
+                            time.sleep(min(0.02, remaining))
+                            retry = True
+                            continue
+                    raise BrokerTransportError(code)
+            raise BrokerTransportError("invalid_broker_response")
+
+    def tick_waits(self) -> list[dict[str, Any]]:
+        return self.request("tick_waits", {})
+
+    def task_claim(self, recipient: str, worker_id: str, *, lease_ms: int = 60_000,
+                   expected_inbox: str | None = None, runner_id: str | None = None,
+                   reconcile_sla: bool = False) -> dict | None:
+        body = {"recipient": recipient, "worker_id": worker_id, "lease_ms": lease_ms}
+        if expected_inbox is not None:
+            body["expected_inbox"] = expected_inbox
+        if runner_id is not None:
+            body["runner_id"] = runner_id
+        if reconcile_sla:
+            body["reconcile_sla"] = True
+        return self.request("task_claim", body)
+
+    def verify_inbox_receipt(self, event_id: int, recipient: str, envelope_json: str) -> bool:
+        result = self.request("verify_inbox_receipt", {"event_id": event_id, "recipient": recipient, "envelope_json": envelope_json})
+        if type(result) is not bool:
+            raise BrokerTransportError("invalid_broker_receipt_result")
+        return result
+
+    def task_renew(self, capability: dict, *, lease_ms: int, deadline: float | None = None) -> bool:
+        body = {**capability, "lease_ms": lease_ms}
+        return (self.request("task_renew", body, _deadline=deadline) if deadline is not None
+                else self.request("task_renew", body))
+
+    def task_defer_retry(self, capability: dict, *, checkpoint_runner_id: str | None = None) -> bool:
+        return self.request("task_defer_retry", {**capability, "checkpoint_runner_id": checkpoint_runner_id})
+
+    def task_record_checkpoint(self, capability: dict, *, runner_id: str) -> bool:
+        return self.request("task_record_checkpoint", {**capability, "checkpoint_runner_id": runner_id})
+
+    def task_record_prestart_safe(self, capability: dict) -> bool:
+        return self.request("task_record_prestart_safe", capability)
+
+    def task_complete(self, capability: dict) -> bool:
+        return self.request("task_complete", capability)
+
+    def task_quarantine(self, capability: dict, *, reason: str, unknown_outcome: bool = False) -> bool:
+        # Omitted unless set, so ordinary quarantine frames stay unchanged.
+        return self.request("task_quarantine", {**capability, "reason": reason,
+                                                **({"unknown_outcome": True} if unknown_outcome else {})})
+
+    def task_list(self, *, recipient: str | None = None, status: str | None = None, after_id: int = 0, limit: int = 100) -> list[dict]:
+        body = {"status": status, "after_id": after_id, "limit": limit}
+        if recipient is not None:
+            body["recipient"] = recipient
+        return self.request("task_list", body)
+
+    def task_show(self, task_id: int) -> dict | None:
+        return self.request("task_show", {"task_id": task_id})
 
     def publish(self, **kwargs: Any) -> tuple[Event, bool]:
         allowed = {
@@ -227,8 +328,11 @@ class BrokerTransport:
         event = result.get("event")
         return _event_from_dict(event) if event is not None else None
 
-    def get_verified_event(self, event_id: int) -> tuple[Event | None, VerificationResult]:
-        result = self.request("get_event", {"event_id": event_id})
+    def get_verified_event(self, event_id: int, *, enforce_replay_window: bool = True) -> tuple[Event | None, VerificationResult]:
+        body = {"event_id": event_id}
+        if not enforce_replay_window:
+            body["enforce_replay_window"] = False
+        result = self.request("get_event", body)
         if not isinstance(result, dict) or not isinstance(result.get("verified"), bool):
             raise BrokerTransportError("invalid_broker_get_event_result")
         event_value = result.get("event")
@@ -252,6 +356,33 @@ class BrokerTransport:
             result.get("policy_version"),
             result.get("reason"),
         )
+
+    def inbox_sla_cleared(self, event_id: int) -> bool:
+        result = self.request("inbox_sla_cleared", {"event_id": event_id})
+        if type(result) is not bool:
+            raise BrokerTransportError("invalid_broker_inbox_sla_cleared_result")
+        return result
+
+    def latest_event_id(self) -> int:
+        result = self.request("latest_event_id", {})
+        if type(result) is not int or result < 0:
+            raise BrokerTransportError("invalid_broker_latest_event_id_result")
+        return result
+
+    def expire_sla_breaches(self, *, _defer_notice_errors: bool = False, inbox_event_id: int | None = None) -> list[int]:
+        body = {"defer_notice_errors": _defer_notice_errors}
+        if inbox_event_id is not None:
+            body["inbox_event_id"] = inbox_event_id
+        result = self.request("expire_sla_breaches", body)
+        if not isinstance(result, list) or any(type(item) is not int or item <= 0 for item in result):
+            raise BrokerTransportError("invalid_broker_expire_sla_breaches_result")
+        return result
+
+    def sla_expiry_status(self) -> dict:
+        result = self.request("sla_expiry_status", {})
+        if not isinstance(result, dict) or result.get("status") not in {"HELD", "ALLOWED"}:
+            raise BrokerTransportError("invalid_broker_sla_expiry_status_result")
+        return result
 
     def status(self, producer_id: str | None = None) -> dict:
         # The authenticated kernel principal determines producer identity.

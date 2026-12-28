@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from agentbus import store as store_module, task_backup, task_inbox
+from agentbus import store as store_module, task_backup, task_inbox, task_outbox
 from agentbus.identity import bootstrap_workspace_identity, enroll_identity
 from agentbus.store import EventStore, STATUS_PENDING
 from agentbus.source_connection import open_source_connection
@@ -41,6 +41,7 @@ class OldDatetime(datetime):
 
 
 @pytest.mark.parametrize("journal", ["WAL", "DELETE"])
+@pytest.mark.sla_held
 def test_warmed_store_open_needs_no_writer_reservation(tmp_path, monkeypatch, journal):
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", journal)
     monkeypatch.setenv("AGENTBUS_SQLITE_BUSY_TIMEOUT", "25")
@@ -425,7 +426,7 @@ def test_real_legacy_migration_is_atomic_and_bounded(tmp_path, monkeypatch, inte
         legacy.rollback()
     with EventStore(tmp_path, auto_prune=False) as migrated:
         assert migrated.get_event(1).producer_id == "legacy"
-        assert migrated._conn.execute("SELECT version FROM schema_version").fetchone()[0] == 21
+        assert migrated._conn.execute("SELECT version FROM schema_version").fetchone()[0] == 22
         assert migrated.verify_chain()["ok"]
         assert not migrated._conn.in_transaction
 
@@ -483,6 +484,8 @@ def test_existing_capture_gains_terminal_retention_without_reinstall(tmp_path, m
             route_pending(store._conn, path, workspace=tmp_path)
         # Simulate the complete older capture schema, not a corrupted current
         # schema whose pending-timeout triggers still reference the ledger.
+        for trigger in task_outbox._DESTINATION_TRIGGERS:
+            store._conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
         for name in ("capture", "insert", "update", "delete"):
             store._conn.execute("DROP TRIGGER inbox_timeout_pending_" + name)
         store._conn.execute("DROP TABLE inbox_outbox_timeout_pending")

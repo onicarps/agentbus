@@ -1,3 +1,4 @@
+import json
 import multiprocessing
 import os
 import sqlite3
@@ -9,6 +10,127 @@ from pathlib import Path
 import pytest
 
 from agentbus.task_inbox import InboxConflict, TaskInbox
+
+
+def test_write_restores_connection_busy_timeout_after_success_and_error(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        assert inbox._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        inbox.enqueue(1, "codex", {})
+        assert inbox._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+        def raise_error():
+            raise RuntimeError("write failed")
+
+        with pytest.raises(RuntimeError, match="write failed"):
+            inbox._write(raise_error)
+        assert inbox._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+
+def test_expired_list_samples_clock_after_writer_acquired(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, lease_ms=10)
+        original = inbox._write
+        clock = [0.105]
+        monkeypatch.setattr('agentbus.task_inbox.time.time', lambda: clock[0])
+        def delayed(operation):
+            def locked():
+                clock[0] = 0.111
+                return operation()
+            return original(locked)
+        monkeypatch.setattr(inbox, '_write', delayed)
+        assert inbox.list_expired() == [claim]
+
+
+def test_poison_expiry_requires_reconciliation(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        for now in (100, 112):
+            claim = inbox.claim('codex', 'worker', now_ms=now, lease_ms=10)
+            assert inbox.requeue_expired(claim, now_ms=now + 11, actor='reaper')
+        assert inbox.task_details(task)['status'] == 'POISON_QUARANTINE'
+        assert not inbox.redrive_quarantined(task, now_ms=124, actor='op', reason='retry')
+        assert inbox.redrive_quarantined(task, now_ms=124, actor='op', reason='reconciled', reconciled_unknown_outcome=True)
+
+
+def test_redrive_ready_does_not_read_source(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        def unexpected(*args):
+            raise AssertionError('source or checkpoint read for READY task')
+        monkeypatch.setattr(inbox, '_checkpoint_retry', unexpected)
+        monkeypatch.setattr(inbox, '_source_expiry', unexpected)
+        assert not inbox.redrive_quarantined(task, now_ms=100, actor='op', reason='retry')
+
+
+def test_checkpoint_redrive_allows_terminal_source_and_envelope(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, lease_ms=100, runner_id='runner')
+        assert inbox.record_checkpoint_owner(claim, runner_id='runner', now_ms=101)
+        assert inbox.quarantine_claim(claim, actor='worker', reason='unknown', unknown_outcome=True)
+        inbox._conn.execute("UPDATE task_inbox SET envelope_json=? WHERE task_id=?", (json.dumps({'status': 'TIMEOUT_FAILED'}), task))
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (True, None))
+        now = int(time.time() * 1000)
+        assert not inbox.redrive_quarantined(task, now_ms=now, actor='op', reason='retry')
+        assert inbox.redrive_quarantined(task, now_ms=now, actor='op', reason='reconciled', reconciled_unknown_outcome=True)
+        retry = inbox.claim('codex', 'worker', now_ms=now, runner_id='runner', reconcile_sla=True)
+        assert retry is not None and retry.task_id == task
+
+
+def test_retry_deferral_remains_pending_after_expired_attempt(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        task = inbox.enqueue(1, "codex", {})
+        first = inbox.claim("codex", "first", now_ms=100, lease_ms=10, runner_id="runner")
+        assert inbox.defer_retry(first, now_ms=101, delay_ms=0)
+        second = inbox.claim("codex", "second", now_ms=102, lease_ms=10, runner_id="runner")
+        assert inbox.requeue_expired(second, now_ms=113, actor="reaper")
+        monkeypatch.setattr(inbox, "_source_expiry", lambda *_: (False, 2_440_587.5))
+        third = inbox.claim("codex", "third", now_ms=114, runner_id="runner", reconcile_sla=True)
+        assert third is not None and third.task_id == task
+
+
+def test_targeted_task_is_invisible_to_other_runners(tmp_path):
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        task = inbox.enqueue(1, "codex", {}, target_runner="runner-a")
+        assert inbox.claim("codex", "other", runner_id="runner-b") is None
+        assert inbox.claim("codex", "legacy") is None
+        assert inbox.task_details(task)["status"] == "READY"
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, "codex", {}, target_runner="runner-b")
+    with TaskInbox(path) as inbox:
+        claim = inbox.claim("codex", "owner", runner_id="runner-a")
+        assert claim.task_id == task
+
+
+def test_v7_delivery_target_migration_conservatively_preserves_binding(tmp_path):
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path) as inbox:
+        task = inbox.enqueue(1, "codex", {}, target_runner="original")
+        inbox._conn.execute("ALTER TABLE task_inbox DROP COLUMN delivery_target_runner")
+        inbox._conn.execute("PRAGMA user_version=7")
+    with TaskInbox(path) as inbox:
+        assert inbox.enqueue(1, "codex", {}, target_runner="original") == task
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, "codex", {})
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 8
+
+
+def test_redrive_preserves_original_delivery_target(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        task = inbox.enqueue(1, "codex", {})
+        claim = inbox.claim("codex", "worker", now_ms=100, lease_ms=10)
+        assert inbox.quarantine_expired(claim, now_ms=111, actor="op", reason="expired")
+        assert inbox.redrive_quarantined(task, now_ms=112, actor="op", reason="retry", reconciled_unknown_outcome=True, target_runner="runner")
+        assert inbox.enqueue(1, "codex", {}) == task
+        assert inbox.task_details(task)["target_runner"] == "runner"
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, "codex", {}, target_runner="other")
+        targeted = inbox.enqueue(2, "codex", {}, target_runner="original")
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(2, "codex", {}, target_runner="other")
+        assert targeted != task
 
 
 @pytest.mark.parametrize("code", [13, 95])
@@ -317,6 +439,8 @@ def test_initialized_open_does_not_take_write_lock(tmp_path: Path) -> None:
 
 def test_enqueue_idempotent_and_conflict(tmp_path: Path) -> None:
     with TaskInbox(tmp_path / "inbox.db") as inbox:
+        with pytest.raises(ValueError):
+            inbox.enqueue(2, "codex", {}, target_runner="x" * 501)
         first = inbox.enqueue(1, "codex", {"b": 2, "a": 1})
         assert inbox.enqueue(1, "codex", {"a": 1, "b": 2}) == first
         with pytest.raises(InboxConflict):
@@ -530,11 +654,25 @@ def test_audit_failure_rolls_back_claim(tmp_path: Path) -> None:
         )
 
 
+def test_quarantine_expired_audit_failure_rolls_back(tmp_path: Path) -> None:
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        task = inbox.enqueue(1, "codex", {})
+        claim = inbox.claim("codex", "worker", now_ms=100, lease_ms=10)
+        assert claim is not None
+        inbox._conn.execute(
+            "CREATE TRIGGER refuse_quarantine BEFORE INSERT ON task_audit "
+            "WHEN NEW.operation='quarantine' BEGIN SELECT RAISE(ABORT,'no audit'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="no audit"):
+            inbox.quarantine_expired(claim, now_ms=110, actor="op", reason="expired")
+        assert inbox.task_details(task)["status"] == "CLAIMED"
+
+
 def test_quarantine_and_explicit_redrive_are_audited_and_fenced(tmp_path: Path) -> None:
     path = tmp_path / "inbox.db"
     with TaskInbox(path) as inbox:
         inbox.enqueue(1, "codex", {})
-        first = inbox.claim("codex", "old", now_ms=100, lease_ms=10)
+        first = inbox.claim("codex", "old", now_ms=100, lease_ms=10, _deliver=False)
         assert first is not None
         assert not inbox.quarantine_expired(
             first, now_ms=109, actor="op", reason="investigate"
@@ -642,7 +780,8 @@ def test_observed_expiry_survives_backward_clock_correction(tmp_path, monkeypatc
             assert not inbox.renew(claim, now_ms=now, lease_ms=5000)
         else:
             assert inbox.quarantine_expired(claim, now_ms=now, actor="operator", reason="inspect")
-            assert inbox.redrive_quarantined(claim.task_id, now_ms=now, actor="operator", reason="retry")
+            assert inbox.redrive_quarantined(claim.task_id, now_ms=now, actor="operator", reason="reconciled",
+                                             reconciled_unknown_outcome=True)
             assert inbox.task_details(claim.task_id)["available_ms"] == 103_000
         assert inbox._conn.execute("SELECT high_water_ms FROM task_clock").fetchone()[0] == 103_000
         assert all(row[0] == 103_000 for row in inbox._conn.execute(
@@ -683,6 +822,9 @@ def test_legacy_rebuild_preserves_issued_task_sequence(tmp_path, version, remain
         assert inbox._conn.execute("SELECT seq FROM sqlite_sequence WHERE name='task_inbox'").fetchone()[0] == 20
         assert inbox.enqueue(21, "codex", {}) == 21
         assert inbox._conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    with TaskInbox(path) as inbox:
+        assert inbox._conn.execute("SELECT count(*) FROM task_inbox WHERE task_id <= 20 AND target_runner IS NOT NULL").fetchone()[0] == 0
+        assert inbox._conn.execute("SELECT target_runner FROM task_inbox WHERE task_id=21").fetchone()[0] is None
     with TaskInbox(path) as inbox:
         assert inbox.enqueue(22, "codex", {}) == 22
 
@@ -743,7 +885,7 @@ def test_legacy_migration_rolls_back_if_audit_protection_cannot_be_restored(tmp_
         with pytest.raises(sqlite3.IntegrityError, match="immutable"):
             connection.execute("DELETE FROM task_audit WHERE operation='restore'")
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 8
 
 
 def test_task_inspection_filters_and_paginates_without_payload(tmp_path: Path) -> None:
@@ -820,7 +962,8 @@ def test_expired_claims_become_poison_after_two_unknown_outcomes(
         assert len(tasks) == 1
         assert inbox.list_tasks(status="CANCELLED") == []
         assert inbox.redrive_quarantined(
-            tasks[0]["task_id"], now_ms=3, actor="operator", reason="retry"
+            tasks[0]["task_id"], now_ms=3, actor="operator", reason="reconciled",
+            reconciled_unknown_outcome=True,
         )
         row = inbox._conn.execute(
             "SELECT status,consecutive_crashes,consecutive_unknown FROM task_inbox"
@@ -849,7 +992,7 @@ def test_v2_migration_preserves_tasks_and_audit(tmp_path: Path) -> None:
         """)
     path.chmod(0o600)
     with TaskInbox(path) as inbox:
-        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert inbox._conn.execute("PRAGMA user_version").fetchone()[0] == 8
         assert tuple(inbox._conn.execute(
             "SELECT event_id,recipient,envelope_json,status,available_ms,fence,attempts FROM task_inbox"
         ).fetchone()) == (1, "codex", '{"task":1}', "DONE", 23, 7, 4)
@@ -956,6 +1099,7 @@ def test_clock_recovery_reaches_already_open_peers(tmp_path, monkeypatch, peer_d
         assert operator.redrive_quarantined(
             stale.task_id, now_ms=int(clock[0] * 1000), actor="op",
             reason="old worker stopped and external outcome reconciled",
+            reconciled_unknown_outcome=True,
         )
         assert peer.claim("codex", "peer") is not None
 
@@ -1071,3 +1215,873 @@ def test_claim_cancels_expired_backlog_in_bounded_transactions(tmp_path, monkeyp
         claim = inbox.claim("alice", "worker", now_ms=1000, _deliver=False)
         assert claim.event_id == 131
         assert batches == [64, 128, 130]
+
+
+def test_generic_claim_keeps_deferred_sla_held(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'tasks.db') as inbox:
+        inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'codex:worker', runner_id='codex')
+        assert inbox.defer_retry(claim, delay_ms=0)
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *args: (False, 1.0))
+        retried = inbox.claim('codex', 'generic', runner_id='codex')
+        assert retried is not None and retried.task_id == claim.task_id
+        assert inbox.list_tasks()[0]['status'] == 'CLAIMED'
+
+
+def test_audit_index_created_and_repaired_for_current_schema(tmp_path):
+    path = tmp_path / "inbox.db"
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert inbox._conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_task_audit_task_id'").fetchone()
+        inbox._conn.execute("DROP INDEX idx_task_audit_task_id")
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        assert [row["name"] for row in inbox._conn.execute("PRAGMA index_info(idx_task_audit_task_id)")] == ["task_id"]
+
+
+def test_checkpoint_survives_reclaim_and_source_timeout(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        first = inbox.claim('codex', 'runner:1', now_ms=100, runner_id='runner', lease_ms=10)
+        assert inbox.defer_retry(first, now_ms=101, delay_ms=0, checkpoint_runner_id='runner')
+        retry = inbox.claim('codex', 'runner:2', now_ms=102, runner_id='runner', lease_ms=10)
+        assert inbox.requeue_expired(retry, now_ms=112, actor='operator')
+        inbox.cancel_source_timeout(1, 'codex')
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (True, None))
+        inbox.enqueue(1, 'codex', {}, expired=True)
+        assert inbox.claim('codex', 'runner:3', now_ms=113, runner_id='runner').task_id == task
+
+
+def test_sla_retry_can_move_to_another_runner(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        first = inbox.claim('codex', 'a:1', now_ms=100, runner_id='a')
+        assert inbox.defer_retry(first, now_ms=101, delay_ms=0)
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (False, 2_440_587.5))
+        assert inbox.claim('codex', 'b:1', now_ms=102, runner_id='b', reconcile_sla=True).task_id == task
+
+
+def test_upgrade_reinstalls_missing_legacy_resume_triggers(tmp_path):
+    path = tmp_path / 'inbox.db'
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'legacy'}}}
+        task = inbox.enqueue(1, 'codex', envelope)
+        inbox.enqueue(1, 'codex', envelope, target_runner='runner-a')
+        inbox._conn.execute('DROP TRIGGER task_legacy_resume_audit_no_update')
+        inbox._conn.execute('DROP TRIGGER task_legacy_resume_audit_no_delete')
+    with TaskInbox(path, workspace=tmp_path) as inbox:
+        names = {row[0] for row in inbox._conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        assert {'task_legacy_resume_audit_no_update', 'task_legacy_resume_audit_no_delete'} <= names
+        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE task_id=? AND operation='legacy_resume_target'", (task,)).fetchone()[0] == 1
+        for statement in ("UPDATE task_audit SET detail_json='{}' WHERE task_id=? AND operation='legacy_resume_target'",
+                          "DELETE FROM task_audit WHERE task_id=? AND operation='legacy_resume_target'"):
+            with pytest.raises(sqlite3.IntegrityError):
+                inbox._conn.execute(statement, (task,))
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', envelope, target_runner='runner-b')
+        assert inbox.enqueue(1, 'codex', envelope, target_runner='runner-a') == task
+
+
+def test_legacy_resume_claim_uses_durable_binding_after_wait_changes(tmp_path, monkeypatch):
+    from agentbus.runner.wait_store import WaitStore
+
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'legacy'}}}
+        task = inbox.enqueue(1, 'codex', envelope)
+        inbox.enqueue(1, 'codex', envelope, target_runner='runner-a')
+        monkeypatch.setattr(WaitStore, '_load_strict', lambda *_: pytest.fail('bound receipt reread changed wait'))
+        assert inbox.claim('codex', 'runner-b:1', runner_id='runner-b') is None
+        claim = inbox.claim('codex', 'runner-a:1', runner_id='runner-a')
+        assert claim is not None and claim.task_id == task
+
+
+@pytest.mark.parametrize('field,value', [('status', 'unknown'), ('origin_event_id', '1')])
+def test_legacy_resume_claim_rejects_malformed_wait(tmp_path, field, value):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    waits = WaitStore(tmp_path)
+    waits.create(runner_id='runner', producer_id='codex', chain_key='1', origin_event_id=1,
+                 predicate=WaitPredicate(), wait_id='legacy', timeout_hours=1)
+    path = waits.path_for('legacy')
+    record = json.loads(path.read_text())
+    record[field] = value
+    path.write_text(json.dumps(record))
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'legacy'}}})
+        assert inbox.claim('codex', 'runner:1', runner_id='runner') is None
+        assert inbox.task_details(task)['status'] == 'QUARANTINE'
+
+
+@pytest.mark.parametrize("payload", [None, ["resume"], "resume", 7])
+def test_non_object_payload_does_not_block_claims(tmp_path, payload):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+    WaitStore(tmp_path).create(runner_id='other', producer_id='codex', chain_key='1', origin_event_id=1,
+                               predicate=WaitPredicate(), wait_id='missing', timeout_hours=1)
+    with TaskInbox(tmp_path / "inbox.db", workspace=tmp_path) as inbox:
+        gated = inbox.enqueue(1, "codex", {"topic": "okf/handoff", "payload": {"resume": {"wait_id": "missing"}}})
+        odd = inbox.enqueue(2, "codex", {"payload": payload})
+        ordinary = inbox.enqueue(3, "codex", {"payload": {"task": "example"}})
+        first = inbox.claim("codex", "worker", runner_id="codex")
+        assert first is not None and first.task_id == odd
+        second = inbox.claim("codex", "worker", runner_id="codex")
+        assert second is not None and second.task_id == ordinary
+        assert inbox.claim("codex", "worker", runner_id="codex") is None
+        assert inbox.task_details(gated)["status"] == "READY"
+
+
+def test_checkpoint_owner_pins_reclaimed_task_to_checkpoint_runner(tmp_path):
+    from dataclasses import replace
+
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        task = inbox.enqueue(1, "codex", {})
+        claim = inbox.claim("codex", "runner-a:1", now_ms=100, lease_ms=10, runner_id="runner-a")
+        assert not inbox.record_checkpoint_owner(replace(claim, fence=claim.fence + 1), runner_id="runner-a", now_ms=101)
+        assert inbox.task_details(task)["target_runner"] is None
+        assert inbox.record_checkpoint_owner(claim, runner_id="runner-a", now_ms=101)
+        assert inbox.task_details(task)["target_runner"] == "runner-a"
+        assert inbox.requeue_expired(claim, now_ms=111, actor="reaper")
+        assert inbox.claim("codex", "runner-b:1", now_ms=112, runner_id="runner-b") is None
+        assert inbox.claim("codex", "legacy", now_ms=112) is None
+        # An untargeted redelivery keeps the checkpoint owner instead of conflicting.
+        assert inbox.enqueue(1, "codex", {}) == task
+        resumed = inbox.claim("codex", "runner-a:2", now_ms=112, runner_id="runner-a")
+        assert resumed is not None and resumed.task_id == task
+        assert not inbox.record_checkpoint_owner(resumed, runner_id="runner-b", now_ms=113)
+        assert inbox.task_details(task)["target_runner"] == "runner-a"
+        audit = inbox._conn.execute(
+            "SELECT actor, detail_json FROM task_audit WHERE operation='checkpoint_owner'"
+        ).fetchall()
+    assert [(row["actor"], json.loads(row["detail_json"])) for row in audit] == [
+        ("runner-a:1", {"checkpointed": True, "fence": claim.fence, "runner_id": "runner-a"}),
+    ]
+
+
+def test_unknown_outcome_quarantine_requires_explicit_reconciliation(tmp_path):
+    now = int(time.time() * 1000)
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        unknown = inbox.enqueue(1, "codex", {})
+        ordinary = inbox.enqueue(2, "codex", {})
+        claims = {claim.task_id: claim for claim in (
+            inbox.claim("codex", "worker:1", now_ms=now, lease_ms=60_000),
+            inbox.claim("codex", "worker:2", now_ms=now, lease_ms=60_000),
+        )}
+        assert inbox.quarantine_claim(claims[unknown], actor="worker", reason="adapter outcome unknown",
+                                      unknown_outcome=True)
+        assert inbox.quarantine_claim(claims[ordinary], actor="worker", reason="invalid inbox event")
+        assert not inbox.redrive_quarantined(unknown, now_ms=now, actor="op", reason="retry")
+        assert inbox.task_details(unknown)["status"] == "QUARANTINE"
+        assert inbox.redrive_quarantined(ordinary, now_ms=now, actor="op", reason="retry")
+        assert inbox.task_details(ordinary)["status"] == "READY"
+        assert inbox.redrive_quarantined(unknown, now_ms=now, actor="op", reason="effects reconciled",
+                                         reconciled_unknown_outcome=True)
+        assert inbox.task_details(unknown)["status"] == "READY"
+        # A later ordinary quarantine of the reconciled task is redrivable again.
+        again = inbox.claim("codex", "worker:3", now_ms=now, lease_ms=60_000)
+        assert again is not None and again.task_id == unknown
+        assert inbox.quarantine_claim(again, actor="worker", reason="invalid inbox event")
+        assert inbox.redrive_quarantined(again.task_id, now_ms=now, actor="op", reason="retry")
+        audits = [json.loads(row[0]) for row in inbox._conn.execute(
+            "SELECT detail_json FROM task_audit WHERE task_id=? AND operation IN ('quarantine','redrive') "
+            "ORDER BY audit_id", (unknown,))]
+    assert audits[0]["adapter_outcome"] == "unknown"
+    assert audits[1] == {"reason": "effects reconciled", "reconciled_unknown_outcome": True}
+
+
+def test_checkpoint_defer_rejects_conflicting_target(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', runner_id='a', now_ms=100)
+        assert inbox.record_checkpoint_owner(claim, runner_id='a', now_ms=101)
+        assert not inbox.defer_retry(claim, checkpoint_runner_id='b', now_ms=102)
+        assert inbox.task_details(task)['status'] == 'CLAIMED'
+        assert inbox.defer_retry(claim, checkpoint_runner_id='a', now_ms=103)
+
+
+def test_checkpoint_owner_survives_timeout_after_requeue(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        pending = inbox.enqueue(2, 'codex', {})
+        claim = inbox.claim('codex', 'worker', runner_id='a', now_ms=100, lease_ms=10)
+        assert inbox.record_checkpoint_owner(claim, runner_id='a', now_ms=101)
+        assert inbox.requeue_expired(claim, now_ms=111, actor='reaper')
+        inbox.cancel_source_timeout(1, 'codex')
+        inbox.cancel_source_timeout(2, 'codex')
+        assert inbox.task_details(pending)['status'] == 'CANCELLED'
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (True, None))
+        assert inbox.claim('codex', 'worker', runner_id='a', now_ms=112).task_id == task
+
+
+def test_legacy_scan_releases_write_lock_between_pages(tmp_path, monkeypatch):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+    WaitStore(tmp_path).create(runner_id='other', producer_id='codex', chain_key='1', origin_event_id=1, predicate=WaitPredicate(), wait_id='other', timeout_hours=1)
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        for event in range(1, 131):
+            inbox.enqueue(event, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'other'}}})
+        eligible = inbox.enqueue(131, 'codex', {})
+        from agentbus.runner.wait_store import WaitStore
+
+        lookup_counts = []
+        current_count = 0
+        original_write = inbox._write
+        original_load = WaitStore._load_strict
+        def counted_load(self, *args, **kwargs):
+            nonlocal current_count
+            current_count += 1
+            return original_load(self, *args, **kwargs)
+        def counted_write(operation):
+            nonlocal current_count
+            current_count = 0
+            result = original_write(operation)
+            lookup_counts.append(current_count)
+            return result
+        monkeypatch.setattr(WaitStore, '_load_strict', counted_load)
+        monkeypatch.setattr(inbox, '_write', counted_write)
+        claim = inbox.claim('codex', 'worker', runner_id='codex')
+        assert claim.task_id == eligible
+        assert [count for count in lookup_counts if count] == [64, 64, 2]
+        assert inbox._conn.execute("SELECT count(*) FROM task_inbox WHERE event_id <= 130 AND status='READY'").fetchone()[0] == 130
+
+
+def test_review_clock_recovery_delivered_requires_reconciliation(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        delivered = inbox.enqueue(1, 'codex', {})
+        undelivered = inbox.enqueue(2, 'codex', {})
+        assert inbox.claim('codex', 'a')
+        assert inbox.claim('codex', 'b', _deliver=False)
+        inbox.recover_clock(actor='op', reason='clock corrected')
+        now = int(time.time() * 1000)
+        assert not inbox.redrive_quarantined(delivered, now_ms=now, actor='op', reason='retry')
+        assert inbox.redrive_quarantined(delivered, now_ms=now, actor='op', reason='reconciled', reconciled_unknown_outcome=True)
+        assert inbox.redrive_quarantined(undelivered, now_ms=now, actor='op', reason='retry')
+
+
+def test_review_expired_legacy_resume_and_timeout_replay(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'missing'}}, 'expires_at_ms': 10}
+        task = inbox.enqueue(1, 'codex', envelope)
+        assert inbox.claim('codex', 'worker', now_ms=11, runner_id='a') is None
+        assert inbox.task_details(task)['status'] == 'CANCELLED'
+        assert inbox.enqueue(1, 'codex', envelope, expired=True, target_runner='a') == task
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', envelope, expired=True, target_runner='b')
+
+
+def test_review_safe_reclaim_is_scoped_to_generation(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        first = inbox.claim('codex', 'one', now_ms=100, lease_ms=10, runner_id='a')
+        assert inbox.record_checkpoint_owner(first, runner_id='a', now_ms=101)
+        assert inbox.requeue_expired(first, now_ms=111, actor='router', safe_reclaim=True)
+        second = inbox.claim('codex', 'two', now_ms=112, lease_ms=10, runner_id='a')
+        assert not inbox.quarantine_expired(second, now_ms=123, actor='router', reason='unknown', skip_checkpoint=True)
+        assert inbox.requeue_expired(second, now_ms=123, actor='router', safe_reclaim=True)
+        assert inbox.task_details(task)['status'] == 'READY'
+
+
+def test_automatic_quarantine_rechecks_late_prestart_proof(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, lease_ms=10)
+        assert not inbox.requeue_expired(claim, now_ms=111, actor='router', safe_reclaim=True)
+        assert inbox.record_prestart_safe(claim, now_ms=111)
+        assert not inbox.quarantine_expired(claim, now_ms=111, actor='router', reason='unknown', skip_checkpoint=True)
+        assert inbox.requeue_expired(claim, now_ms=111, actor='router', safe_reclaim=True)
+        assert inbox.task_details(task)['status'] == 'READY'
+
+
+def test_redrive_samples_sla_clock_after_writer_reservation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import agentbus.task_inbox as inbox_module
+
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker')
+        assert inbox.quarantine_claim(claim, actor='worker', reason='retry')
+        now = [time.time()]
+        deadline = (now[0] + 1) / 86400 + 2440587.5
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *args: (False, deadline))
+        original = inbox._write
+        def delayed(operation):
+            def after_reservation():
+                now[0] += 2
+                return operation()
+            return original(after_reservation)
+        monkeypatch.setattr(inbox, '_write', delayed)
+        monkeypatch.setattr(inbox_module, 'time', SimpleNamespace(time=lambda: now[0], monotonic=time.monotonic, sleep=time.sleep))
+        assert not inbox.redrive_quarantined(task, actor='operator', reason='retry')
+        assert inbox.task_details(task)['status'] == 'QUARANTINE'
+
+
+@pytest.mark.parametrize('quarantine', [False, True])
+def test_review_reclaim_samples_clock_inside_write(tmp_path, monkeypatch, quarantine):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, lease_ms=10)
+        original = inbox._write
+        clock = [0.105]
+        monkeypatch.setattr('agentbus.task_inbox.time.time', lambda: clock[0])
+        def delayed(operation):
+            def locked():
+                clock[0] = 0.111
+                return operation()
+            return original(locked)
+        monkeypatch.setattr(inbox, '_write', delayed)
+        if quarantine:
+            assert inbox.quarantine_expired(claim, actor='router', reason='unknown')
+        else:
+            assert inbox.requeue_expired(claim, actor='router')
+
+
+def test_claim_scan_retry_does_not_skip_rolled_back_cancellation(tmp_path, monkeypatch):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+    WaitStore(tmp_path).create(runner_id='other', producer_id='codex', chain_key='1', origin_event_id=1, predicate=WaitPredicate(), wait_id='other', timeout_hours=1)
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'other'}}})
+        cancelled = inbox.enqueue(2, 'codex', {'expires_at_ms': 10})
+        eligible = inbox.enqueue(3, 'codex', {})
+        original = inbox._source_expiry
+        calls = []
+        def flaky(event, recipient):
+            calls.append(event)
+            if event == 3 and calls.count(3) == 1:
+                error = sqlite3.OperationalError('busy')
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise error
+            return original(event, recipient)
+        monkeypatch.setattr(inbox, '_source_expiry', flaky)
+        assert inbox.claim('codex', 'worker', now_ms=11, runner_id='codex').task_id == eligible
+        assert calls.count(3) == 2 and calls.count(1) == 2
+        assert inbox.task_details(cancelled)['status'] == 'CANCELLED'
+
+
+def test_legacy_resume_rejects_other_inbox(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_store import WaitStore
+    wait = SimpleNamespace(wait_id='w', producer_id='codex', runner_id='runner',
+                           intake_hint={'mode': 'task_inbox', 'inbox_path': 'other.db'})
+    monkeypatch.setattr(WaitStore, '_load_strict', lambda *_: wait)
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}}})
+        assert inbox.claim('codex', 'worker', runner_id='runner') is None
+        assert inbox.task_details(task)['status'] == 'READY'
+        wait.intake_hint['inbox_path'] = str(tmp_path / 'inbox.db')
+        assert inbox.claim('codex', 'worker', runner_id='runner').task_id == task
+
+
+@pytest.mark.parametrize('relative', [True, False])
+def test_legacy_resume_matching_hint_uses_workspace(tmp_path, monkeypatch, relative):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    path = workspace / '.agentbus' / 'inbox.db'
+    hint = '.agentbus/inbox.db' if relative else str(path)
+    WaitStore(workspace).create(runner_id='runner', producer_id='codex', chain_key='1',
+                                origin_event_id=1, predicate=WaitPredicate(), wait_id='w',
+                                timeout_hours=1, intake_hint={'mode': 'task_inbox', 'inbox_path': hint})
+    monkeypatch.chdir(elsewhere)
+    with TaskInbox(path, workspace=workspace) as inbox:
+        task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}}})
+        claim = inbox.claim('codex', 'worker', runner_id='runner')
+        assert claim is not None and claim.task_id == task
+
+
+def test_clock_recovery_undelivered_replaces_old_unknown_audit(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        assert inbox.claim('codex', 'first')
+        inbox.recover_clock(actor='op', reason='first')
+        now = int(time.time() * 1000)
+        assert inbox.redrive_quarantined(task, now_ms=now, actor='op', reason='reconciled', reconciled_unknown_outcome=True)
+        assert inbox.claim('codex', 'second', _deliver=False)
+        inbox.recover_clock(actor='op', reason='second')
+        assert inbox.redrive_quarantined(task, now_ms=int(time.time() * 1000), actor='op', reason='retry')
+
+
+def test_pending_sla_survives_undelivered_requeue(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        first = inbox.claim('codex', 'worker', now_ms=100, runner_id='runner')
+        assert inbox.defer_retry(first, now_ms=101, delay_ms=0)
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (False, 2_440_587.5))
+        grant = inbox.claim('codex', 'worker', now_ms=102, lease_ms=10, runner_id='runner', reconcile_sla=True, _deliver=False)
+        assert inbox.requeue_expired(grant, now_ms=112, actor='reaper')
+        retry = inbox.claim('codex', 'worker', now_ms=113, runner_id='runner', reconcile_sla=True)
+        assert retry.task_id == task
+
+
+def test_legacy_delivered_poison_requires_reconciliation(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        inbox._conn.execute("UPDATE task_inbox SET status='POISON_QUARANTINE', delivered=1 WHERE task_id=?", (task,))
+        assert not inbox.redrive_quarantined(task, now_ms=100, actor='op', reason='retry')
+        assert inbox.redrive_quarantined(task, now_ms=100, actor='op', reason='reviewed', reconciled_unknown_outcome=True)
+
+
+def test_v6_migration_preserves_pending_sla_through_undelivered_grant(tmp_path, monkeypatch):
+    path = tmp_path / 'inbox.db'
+    with TaskInbox(path) as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, runner_id='runner')
+        assert inbox.defer_retry(claim, now_ms=101, delay_ms=0)
+        grant = inbox.claim('codex', 'worker', now_ms=102, lease_ms=10, runner_id='runner', _deliver=False)
+        assert inbox.requeue_expired(grant, now_ms=112, actor='reaper')
+        inbox._conn.execute("UPDATE task_audit SET operation='requeue_expired', detail_json=? WHERE operation='claim_undelivered'", ('{\"outcome\":\"undelivered\"}',))
+        inbox._conn.execute('ALTER TABLE task_inbox DROP COLUMN pending_sla_reconcile')
+        inbox._conn.execute('PRAGMA user_version=6')
+    with TaskInbox(path) as inbox:
+        monkeypatch.setattr(inbox, '_source_expiry', lambda *_: (False, 2_440_587.5))
+        assert inbox.claim('codex', 'worker', now_ms=113, runner_id='runner', reconcile_sla=True).task_id == task
+
+
+def test_legacy_resume_rechecks_expiry_after_wait_load(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_store import WaitStore
+    import agentbus.task_inbox as inbox_module
+
+    current = [time.time()]
+    wait = SimpleNamespace(wait_id='w', producer_id='codex', runner_id='runner', intake_hint=None)
+    def load(*args):
+        current[0] += 2
+        return wait
+    monkeypatch.setattr(WaitStore, '_load_strict', load)
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}},
+                                          'expires_at_ms': int((current[0] + 1) * 1000)})
+        monkeypatch.setattr(inbox, '_check_clock', lambda now: now)
+        monkeypatch.setattr(inbox_module.time, 'time', lambda: current[0])
+        assert inbox.claim('codex', 'worker', runner_id='runner') is None
+        assert inbox.task_details(task)['status'] == 'CANCELLED'
+
+
+@pytest.mark.parametrize('source_open', [False, True])
+def test_new_inbox_horizon_read_respects_restore_lock(tmp_path, monkeypatch, source_open):
+    import agentbus.task_backup as backup
+    from agentbus.store import EventStore
+
+    store = EventStore(tmp_path, auto_prune=False)
+    if not source_open:
+        store.close()
+    import agentbus.restore_lock as restore_lock
+
+    original = backup._prune_horizon
+    downgrade = restore_lock.downgrade_exclusive_restore_lock
+    reads = []
+    downgraded = []
+
+    def observe_downgrade(fd):
+        downgrade(fd)
+        downgraded.append(True)
+
+    monkeypatch.setattr(restore_lock, 'downgrade_exclusive_restore_lock', observe_downgrade)
+
+    def observe(path, *, immutable=False):
+        if immutable:
+            assert not downgraded
+        reads.append(immutable)
+        return original(path, immutable=immutable)
+
+    monkeypatch.setattr(backup, '_prune_horizon', observe)
+    try:
+        with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path):
+            assert reads == [not source_open]
+    finally:
+        if source_open:
+            store.close()
+
+
+def test_new_inbox_horizon_excludes_source_writer_until_read(tmp_path, monkeypatch):
+    import agentbus.task_backup as backup
+    from agentbus.restore_lock import DatabaseLockedError
+    from agentbus.source_connection import SourceLifetime
+    from agentbus.store import EventStore
+
+    store = EventStore(tmp_path, auto_prune=False)
+    store.close()
+    original = backup._prune_horizon
+    def write_before_read(path, *, immutable=False):
+        assert immutable
+        with pytest.raises(DatabaseLockedError):
+            SourceLifetime(tmp_path)
+        return original(path, immutable=immutable)
+    monkeypatch.setattr(backup, '_prune_horizon', write_before_read)
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path) as inbox:
+        assert inbox._initial_horizon == (0, 0, 0)
+
+
+def test_legacy_resume_source_deadline_crosses_during_read_stays_held(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_store import WaitStore
+    import agentbus.task_inbox as inbox_module
+
+    current = [time.time()]
+    deadline = (current[0] + 1) / 86400 + 2440587.5
+    monkeypatch.setattr(WaitStore, '_load_strict', lambda *_: SimpleNamespace(
+        wait_id='w', producer_id='codex', runner_id='runner', intake_hint=None))
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}}})
+        monkeypatch.setattr(inbox, '_check_clock', lambda now: now)
+        monkeypatch.setattr(inbox_module.time, 'time', lambda: current[0])
+        calls = [0]
+        def expiry(*_):
+            calls[0] += 1
+            if calls[0] == 2:
+                current[0] += 2
+            return False, deadline
+        monkeypatch.setattr(inbox, '_source_expiry', expiry)
+        claim = inbox.claim('codex', 'worker', runner_id='runner', _deliver=False)
+        assert claim is not None and claim.task_id == task
+        assert calls[0] >= 2
+        assert inbox.task_details(task)['status'] == 'CLAIMED'
+
+
+@pytest.mark.parametrize('status', ['QUARANTINE', 'POISON_QUARANTINE', 'READY', 'SUCCESSOR'])
+def test_delivery_reread_withholds_lost_ownership(tmp_path, monkeypatch, status):
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, _deliver=False)
+        original = inbox._write
+        def write_then_change(operation):
+            result = original(operation)
+            if status == 'SUCCESSOR':
+                inbox._conn.execute("UPDATE task_inbox SET owner='successor',fence=fence+1 WHERE task_id=?", (claim.task_id,))
+            else:
+                inbox._conn.execute('UPDATE task_inbox SET status=?,owner=NULL,lease_until_ms=NULL WHERE task_id=?', (status, claim.task_id))
+            return result
+        monkeypatch.setattr(inbox, '_write', write_then_change)
+        assert inbox._deliver_claim(claim, now_ms=101) is None
+        row = inbox._conn.execute('SELECT status,owner,fence FROM task_inbox WHERE task_id=?', (claim.task_id,)).fetchone()
+        if status == 'SUCCESSOR':
+            assert tuple(row) == ('CLAIMED', 'successor', claim.fence + 1)
+        else:
+            assert row[0] == status
+            if status == 'READY':
+                monkeypatch.setattr(inbox, '_write', original)
+                successor = inbox.claim('codex', 'successor', now_ms=102)
+                assert successor is not None and successor.owner == 'successor' and successor.fence > claim.fence
+
+
+
+def test_legacy_resume_rereads_cleared_source_after_wait(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agentbus.runner.wait_store import WaitStore
+    import agentbus.task_inbox as inbox_module
+
+    current = [time.time()]
+    deadline = (current[0] + 1) / 86400 + 2440587.5
+    monkeypatch.setattr(WaitStore, '_load_strict', lambda *_: SimpleNamespace(wait_id='w', producer_id='codex', runner_id='runner', intake_hint=None))
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}}})
+        monkeypatch.setattr(inbox, '_check_clock', lambda now: now)
+        monkeypatch.setattr(inbox_module.time, 'time', lambda: current[0])
+        calls = []
+        def expiry(*_):
+            calls.append(1)
+            if len(calls) == 2:
+                current[0] += 2
+            return (False, None if len(calls) == 3 else deadline)
+        monkeypatch.setattr(inbox, '_source_expiry', expiry)
+        assert inbox.claim('codex', 'worker', runner_id='runner', _deliver=False) is not None
+        assert len(calls) == 4
+
+
+def test_legacy_delivered_quarantine_requires_reconciliation(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, lease_ms=10)
+        assert inbox.quarantine_expired(claim, now_ms=111, actor='op', reason='expired')
+        inbox._conn.execute("DROP TRIGGER IF EXISTS task_audit_no_update")
+        inbox._conn.execute("UPDATE task_audit SET detail_json='{}' WHERE task_id=? AND operation='quarantine'", (task,))
+        assert not inbox.redrive_quarantined(task, now_ms=112, actor='op', reason='retry')
+        assert inbox.redrive_quarantined(task, now_ms=112, actor='op', reason='reviewed', reconciled_unknown_outcome=True)
+
+
+def test_restore_redrive_cannot_reuse_older_claims_safe_audit(tmp_path):
+    from agentbus.task_backup import _prepare_restored_inbox
+
+    path = tmp_path / 'staged.db'
+    with TaskInbox(path) as inbox:
+        task = inbox.enqueue(1, 'codex', {})
+        first = inbox.claim('codex', 'first')
+        assert first is not None
+        assert inbox.quarantine_claim(first, actor='first', reason='safe', unknown_outcome=False)
+        assert inbox.redrive_quarantined(task, actor='op', reason='retry')
+        second = inbox.claim('codex', 'second')
+        assert second is not None and second.fence != first.fence
+    _prepare_restored_inbox(path, actor='op', reason='restore', snapshot_timestamp='now', quarantine_active=True)
+    with TaskInbox(path) as inbox:
+        assert not inbox.redrive_quarantined(task, actor='op', reason='retry')
+        assert inbox.redrive_quarantined(task, actor='op', reason='reviewed', reconciled_unknown_outcome=True)
+
+
+def test_retract_rejects_foreign_inbox_claim(tmp_path):
+    with TaskInbox(tmp_path / 'a.db') as first, TaskInbox(tmp_path / 'b.db') as second:
+        first.enqueue(1, 'codex', {})
+        second.enqueue(1, 'codex', {})
+        foreign = first.claim('codex', 'worker', _deliver=False)
+        local = second.claim('codex', 'worker', _deliver=False)
+        assert foreign and local
+        assert not second.retract_undelivered_grant(foreign)
+        assert second.retract_undelivered_grant(local)
+        assert second.task_details(local.task_id)['status'] == 'READY'
+
+
+def test_latest_uncheckpointed_retry_supersedes_checkpoint(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        task = inbox.enqueue(1, "codex", {})
+        claim = inbox.claim("codex", "worker", now_ms=100, runner_id="runner")
+        assert inbox.record_checkpoint_owner(claim, runner_id="runner", now_ms=101)
+        assert inbox._checkpoint_retry(task, claim.fence)
+        assert inbox.defer_retry(claim, now_ms=102, delay_ms=0)
+        assert not inbox._checkpoint_retry(task, claim.fence)
+        inbox.cancel_source_timeout(1, "codex")
+        assert inbox.task_details(task)["status"] == "CANCELLED"
+
+
+def test_deep_wait_json_is_ignored(tmp_path):
+    from agentbus.runner.wait_store import WaitStore
+
+    store = WaitStore(tmp_path)
+    store.ensure_dir()
+    store.path_for("deep").write_text("[" * 2000 + "]" * 2000)
+    assert store.load("deep") is None
+    assert store.list_waits() == []
+
+
+def test_redrive_rejects_conflicting_runner(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db') as inbox:
+        task = inbox.enqueue(1, 'worker', {}, target_runner='one')
+        claim = inbox.claim('worker', 'owner', runner_id='one')
+        assert inbox.quarantine_claim(claim, actor='owner', reason='unknown', unknown_outcome=True)
+        with pytest.raises(ValueError, match='conflicts'):
+            inbox.redrive_quarantined(task, now_ms=int(time.time() * 1000), actor='op', reason='reviewed',
+                                      reconciled_unknown_outcome=True, target_runner='two')
+        assert inbox.task_details(task)['status'] == 'QUARANTINE'
+
+
+def test_invalid_utf8_wait_is_ignored(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    store = WaitStore(tmp_path)
+    store.ensure_dir()
+    store.path_for("bad").write_bytes(b"\xff")
+    store.create(runner_id="r", producer_id="r", chain_key="r", origin_event_id=1,
+                 predicate=WaitPredicate(from_any=["sender"]), wait_id="good", timeout_hours=1)
+    assert store.load("bad") is None
+    assert [wait.wait_id for wait in store.list_waits()] == ["good"]
+
+
+def test_claim_rejects_oversized_runner(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db") as inbox:
+        with pytest.raises(ValueError):
+            inbox.claim("worker", "owner", runner_id="x" * 501)
+
+
+def test_redrive_preserves_legacy_resume_binding(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db", workspace=tmp_path) as inbox:
+        envelope = {"topic": "okf/handoff", "payload": {"resume": {"wait_id": "legacy"}}}
+        task = inbox.enqueue(1, "codex", envelope)
+        inbox.enqueue(1, "codex", envelope, target_runner="one")
+        inbox._conn.execute("UPDATE task_inbox SET status='QUARANTINE' WHERE task_id=?", (task,))
+        with pytest.raises(ValueError, match="conflicts"):
+            inbox.redrive_quarantined(task, now_ms=int(time.time() * 1000), actor="op", reason="checked",
+                                      reconciled_unknown_outcome=True, target_runner="two")
+        assert inbox.redrive_quarantined(task, now_ms=int(time.time() * 1000), actor="op", reason="checked",
+                                         reconciled_unknown_outcome=True, target_runner="one")
+
+
+def test_legacy_resume_replay_after_checkpoint_owner(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    WaitStore(tmp_path).create(runner_id='runner', producer_id='codex', chain_key='1',
+                               origin_event_id=1, predicate=WaitPredicate(), wait_id='legacy', timeout_hours=1)
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'legacy'}}}
+        task = inbox.enqueue(1, 'codex', envelope)
+        claim = inbox.claim('codex', 'worker', runner_id='runner')
+        assert inbox.enqueue(1, 'codex', envelope, target_runner='runner') == task
+        assert inbox.record_checkpoint_owner(claim, runner_id='runner')
+        assert inbox.enqueue(1, 'codex', envelope, target_runner='runner') == task
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', envelope, target_runner='other')
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'other'}}}, target_runner='runner')
+
+
+def test_legacy_resume_first_replay_after_checkpoint(tmp_path):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    WaitStore(tmp_path).create(runner_id='runner', producer_id='codex', chain_key='1',
+                               origin_event_id=1, predicate=WaitPredicate(), wait_id='legacy', timeout_hours=1)
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'legacy'}}}
+        task = inbox.enqueue(1, 'codex', envelope)
+        claim = inbox.claim('codex', 'worker', runner_id='runner')
+        assert inbox.record_checkpoint_owner(claim, runner_id='runner')
+        assert inbox.enqueue(1, 'codex', envelope, target_runner='runner') == task
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', envelope, target_runner='other')
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'other'}}}, target_runner='runner')
+
+
+@pytest.mark.parametrize('operation', ['checkpoint_owner', 'redrive'])
+def test_v7_migration_preserves_untargeted_delivery(tmp_path, operation):
+    path = tmp_path / 'inbox.db'
+    with TaskInbox(path) as inbox:
+        task = inbox.enqueue(1, 'codex', {'body': 'direct'})
+        inbox._conn.execute("UPDATE task_inbox SET target_runner='runner' WHERE task_id=?", (task,))
+        inbox._audit(task, 1, 'worker', operation, {'runner_id': 'runner'})
+        inbox._conn.execute('ALTER TABLE task_inbox DROP COLUMN delivery_target_runner')
+        inbox._conn.execute('PRAGMA user_version=7')
+    with TaskInbox(path) as inbox:
+        assert inbox.enqueue(1, 'codex', {'body': 'direct'}) == task
+        assert inbox._conn.execute('SELECT delivery_target_runner FROM task_inbox WHERE task_id=?', (task,)).fetchone()[0] is None
+
+
+@pytest.mark.parametrize('case', ['missing', 'invalid', 'transient', 'other', 'deep', 'mismatch'])
+def test_legacy_wait_disposition_and_capacity(tmp_path, monkeypatch, case):
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    if case == 'other':
+        WaitStore(tmp_path).create(runner_id='other', producer_id='codex', chain_key='1',
+                                   origin_event_id=1, predicate=WaitPredicate(), wait_id='legacy', timeout_hours=1)
+    if case == 'deep':
+        store = WaitStore(tmp_path)
+        store.ensure_dir()
+        store.path_for('legacy').write_text('[' * 10000 + ']' * 10000)
+    if case == 'mismatch':
+        store = WaitStore(tmp_path)
+        store.create(runner_id='runner', producer_id='codex', chain_key='1', origin_event_id=1,
+                     predicate=WaitPredicate(), wait_id='different', timeout_hours=1)
+        store.path_for('legacy').write_bytes(store.path_for('different').read_bytes())
+    if case == 'transient':
+        def unavailable(*args):
+            raise OSError('temporarily unavailable')
+        monkeypatch.setattr(WaitStore, '_load_strict', unavailable)
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        wait_id = '../invalid' if case == 'invalid' else 'legacy'
+        task = inbox.enqueue(1, 'codex', {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': wait_id}}})
+        ordinary = inbox.enqueue(2, 'codex', {}) if case == 'deep' else None
+        claimed = inbox.claim('codex', 'worker', runner_id='runner')
+        assert (claimed.task_id if claimed else None) == ordinary
+        if case in ('missing', 'invalid', 'deep', 'mismatch'):
+            assert inbox.task_details(task)['status'] == 'QUARANTINE'
+            audit = inbox._conn.execute("SELECT detail_json FROM task_audit WHERE task_id=? AND operation='quarantine'", (task,)).fetchone()
+            assert json.loads(audit[0]) == {'reason': 'missing_wait', 'adapter_outcome': 'safe'}
+            if case != 'deep':
+                assert inbox.enqueue(2, 'codex', {}, max_depth=1) is not None
+        else:
+            assert inbox.task_details(task)['status'] == 'READY'
+            assert inbox.enqueue(2, 'codex', {}, max_depth=1) is None
+
+
+def test_fresh_inbox_initializes_before_restore_lock_downgrade(tmp_path, monkeypatch):
+    from agentbus import restore_lock
+    from agentbus.source_connection import SourceLifetime
+    from agentbus.store import EventStore
+
+    with EventStore(tmp_path, auto_prune=False):
+        pass
+    original = TaskInbox._initialize
+    initialized = []
+    downgrade = restore_lock.downgrade_exclusive_restore_lock
+
+    def initialize(self, path):
+        with pytest.raises(restore_lock.DatabaseLockedError):
+            SourceLifetime(tmp_path)
+        original(self, path)
+        initialized.append(True)
+
+    def observe(fd):
+        assert initialized
+        downgrade(fd)
+
+    monkeypatch.setattr(TaskInbox, '_initialize', initialize)
+    monkeypatch.setattr(restore_lock, 'downgrade_exclusive_restore_lock', observe)
+    with TaskInbox(tmp_path / '.agentbus/task_inbox.db', workspace=tmp_path):
+        assert initialized
+        source = SourceLifetime(tmp_path)
+        source.close()
+
+
+@pytest.mark.parametrize("envelope", [
+    {"topic": "other", "payload": {"resume": {"wait_id": "missing"}}},
+    {"topic": "okf/handoff", "payload": {"resume": {"value": 1}}},
+])
+def test_ordinary_resume_payload_is_opaque(tmp_path, envelope):
+    with TaskInbox(tmp_path / "inbox.db", workspace=tmp_path) as inbox:
+        task = inbox.enqueue(1, "codex", envelope)
+        assert inbox.claim("codex", "worker", runner_id="codex").task_id == task
+
+
+def test_claim_rejects_whitespace_only_runner_id(tmp_path):
+    with TaskInbox(tmp_path / "inbox.db", workspace=tmp_path) as inbox:
+        t1 = inbox.enqueue(1, "codex", {"from": "agy", "to": "codex", "summary": "a"})
+        t2 = inbox.enqueue(2, "codex", {"from": "agy", "to": "codex", "summary": "b"})
+        for bad in ("", " ", "\t\n"):
+            with pytest.raises(ValueError):
+                inbox.claim("codex", "worker", runner_id=bad)
+        generic = inbox.claim("codex", "worker-1", runner_id=None)
+        assert generic is not None and generic.task_id == t1
+        scoped = inbox.claim("codex", "worker-2", runner_id=" r-1 ")
+        assert scoped is not None and scoped.task_id == t2
+        assert inbox.record_checkpoint_owner(scoped, runner_id=" r-1 ")
+        assert inbox.task_details(t2)["target_runner"] == " r-1 "
+
+
+def test_claim_timeout_remains_expiry_eligible_after_legacy_binding(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        envelope = {'topic': 'okf/handoff', 'expires_at_ms': 1, 'payload': {'resume': {'wait_id': 'w'}}}
+        task = inbox.enqueue(1, 'codex', envelope)
+        assert inbox.claim('codex', 'worker', now_ms=1000) is None
+        assert inbox.task_details(task)['status'] == 'CANCELLED'
+        assert inbox.sla_expiry_eligible(1)
+        assert inbox.enqueue(1, 'codex', envelope, target_runner='runner') == task
+        assert inbox._conn.execute('SELECT operation FROM task_audit WHERE task_id=? ORDER BY audit_id DESC', (task,)).fetchone()[0] == 'legacy_resume_target'
+        assert inbox.sla_expiry_eligible(1)
+
+
+def test_delivery_reread_returns_latest_owned_lease(tmp_path, monkeypatch):
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        inbox.enqueue(1, 'codex', {})
+        claim = inbox.claim('codex', 'worker', now_ms=100, _deliver=False)
+        original = inbox._write
+        def write_then_extend(operation):
+            result = original(operation)
+            inbox._conn.execute('UPDATE task_inbox SET lease_until_ms=90000 WHERE task_id=?', (claim.task_id,))
+            return result
+        monkeypatch.setattr(inbox, '_write', write_then_extend)
+        delivered = inbox._deliver_claim(claim, now_ms=101)
+        assert delivered is not None and delivered.lease_until_ms == 90000
+
+
+def test_ordinary_resume_shaped_delivery_cannot_gain_legacy_target(tmp_path):
+    with TaskInbox(tmp_path / 'inbox.db', workspace=tmp_path) as inbox:
+        envelope = {'topic': 'other', 'payload': {'resume': {'wait_id': 'w'}}}
+        task = inbox.enqueue(1, 'codex', envelope)
+        assert inbox.enqueue(1, 'codex', envelope) == task
+        with pytest.raises(InboxConflict):
+            inbox.enqueue(1, 'codex', envelope, target_runner='runner')
+        assert inbox._conn.execute("SELECT count(*) FROM task_audit WHERE operation='legacy_resume_target'").fetchone()[0] == 0
+        assert inbox.claim('codex', 'worker', runner_id='runner').task_id == task
+
+
+def test_standalone_untargeted_resume_is_rejected_and_existing_row_quarantined(tmp_path):
+    path = tmp_path / 'unmanaged' / 'inbox.db'
+    with TaskInbox(path) as inbox:
+        assert inbox.workspace is None
+        envelope = {'topic': 'okf/handoff', 'payload': {'resume': {'wait_id': 'w'}}}
+        with pytest.raises(ValueError, match='requires a workspace'):
+            inbox.enqueue(1, 'codex', envelope)
+        inbox._conn.execute("INSERT INTO task_inbox(event_id,recipient,envelope_json,status,available_ms) VALUES(1,'codex',?,'READY',0)",
+                            (json.dumps(envelope, sort_keys=True, separators=(',', ':')),))
+        ordinary = inbox.enqueue(2, 'codex', {'topic': 'other', 'payload': {'resume': {'wait_id': 'w'}}})
+        targeted = inbox.enqueue(3, 'codex', envelope, target_runner='runner')
+        claim = inbox.claim('codex', 'worker', runner_id='runner')
+        assert claim is not None and claim.task_id == ordinary
+        targeted_claim = inbox.claim('codex', 'worker', runner_id='runner')
+        assert targeted_claim is not None and targeted_claim.task_id == targeted
+        assert inbox._conn.execute('SELECT status FROM task_inbox WHERE event_id=1').fetchone()[0] == 'QUARANTINE'
+        audit = inbox._conn.execute("SELECT detail_json FROM task_audit WHERE operation='quarantine'").fetchone()
+        assert json.loads(audit[0])['reason'] == 'missing_workspace'

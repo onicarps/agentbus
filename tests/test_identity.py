@@ -6,7 +6,7 @@ import hashlib
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -103,6 +103,24 @@ def test_bootstrap_enroll_sign_and_verify(tmp_path: Path) -> None:
     assert result.producer_id == "codex"
     assert envelope["signed"]["causation_id"] == "7"
     assert envelope["signed"]["artifact_digests"][0]["size"] == "10"
+
+
+def test_historical_verification_still_checks_signature(tmp_path: Path) -> None:
+    _boot_and_enroll(tmp_path)
+    payload = {"from": "codex", "to": "factory", "summary": "old"}
+    timestamp = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    envelope = sign_event_envelope(
+        tmp_path, topic="okf/handoff", producer_id="codex", schema_version="1.0",
+        payload=payload, timestamp=timestamp,
+    )
+    default_result = verify_envelope(tmp_path, envelope, stored_payload=payload)
+    assert default_result.verified is False
+    assert default_result.reason == "envelope_stale"
+    assert verify_envelope(tmp_path, envelope, stored_payload=payload, enforce_replay_window=False).verified
+    envelope["signed"]["nonce"] = "tampered"
+    tampered = verify_envelope(tmp_path, envelope, stored_payload=payload, enforce_replay_window=False)
+    assert not tampered.verified
+    assert tampered.reason == "invalid_event_signature"
 
 
 def test_stream_action_can_be_signed_by_message_producer(tmp_path: Path) -> None:

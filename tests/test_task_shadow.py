@@ -7,10 +7,21 @@ from pathlib import Path
 
 import pytest
 
+from agentbus.runner.wait_store import WaitPredicate, WaitRegistration, WaitStore
 from agentbus.store import EventStore
 from agentbus.task_inbox import TaskInbox
 from agentbus.task_outbox import install_capture, route_pending
 from agentbus.task_shadow import initialize_shadow, verify_inbox_shadow_parity
+
+
+def _save_resume_wait(workspace: Path, recipient: str) -> str:
+    # The router targets a RESUME only through a durable wait owned by the recipient.
+    wait_id = f"wait-{recipient}"
+    WaitStore(workspace).save(WaitRegistration(
+        wait_id=wait_id, runner_id=f"runner-{recipient}", producer_id=recipient, chain_key="1",
+        origin_event_id=1, suspended_at="", timeout_at="", reason="", predicate=WaitPredicate(),
+    ))
+    return wait_id
 
 
 @pytest.mark.parametrize("symlink", [False, True])
@@ -119,7 +130,7 @@ def test_parity_oracle_routes_and_detects_damage(tmp_path: Path, signed_handoff)
             for recipient in ("codex", "pi"):
                 payload = {"from": "agy", "to": recipient, "summary": f"task {number}"}
                 if number == 1:
-                    payload["resume"] = {"event_id": 1}
+                    payload["resume"] = {"event_id": 1, "wait_id": _save_resume_wait(tmp_path, recipient)}
                 store._conn.execute(
                     "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status,identity_envelope) VALUES(?,?,?,?,?,?,?,?)",
                     ("okf/handoff", "agy", "2026-01-01", "1.0", json.dumps(payload), "PUBLISHED", "verified",
@@ -130,6 +141,10 @@ def test_parity_oracle_routes_and_detects_damage(tmp_path: Path, signed_handoff)
             route_pending(store._conn, workspace=tmp_path, inbox_path=path, limit=100, high_water_mark=1000)
         with TaskInbox(path) as inbox:
             assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 600
+            assert {tuple(row) for row in inbox._conn.execute(
+                "SELECT recipient, target_runner FROM task_inbox WHERE json_type(envelope_json, '$.payload.resume') = 'object'"
+            )} == {("codex", "runner-codex"), ("pi", "runner-pi")}
+            assert inbox._conn.execute("SELECT count(*) FROM task_inbox WHERE json_type(envelope_json, '$.payload.resume') IS NULL AND target_runner IS NULL").fetchone()[0] == 598
             assert not inbox._conn.execute("SELECT 1 FROM sqlite_master WHERE name='task_shadow_mode'").fetchone()
             report = verify_inbox_shadow_parity(store._conn, inbox._conn)
             assert not any(vars(report).values())
@@ -219,7 +234,8 @@ def test_watermark_and_route_archetypes(tmp_path: Path, signed_handoff) -> None:
         multi = insert({"from": "agy", "to": "codex, pi", "summary": "multi-recipient"})
         assert store._conn.execute("SELECT count(*) FROM event_recipients WHERE event_id IN (?,?)",
                                    (broadcast, multi)).fetchone()[0] == 0
-        insert({"from": "agy", "to": "pi", "summary": "resume", "resume": {"event_id": 1}})
+        insert({"from": "agy", "to": "pi", "summary": "resume",
+                "resume": {"event_id": 1, "wait_id": _save_resume_wait(tmp_path, "pi")}})
         insert({"from": "agy", "to": "codex", "summary": "RUNNER_ACK: control"})
         insert({"from": "agy", "to": "codex", "summary": "unverified"}, verification="legacy_unverified")
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox WHERE event_id=?", (approval,)).fetchone()[0] == 0
@@ -227,6 +243,9 @@ def test_watermark_and_route_archetypes(tmp_path: Path, signed_handoff) -> None:
         store._conn.commit()
         assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 2
         with closing(sqlite3.connect(path)) as inbox:
+            assert {tuple(row) for row in inbox.execute(
+                "SELECT recipient, target_runner FROM task_inbox"
+            )} == {("codex", None), ("pi", "runner-pi")}
             assert verify_inbox_shadow_parity(store._conn, inbox).missing_capture == ((historical, "codex"),)
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=historical)).values())
             assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox, since_event_id=approval)).values())
@@ -234,6 +253,43 @@ def test_watermark_and_route_archetypes(tmp_path: Path, signed_handoff) -> None:
             with pytest.raises(ValueError, match="since_event_id"):
                 verify_inbox_shadow_parity(store._conn, inbox, since_event_id=-1)
         assert store._conn.execute("SELECT count(*) FROM inbox_outbox").fetchone()[0] == 2
+    finally:
+        store.close()
+
+
+def test_untargeted_resume_is_quarantined_and_parity_stays_clean(tmp_path: Path, signed_handoff) -> None:
+    store = EventStore(tmp_path, auto_prune=False)
+    path = tmp_path / "shadow.db"
+    try:
+        install_capture(store._conn, [("codex", "agy")])
+        with TaskInbox(path):
+            pass
+        _save_resume_wait(tmp_path, "codex")
+        payload = {"from": "agy", "to": "codex", "summary": "resume", "resume": {"event_id": 1}}
+        event_id = store._conn.execute(
+            "INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,status,verification_status,identity_envelope) VALUES(?,?,?,?,?,?,?,?)",
+            ("okf/handoff", "agy", "2026-01-01", "1.0", json.dumps(payload), "PUBLISHED", "verified",
+             json.dumps(signed_handoff(payload))),
+        ).lastrowid
+        store._conn.commit()
+        assert store._conn.execute(
+            "SELECT routing_type FROM event_recipients WHERE event_id=?", (event_id,)
+        ).fetchone()[0] == "RESUME"
+        assert route_pending(store._conn, workspace=tmp_path, inbox_path=path) == 0
+        # A resume without a wait cannot be targeted, so it is retained for an
+        # operator instead of being delivered to any runner of the recipient.
+        assert store._conn.execute(
+            "SELECT state FROM inbox_outbox WHERE event_id=? AND recipient='codex'", (event_id,)
+        ).fetchone()[0] == "QUARANTINED_DETACHED"
+        assert store._conn.execute(
+            "SELECT resolution FROM inbox_outbox_quarantine WHERE event_id=? AND recipient='codex'", (event_id,)
+        ).fetchone()[0] == "OPEN"
+        assert store._conn.execute(
+            "SELECT reason FROM inbox_outbox_audit WHERE event_id=? AND operation='quarantine'", (event_id,)
+        ).fetchone()[0] == "missing_resume_wait_id"
+        with TaskInbox(path) as inbox:
+            assert inbox._conn.execute("SELECT count(*) FROM task_inbox").fetchone()[0] == 0
+            assert not any(vars(verify_inbox_shadow_parity(store._conn, inbox._conn)).values())
     finally:
         store.close()
 

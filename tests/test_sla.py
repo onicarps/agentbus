@@ -34,7 +34,7 @@ def _backdate_sla_deadline(store: EventStore, event_id: int, deadline: str) -> N
     store._conn.commit()
 
 
-def test_sla_breach_creates_dead_letter(store):
+def test_sla_breach_creates_dead_letter(store, sla_expiry_test_authorization):
     """PDD AC1: expired SLA marks TIMEOUT_FAILED and publishes okf/dead-letter."""
     event, _ = store.publish(
         topic="okf/handoff",
@@ -46,7 +46,8 @@ def test_sla_breach_creates_dead_letter(store):
     assert event.sla_deadline is not None
 
     _backdate_sla_deadline(store, event.event_id, "2020-01-01T00:00:00Z")
-    timed_out = store.expire_sla_breaches()
+    with sla_expiry_test_authorization():
+        timed_out = store.expire_sla_breaches()
     assert event.event_id in timed_out
 
     updated = store.get_event(event.event_id)
@@ -95,7 +96,7 @@ def test_sla_clearance_on_causation_reply(store):
     assert store.poll(DEAD_LETTER_TOPIC, since_id=0)["events"] == []
 
 
-def test_poll_triggers_sla_expiry(store):
+def test_poll_holds_sla_expiry_by_default(store):
     event, _ = store.publish(
         topic="okf/handoff",
         producer_id="grok",
@@ -105,10 +106,19 @@ def test_poll_triggers_sla_expiry(store):
     )
     _backdate_sla_deadline(store, event.event_id, "2020-01-01T00:00:00Z")
     store.poll("okf/handoff", since_id=0)
-    assert store.get_event(event.event_id).status == STATUS_TIMEOUT_FAILED
+    assert store.get_event(event.event_id).status == STATUS_PUBLISHED
+    assert store.poll(DEAD_LETTER_TOPIC, since_id=0)["events"] == []
+    status = store.sla_expiry_status()
+    assert status["status"] == "HELD"
+    assert set(status["conditions"]) >= {
+        "inventory_unattested", "writer_fence_unenforced",
+        "restore_provenance_unverifiable",
+    }
 
 
-def test_poll_defers_sla_when_capture_makes_existing_memory_connection_unsafe(tmp_path, monkeypatch):
+def test_poll_defers_sla_when_capture_makes_existing_memory_connection_unsafe(
+    tmp_path, monkeypatch, sla_expiry_test_authorization
+):
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "MEMORY")
     with EventStore(tmp_path, auto_prune=False) as store:
         event, _ = store.publish(
@@ -125,15 +135,19 @@ def test_poll_defers_sla_when_capture_makes_existing_memory_connection_unsafe(tm
         assert store.poll("unrelated", since_id=0)["events"] == []
         assert store.review_pending() == []
         assert store.get_event(event.event_id).status == STATUS_PUBLISHED
-        with pytest.raises(RuntimeError, match="durable SQLite journaling"):
-            store.expire_sla_breaches()
+        assert store.expire_sla_breaches() == []
+        with sla_expiry_test_authorization():
+            with pytest.raises(RuntimeError, match="durable SQLite journaling"):
+                store.expire_sla_breaches()
+        assert store.sla_expiry_status()["status"] == "HELD"
         with pytest.raises(RuntimeError, match="durable SQLite journaling"):
             store.publish(topic="okf/handoff", producer_id="grok", schema_version="1.0",
                           payload=_handoff("Must not write"))
 
     monkeypatch.setenv("AGENTBUS_SQLITE_JOURNAL", "DELETE")
     with EventStore(tmp_path, auto_prune=False) as reopened:
-        assert reopened.expire_sla_breaches() == [event.event_id]
+        with sla_expiry_test_authorization():
+            assert reopened.expire_sla_breaches() == [event.event_id]
         assert reopened.get_event(event.event_id).status == STATUS_TIMEOUT_FAILED
 
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import pwd
 import socket
 import stat
 import threading
@@ -42,6 +41,7 @@ from agentbus.rbac import ensure_default_roles
 
 
 def _workspace(tmp_path: Path) -> tuple[Path, Path, str]:
+    import pwd
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     ensure_default_roles(workspace)
@@ -69,6 +69,7 @@ def _workspace(tmp_path: Path) -> tuple[Path, Path, str]:
 
 
 def _peer(username: str) -> PeerCredentials:
+    import pwd
     entry = pwd.getpwnam(username)
     return PeerCredentials(os.getpid(), entry.pw_uid, entry.pw_gid, username, "users")
 
@@ -430,3 +431,184 @@ def test_broker_bounds_idle_connections_and_times_them_out(tmp_path: Path) -> No
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+class _ContentionLock:
+    def __init__(self, lock, contended):
+        self.lock = lock
+        self.contended = contended
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.contended.set()
+            self.lock.acquire()
+        return self
+
+    def __exit__(self, *args):
+        self.lock.release()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="broker peer credentials require POSIX")
+def test_close_waits_for_active_handle_and_rejects_later_requests(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / ".agentbus" / "tasks.db")
+    entered, release, close_attempted = threading.Event(), threading.Event(), threading.Event()
+    app._store_lock = _ContentionLock(app._store_lock, close_attempted)
+    cleaned = threading.Event()
+    inbox_cleaned = threading.Event()
+    original_inbox_close = app.inbox.close
+
+    def close_inbox():
+        inbox_cleaned.set()
+        original_inbox_close()
+
+    monkeypatch.setattr(app.inbox, "close", close_inbox)
+    original_close = app.store.close
+
+    def close_store():
+        cleaned.set()
+        original_close()
+
+    monkeypatch.setattr(app.store, "close", close_store)
+
+    def latest():
+        entered.set()
+        assert release.wait(5)
+        return 7
+
+    monkeypatch.setattr(app.store, "latest_event_id", latest)
+    peer = _peer(username)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        active = pool.submit(app.handle, peer, "latest_event_id", {})
+        assert entered.wait(5)
+        def close():
+            app.close()
+
+        closing = pool.submit(close)
+        try:
+            assert close_attempted.wait(5)
+            assert not closing.done()
+            assert not cleaned.is_set()
+            assert not inbox_cleaned.is_set()
+        finally:
+            release.set()
+        assert active.result(timeout=5) == 7
+        closing.result(timeout=5)
+        assert cleaned.is_set()
+        assert inbox_cleaned.is_set()
+    with pytest.raises(BrokerProtocolError, match="broker_shutdown"):
+        app.handle(peer, "latest_event_id", {})
+
+
+@pytest.mark.skipif(os.name == "nt", reason="broker peer credentials require POSIX")
+def test_tick_publication_does_not_block_renew_and_close_waits(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agentbus.runner import wait_tick
+    from agentbus.runner.wait_store import WaitPredicate, WaitStore
+
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    peer = _peer(username)
+    app.inbox.enqueue(1, 'codex', {'message': 'work'})
+    claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'worker', 'lease_ms': 60000})
+    entered, release, close_attempted = threading.Event(), threading.Event(), threading.Event()
+    app._store_lock = _ContentionLock(app._store_lock, close_attempted)
+    cleaned = threading.Event()
+    inbox_cleaned = threading.Event()
+    original_inbox_close = app.inbox.close
+
+    def close_inbox():
+        inbox_cleaned.set()
+        original_inbox_close()
+
+    monkeypatch.setattr(app.inbox, "close", close_inbox)
+    original_close = app.store.close
+
+    def close_store():
+        cleaned.set()
+        original_close()
+
+    monkeypatch.setattr(app.store, "close", close_store)
+    waits = WaitStore(workspace)
+    waits.create(runner_id='runner', producer_id='codex', chain_key='1', origin_event_id=1,
+                 predicate=WaitPredicate(from_any=['agy']), reason='test', timeout_hours=1)
+    monkeypatch.setattr(WaitStore, 'is_expired', lambda *args, **kwargs: True)
+    original_publish = wait_tick._publish_wait_timeout_dead_letter
+
+    def blocked_publish(store, wait):
+        entered.set()
+        assert release.wait(15)
+        assert store.latest_event_id() >= 0
+        return original_publish(store, wait)
+
+    monkeypatch.setattr(wait_tick, '_publish_wait_timeout_dead_letter', blocked_publish)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        tick = pool.submit(app.handle, peer, 'tick_waits', {})
+        try:
+            assert entered.wait(5)
+            renewal = pool.submit(app.handle, peer, 'task_renew', {**claim, 'lease_ms': 60000})
+            assert renewal.result(timeout=5) is True
+
+            def close():
+                app.close()
+
+            closing = pool.submit(close)
+            assert close_attempted.wait(5)
+            assert not closing.done()
+            assert not cleaned.is_set()
+            assert not inbox_cleaned.is_set()
+        finally:
+            release.set()
+        tick.result(timeout=5)
+        closing.result(timeout=5)
+        assert cleaned.is_set()
+        assert inbox_cleaned.is_set()
+    with pytest.raises(BrokerProtocolError, match='broker_shutdown'):
+        app.handle(peer, 'tick_waits', {})
+
+
+@pytest.mark.skipif(os.name == "nt", reason="broker peer credentials require POSIX")
+def test_blocked_publish_does_not_block_renew_or_close_early(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    workspace, _, username = _workspace(tmp_path)
+    app = BrokerApplication(workspace, inbox_path=workspace / '.agentbus' / 'tasks.db')
+    peer = _peer(username)
+    app.inbox.enqueue(1, 'codex', {'message': 'work'})
+    claim = app.handle(peer, 'task_claim', {'recipient': 'codex', 'worker_id': 'worker', 'lease_ms': 60000})
+    entered, release, close_attempted = threading.Event(), threading.Event(), threading.Event()
+    cleaned = threading.Event()
+    app._store_lock = _ContentionLock(app._store_lock, close_attempted)
+    original_close = app.store.close
+
+    def close_store():
+        cleaned.set()
+        original_close()
+
+    monkeypatch.setattr(app.store, 'close', close_store)
+    from types import SimpleNamespace
+
+    def blocked(**kwargs):
+        entered.set()
+        assert release.wait(15)
+        return SimpleNamespace(to_dict=lambda: {}), False
+
+    monkeypatch.setattr(app.store, 'publish', blocked)
+    body = {'topic': 'test', 'producer_id': 'codex', 'schema_version': '1.0', 'payload': {}}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        publish = pool.submit(app.handle, peer, 'publish', body)
+        try:
+            assert entered.wait(5)
+            assert pool.submit(app.handle, peer, 'task_renew', {**claim, 'lease_ms': 60000}).result(timeout=5)
+            closing = pool.submit(app.close)
+            assert close_attempted.wait(5)
+            assert not closing.done()
+            assert not cleaned.is_set()
+        finally:
+            release.set()
+        publish.result(timeout=5)
+        closing.result(timeout=5)
+        assert cleaned.is_set()

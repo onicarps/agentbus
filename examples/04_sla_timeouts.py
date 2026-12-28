@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from agentbus.schemas import DEAD_LETTER_TOPIC, set_validation_workspace, validate_payload
-from agentbus.store import STATUS_TIMEOUT_FAILED, EventStore
+from agentbus.store import EventStore
 
 
 def main() -> None:
@@ -36,16 +36,16 @@ def main() -> None:
             )
             store._conn.commit()
             timed_out = store.expire_sla_breaches()
-            assert event.event_id in timed_out
+            assert timed_out == []
+            assert store.sla_expiry_status()["status"] == "HELD"
 
             updated = store.get_event(event.event_id)
             assert updated is not None
-            assert updated.status == STATUS_TIMEOUT_FAILED
+            assert updated.status == "PUBLISHED"
 
             dead = store.poll(DEAD_LETTER_TOPIC, since_id=0)
-            assert len(dead["events"]) == 1
-            assert dead["events"][0]["payload"]["reason"] == "SLA_BREACH"
-            print(f"OK: SLA breach escalated to dead-letter (event {event.event_id})")
+            assert dead["events"] == []
+            print(f"OK: SLA timeout held pending workspace-wide fencing (event {event.event_id})")
         finally:
             store.close()
 

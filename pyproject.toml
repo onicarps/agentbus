@@ -82,4 +82,5 @@ testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
     "integration: MCP integration validation (slower, optional in CI)",
+    "sla_held: SLA expiry remains held and the test exercises ordinary processing",
 ]

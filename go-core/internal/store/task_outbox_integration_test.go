@@ -571,3 +571,125 @@ SELECT topic,producer_id,timestamp,schema_version,payload,'verified' FROM events
 		t.Fatalf("unverified event produced %d outbox rows", count)
 	}
 }
+
+// Unsigned Go publishes are not capture-eligible, even with restrictive limits.
+// This guards the boundary that an admission test must not mistake for an
+// eligible publisher being rejected by the outbox trigger.
+func TestGoPublishDoesNotEnterVerifiedCapture(t *testing.T) {
+	python := os.Getenv("AGENTBUS_INBOX_TEST_PYTHON")
+	if python == "" {
+		t.Skip("set AGENTBUS_INBOX_TEST_PYTHON to run cross-runtime integration")
+	}
+	workspace := t.TempDir()
+	source, err := filepath.Abs("../../../src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, python, "-c", `import sys
+from pathlib import Path
+from agentbus.store import EventStore
+from agentbus.task_outbox import install_capture
+s=EventStore(Path(sys.argv[1]), auto_prune=False)
+install_capture(s._conn, [("codex", "agy")], max_pending=1, max_pending_bytes=4096)
+s.close()`, workspace)
+	cmd.Env = append(os.Environ(), "PYTHONPATH="+source)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("install capture: %v: %s", err, output)
+	}
+	s, err := Open(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	_, _, err = s.Publish(context.Background(), PublishRequest{
+		Topic: "okf/handoff", ProducerID: "agy", SchemaVersion: "1.0",
+		Payload: map[string]any{"from": "agy", "to": "codex", "summary": "go event"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events, captured int
+	if err := s.db.QueryRow("SELECT count(*) FROM events WHERE verification_status='legacy_unverified'").Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM inbox_outbox").Scan(&captured); err != nil {
+		t.Fatal(err)
+	}
+	if events != 1 || captured != 0 {
+		t.Fatalf("unexpected unsigned publish: events=%d captured=%d", events, captured)
+	}
+	var firstID int64
+	if err := s.db.QueryRow("SELECT event_id FROM events WHERE verification_status='legacy_unverified'").Scan(&firstID); err != nil {
+		t.Fatalf("first unsigned event missing: %v", err)
+	}
+	insert := `INSERT INTO events(topic,producer_id,timestamp,schema_version,payload,verification_status)
+SELECT topic,producer_id,timestamp,schema_version,payload,'verified' FROM events WHERE verification_status='legacy_unverified' LIMIT 1`
+	if _, err := s.db.Exec(insert); err != nil {
+		t.Fatalf("first eligible event rejected: %v", err)
+	}
+	// The synthetic verified insert bypasses the normal writer, so seal its
+	// chain link before exercising a second real Go publish.
+	var id int64
+	var prev, topic, producer, timestamp, version, payload string
+	if err := s.db.QueryRow(`SELECT event_id, (SELECT hash FROM events WHERE event_id < e.event_id ORDER BY event_id DESC LIMIT 1), topic, producer_id, timestamp, schema_version, payload FROM events e ORDER BY event_id DESC LIMIT 1`).Scan(&id, &prev, &topic, &producer, &timestamp, &version, &payload); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := chainDigest(prev, hashBody(id, prev, topic, producer, timestamp, version, payload, nil, nil, nil, nil, nil, nil, nil, nil, "verified", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("UPDATE events SET prev_hash=?, hash=? WHERE event_id=?", prev, digest, id); err != nil {
+		t.Fatal(err)
+	}
+	ev, dup, err := s.Publish(context.Background(), PublishRequest{
+		Topic: "okf/handoff", ProducerID: "agy", SchemaVersion: "1.0",
+		Payload: map[string]any{"from": "agy", "to": "codex", "summary": "second unsigned"},
+	})
+	if err != nil {
+		t.Fatalf("unsigned publish at capacity: %v", err)
+	}
+	if dup {
+		t.Fatal("second unsigned publish was deduplicated")
+	}
+	if ev.EventID == id || ev.EventID == firstID {
+		t.Fatalf("second unsigned event reused event id %d (verified=%d first=%d)", ev.EventID, id, firstID)
+	}
+	for _, tc := range []struct {
+		eventID int64
+		summary string
+	}{
+		{firstID, "go event"},
+		{ev.EventID, "second unsigned"},
+	} {
+		var summary, status string
+		if err := s.db.QueryRow("SELECT json_extract(payload, '$.summary'), verification_status FROM events WHERE event_id=?", tc.eventID).Scan(&summary, &status); err != nil || summary != tc.summary || status != "legacy_unverified" {
+			t.Fatalf("unsigned event %d summary=%q status=%q err=%v", tc.eventID, summary, status, err)
+		}
+	}
+	var unsignedCount int
+	if err := s.db.QueryRow("SELECT count(*) FROM events WHERE verification_status='legacy_unverified'").Scan(&unsignedCount); err != nil || unsignedCount != 2 {
+		t.Fatalf("unsigned event count=%d, want 2, err=%v", unsignedCount, err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM inbox_outbox").Scan(&captured); err != nil || captured != 1 {
+		t.Fatalf("unsigned publish changed capture count=%d err=%v", captured, err)
+	}
+	var capturedID int64
+	if err := s.db.QueryRow("SELECT event_id FROM inbox_outbox").Scan(&capturedID); err != nil || capturedID != id {
+		t.Fatalf("captured event id=%d, want %d, err=%v", capturedID, id, err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM events").Scan(&events); err != nil || events != 3 {
+		t.Fatalf("expected 3 events after second unsigned publish, got %d err=%v", events, err)
+	}
+	if _, err := s.db.Exec(insert); err == nil || !strings.Contains(err.Error(), "inbox outbox pending limit exceeded") {
+		t.Fatalf("expected pending admission error, got %v", err)
+	}
+	var after int
+	if err := s.db.QueryRow("SELECT count(*) FROM events").Scan(&after); err != nil || after != events {
+		t.Fatalf("rejected event persisted: before=%d after=%d err=%v", events, after, err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM inbox_outbox").Scan(&captured); err != nil || captured != 1 {
+		t.Fatalf("eligible capture count=%d err=%v", captured, err)
+	}
+}

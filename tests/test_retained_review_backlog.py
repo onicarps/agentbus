@@ -132,7 +132,7 @@ def test_rejected_sla_notice_does_not_block_poll_or_commit_timeout(tmp_path):
             assert store.get_event(event.event_id).status == "PUBLISHED"
             assert not store.get_event(event.event_id).sla_cleared
             assert not store._conn.in_transaction
-            assert store.poll("okf/handoff")["events"] == []
+            assert [row["event_id"] for row in store.poll("okf/handoff")["events"]] == [event.event_id]
         store._conn.execute("DROP TRIGGER reject_notice")
         store._conn.commit()
         assert store.expire_sla_breaches() == [event.event_id]
@@ -199,7 +199,7 @@ def test_elapsed_sla_is_pinned_until_terminal_before_pruning(tmp_path, identity,
         assert store.prune_expired() == (1 if cleared else 0)
         with TaskInbox(path, workspace=tmp_path) as inbox:
             claim = inbox.claim("codex", "worker")
-            assert (claim is not None) == cleared
+            assert claim is not None and claim.event_id == event.event_id
         if not cleared:
             assert store.get_event(event.event_id) is not None
             assert store.expire_sla_breaches() == [event.event_id]

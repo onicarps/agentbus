@@ -147,10 +147,9 @@ class WaitPredicate:
         if isinstance(from_any, str):
             from_any = [from_any]
         cid = d.get("causation_id")
-        try:
-            causation_id = int(cid) if cid is not None else None
-        except (TypeError, ValueError):
-            causation_id = None
+        if cid is not None and type(cid) is not int:
+            raise ValueError("predicate causation_id must be an integer or null")
+        causation_id = cid
         sc = d.get("summary_contains")
         return cls(
             causation_id=causation_id,
@@ -459,13 +458,57 @@ class WaitStore:
         return self.waits_dir / f"{wait_id}.json"
 
     def save(self, wait: WaitRegistration) -> Path:
+        from agentbus.wake_queue import _resume_lock
+
         self.ensure_dir()
         path = self.path_for(wait.wait_id)
-        _atomic_write(
-            path,
-            json.dumps(wait.to_dict(), indent=2, ensure_ascii=False) + "\n",
-        )
+        with _resume_lock(path, suffix=".lock"):
+            self._load_strict(wait.wait_id)
+            _atomic_write(path, json.dumps(wait.to_dict(), indent=2, ensure_ascii=False) + "\n")
         return path
+
+    def _load_strict(self, wait_id: str) -> WaitRegistration | None:
+        path = self.path_for(wait_id)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except RecursionError as exc:
+            raise ValueError(f"invalid wait file: {path}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"invalid wait file: {path}")
+        required = ("wait_id", "runner_id", "producer_id", "chain_key", "origin_event_id",
+                    "suspended_at", "timeout_at", "predicate")
+        if any(key not in data for key in required) or not isinstance(data["predicate"], dict):
+            raise ValueError(f"invalid wait file: {path}")
+        for key in ("wait_id", "runner_id", "producer_id", "chain_key", "suspended_at", "timeout_at"):
+            if not isinstance(data[key], str):
+                raise ValueError(f"invalid wait field {key}: {path}")
+        if (data["runner_id"] and not data["runner_id"].strip()) or len(data["runner_id"]) > 500:
+            raise ValueError(f"invalid wait field runner_id: {path}")
+        for key in ("origin_event_id", "fulfilled_by", "scan_from_event_id", "scan_cursor", "resume_event_id"):
+            if data.get(key) is not None and (isinstance(data[key], bool) or not isinstance(data[key], int)):
+                raise ValueError(f"invalid wait field {key}: {path}")
+        for key in ("resume_published", "intake_delivered"):
+            if key in data and type(data[key]) is not bool:
+                raise ValueError(f"invalid wait field {key}: {path}")
+        status = data.get("status", "pending")
+        if not isinstance(status, str) or status not in ({"pending", CLAIMING_STATUS} | TERMINAL_STATUSES):
+            raise ValueError(f"invalid wait status: {path}")
+        if status == CLAIMING_STATUS:
+            if type(data.get("fulfilled_by")) is not int:
+                raise ValueError(f"fulfilling wait has no valid fulfillment ID: {path}")
+            if data.get("resume_published") and (type(data.get("resume_event_id")) is not int or data["resume_event_id"] <= 0):
+                raise ValueError(f"published resume has no valid event ID: {path}")
+            if data.get("intake_delivered") and not data.get("resume_published"):
+                raise ValueError(f"delivered intake has no published resume: {path}")
+        try:
+            wait = WaitRegistration.from_dict(data)
+        except (TypeError, OverflowError, RecursionError) as exc:
+            raise ValueError(f"invalid wait file: {path}") from exc
+        if wait.wait_id != wait_id:
+            raise ValueError(f"wait ID mismatch: {path}")
+        return wait
 
     def load(self, wait_id: str) -> WaitRegistration | None:
         path = self.path_for(wait_id)
@@ -473,7 +516,7 @@ class WaitStore:
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, json.JSONDecodeError, RecursionError, UnicodeDecodeError) as exc:
             log.warning("corrupt wait file %s: %s", path, exc)
             return None
         if not isinstance(data, dict):
@@ -484,6 +527,13 @@ class WaitStore:
             log.warning("invalid wait file %s: %s", path, exc)
             return None
 
+    def load_checked(self, wait_id: str) -> WaitRegistration | None:
+        """Load a registration only when its identity matches its lookup key."""
+        wait = self.load(wait_id)
+        if wait is not None and wait.wait_id != wait_id:
+            raise ValueError(f"wait ID mismatch: {wait_id}")
+        return wait
+
     def list_waits(self, *, status: str | None = "pending") -> list[WaitRegistration]:
         self.ensure_dir()
         out: list[WaitRegistration] = []
@@ -492,7 +542,7 @@ class WaitStore:
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+            except (OSError, json.JSONDecodeError, RecursionError, UnicodeDecodeError) as exc:
                 log.warning("skip corrupt wait %s: %s", path.name, exc)
                 continue
             if not isinstance(data, dict):
@@ -504,6 +554,9 @@ class WaitStore:
                 log.warning("skip invalid wait %s: %s", path.name, exc)
                 continue
             if not wait.wait_id:
+                continue
+            if path.name != f"{wait.wait_id}.json":
+                log.warning("skip wait with mismatched filename %s", path.name)
                 continue
             if status is not None and wait.status != status:
                 continue
@@ -548,6 +601,8 @@ class WaitStore:
         scan_from_event_id: int | None = None,
         now: datetime | None = None,
     ) -> WaitRegistration:
+        if not isinstance(runner_id, str) or not runner_id.strip() or len(runner_id) > 500:
+            raise ValueError("invalid runner_id")
         now_dt = now or self._now()
         hours = timeout_hours_from(None, timeout_hours)
         timeout_at = utc_now_iso(now_dt + timedelta(hours=hours))
@@ -582,7 +637,7 @@ class WaitStore:
         path = self.path_for(wid)
         with _resume_lock(path, suffix=".lock"):
             # Creation must not replace progress from another registration.
-            if self.load(wid) is not None:
+            if self._load_strict(wid) is not None:
                 raise ValueError(f"wait already exists: {wid}")
             write_synced_json(path, wait.to_dict())
         return wait
@@ -596,7 +651,7 @@ class WaitStore:
         ensure_directory(self.waits_dir)
         path = self.path_for(wait_id)
         with _resume_lock(path, suffix=".lock"):
-            current = self.load(wait_id)
+            current = self._load_strict(wait_id)
             if current is None:
                 return None
             if intake_hint and not current.intake_hint:
@@ -616,7 +671,7 @@ class WaitStore:
 
         path = self.path_for(wait_id)
         with _resume_lock(path, suffix=".lock"):
-            current = self.load(wait_id)
+            current = self._load_strict(wait_id)
             if current is not None and current.status == "pending" and cursor > current.scan_cursor:
                 current.scan_cursor = cursor
                 write_synced_json(path, current.to_dict())
@@ -651,7 +706,7 @@ class WaitStore:
         if not path.is_file():
             return None
 
-        wait = self.load(wait_id)
+        wait = self._load_strict(wait_id)
         if wait is None or wait.is_terminal:
             return None
         if wait.is_fulfilling:
@@ -680,7 +735,7 @@ class WaitStore:
         if wait.status != CLAIMING_STATUS:
             raise ValueError("wait progress requires fulfilling status")
         with _resume_lock(self.path_for(wait.wait_id), suffix=".lock"):
-            existing = self.load(wait.wait_id)
+            existing = self._load_strict(wait.wait_id)
             if existing is None or existing.is_terminal or existing.status != CLAIMING_STATUS:
                 raise ValueError("wait is no longer fulfilling")
             for field_name in ("fulfilled_by", "claim_resume_status", "resume_event_id"):
@@ -707,7 +762,7 @@ class WaitStore:
         from agentbus.wake_queue import _resume_lock
 
         with _resume_lock(self.path_for(wait.wait_id), suffix=".lock"):
-            existing = self.load(wait.wait_id)
+            existing = self._load_strict(wait.wait_id)
             if existing is not None and existing.is_terminal:
                 return existing
             wait.status = status

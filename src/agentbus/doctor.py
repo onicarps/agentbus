@@ -9,6 +9,7 @@ import os
 import platform
 import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -159,14 +160,61 @@ def check_sqlite_runtime(workspace: Path | None = None) -> DiagnosticCheck:
                             "events_journal": journal, "requested_journal": mode})
 
 
+def _require_regular_runner_config(path: Path) -> None:
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f"invalid runner configuration path: {path}")
+
+
+def _broker_only_source(workspace: Path) -> bool:
+    """Return true only when all configured runners access the source through a broker."""
+    from agentbus.runner.config import load_runner_config
+
+    found = False
+    try:
+        for path in (workspace / ".agentbus").glob("runner.*.yaml"):
+            _require_regular_runner_config(path)
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return False
+            cfg = load_runner_config(path)
+            if cfg.intake.mode != "task_inbox" or not cfg.intake.broker_socket:
+                return False
+            found = True
+    except (OSError, ValueError, TypeError, yaml.YAMLError):
+        return False
+    return found
+
+
+def _source_unreadable(source: Path) -> bool:
+    missing_sidecar = False
+    for index, path in enumerate((source, Path(str(source) + "-wal"), Path(str(source) + "-shm"))):
+        try:
+            present = index == 0 or path.exists() or path.is_symlink()
+        except OSError:
+            return True
+        if present and not os.access(path, os.R_OK):
+            return True
+        if index and not present:
+            missing_sidecar = True
+    if missing_sidecar and not os.access(source.parent, os.W_OK | os.X_OK):
+        try:
+            _, header = _read_database_header(source)
+            return header[18:20] == b"\x02\x02"
+        except (OSError, ValueError):
+            return False
+    return False
+
+
 def check_database(workspace: Path) -> DiagnosticCheck:
     db = workspace / ".agentbus" / "events.db"
     if not db.is_file():
         return DiagnosticCheck("database", "WARN", "events.db is not initialized", {"path": str(db)})
+    if _broker_only_source(workspace) and _source_unreadable(db):
+        return DiagnosticCheck("database", "WARN", "broker source is unreadable; health was not verified")
     try:
         _, header = _read_database_header(db)
         with closing(sqlite3.connect(
-            f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=5
+            f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=5
         )) as conn:
             integrity = [row[0] for row in conn.execute("PRAGMA integrity_check").fetchall()]
             tables = {
@@ -175,6 +223,9 @@ def check_database(workspace: Path) -> DiagnosticCheck:
                 ).fetchall()
             }
             columns = {row[1] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
+            from agentbus.sla_authority import evaluate as evaluate_sla_expiry
+
+            sla_expiry = evaluate_sla_expiry(conn).to_dict()
         journal = "WAL" if header[18:20] == b"\x02\x02" else "ROLLBACK"
         try:
             configured_busy = int(os.environ.get("AGENTBUS_SQLITE_BUSY_TIMEOUT") or "0")
@@ -182,6 +233,14 @@ def check_database(workspace: Path) -> DiagnosticCheck:
             configured_busy = 0
         busy = configured_busy if configured_busy > 0 else (10000 if os.name == "nt" else 5000)
     except (OSError, sqlite3.Error) as exc:
+        if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
+            return DiagnosticCheck(
+                "database", "WARN", "database inspection deferred while another process holds a SQLite lock",
+                {"path": str(db)},
+            )
+        if (isinstance(exc, (OSError, sqlite3.OperationalError))
+                and _source_unreadable(db) and _broker_only_source(workspace)):
+            return DiagnosticCheck("database", "WARN", "broker source is unreadable; health was not verified")
         return DiagnosticCheck("database", "FAIL", f"database inspection failed: {exc}")
     required_columns = {
         "event_id", "topic", "producer_id", "timestamp", "schema_version", "payload",
@@ -198,6 +257,7 @@ def check_database(workspace: Path) -> DiagnosticCheck:
         "tables": sorted(tables),
         "missing_event_columns": missing,
         "missing_identity_tables": sorted(required_tables - tables),
+        "sla_expiry": sla_expiry,
     }
     if integrity != ["ok"] or required_tables - tables or missing:
         return DiagnosticCheck("database", "FAIL", "integrity or schema/migration check failed", details)
@@ -337,9 +397,11 @@ def check_identity(workspace: Path) -> DiagnosticCheck:
 
 def check_schema_registry(workspace: Path) -> DiagnosticCheck:
     db = workspace / ".agentbus" / "events.db"
-    if not db.is_file():
-        return DiagnosticCheck("schema_registry", "WARN", "schema registry is not initialized")
     try:
+        if not db.is_file():
+            return DiagnosticCheck("schema_registry", "WARN", "schema registry is not initialized")
+        if _broker_only_source(workspace) and _source_unreadable(db):
+            return DiagnosticCheck("schema_registry", "WARN", "broker-only schema source is unreadable")
         conn = sqlite3.connect(
             f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=5
         )
@@ -356,6 +418,9 @@ def check_schema_registry(workspace: Path) -> DiagnosticCheck:
             if not isinstance(topic, str) or not topic:
                 raise ValueError("empty topic name")
     except Exception as exc:
+        if (isinstance(exc, (OSError, sqlite3.OperationalError))
+                and _source_unreadable(db) and _broker_only_source(workspace)):
+            return DiagnosticCheck("schema_registry", "WARN", "broker-only schema source is unreadable")
         return DiagnosticCheck("schema_registry", "FAIL", f"schema registry invalid: {exc}")
     return DiagnosticCheck("schema_registry", "OK", f"validated {len(rows)} registered schema(s)")
 
@@ -647,6 +712,174 @@ def check_runtime_consistency(workspace: Path) -> DiagnosticCheck:
     )
 
 
+def check_task_inbox(workspace: Path) -> DiagnosticCheck:
+    """Inspect configured capture and the default inbox without creating either."""
+    source = workspace / ".agentbus" / "events.db"
+    inbox = workspace / ".agentbus" / "task_inbox.db"
+    inboxes: set[Path] = set()
+    broker_inboxes: set[Path] = set()
+    direct_inboxes: set[Path] = set()
+    runner_configured = False
+    details: dict[str, Any] = {"capture": False, "inbox": False}
+    try:
+        from agentbus.runner.config import load_runner_config
+
+        for config_path in (workspace / ".agentbus").glob("runner.*.yaml"):
+            _require_regular_runner_config(config_path)
+            cfg = load_runner_config(config_path)
+            if cfg.intake.mode != "task_inbox":
+                continue
+            runner_configured = True
+            raw_inbox = cfg.intake.inbox_path
+            if not raw_inbox:
+                raise ValueError("configured inbox path is missing")
+            raw_path = Path(raw_inbox)
+            joined = raw_path if raw_path.is_absolute() else workspace / raw_path
+            configured = joined.parent.resolve() / joined.name
+            if not configured.is_relative_to(workspace.resolve()):
+                raise ValueError("configured inbox must be inside workspace")
+            if not cfg.intake.broker_socket:
+                from agentbus.restore_lock import require_inbox_workspace
+                require_inbox_workspace(configured, workspace)
+            inboxes.add(configured)
+            if cfg.intake.broker_socket:
+                broker_inboxes.add(configured)
+            else:
+                direct_inboxes.add(configured)
+        if inbox not in inboxes and (inbox.exists() or inbox.is_symlink()):
+            inboxes.add(inbox)
+        details["inbox_paths"] = [str(path) for path in sorted(inboxes)]
+        if source.is_symlink():
+            raise ValueError("events database must not be a symlink")
+        source_unreadable = False
+        source_unsafe_runtime = False
+        if source.exists() and _broker_only_source(workspace) and _source_unreadable(source):
+            source_unreadable = True
+        elif source.exists():
+            try:
+                from agentbus.sqlite_safety import UnsafeSQLiteRuntimeError, require_safe_sqlite
+
+                _, header = _read_database_header(source)
+                if len(header) != 20:
+                    raise ValueError("cannot determine events database journal mode")
+                try:
+                    require_safe_sqlite(journal_mode="WAL" if header[18:20] == b"\x02\x02" else "DELETE")
+                except UnsafeSQLiteRuntimeError:
+                    if not _broker_only_source(workspace):
+                        raise
+                    source_unsafe_runtime = True
+                if not source_unsafe_runtime:
+                    with closing(sqlite3.connect(f"{source.absolute().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
+                        objects = {(row[0], row[1]) for row in conn.execute(
+                            "SELECT type,name FROM sqlite_master WHERE type IN ('table','trigger')"
+                        )}
+                        capture_tables = {"inbox_capture_meta", "inbox_capture_routes", "inbox_outbox",
+                                          "inbox_outbox_destinations", "inbox_outbox_adoption",
+                                          "inbox_outbox_timeout_delivered"}
+                        capture_triggers = {"inbox_capture_insert", "inbox_capture_approval", "inbox_capture_retain"}
+                        present = ({("table", name) for name in capture_tables}
+                                   | {("trigger", name) for name in capture_triggers}) & objects
+                        if present:
+                            details["capture"] = True
+                            required = {("table", name) for name in capture_tables} | {
+                                ("trigger", name) for name in (
+                                    "inbox_capture_insert", "inbox_capture_approval", "inbox_capture_retain")
+                            }
+                            if not required <= objects:
+                                raise ValueError("capture schema or triggers are incomplete")
+                            columns = {row[1] for row in conn.execute("PRAGMA table_info(inbox_outbox)")}
+                            if not {"event_id", "recipient", "envelope_json", "envelope_digest", "state"} <= columns:
+                                raise ValueError("capture outbox schema is incomplete")
+                            versions = conn.execute("SELECT singleton,version FROM inbox_capture_meta").fetchall()
+                            if versions != [(1, 2)]:
+                                raise ValueError("capture metadata is missing or unsupported")
+                            details["routes"] = conn.execute("SELECT count(*) FROM inbox_capture_routes").fetchone()[0]
+                            if not details["routes"]:
+                                raise ValueError("capture has no routes")
+            except (OSError, sqlite3.OperationalError):
+                if (not _broker_only_source(workspace)
+                        or not _source_unreadable(source)):
+                    raise
+                source_unreadable = True
+        shadow = False
+        unreadable = []
+        inaccessible_lock = []
+        unsafe_runtime = []
+        from agentbus.task_inbox import TaskInboxReader
+        from agentbus.sqlite_safety import UnsafeSQLiteRuntimeError
+        found_inbox = False
+        for inbox in sorted(inboxes):
+            try:
+                try:
+                    info = inbox.lstat()
+                except FileNotFoundError:
+                    continue
+                found_inbox = True
+                import stat
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("inbox is not a regular unlinked database")
+                if os.name == "posix" and info.st_mode & 0o7777 != 0o600:
+                    raise ValueError("inbox permissions must be 0600")
+                reader_context = TaskInboxReader(inbox, workspace=workspace)
+            except UnsafeSQLiteRuntimeError:
+                if inbox not in broker_inboxes or inbox in direct_inboxes:
+                    raise
+                unsafe_runtime.append(str(inbox))
+                continue
+            except (PermissionError, sqlite3.OperationalError) as exc:
+                if inbox not in broker_inboxes or inbox in direct_inboxes:
+                    raise
+                lock_path = workspace.resolve() / ".agentbus" / "restore.lock"
+                if isinstance(exc, PermissionError) and exc.filename and Path(exc.filename) == lock_path:
+                    inaccessible_lock.append(str(inbox))
+                elif _source_unreadable(inbox):
+                    unreadable.append(str(inbox))
+                else:
+                    raise
+                continue
+            try:
+                with reader_context as reader:
+                    conn = reader._conn
+                    integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
+                    version = conn.execute("PRAGMA user_version").fetchone()[0]
+                    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    shadow = shadow or "task_shadow_mode" in tables
+                    details.update(integrity=integrity, inbox_version=version)
+                    if integrity != ["ok"]:
+                        raise ValueError("inbox integrity check failed")
+            except (PermissionError, sqlite3.OperationalError):
+                if inbox not in broker_inboxes or inbox in direct_inboxes or not _source_unreadable(inbox):
+                    raise
+                unreadable.append(str(inbox))
+                continue
+        details["inbox"] = found_inbox
+        if inaccessible_lock:
+            details["inaccessible_restore_lock_inboxes"] = sorted(inaccessible_lock)
+        if unsafe_runtime:
+            details["unsafe_runtime_inboxes"] = sorted(unsafe_runtime)
+        if unreadable:
+            details["unreadable_inboxes"] = sorted(unreadable)
+        if source_unsafe_runtime:
+            return DiagnosticCheck("task_inbox", "WARN", "local SQLite runtime prevented broker source verification", details)
+        if source_unreadable:
+            return DiagnosticCheck("task_inbox", "WARN", "broker source is unreadable; health was not verified", details)
+        if inaccessible_lock:
+            return DiagnosticCheck("task_inbox", "WARN", "restore lock is unreadable; broker inbox health was not verified", details)
+        if unsafe_runtime:
+            return DiagnosticCheck("task_inbox", "WARN", "local SQLite runtime prevented broker inbox verification", details)
+        if unreadable:
+            return DiagnosticCheck("task_inbox", "WARN", "broker-configured inbox is unreadable; health was not verified", details)
+        if shadow:
+            return DiagnosticCheck("task_inbox", "WARN", "shadow inbox available for inspection only; unavailable for live routing", details)
+        if details["capture"] and not inboxes:
+            return DiagnosticCheck("task_inbox", "WARN", "capture configured; inbox destination unknown", details)
+        if runner_configured and any(not path.is_file() for path in inboxes):
+            return DiagnosticCheck("task_inbox", "WARN", "a configured inbox is missing", details)
+    except (OSError, sqlite3.Error, TypeError, ValueError, RuntimeError, yaml.YAMLError) as exc:
+        return DiagnosticCheck("task_inbox", "FAIL", str(exc), details)
+    return DiagnosticCheck("task_inbox", "OK", "inbox and capture inspected" if details["capture"] or details["inbox"] else "inbox not configured", details)
+
+
 def run_doctor(workspace: Path) -> DoctorReport:
     checks = [
         check_workspace(workspace), check_sqlite_runtime(workspace), check_database(workspace), check_rbac(workspace),
@@ -654,7 +887,7 @@ def run_doctor(workspace: Path) -> DoctorReport:
         check_schema_registry(workspace), check_go_binaries(), check_process_state(workspace),
         check_optional_extras(workspace), check_runtime_consistency(workspace),
         check_hitl_reviewers(workspace),
-        check_disk(workspace), check_isolated_publish_poll(), check_mcp_stdio(), check_versions(),
+        check_disk(workspace), check_task_inbox(workspace), check_isolated_publish_poll(), check_mcp_stdio(), check_versions(),
     ]
     overall = "FAIL" if any(c.status == "FAIL" for c in checks) else "WARN" if any(c.status == "WARN" for c in checks) else "OK"
     return DoctorReport(str(workspace.resolve()), overall, checks)

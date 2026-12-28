@@ -28,6 +28,7 @@ class TaskBroker:
         self._sessions: dict[str, str] = {}
         self._claims: dict[str, tuple[str, Claim]] = {}
         self._task_tokens: dict[int, str] = {}
+        self._claim_runners: dict[str, str | None] = {}
         self._eviction_queue: deque[str] = deque()
 
     def open_session(self, principal: str) -> str:
@@ -46,7 +47,7 @@ class TaskBroker:
 
     def claim(
         self, session: str, recipient: str, worker_id: str, *,
-        lease_ms: int = 60_000,
+        lease_ms: int = 60_000, runner_id: str | None = None, reconcile_sla: bool = False,
     ) -> BrokerClaim | None:
         principal = self._sessions.get(session)
         if principal is None or principal != recipient:
@@ -56,7 +57,7 @@ class TaskBroker:
         # A distinct owner prevents workers using the same label from sharing a lease.
         owner = f"{worker_id}:{secrets.token_urlsafe(16)}"
         self._evict_inactive_claims()
-        claim = self._inbox.claim(recipient, owner, lease_ms=lease_ms, _deliver=False)
+        claim = self._inbox.claim(recipient, owner, lease_ms=lease_ms, runner_id=runner_id, reconcile_sla=reconcile_sla, _deliver=False)
         if claim is None:
             return None
         token = secrets.token_urlsafe(32)
@@ -67,12 +68,14 @@ class TaskBroker:
         if previous is not None:
             self._remove_claim(previous)
         self._claims[token] = (session, claim)
+        self._claim_runners[token] = runner_id
         self._task_tokens[claim.task_id] = token
         self._eviction_queue.append(token)
         return BrokerClaim(claim, token)
 
     def _remove_claim(self, token: str) -> None:
         entry = self._claims.pop(token, None)
+        self._claim_runners.pop(token, None)
         if entry is not None and self._task_tokens.get(entry[1].task_id) == token:
             del self._task_tokens[entry[1].task_id]
 
@@ -128,8 +131,33 @@ class TaskBroker:
                 self._remove_claim(capability.claim_token)
         return result
 
+    def defer_retry(self, session: str, capability: BrokerClaim, *, checkpoint_runner_id: str | None = None) -> bool:
+        claim = self._authorize(session, capability)
+        if checkpoint_runner_id is not None and checkpoint_runner_id != self._claim_runners.get(capability.claim_token):
+            raise PermissionError("checkpoint runner does not match claim")
+        result = self._inbox.defer_retry(claim, checkpoint_runner_id=checkpoint_runner_id,
+                                         runner_id=self._claim_runners.get(capability.claim_token))
+        self._remove_claim(capability.claim_token)
+        return result
+
+    def record_checkpoint_owner(self, session: str, capability: BrokerClaim, *, runner_id: str) -> bool:
+        # The claim stays held: the runner still has to complete or defer it.
+        claim = self._authorize(session, capability)
+        if not runner_id or runner_id != self._claim_runners.get(capability.claim_token):
+            raise PermissionError("checkpoint runner does not match claim")
+        return self._inbox.record_checkpoint_owner(claim, runner_id=runner_id)
+
+    def record_prestart_safe(self, session: str, capability: BrokerClaim) -> bool:
+        return self._inbox.record_prestart_safe(self._authorize(session, capability))
+
     def complete(self, session: str, capability: BrokerClaim) -> bool:
         claim = self._authorize(session, capability)
         result = self._inbox.complete(claim)
+        self._remove_claim(capability.claim_token)
+        return result
+
+    def quarantine(self, session: str, capability: BrokerClaim, *, reason: str, unknown_outcome: bool = False) -> bool:
+        claim = self._authorize(session, capability)
+        result = self._inbox.quarantine_claim(claim, actor=claim.owner, reason=reason, unknown_outcome=unknown_outcome)
         self._remove_claim(capability.claim_token)
         return result

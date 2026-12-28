@@ -87,7 +87,7 @@ def _payload_fields(payload: dict[str, Any] | None) -> tuple[str, str, str]:
     )
 
 
-def envelope_from_queue_record(rec: dict[str, Any]) -> WakeEnvelope | None:
+def envelope_from_queue_record(rec: dict[str, Any], *, producer_fallback: bool = False) -> WakeEnvelope | None:
     event_id = rec.get("event_id")
     if event_id is None and isinstance(rec.get("raw"), dict):
         event_id = rec["raw"].get("event_id")
@@ -107,7 +107,7 @@ def envelope_from_queue_record(rec: dict[str, Any]) -> WakeEnvelope | None:
 
     frm, to, summary = _payload_fields(payload)
     if not frm:
-        frm = str(rec.get("from") or "")
+        frm = str(rec.get("from") or (rec.get("producer_id") if producer_fallback else "") or "")
     if not to:
         to = str(rec.get("to") or "")
     if not summary:
@@ -270,12 +270,19 @@ def read_file_intake(path: Path, done: set[int]) -> list[WakeEnvelope]:
     return [pending[eid] for eid in sorted(pending)]
 
 
+def protected_trust(workspace: Path) -> bool:
+    """Return whether configured identity requires verified source events."""
+    state = load_trust_state(workspace) if identity_configured(workspace) else None
+    return state is not None and state.mode in {"protected", "strict"}
+
+
 def rehydrate_wake(
     workspace: Path,
     store: "EventStore",
     candidate: WakeEnvelope,
     *,
     allow_ineligible: bool = False,
+    observation: tuple | None = None,
 ) -> WakeEnvelope | None:
     """Replace caller-controlled wake content with the persisted event.
 
@@ -283,9 +290,8 @@ def rehydrate_wake(
     Protected and strict modes fail closed unless the event exists and its
     AgentID envelope verifies from untrusted storage.
     """
-    state = load_trust_state(workspace) if identity_configured(workspace) else None
-    protected = state is not None and state.mode in {"protected", "strict"}
-    event, verification = store.get_verified_event(candidate.event_id)
+    protected = protected_trust(workspace)
+    event, verification = observation if observation is not None else store.get_verified_event(candidate.event_id)
     if event is None:
         if protected or candidate.source == "wake_mailbox":
             logging.getLogger("agentbus.runner").error(
