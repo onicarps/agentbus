@@ -181,6 +181,30 @@ def test_python311_autocommit_adapter_preserves_or_rejects_semantics(tmp_path, m
     assert_released(tmp_path)
 
 
+def test_explicit_sql_transaction_options_work_on_python311_and_312(tmp_path, monkeypatch):
+    monkeypatch.setattr(source_connection.sys, "version_info", (3, 11, 9))
+    opts_311 = source_connection.explicit_sql_transaction_options()
+    assert opts_311 == {"isolation_level": None}
+    with closing(open_source_connection(tmp_path, **opts_311)) as connection:
+        connection.execute("CREATE TABLE explicit_tx(value INTEGER)")
+        connection.execute("INSERT INTO explicit_tx VALUES (1)")
+        assert not connection.in_transaction
+        connection.execute("BEGIN IMMEDIATE")
+        assert connection.in_transaction
+        connection.execute("INSERT INTO explicit_tx VALUES (2)")
+        connection.execute("ROLLBACK")
+        assert not connection.in_transaction
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("INSERT INTO explicit_tx VALUES (3)")
+        connection.execute("COMMIT")
+        assert connection.execute("SELECT value FROM explicit_tx ORDER BY value").fetchall() == [
+            (1,), (3,)
+        ]
+    monkeypatch.setattr(source_connection.sys, "version_info", (3, 12, 3))
+    assert source_connection.explicit_sql_transaction_options() == {"autocommit": True}
+    assert_released(tmp_path)
+
+
 def test_setup_failure_and_failed_cleanup_cannot_unlock_live_sqlite(tmp_path, monkeypatch):
     retained = []
     close = source_connection._physical_close

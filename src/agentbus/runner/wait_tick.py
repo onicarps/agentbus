@@ -154,7 +154,7 @@ def deliver_resume_intake(
                                 raise ValueError("resume outbox delivery unavailable")
                             bind_pending = True
         if bind_pending:
-            from agentbus.source_connection import open_source_connection
+            from agentbus.source_connection import explicit_sql_transaction_options, open_source_connection
             from agentbus.task_outbox import (
                 DeliveryDestinationConflict,
                 _bind_delivery_destination_transaction,
@@ -167,7 +167,7 @@ def deliver_resume_intake(
             # Never reserve the delivery for an inbox the router cannot open.
             with TaskInbox(path, workspace=workspace) as inbox:
                 _require_operational_inbox(inbox)
-            with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source_conn:
+            with contextlib.closing(open_source_connection(workspace, **explicit_sql_transaction_options())) as source_conn:
                 source_conn.execute("BEGIN IMMEDIATE")
                 try:
                     current = source_conn.execute(

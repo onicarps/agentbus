@@ -15,10 +15,62 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
+  # Preflight: fail fast before any build or publish if version metadata drifts
+  # ---------------------------------------------------------------------------
+  preflight:
+    name: Version parity preflight
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Verify tag matches pyproject, __init__, and JS client versions
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          python - "$VERSION" "$GITHUB_REF_NAME" <<'PY'
+          import ast, json, sys, tomllib
+          from pathlib import Path
+
+          version, tag = sys.argv[1], sys.argv[2]
+          if tag != f"v{version}":
+              raise SystemExit(f"tag {tag!r} does not start with 'v' matching {version!r}")
+          pyproj = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          if pyproj != version:
+              raise SystemExit(f"pyproject.toml version {pyproj!r} != {version!r}")
+          mod = ast.parse(Path("src/agentbus/__init__.py").read_text(encoding="utf-8"))
+          init_ver = next(
+              (n.value.value for n in mod.body if isinstance(n, ast.Assign)
+               and any(isinstance(t, ast.Name) and t.id == "__version__" for t in n.targets)
+               and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)),
+              None,
+          )
+          if init_ver != version:
+              raise SystemExit(f"src/agentbus/__init__.py __version__ {init_ver!r} != {version!r}")
+          pkg = json.loads(Path("packages/js/agentbus-client/package.json").read_text(encoding="utf-8"))["version"]
+          if pkg != version:
+              raise SystemExit(f"packages/js/agentbus-client/package.json version {pkg!r} != {version!r}")
+          print(f"Version parity verified for {tag} ({version})")
+          PY
+
+  verify-tests:
+    name: Full test matrix
+    needs: preflight
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+
+  # ---------------------------------------------------------------------------
   # Cross-compile Go binaries (CGO-free) for each target platform
   # ---------------------------------------------------------------------------
   build-go:
     name: Go binaries (${{ matrix.plat }})
+    needs: preflight
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -122,6 +174,7 @@ jobs:
 
   build-sdist:
     name: Python sdist (source only)
+    needs: preflight
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -141,7 +194,9 @@ jobs:
 
   collect-python:
     name: Collect Python distributions
-    needs: [build-python, build-sdist]
+    needs: [build-python, build-sdist, verify-tests]
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -158,6 +213,73 @@ jobs:
         with:
           name: python-package-distributions
           path: dist/*
+
+  registry-preflight:
+    name: Registry preflight (PyPI + all 6 npm packages)
+    needs: [preflight, verify-tests, collect-python, build-go]
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: python-package-distributions
+          path: dist/
+      - name: Verify PyPI release state and artifact hashes
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          python scripts/check_pypi_release.py \
+            --project okf-agentbus \
+            --version "$VERSION" \
+            --tag "$GITHUB_REF_NAME" \
+            --dist-dir dist \
+            --pyproject pyproject.toml \
+            --runtime-init src/agentbus/__init__.py
+      - name: Verify all 6 npm packages are reachable and unpublished (or already staged)
+        if: github.ref_name != 'v0.16.4'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          for pkg in \
+            @agentbus/go-worker-linux-x64 \
+            @agentbus/go-worker-linux-arm64 \
+            @agentbus/go-worker-darwin-x64 \
+            @agentbus/go-worker-darwin-arm64 \
+            @agentbus/go-worker-win32-x64 \
+            @agentbus/agentbus-client; do
+            out=$(npm view "${pkg}@${VERSION}" dist.integrity --json 2>&1) && status=0 || status=$?
+            if [ "$status" -eq 0 ]; then
+              echo "WARNING: ${pkg}@${VERSION} already exists on npm (publish job will verify exact integrity)."
+            elif printf '%s' "$out" | grep -q 'E404'; then
+              echo "OK: ${pkg}@${VERSION} not yet published."
+            else
+              echo "ERROR: npm registry check failed for ${pkg}@${VERSION}: $out" >&2
+              exit 1
+            fi
+          done
+
+  publish-github-release:
+    name: Publish GitHub Release assets
+    needs: [collect-python, registry-preflight]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: python-package-distributions
+          path: dist/
       - name: Attach to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -166,7 +288,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: collect-python
+    needs: [collect-python, registry-preflight]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -207,7 +329,7 @@ jobs:
     # v0.16.4 is a Python-only MCP compatibility hotfix. Agy waived npm for
     # this tag because npm already carries the newer 0.17.0 line.
     if: github.ref_name != 'v0.16.4'
-    needs: build-go
+    needs: [build-go, registry-preflight]
     runs-on: ubuntu-latest
     environment:
       name: npm

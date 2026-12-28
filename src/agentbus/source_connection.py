@@ -125,6 +125,18 @@ class _SourceConnection(sqlite3.Connection):
             pass
 
 
+def explicit_sql_transaction_options() -> dict[str, object]:
+    """Connection options for internal callers using explicit SQL transactions.
+
+    Only use this for code paths that manage transactions with explicit SQL
+    ``BEGIN``/``COMMIT``/``ROLLBACK`` (or single autocommitted statements) and
+    never invoke ``executescript()`` or Python ``Connection.commit/rollback``.
+    Direct callers requesting ``autocommit=...`` on Python <3.12 are still
+    rejected in ``SourceLifetime.connect``.
+    """
+    return {"autocommit": True} if sys.version_info >= (3, 12) else {"isolation_level": None}
+
+
 def open_source_connection(workspace: Path, **kwargs) -> sqlite3.Connection:
     """Open canonical events.db under lifetime exclusion.
 

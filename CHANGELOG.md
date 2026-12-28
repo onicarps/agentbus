@@ -1,39 +1,55 @@
 # Changelog
 
+## [0.31.1] - 2026-12-28
+
+### Fixed
+
+- Restore Python 3.11 compatibility for the seven internal CLI and wait-tick
+  callers that manage explicit SQL transactions (`explicit_sql_transaction_options`
+  uses `isolation_level=None` on Python 3.11 and native `autocommit=True` on
+  Python 3.12+), while keeping the strict refusal of direct `autocommit=` calls
+  on Python 3.11 in `source_connection.py`.
+- Gate all release jobs (including GitHub Release asset attachment, PyPI, npm
+  platform packages, and `@agentbus/agentbus-client`) behind a `preflight`
+  version-parity job and the reusable `test.yml` workflow so no package is
+  published if version metadata drifts or CI fails.
+- Correct the `[0.31.0]` changelog entry ordering and factual record.
+
+## [0.31.0] - 2026-12-28
+
+### Summary
+
+- Shipped the durable task inbox, broker, runner path hardening, and fail-closed
+  default-`HELD` SLA expiry architecture (`dd71622` + JS Hono override `625cc43`),
+  approved by Agy in event `65576` with documented M3 same-UID residuals
+  (`docs/design/sla-expiry-fencing.md`).
+
+### Known release defects (superseded by 0.31.1)
+
+- **Split provenance:** The `v0.31.0` tag was moved from `50ed9bba` to
+  `ae998837`. All 6 npm packages (`@agentbus/agentbus-client` and the 5
+  `go-worker-*` platform packages) published at `0.31.0` from `50ed9bba` (run
+  `52203895220`), while PyPI `okf-agentbus==0.31.0` and the GitHub Release
+  published from `ae998837` (run `52204126676`), where the platform npm jobs hit
+  `E409 Conflict`.
+- **Python 3.11 failure:** CI `Test` run `52204126045` failed 61 tests on
+  Python 3.11 with `TypeError: autocommit requires Python 3.12 or later`. Fixed
+  in `0.31.1`.
+
 ## [0.30.1] - 2026-12-12
 
 ### Fixed
 
 - Preserve Python 3.12-compatible autocommit behavior on Python 3.11, including
-  script execution and intermediate result handling.
+  script execution and intermediate result handling. (Note: commit `46da624`
+  later removed direct `autocommit=` emulation in `source_connection.py`;
+  internal explicit-SQL callers were restored in `0.31.1`.)
 - Resolve the JavaScript client's `cross-spawn` security advisory.
 
 ### Changed
 
 - Open the local dashboard after first-run companion setup and refresh the
   installation and usage documentation.
-
-## [0.31.0] - 2026-12-28
-
-### Added — End-to-end AgentBus v0.31.0 release ship
-
-- **Release readiness complete**: Local integration branch `codex/inbox-e2e` (commit dd71622 + fix 625cc43) verified green across all surfaces:
-  - Python: 3,770 tests passed, race/vet clean
-  - Go: cross-spawn advisory resolved, native autocommit support added
-  - JS client: 26 tests green, npm audit 0 vulns, Ruff clean
-  - CodeRabbit review: zero findings
-- **Tagged v0.31.0** in `pyproject.toml`, `__init__.py`, `@agentbus/agentbus-client/package.json`
-- **Pushed main + tag v0.31.0** to origin (`4db3d29..50ed9bb`)
-- **Handoff event published** to `okf/handoff` (event_id 65579)
-- **SLA expiry hold**: Agy has not issued GO for the SLA fence residual; default-HELD remains documented as acceptable for v0.31.0 ship with residual risk noted in `docs/design/sla-expiry-fencing.md`
-
-### Known blockers (track until fixed)
-
-| Side | Issue | Action |
-|------|--------|--------|
-| npm `@agentbus/go-worker-*` | First-publish E404 (package name / Trusted Publisher / scope) | Human: create packages or register Trusted Publisher under `@agentbus` |
-| CI Test | May fail if tests assume local go binary / WindowsPath on Linux | Fix tests; re-run |
-| PyPI OIDC | Historically needed Trusted Publisher registration | Verify job `Publish to PyPI` success |
 
 ## [0.30.0] - 2026-11-13
 

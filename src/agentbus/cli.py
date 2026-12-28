@@ -1224,7 +1224,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
     import yaml
 
     from agentbus.restore_lock import require_inbox_workspace
-    from agentbus.source_connection import open_source_connection
+    from agentbus.source_connection import explicit_sql_transaction_options, open_source_connection
     from agentbus.swarm import _pid_alive
     from agentbus.task_inbox import TaskInbox, TaskInboxReader
     from agentbus.task_outbox import CAPTURE_ELIGIBILITY, _issued_event_watermark, _require_operational_inbox, install_capture
@@ -1528,7 +1528,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
             watermark: dict[str, int] = {}
             cutover_key = (recipient, sender, str(path.resolve()))
             with TaskInbox(path, workspace=workspace) as inbox:
-                with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
+                with contextlib.closing(open_source_connection(workspace, **explicit_sql_transaction_options())) as source:
                     install_capture(
                         source, sorted(routes), workspace=workspace, replace_routes=True,
                         inbox_path=path, merge_existing_routes=True, watermark_out=watermark,
@@ -1547,7 +1547,7 @@ def task_cutover(ctx, recipient, sender, inbox_path, wake_file, done_file, runne
                     inbox._conn.execute("INSERT INTO task_cutovers SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM task_cutovers WHERE recipient=? AND sender=? AND source_event_id=?)", (recipient, sender, latest, done_max, timestamp, recipient, sender, latest))
                 except sqlite3.Error as exc:
                     raise RuntimeError("capture is active but cutover watermark write failed; inspect and recover before retrying") from exc
-                with contextlib.closing(open_source_connection(workspace, autocommit=True)) as source:
+                with contextlib.closing(open_source_connection(workspace, **explicit_sql_transaction_options())) as source:
                     source.execute("DELETE FROM inbox_cutover_pending WHERE recipient=? AND sender=? AND inbox=?", cutover_key)
         click.echo(json.dumps({"recipient": recipient, "sender": sender, "source_event_id": latest, "done_max": done_max, "timestamp": timestamp, "routes": route_count, "dry_run": dry_run}))
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
@@ -1565,7 +1565,7 @@ def task_capture_install(
     max_pending: int | None, max_pending_bytes: int | None,
 ) -> None:
     """Install or upgrade capture while publishers are stopped."""
-    from agentbus.source_connection import open_source_connection
+    from agentbus.source_connection import explicit_sql_transaction_options, open_source_connection
     from agentbus.task_outbox import install_capture
 
     try:
@@ -1573,7 +1573,7 @@ def task_capture_install(
         if any(len(pair) != 2 for pair in pairs):
             raise ValueError("each route must be recipient:sender")
         workspace = ctx.obj["workspace"]
-        with contextlib.closing(open_source_connection(workspace, autocommit=True)) as connection:
+        with contextlib.closing(open_source_connection(workspace, **explicit_sql_transaction_options())) as connection:
             install_capture(connection, pairs, workspace=workspace, replace_routes=replace_routes,
                             max_pending=max_pending, max_pending_bytes=max_pending_bytes,
                             inbox_path=ctx.obj["inbox_path"])
@@ -1586,7 +1586,7 @@ def task_capture_install(
 @click.pass_context
 def task_capture_status(ctx: click.Context) -> None:
     """Show capture routes, outstanding pins, and source database sizes."""
-    from agentbus.source_connection import open_source_connection
+    from agentbus.source_connection import explicit_sql_transaction_options, open_source_connection
 
     workspace = ctx.obj["workspace"]
     db_file = workspace / ".agentbus" / "events.db"
@@ -1610,7 +1610,7 @@ def task_capture_status(ctx: click.Context) -> None:
             }
             click.echo(json.dumps(result))
             return
-        with contextlib.closing(open_source_connection(workspace, autocommit=True)) as connection:
+        with contextlib.closing(open_source_connection(workspace, **explicit_sql_transaction_options())) as connection:
             connection.execute("BEGIN DEFERRED")
             try:
                 installed = bool(connection.execute(
@@ -1660,12 +1660,12 @@ def _finite_interval(ctx, param, value):
 @click.pass_context
 def task_route(ctx: click.Context, once: bool, interval: float, batch_size: int, high_water_mark: int) -> None:
     """Route captured tasks continuously, or process one batch with --once."""
-    from agentbus.source_connection import open_source_connection
+    from agentbus.source_connection import explicit_sql_transaction_options, open_source_connection
     from agentbus.task_outbox import route_pending
 
     workspace = ctx.obj["workspace"]
     try:
-        with contextlib.closing(open_source_connection(workspace, autocommit=True)) as connection:
+        with contextlib.closing(open_source_connection(workspace, **explicit_sql_transaction_options())) as connection:
             if not connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_capture_meta'"
             ).fetchone():
@@ -1890,7 +1890,11 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
     import time
 
     from agentbus.task_inbox import TaskInbox
-    from agentbus.source_connection import open_source_connection, source_operation
+    from agentbus.source_connection import (
+        explicit_sql_transaction_options,
+        open_source_connection,
+        source_operation,
+    )
 
     if not actor.strip() or not reason.strip():
         raise click.ClickException("actor and reason must not be blank")
@@ -1898,7 +1902,7 @@ def task_unstick(ctx: click.Context, task_id: int, reason: str, actor: str,
     try:
         workspace = ctx.obj["workspace"]
         source_path = workspace / ".agentbus" / "events.db"
-        source_context = (contextlib.closing(open_source_connection(workspace, autocommit=True))
+        source_context = (contextlib.closing(open_source_connection(workspace, **explicit_sql_transaction_options()))
                           if source_path.exists() else contextlib.nullcontext(None))
         with source_context as source:
             with source_operation(source, workspace) if source is not None else contextlib.nullcontext():
