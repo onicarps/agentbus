@@ -170,7 +170,7 @@ def evaluate(conn: sqlite3.Connection, *, test_authorized: bool = False) -> SlaE
             conditions.extend(_CONSTANT_HOLD_CONDITIONS)
     return SlaExpiryDecision(
         allowed=test_authorized and not conditions,
-        conditions=tuple(dict.fromkeys(conditions)),
+        conditions=tuple(sorted(dict.fromkeys(conditions))),
         checked_at=datetime.now(timezone.utc).isoformat(),
     )
 

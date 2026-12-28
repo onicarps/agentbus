@@ -60,13 +60,39 @@ jobs:
       - name: Install package and dev dependencies
         run: pip install -e ".[dev,devex]"
 
+      # SQLite's upstream SHA3-256: https://www.sqlite.org/download.html
+      - name: Cache patched SQLite runtime
+        id: sqlite-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/agentbus-sqlite-3.55.0
+          key: sqlite-3.55.0-21ba795069fe2197-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Build verified SQLite runtime
+        if: steps.sqlite-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/sqlite.tar.gz" https://www.sqlite.org/2026/sqlite-autoconf-3550000.tar.gz
+          python -c 'import hashlib, pathlib, sys; p = pathlib.Path(sys.argv[1]); assert hashlib.sha3_256(p.read_bytes()).hexdigest() == "21ba795069fe2197759d1622c281c299e1953c6640c327bc5604e2b0a8367a27", "SQLite archive checksum mismatch"' "$RUNNER_TEMP/sqlite.tar.gz"
+          tar -xzf "$RUNNER_TEMP/sqlite.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/sqlite-autoconf-3550000"
+          ./configure --prefix="$RUNNER_TEMP/agentbus-sqlite-3.55.0"
+          make -j2
+          make install
+
+      - name: Select patched SQLite runtime
+        run: echo "LD_LIBRARY_PATH=$RUNNER_TEMP/agentbus-sqlite-3.55.0/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - name: Assert SQLite safety without override
+        run: |
+          unset AGENTBUS_ALLOW_UNSAFE_SQLITE
+          python -c 'import sqlite3; from agentbus.sqlite_safety import require_safe_sqlite; print("SQLite runtime:", sqlite3.sqlite_version); assert sqlite3.sqlite_version_info >= (3, 51, 3); require_safe_sqlite()'
+
       - name: Go race detector
         env:
           AGENTBUS_INBOX_TEST_PYTHON: python
-          AGENTBUS_ALLOW_UNSAFE_SQLITE: "1"
         run: cd go-core && go test -race ./...
 
       - name: Pytest
-        env:
-          AGENTBUS_ALLOW_UNSAFE_SQLITE: "1"
         run: python -m pytest tests/ -q --tb=short

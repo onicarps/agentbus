@@ -364,6 +364,7 @@ def _assert_rejected_unauthorized(result: dict, *labels: str) -> None:
 def _assert_held(decision: dict, *, fence_missing: bool) -> None:
     assert decision["status"] == "HELD"
     assert decision["allowed"] is False
+    assert decision["conditions"] == sorted(set(decision["conditions"]))
     assert _CONSTANT_HOLD_CONDITIONS <= set(decision["conditions"])
     assert ("db_fence_missing" in decision["conditions"]) is fence_missing
 
