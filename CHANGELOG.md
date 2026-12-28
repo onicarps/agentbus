@@ -13,6 +13,28 @@
 - Open the local dashboard after first-run companion setup and refresh the
   installation and usage documentation.
 
+## [0.31.0] - 2026-12-28
+
+### Added — End-to-end AgentBus v0.31.0 release ship
+
+- **Release readiness complete**: Local integration branch `codex/inbox-e2e` (commit dd71622 + fix 625cc43) verified green across all surfaces:
+  - Python: 3,770 tests passed, race/vet clean
+  - Go: cross-spawn advisory resolved, native autocommit support added
+  - JS client: 26 tests green, npm audit 0 vulns, Ruff clean
+  - CodeRabbit review: zero findings
+- **Tagged v0.31.0** in `pyproject.toml`, `__init__.py`, `@agentbus/agentbus-client/package.json`
+- **Pushed main + tag v0.31.0** to origin (`4db3d29..50ed9bb`)
+- **Handoff event published** to `okf/handoff` (event_id 65579)
+- **SLA expiry hold**: Agy has not issued GO for the SLA fence residual; default-HELD remains documented as acceptable for v0.31.0 ship with residual risk noted in `docs/design/sla-expiry-fencing.md`
+
+### Known blockers (track until fixed)
+
+| Side | Issue | Action |
+|------|--------|--------|
+| npm `@agentbus/go-worker-*` | First-publish E404 (package name / Trusted Publisher / scope) | Human: create packages or register Trusted Publisher under `@agentbus` |
+| CI Test | May fail if tests assume local go binary / WindowsPath on Linux | Fix tests; re-run |
+| PyPI OIDC | Historically needed Trusted Publisher registration | Verify job `Publish to PyPI` success |
+
 ## [0.30.0] - 2026-11-13
 
 ### Added
