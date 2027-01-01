@@ -27,6 +27,7 @@ def test_swarm_handoff_causation_and_idempotency(tmp_path):
         assert not duplicate
         assert duplicate_again
         assert repeated.event_id == request.event_id
+        assert repeated.payload == payload
         events = store.poll("okf/handoff", since_id=0)["events"]
         assert [event["event_id"] for event in events] == [request.event_id, reply.event_id]
         assert events[0]["payload"] == payload
