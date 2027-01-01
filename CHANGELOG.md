@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.31.2] - 2027-01-02
+
+### Fixed
+
+- Provision SQLite 3.55.0 in CI from a SHA3-256 checked upstream archive and
+  assert the loaded runtime is safe for WAL use without the unsafe override.
+- Report SLA hold conditions in stable sorted order.
+- Replace the uncollected live-workspace messaging script with an isolated,
+  pytest-collected causal handoff and idempotency test.
+
 ## [0.31.1] - 2026-12-28
 
 ### Fixed
